@@ -628,13 +628,13 @@ def cases : List Case := [
     prog := Examples.destrProg Examples.tI64 Examples.destructureTwoLevels
     },
   { name := "drop_declared_copy_leaf",
-    description := "@drop at a declared-linear plan consumes the whole place even at a Copy leaf: the residue is destroyed at the @drop and nothing is left to drop at scope exit. The citation is the calculus §5.3 and 3.8:33's destructure, not §3.9: 3.9:37-39 describe @drop at the named place only, and 3.9:39's no-op on a @copy value is about that place, not about a Copy leaf reached through a declared-linear prefix. The spec has no paragraph for the enclosing declared-linear place yet (RUE-2338); the compiler and the model already agree on this trace.",
-    rules := ["(@Drop) §5.3", "(D-Use-Declared-Linear) §6.3", "3.8:33"],
+    description := "@drop at a declared-linear plan consumes the whole place even at a Copy leaf: the residue is destroyed at the @drop and nothing is left to drop at scope exit. 3.9:47 makes @drop at a projection through a declared-linear struct 3.8:33's destructure, and 3.9:39's no-op on a @copy place does not cover a Copy leaf reached through a declared-linear prefix; the compiler and the model agree on this trace.",
+    rules := ["(@Drop) §5.3", "(D-Use-Declared-Linear) §6.3", "3.8:33", "3.9:47"],
     prog := Examples.destrProg Examples.tI64 Examples.dropDeclaredCopyLeaf
     },
   { name := "drop_declared_residue_first",
     description := "The order §6.3 fixes: drop* destroys the residue first and §6.11 then drops the selected leaf, so the earlier field's destructor prints before the selected field's.",
-    rules := ["(@Drop) §5.3", "§6.3 destructure", "§6.11", "3.8:33"],
+    rules := ["(@Drop) §5.3", "§6.3 destructure", "§6.11", "3.8:33", "3.9:47"],
     prog := Examples.destrProg Examples.tI64 Examples.dropDeclaredResidueFirst
     },
   { name := "destructure_residue_order",

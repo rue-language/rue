@@ -5,7 +5,7 @@ The order §6.3 fixes: drop* destroys the residue first and §6.11 then drops
 the selected leaf, so the earlier field's destructor prints before the
 selected field's.
 
-Rules exercised: (@Drop) §5.3 · §6.3 destructure · §6.11 · 3.8:33
+Rules exercised: (@Drop) §5.3 · §6.3 destructure · §6.11 · 3.8:33 · 3.9:47
 
 ── The program ─────────────────────────────────────────────────────────────────
 

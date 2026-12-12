@@ -2874,6 +2874,176 @@ fn main() -> i32 {
 compile_fail = true
 error_contains = "use of moved value 'y.mid.inner'"
 
+# RUE-2338: `@drop` at a projection through a declared-`linear` struct is
+# 3.8:33's destructure (3.9:47). These mirror the Lean corpus cases
+# drop_declared_copy_leaf and drop_declared_residue_first.
+[[case]]
+name = "drop_declared_copy_leaf_destructures"
+spec = ["3.8:33", "3.9:47", "3.9:39"]
+description = "@drop of a Copy field of a declared-linear struct consumes the whole struct: the residue's destructor runs at the @drop, not at scope exit (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct L { a: i64, b: S1 }
+
+fn f0() -> i64 {
+    let x: L = L { a: 1, b: S1 { x0: 2 } };
+    @dbg(10);
+    @drop(x.a);   // consumes the whole of x: b's destructor prints 2 now
+    @dbg(20);
+    3
+}
+
+fn main() -> i32 { let result: i64 = f0(); @dbg(result); 0 }
+"""
+exit_code = 0
+expected_stdout = "10\n2\n20\n3\n"
+
+[[case]]
+name = "drop_declared_residue_first"
+spec = ["3.8:33", "3.9:47"]
+description = "@drop at a declared-linear projection destroys the residue in declaration order, the fields before and after the selected one, and drops the selected field last (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct L { a: S1, b: S1, c: S1 }
+
+fn main() -> i32 {
+    let x: L = L { a: S1 { x0: 1 }, b: S1 { x0: 2 }, c: S1 { x0: 3 } };
+    @dbg(10);
+    @drop(x.b);   // residue a, c (prints 1, 3), then the selected b (prints 2)
+    @dbg(20);
+    0
+}
+"""
+exit_code = 0
+expected_stdout = "10\n1\n3\n2\n20\n"
+
+[[case]]
+name = "drop_declared_copy_leaf_then_use_rejected"
+spec = ["3.8:33", "3.9:38", "3.9:47"]
+description = "@drop of a Copy field of a declared-linear struct consumes the struct, so a later read of that field is a use after move (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct H { n: i64, s: S1 }
+
+fn main() -> i32 {
+    let h: H = H { n: 1, s: S1 { x0: 2 } };
+    @drop(h.n);
+    let v: i64 = h.n;
+    0
+}
+"""
+compile_fail = true
+error_contains = ["[E0205]", "use of moved value 'h'"]
+expected_error_code = "E0205"
+
+[[case]]
+name = "drop_declared_nested_consumes_innermost"
+spec = ["3.8:33", "3.9:47"]
+description = "@drop through two declared-linear levels consumes only the innermost: the outer struct stays owned, and a later @drop of it discharges it and drops its remaining residue (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct In { v: i64, r: S1 }
+linear struct Out { inner: In, w: S1 }
+
+fn main() -> i32 {
+    let o: Out = Out { inner: In { v: 5, r: S1 { x0: 2 } }, w: S1 { x0: 3 } };
+    @dbg(10);
+    @drop(o.inner.v);   // consumes o.inner only: drops r, prints 2
+    @dbg(20);
+    @drop(o);           // o is still owned: drops its residue w, prints 3
+    @dbg(30);
+    0
+}
+"""
+exit_code = 0
+expected_stdout = "10\n2\n20\n3\n30\n"
+
+[[case]]
+name = "drop_declared_nested_outer_obligation_kept"
+spec = ["3.8:32", "3.8:33", "3.9:47"]
+description = "@drop through two declared-linear levels does not consume the outer struct: it keeps its own obligation and leaving it unconsumed is an error (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct In { v: i64, r: S1 }
+linear struct Out { inner: In, w: S1 }
+
+fn main() -> i32 {
+    let o: Out = Out { inner: In { v: 5, r: S1 { x0: 2 } }, w: S1 { x0: 3 } };
+    @drop(o.inner.v);
+    0
+}
+"""
+compile_fail = true
+error_contains = ["[E0406]", "linear value 'o' must be consumed"]
+expected_error_code = "E0406"
+
+[[case]]
+name = "drop_declared_array_element"
+spec = ["3.8:33", "3.8:68", "3.9:47"]
+description = "@drop of a constant-index element reached through a declared-linear struct destructures the struct: the other element drops first, then the selected one (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct H { arr: [S1; 2], n: i64 }
+
+fn main() -> i32 {
+    let h: H = H { arr: [S1 { x0: 1 }, S1 { x0: 2 }], n: 3 };
+    @drop(h.arr[1]);
+    0
+}
+"""
+exit_code = 0
+expected_stdout = "1\n2\n"
+
+[[case]]
+name = "drop_declared_projection_through_destructor_rejected"
+spec = ["3.9:34", "3.9:47"]
+description = "@drop at a projection through a declared-linear struct with a user-defined destructor is rejected, even at a Copy field (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct H { n: i64, s: S1 }
+drop fn H(self) { @dbg(99); }
+
+fn main() -> i32 {
+    let h: H = H { n: 1, s: S1 { x0: 2 } };
+    @drop(h.n);
+    0
+}
+"""
+compile_fail = true
+error_contains = ["[E0456]", "cannot move field `n` out of a value of type 'H', which has a destructor"]
+expected_error_code = "E0456"
+
+[[case]]
+name = "drop_infected_projection_consumes_leaf_only"
+spec = ["3.8:58", "3.9:39", "3.9:47"]
+description = "A struct linear only by infection is not destructured by @drop: @drop of its Copy field is a no-op, @drop of a droppable field consumes that field alone, and the other fields stay usable (RUE-2338)"
+source = """
+struct S1 { x0: i64 }
+drop fn S1(self) { @dbg(self.x0); }
+linear struct Lin { v: i64 }
+struct Inf { n: i64, s: S1, l: Lin }
+
+fn main() -> i32 {
+    let h: Inf = Inf { n: 7, s: S1 { x0: 2 }, l: Lin { v: 4 } };
+    @drop(h.n);         // a @copy place: no-op
+    @dbg(10);
+    @drop(h.s);         // consumes h.s alone, prints 2
+    @dbg(20);
+    @drop(h.l);         // h.l is still owned and is discharged here
+    @dbg(h.n);          // h.n is still usable: prints 7
+    0
+}
+"""
+exit_code = 0
+expected_stdout = "10\n2\n20\n7\n"
+
 [[case]]
 name = "declared_linear_root_projection_through_partially_moved_field_rejected"
 spec = ["3.8:26", "3.8:33"]
