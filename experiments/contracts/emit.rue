@@ -3,13 +3,14 @@
 const std = @import("std");
 const t = @import("ruelex/token.rue");
 const s = @import("syntax.rue");
+const sp = @import("specialize.rue");
 const typing = @import("typing.rue");
 const b = @import("bounds.rue");
 const Text = std.strbuf.StrBuf;
 
-fn function_name(borrow p: s.Program, at: u64, inout out: Text) {
+fn function_name(symbol: u64, inout out: Text) {
     out.push_str("_rue_fn_");
-    out.push_str(@to_string(p.token(at).value));
+    out.push_str(@to_string(symbol));
 }
 
 fn param_name(id: u64, inout out: Text) {
@@ -52,26 +53,26 @@ fn record_declarations(borrow p: s.Program, inout out: Text) {
     }
 }
 
-fn expr(borrow p: s.Program, id: u64, inout out: Text) {
+fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
         out.push_str(@to_string(e.left));
     } else if e.kind == t.IDENT {
         param_name(e.left, inout out);
     } else if e.kind == s.CALL {
-        function_name(borrow p, e.at, inout out);
+        let callee = inst.target(borrow p, e);
+        function_name(callee.id(borrow p), inout out);
         out.push_str("(");
         let mut list = e.left;
         while list != s.MISSING {
             let arg = p.node(list);
-            expr(borrow p, arg.left, inout out);
+            expr(borrow p, inst, arg.left, inout out);
             list = arg.right;
             if list != s.MISSING { out.push_str(", "); }
         }
         out.push_str(")");
     } else if e.kind == s.RECORD {
         let ty = e.left;
-        let record = p.record(ty);
         type_name(ty, inout out);
         out.push_str(" { ");
         let mut list = e.right;
@@ -81,86 +82,85 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
             if i != 0 { out.push_str(", "); }
             field_name(i, inout out);
             out.push_str(": ");
-            expr(borrow p, arg.left, inout out);
+            expr(borrow p, inst, arg.left, inout out);
             list = arg.right;
             i += 1;
         }
-        // Type checking guarantees that the argument list matches the record.
-        let _ = record;
         out.push_str(" }");
     } else if e.kind == s.FIELD {
         out.push_str("(");
-        expr(borrow p, e.left, inout out);
+        expr(borrow p, inst, e.left, inout out);
         out.push_str(").");
         field_name(e.right, inout out);
     } else if e.kind == s.PRINT {
         out.push_str("({ @dbg(_rue_operand(");
-        expr(borrow p, e.left, inout out);
+        expr(borrow p, inst, e.left, inout out);
         out.push_str(")); ");
-        expr(borrow p, e.right, inout out);
+        expr(borrow p, inst, e.right, inout out);
         out.push_str(" })");
     } else if e.kind == t.LET {
         out.push_str("({ let ");
         param_name(e.left, inout out);
         out.push_str(": ");
-        type_name(p.param(e.left).ty, inout out);
+        type_name(inst.concrete(p.param(e.left).ty), inout out);
         out.push_str(" = ");
-        expr(borrow p, e.right, inout out);
+        expr(borrow p, inst, e.right, inout out);
         out.push_str("; ");
-        expr(borrow p, e.otherwise, inout out);
+        expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else if e.kind == t.IF {
         let cond = p.node(e.left);
         // Pin even two literal-only operands to u64 in the host language.
         out.push_str("(if _rue_operand(");
-        expr(borrow p, cond.left, inout out);
+        expr(borrow p, inst, cond.left, inout out);
         out.push_str(") ");
         out.push_str(p.word(cond.at));
         out.push_str(" _rue_operand(");
-        expr(borrow p, cond.right, inout out);
+        expr(borrow p, inst, cond.right, inout out);
         out.push_str(") { ");
-        expr(borrow p, e.right, inout out);
+        expr(borrow p, inst, e.right, inout out);
         out.push_str(" } else { ");
-        expr(borrow p, e.otherwise, inout out);
+        expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else {
         out.push_str("(");
-        expr(borrow p, e.left, inout out);
+        expr(borrow p, inst, e.left, inout out);
         out.push_str(" ");
         out.push_str(p.word(e.at));
         out.push_str(" ");
-        expr(borrow p, e.right, inout out);
+        expr(borrow p, inst, e.right, inout out);
         out.push_str(")");
     }
 }
 
-pub fn lower(borrow p: s.Program) -> Text {
+pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
     record_declarations(borrow p, inout out);
     out.push_str("fn _rue_operand(v: u64) -> u64 { v }\n");
     let mut i: u64 = 0;
-    while i < p.funcs.len() {
-        let f = p.function(i);
+    while i < plan.len() {
+        let inst = plan.at(i);
+        let f = p.function(inst.base);
         out.push_str("fn ");
-        function_name(borrow p, f.name, inout out);
+        function_name(inst.id(borrow p), inout out);
         out.push_str("(");
         let mut j: u64 = 0;
         while j < f.arity {
             if j != 0 { out.push_str(", "); }
             param_name(f.start + j, inout out);
             out.push_str(": ");
-            type_name(p.param(f.start + j).ty, inout out);
+            type_name(inst.concrete(p.param(f.start + j).ty), inout out);
             j += 1;
         }
         out.push_str(") -> ");
-        type_name(f.output, inout out);
+        type_name(inst.concrete(f.output), inout out);
         out.push_str(" { ");
-        expr(borrow p, f.body, inout out);
+        expr(borrow p, inst, f.body, inout out);
         out.push_str(" }\n");
         i += 1;
     }
     out.push_str("fn main() -> i32 { @dbg(");
-    function_name(borrow p, p.function(p.entry).name, inout out);
+    function_name(p.entry, inout out);
     out.push_str("()); 0 }\n");
     out
 }
@@ -174,6 +174,10 @@ fn pair(r: b.Range, inout out: Text) {
 }
 
 fn type_json(borrow p: s.Program, ty: u64, inout out: Text) {
+    if ty == s.VARIABLE {
+        out.push_str("{\"parameter\":0}");
+        return;
+    }
     if ty == s.U64 {
         out.push_str("\"u64\"");
         return;

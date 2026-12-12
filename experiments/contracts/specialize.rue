@@ -1,0 +1,138 @@
+// Specialize layouts and call edges without copying syntax. A generic
+// definition has already been checked once with an opaque type parameter.
+const std = @import("std");
+const s = @import("syntax.rue");
+const Text = std.strbuf.StrBuf;
+const Instances = std.arraybuf.ArrayBuf(Instance);
+const Seen = std.intmap.IntMap(bool);
+
+@copy
+pub struct Instance {
+    base: u64,
+    arg: u64,
+
+    // Ordinary symbols occupy the first row. Each concrete type gets
+    // another row. The table of actual instances stays sparse.
+    fn id(borrow self, borrow p: s.Program) -> u64 {
+        if self.arg == s.MISSING { return self.base; }
+        (self.arg + 1) * p.funcs.len() + self.base
+    }
+
+    // Only the native backend erases nominal distinctions after checking.
+    // Generic bodies cannot observe fields, runtime type identity or
+    // destructors. Scalar returns use a register even at record width one.
+    fn native_id(borrow self, borrow p: s.Program) -> u64 {
+        if self.arg == s.MISSING { return self.base; }
+        let shape = if self.arg == s.U64 { 0 } else { p.width(self.arg) };
+        (shape + 1) * p.funcs.len() + self.base
+    }
+
+    fn concrete(borrow self, ty: u64) -> u64 {
+        if ty == s.VARIABLE { self.arg } else { ty }
+    }
+
+    fn offset(borrow self, borrow p: s.Program, slot: u64) -> u64 {
+        let offset = p.offset(slot);
+        if self.arg == s.MISSING || self.arg == s.U64 { return offset; }
+        // Only differences within the same function matter. The prefix
+        // contributed by earlier functions cancels out.
+        offset + p.variable_counts.get_or(slot, 0) * (p.width(self.arg) - 1)
+    }
+
+    fn target(borrow self, borrow p: s.Program, call: s.Node) -> Instance {
+        let base = p.lookup(call.at);
+        let position = p.function(base).generic_at;
+        if position == s.MISSING { return ordinary(base); }
+        let mut arg = call.left;
+        let mut i: u64 = 0;
+        while i < position {
+            arg = p.node(arg).right;
+            i += 1;
+        }
+        let ty = self.concrete(p.ty(p.node(arg).left));
+        Instance { base: base, arg: ty }
+    }
+}
+
+pub fn ordinary(base: u64) -> Instance { Instance { base: base, arg: s.MISSING } }
+
+pub struct Plan {
+    items: Instances,
+    error: Text,
+
+    fn len(borrow self) -> u64 { self.items.len() }
+    fn at(borrow self, i: u64) -> Instance { self.items.get_or(i, ordinary(s.MISSING)) }
+}
+
+// Emit every ordinary definition, just like the original backend. Discover
+// generic callees transitively, remembering the pair before following calls
+// so mutually recursive definitions cannot grow the worklist forever.
+pub fn build(borrow p: s.Program) -> Plan {
+    let mut plan = Plan { items: Instances.new(), error: Text.new() };
+    let mut i: u64 = 0;
+    while i < p.funcs.len() {
+        if p.function(i).generic_at == s.MISSING {
+            plan.items.push(ordinary(i));
+        }
+        i += 1;
+    }
+    if !p.has_generics { return plan; }
+    let mut seen = Seen.new(false);
+    let mut expanded: u64 = 0;
+    i = 0;
+    while i < plan.len() {
+        let caller = plan.at(i);
+        // The parser appends each definition's contiguous nodes in postorder.
+        let mut node = if caller.base == 0 { 0 } else { p.function(caller.base - 1).body + 1 };
+        let end = p.function(caller.base).body;
+        while node <= end {
+            let e = p.node(node);
+            if e.kind == s.CALL {
+                let target = caller.target(borrow p, e);
+                let key: i64 = @intCast(target.id(borrow p));
+                if target.arg != s.MISSING && !seen.contains(key) {
+                    let first = if target.base == 0 { 0 } else { p.function(target.base - 1).body + 1 };
+                    expanded += p.function(target.base).body + 1 - first;
+                    if expanded > 262144 || seen.len() >= 4096 {
+                        plan.error = p.diagnostic(e.at, "generic specialization budget exceeded");
+                        return plan;
+                    }
+                    seen.insert(key, true);
+                    plan.items.push(target);
+                }
+            }
+            node += 1;
+        }
+        i += 1;
+    }
+    plan
+}
+
+// A deterministic, machine-readable inventory for code-size experiments.
+pub fn inventory(borrow p: s.Program, borrow plan: Plan) -> Text {
+    let mut out = Text.new();
+    let mut i: u64 = 0;
+    while i < plan.len() {
+        let inst = plan.at(i);
+        let f = p.function(inst.base);
+        out.push_str("{\"function\":\"");
+        out.push_str(p.word(f.name));
+        out.push_str("\",\"type_argument\":");
+        if inst.arg == s.MISSING { out.push_str("null"); }
+        else if inst.arg == s.U64 { out.push_str("\"u64\""); }
+        else {
+            out.push_str("\"");
+            out.push_str(p.word(p.record(inst.arg).name));
+            out.push_str("\"");
+        }
+        out.push_str(",\"native_body\":");
+        out.push_str(@to_string(inst.native_id(borrow p)));
+        out.push_str(",\"argument_words\":");
+        out.push_str(@to_string(inst.offset(borrow p, f.start + f.arity) - inst.offset(borrow p, f.start)));
+        out.push_str(",\"result_words\":");
+        out.push_str(@to_string(p.width(inst.concrete(f.output))));
+        out.push_str("}\n");
+        i += 1;
+    }
+    out
+}

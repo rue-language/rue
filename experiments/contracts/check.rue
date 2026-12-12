@@ -96,11 +96,13 @@ struct Checker {
             self.fail(borrow p, e.at, "call may write to Console, mark the enclosing function with '!'");
         }
         let mut list = e.left;
+        let mut possible = b.none();
         let mut i: u64 = 0;
         while list != s.MISSING && i < callee.arity {
             let item = p.node(list);
             let actual = self.visit(borrow p, item.left, live);
             let param = p.param(callee.start + i);
+            if param.ty == s.VARIABLE { possible = b.join(possible, actual); }
             if live && !actual.within(param.allowed) {
                 let mut reason = Text.new();
                 reason.push_str("cannot establish requires for ");
@@ -118,7 +120,10 @@ struct Checker {
             msg.push_str(p.word(callee.name));
             self.fail(borrow p, e.at, msg);
         }
-        callee.result
+        // Parametricity: there is no operation that creates a value of
+        // the unknown type. On normal return it came from a T parameter.
+        // A concrete result such as u64 has no such restriction.
+        if callee.output == s.VARIABLE { possible } else { callee.result }
     }
 
     // Replay only interval arithmetic, never the original computation. Visit
@@ -316,7 +321,7 @@ pub fn verify(borrow p: s.Program) -> Text {
     let mut i: u64 = 0;
     while i < p.params.len() {
         let param = p.param(i);
-        if param.ty == s.U64 {
+        if param.ty == s.U64 || param.ty == s.VARIABLE {
             checker.facts.push(param.allowed);
         } else {
             let record = p.record(param.ty);

@@ -81,7 +81,7 @@ def review(old, new):
             continue
         after = new[name]
         if before.get("types") != after.get("types"):
-            yield f"{name}: changed record signature or field bounds"
+            yield f"{name}: changed value types or field bounds"
         if before.get("capabilities", []) != after.get("capabilities", []):
             yield f"{name}: changed capability parameters"
         for effect in sorted(set(after.get("effects", [])) - set(before.get("effects", []))):
@@ -112,7 +112,7 @@ def main():
     verify.add_argument("--function", required=True)
     verify.add_argument("--oracle", action="store_true",
                         help="also replay both functions through the independent interpreter")
-    for mode in ("check", "emit", "asm", "contracts", "run", "build", "diff"):
+    for mode in ("check", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
         if mode == "diff":

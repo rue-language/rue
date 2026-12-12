@@ -49,7 +49,7 @@ class Records(unittest.TestCase):
             {"name": "Point", "fields": [["column", 0, 799], ["row", 0, 599]]}])
         self.source.write_text(self.source.read_text().replace("600", "500"), encoding="utf-8")
         after = self.compiler.interface(self.source)
-        self.assertEqual(list(review(before, after)), ["row: changed record signature or field bounds"])
+        self.assertEqual(list(review(before, after)), ["row: changed value types or field bounds"])
         self.assertIn("immutable", self.reject(POINT + "fn f(p:Point)->u64 { p.row = 1; p.row }"))
         run = subprocess.run([self.compiler.frontend, "export", HERE / "samples/records.ruex",
                               "pixel_index"], capture_output=True, text=True, timeout=5)

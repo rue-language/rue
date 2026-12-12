@@ -2,6 +2,8 @@
 const std = @import("std");
 const t = @import("ruelex/token.rue");
 const s = @import("syntax.rue");
+const sp = @import("specialize.rue");
+const Seen = std.intmap.IntMap(bool);
 const Text = std.strbuf.StrBuf;
 
 fn numbered(prefix: Text, number: u64, suffix: Text, inout out: Text) {
@@ -10,8 +12,16 @@ fn numbered(prefix: Text, number: u64, suffix: Text, inout out: Text) {
     out.push_str(suffix);
 }
 
-fn arg_words(borrow p: s.Program, f: s.Function) -> u64 {
-    p.offset(f.start + f.arity) - p.offset(f.start)
+// Specializations share node IDs, so branches also need the function symbol.
+fn branch_label(prefix: Text, function: u64, node: u64, suffix: Text, inout out: Text) {
+    out.push_str(prefix);
+    out.push_str(@to_string(function));
+    numbered("_", node, suffix, inout out);
+}
+
+fn arg_words(borrow p: s.Program, inst: sp.Instance) -> u64 {
+    let f = p.function(inst.base);
+    inst.offset(borrow p, f.start + f.arity) - inst.offset(borrow p, f.start)
 }
 
 fn reserve(words: u64, inout out: Text) {
@@ -39,10 +49,11 @@ fn frame_word(word: u64, params_end: u64, inout out: Text) {
     out.push_str("(%rbp)");
 }
 
-fn load(borrow p: s.Program, f: s.Function, slot: u64, inout out: Text) {
-    let params_end = p.offset(f.start + f.arity);
-    let ty = p.param(slot).ty;
-    let base = p.offset(slot);
+fn load(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let f = p.function(inst.base);
+    let params_end = inst.offset(borrow p, f.start + f.arity);
+    let ty = inst.concrete(p.param(slot).ty);
+    let base = inst.offset(borrow p, slot);
     if ty == s.U64 {
         out.push_str("    movq ");
         frame_word(base, params_end, inout out);
@@ -59,10 +70,11 @@ fn load(borrow p: s.Program, f: s.Function, slot: u64, inout out: Text) {
     }
 }
 
-fn store_local(borrow p: s.Program, f: s.Function, slot: u64, inout out: Text) {
-    let params_end = p.offset(f.start + f.arity);
-    let ty = p.param(slot).ty;
-    let base = p.offset(slot);
+fn store_local(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let f = p.function(inst.base);
+    let params_end = inst.offset(borrow p, f.start + f.arity);
+    let ty = inst.concrete(p.param(slot).ty);
+    let base = inst.offset(borrow p, slot);
     if ty == s.U64 {
         out.push_str("    movq %rax, ");
         frame_word(base, params_end, inout out);
@@ -113,12 +125,12 @@ fn binary(kind: u64, inout out: Text) {
     }
 }
 
-fn push_values(borrow p: s.Program, f: s.Function, first: u64, inout out: Text) {
+fn push_values(borrow p: s.Program, inst: sp.Instance, first: u64, inout out: Text) {
     let mut list = first;
     while list != s.MISSING {
         let arg = p.node(list);
-        expr(borrow p, f, arg.left, inout out);
-        if p.ty(arg.left) == s.U64 {
+        expr(borrow p, inst, arg.left, inout out);
+        if inst.concrete(p.ty(arg.left)) == s.U64 {
             out.push_str("    pushq %rax\n");
         }
         list = arg.right;
@@ -127,50 +139,51 @@ fn push_values(borrow p: s.Program, f: s.Function, first: u64, inout out: Text) 
 
 // Scalars leave their value in %rax. Records leave their fields on the stack
 // in declaration order, with the last field at (%rsp).
-fn expr(borrow p: s.Program, f: s.Function, id: u64, inout out: Text) {
+fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
         literal(e.left, inout out);
     } else if e.kind == t.IDENT {
-        load(borrow p, f, e.left, inout out);
+        load(borrow p, inst, e.left, inout out);
     } else if e.kind == t.LET {
-        expr(borrow p, f, e.right, inout out);
-        store_local(borrow p, f, e.left, inout out);
-        expr(borrow p, f, e.otherwise, inout out);
+        expr(borrow p, inst, e.right, inout out);
+        store_local(borrow p, inst, e.left, inout out);
+        expr(borrow p, inst, e.otherwise, inout out);
     } else if e.kind == s.PRINT {
-        expr(borrow p, f, e.left, inout out);
+        expr(borrow p, inst, e.left, inout out);
         out.push_str("    call .Lprint_u64\n");
-        expr(borrow p, f, e.right, inout out);
+        expr(borrow p, inst, e.right, inout out);
     } else if e.kind == s.CALL {
-        let target = p.lookup(e.at);
-        let callee = p.function(target);
-        if callee.output != s.U64 {
-            reserve(p.width(callee.output), inout out);
+        let target = inst.target(borrow p, e);
+        let output = target.concrete(p.function(target.base).output);
+        if output != s.U64 {
+            reserve(p.width(output), inout out);
         }
-        push_values(borrow p, f, e.left, inout out);
-        numbered("    call .Lfn_", target, "\n", inout out);
-        release(arg_words(borrow p, callee), inout out);
+        push_values(borrow p, inst, e.left, inout out);
+        numbered("    call .Lfn_", target.native_id(borrow p), "\n", inout out);
+        release(arg_words(borrow p, target), inout out);
     } else if e.kind == s.RECORD {
-        push_values(borrow p, f, e.right, inout out);
+        push_values(borrow p, inst, e.right, inout out);
     } else if e.kind == s.FIELD {
-        expr(borrow p, f, e.left, inout out);
-        let width = p.width(p.ty(e.left));
+        expr(borrow p, inst, e.left, inout out);
+        let width = p.width(inst.concrete(p.ty(e.left)));
         let offset = (width - 1 - e.right) * 8;
         numbered("    movq ", offset, "(%rsp), %rax\n", inout out);
         release(width, inout out);
     } else if e.kind == t.IF {
-        expr(borrow p, f, e.left, inout out);
+        let function = inst.native_id(borrow p);
+        expr(borrow p, inst, e.left, inout out);
         out.push_str("    testq %rax, %rax\n");
-        numbered("    jz .Lelse_", id, "\n", inout out);
-        expr(borrow p, f, e.right, inout out);
-        numbered("    jmp .Lend_", id, "\n", inout out);
-        numbered(".Lelse_", id, ":\n", inout out);
-        expr(borrow p, f, e.otherwise, inout out);
-        numbered(".Lend_", id, ":\n", inout out);
+        branch_label("    jz .Lelse_", function, id, "\n", inout out);
+        expr(borrow p, inst, e.right, inout out);
+        branch_label("    jmp .Lend_", function, id, "\n", inout out);
+        branch_label(".Lelse_", function, id, ":\n", inout out);
+        expr(borrow p, inst, e.otherwise, inout out);
+        branch_label(".Lend_", function, id, ":\n", inout out);
     } else {
-        expr(borrow p, f, e.left, inout out);
+        expr(borrow p, inst, e.left, inout out);
         out.push_str("    pushq %rax\n");
-        expr(borrow p, f, e.right, inout out);
+        expr(borrow p, inst, e.right, inout out);
         operands(inout out);
         binary(e.kind, inout out);
     }
@@ -199,23 +212,34 @@ fn runtime(inout out: Text) {
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
 }
 
-fn functions(borrow p: s.Program, inout out: Text) {
+fn functions(borrow p: s.Program, borrow plan: sp.Plan, inout out: Text) {
+    let mut seen = Seen.new(false);
     let mut i: u64 = 0;
-    while i < p.funcs.len() {
-        let f = p.function(i);
-        numbered(".Lfn_", i, ":\n", inout out);
+    while i < plan.len() {
+        let inst = plan.at(i);
+        i += 1;
+        let id = inst.native_id(borrow p);
+        if inst.arg != s.MISSING {
+            let key: i64 = @intCast(id);
+            if seen.contains(key) { continue; }
+            seen.insert(key, true);
+        }
+        let f = p.function(inst.base);
+        numbered(".Lfn_", id, ":\n", inout out);
         out.push_str("    pushq %rbp\n    movq %rsp, %rbp\n");
         // Each function owns the slots from its first parameter to the next
         // function's first slot. The parameter prefix arrives on the stack.
-        let end = if i + 1 < p.funcs.len() { p.function(i + 1).start } else { p.params.len() };
-        let locals = p.offset(end) - p.offset(f.start + f.arity);
+        let next = inst.base + 1;
+        let end = if next < p.funcs.len() { p.function(next).start } else { p.params.len() };
+        let locals = inst.offset(borrow p, end) - inst.offset(borrow p, f.start + f.arity);
         reserve(locals, inout out);
-        expr(borrow p, f, f.body, inout out);
-        if f.output != s.U64 {
+        expr(borrow p, inst, f.body, inout out);
+        let output = inst.concrete(f.output);
+        if output != s.U64 {
             // Keep the last field at the lowest address in the return area,
             // where the caller's stack pointer lands when it drops the arguments.
-            let result = 16 + arg_words(borrow p, f) * 8;
-            let width = p.width(f.output);
+            let result = 16 + arg_words(borrow p, inst) * 8;
+            let width = p.width(output);
             let mut field: u64 = 0;
             while field < width {
                 numbered("    movq ", field * 8, "(%rsp), %rax\n", inout out);
@@ -224,26 +248,25 @@ fn functions(borrow p: s.Program, inout out: Text) {
             }
         }
         out.push_str("    leave\n    ret\n");
-        i += 1;
     }
     runtime(inout out);
 }
 
-pub fn lower(borrow p: s.Program) -> Text {
+pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
     out.push_str(".text\n.globl main\n.type main, @function\nmain:\n    pushq %rbp\n");
     numbered("    call .Lfn_", p.entry, "\n", inout out);
     out.push_str("    call .Lprint_u64\n    xorl %eax, %eax\n");
     out.push_str("    popq %rbp\n    ret\n.size main, . - main\n");
-    functions(borrow p, inout out);
+    functions(borrow p, borrow plan, inout out);
     out
 }
 
-// The caller supplies the verified function's argument vector in %rdi.
-pub fn export_function(borrow p: s.Program, index: u64) -> Text {
+// The caller supplies the verified scalar function's argument vector in %rdi.
+pub fn export_function(borrow p: s.Program, index: u64, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
     out.push_str(".text\n.globl rue_apply\n.type rue_apply, @function\nrue_apply:\n");
-    let words = arg_words(borrow p, p.function(index));
+    let words = p.function(index).arity;
     let mut arg: u64 = 0;
     while arg < words {
         numbered("    pushq ", arg * 8, "(%rdi)\n", inout out);
@@ -252,6 +275,6 @@ pub fn export_function(borrow p: s.Program, index: u64) -> Text {
     numbered("    call .Lfn_", index, "\n", inout out);
     release(words, inout out);
     out.push_str("    ret\n.size rue_apply, . - rue_apply\n");
-    functions(borrow p, inout out);
+    functions(borrow p, borrow plan, inout out);
     out
 }

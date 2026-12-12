@@ -83,6 +83,35 @@ python3 ruex.py --frontend /tmp/ruex verify samples/records.ruex --against evals
 
 The first command prints 479323. The second checks all 480,000 possible offsets. The verification boundary accepts scalar arguments and results. A verified function can use records internally.
 
+## Parametric functions
+
+```rue
+fn choose<T>(flag: u64, preferred: T, alternate: T) -> T no_panic
+    requires flag <= 1
+{
+    if flag == 0 { preferred } else { alternate }
+}
+
+fn main() -> u64 no_panic {
+    let divisor = choose(0, 2, 3);
+    84 / divisor
+}
+```
+
+One type parameter must occur in at least one input. Calls infer it from the arguments, and every occurrence must agree. A generic function can select, forward and return an opaque value. Even an unused definition cannot do arithmetic on that value or inspect its fields. Concrete parameters retain their usual operations and contracts. An effectful generic is spelled `fn report!<T>(...)`.
+
+The signature above says something useful about the result. **The language has no way to manufacture a new T.** A normal return must come from one of the T arguments. The checker therefore knows that the divisor lies in [2, 3] without reading the implementation of `choose`. It still considers both arguments when the flag is constant. The inference applies only to a return type of T. A function returning a concrete u64 could always return zero.
+
+The [departure example](samples/generic.ruex) uses the same function to select a gate and a delay. Run it and inspect the emitted versions.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex run samples/generic.ruex --backend x64
+python3 ruex.py --frontend /tmp/ruex instances samples/generic.ruex
+python3 bench.py --generics
+```
+
+[The specialization pass](specialize.rue) walks calls starting at every ordinary function. It visits each distinct pair of a generic definition and concrete argument once, including across recursive calls. `instances` reports the nominal types, word counts and native body IDs as JSON Lines. IDs are local to a compilation. The host backend keeps nominally distinct functions. The x64 backend shares code between same-width records after checking. A one-field record and a scalar use different return conventions. Code generation refuses expansion beyond 4,096 generic versions or 262,144 expanded generic syntax nodes. Checking and signature review do not expand generics.
+
 ## Authority, effects and the bang
 
 ```rue
@@ -109,7 +138,7 @@ This experiment has exactly one console and one write operation. Capability para
 
 ## Two kinds of review
 
-`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters, changes to the bang and any change to a record signature. The optional `types` object in the JSON summary contains record names, ordered fields and their inclusive ranges. Numeric interval entries for record values are full-range placeholders. Equivalent intervals, argument renames and reordered declarations are harmless here.
+`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters, changes to the bang and any change to a record signature. The optional `types` object in the JSON summary contains record names, ordered fields and their inclusive ranges. Type parameters are identified by position, so renaming T is harmless. Numeric interval entries for record and opaque values are full-range placeholders. Equivalent intervals, argument renames and reordered declarations are harmless here.
 
 ```sh
 python3 ruex.py --frontend /tmp/ruex diff evals/line_total.ruex evals/wrong_rate.ruex

@@ -12,6 +12,7 @@ fn fail(inout p: s.Program, at: u64, why: Text) {
 
 fn name(borrow p: s.Program, ty: u64) -> Text {
     if ty == s.U64 { return "u64"; }
+    if ty == s.VARIABLE { return "the type parameter"; }
     p.word(p.record(ty).name)
 }
 
@@ -58,6 +59,7 @@ fn literal(inout p: s.Program, e: s.Node) {
 fn projection(inout p: s.Program, id: u64, e: s.Node) {
     let ty = infer(inout p, e.left);
     if ty == s.U64 { fail(inout p, e.at, "u64 has no fields"); return; }
+    if ty == s.VARIABLE { fail(inout p, e.at, "a type parameter has no known fields"); return; }
     let record = p.record(ty);
     let mut i: u64 = 0;
     while i < record.count {
@@ -79,19 +81,28 @@ fn call(inout p: s.Program, e: s.Node) -> u64 {
     let index = p.lookup(e.at);
     if index == s.MISSING { fail(inout p, e.at, "unknown function"); return s.U64; }
     let f = p.function(index);
+    // Infer one substitution per call. In the body of another generic
+    // function the substitution can itself be that caller's opaque type.
+    let mut argument = s.MISSING;
     let mut list = e.left;
     let mut i: u64 = 0;
     while list != s.MISSING && i < f.arity && p.error.is_empty() {
         let item = p.node(list);
         let ty = p.param(f.start + i).ty;
-        require_type(inout p, item.left, ty);
+        if ty == s.VARIABLE {
+            let actual = infer(inout p, item.left);
+            if argument == s.MISSING { argument = actual; }
+            expect(inout p, item.at, actual, argument);
+        } else {
+            require_type(inout p, item.left, ty);
+        }
         i += 1;
         list = item.right;
     }
     if list != s.MISSING || i != f.arity {
         fail(inout p, e.at, "wrong number of arguments");
     }
-    f.output
+    if f.output == s.VARIABLE { argument } else { f.output }
 }
 
 fn infer(inout p: s.Program, id: u64) -> u64 {
@@ -137,14 +148,21 @@ pub fn resolve(inout p: s.Program) {
     if !p.error.is_empty() { return; }
     // A function owns the interval from its first slot to the next
     // function's first slot, with all parameter words before its locals.
+    // Opaque values occupy one word in the abstract layout. The prefix
+    // count lets codegen adjust any offset in O(1) for a concrete type.
     let mut offset: u64 = 0;
+    let mut count: u64 = 0;
     i = 0;
     while i < p.params.len() {
         p.offsets.push(offset);
-        offset += p.width(p.param(i).ty);
+        let ty = p.param(i).ty;
+        if p.has_generics { p.variable_counts.push(count); }
+        if ty == s.VARIABLE { count += 1; }
+        offset += p.width(ty);
         i += 1;
     }
     p.offsets.push(offset);
+    if p.has_generics { p.variable_counts.push(count); }
 }
 
 pub fn scalar_signature(borrow p: s.Program, f: s.Function) -> bool {

@@ -15,6 +15,8 @@ pub const MISSING: u64 = 18446744073709551615;
 
 // U64 is type zero. Record types are numbered from one in source order.
 pub const U64: u64 = 0;
+// One universally quantified, opaque type per generic function.
+pub const VARIABLE: u64 = 18446744073709551614;
 
 @copy
 pub struct Record {
@@ -42,6 +44,8 @@ pub struct Function {
     start: u64,
     arity: u64,
     output: u64,
+    // First parameter that determines the type argument, or MISSING.
+    generic_at: u64,
     console: bool,
     writes: bool,
     checked_panic: bool,
@@ -76,6 +80,8 @@ pub struct Program {
     nodes: Nodes,
     types: Index,
     offsets: Index,
+    variable_counts: Index,
+    has_generics: bool,
     records: Records,
     fields: Fields,
     records_by_symbol: Index,
@@ -122,7 +128,7 @@ pub struct Program {
 
     fn ty(borrow self, id: u64) -> u64 { self.types.get_or(id, U64) }
     fn width(borrow self, id: u64) -> u64 {
-        if id == U64 { 1 } else { self.record(id).count }
+        if id == U64 || id == VARIABLE { 1 } else { self.record(id).count }
     }
     fn offset(borrow self, slot: u64) -> u64 { self.offsets.get_or(slot, MISSING) }
 
@@ -132,7 +138,7 @@ pub struct Program {
 
     fn function(borrow self, i: u64) -> Function {
         self.funcs.get_or(i, Function {
-            name: 0, start: 0, arity: 0, output: U64, console: false, writes: false, checked_panic: false, result: bounds.none(), body: 0,
+            name: 0, start: 0, arity: 0, output: U64, generic_at: MISSING, console: false, writes: false, checked_panic: false, result: bounds.none(), body: 0,
         })
     }
 
@@ -167,6 +173,7 @@ struct Parser {
     pos: u64,
     scope: Index,
     console: u64,
+    type_name: u64,
     first_node: u64,
 
     fn fail(inout self, at: u64, message: Text) {
@@ -276,6 +283,9 @@ struct Parser {
     fn value_type(inout self) -> u64 {
         if self.eat(t.TYPE_U64) { return U64; }
         let name = self.need(t.IDENT, "expected u64 or a declared record type");
+        if self.type_name != MISSING && self.p.token(name).value == self.p.token(self.type_name).value {
+            return VARIABLE;
+        }
         let ty = self.p.record_id(name);
         if ty == MISSING { self.fail(name, "unknown record type"); }
         ty
@@ -481,6 +491,15 @@ struct Parser {
         if self.p.lookup(name) != MISSING { self.fail(name, "duplicate function"); }
         if self.p.record_id(name) != MISSING { self.fail(name, "name already used by a record"); }
         let writes = self.eat(t.BANG);
+        self.type_name = MISSING;
+        if self.eat(t.LT) {
+            self.type_name = self.need(t.IDENT, "expected type parameter name");
+            if self.p.record_id(self.type_name) != MISSING || self.p.named(self.type_name, "Console") {
+                self.fail(self.type_name, "type parameter conflicts with an existing type");
+            }
+            let _ = self.need(t.GT, "expected '>' after one type parameter");
+            self.p.has_generics = true;
+        }
         let _ = self.need(t.LPAREN, "expected '('");
         self.scope.clear();
         self.console = MISSING;
@@ -497,11 +516,13 @@ struct Parser {
             self.fail(name, "a writing function requires a borrowed Console");
         }
         let start = self.p.params.len();
+        let mut generic_at = MISSING;
         while self.kind() != t.RPAREN && self.p.error.is_empty() {
             let arg = self.need(t.IDENT, "expected parameter name");
             if self.is_console(arg) || self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
             let _ = self.need(t.COLON, "expected ':'");
             let ty = self.value_type();
+            if ty == VARIABLE && generic_at == MISSING { generic_at = self.scope.len(); }
             self.scope.push(self.p.params.len());
             self.p.params.push(Param { name: arg, ty: ty, allowed: bounds.full() });
             if !self.eat(t.COMMA) { break; }
@@ -509,6 +530,9 @@ struct Parser {
         let _ = self.need(t.RPAREN, "expected ')'");
         let _ = self.need(t.ARROW, "expected '->'");
         let output = self.value_type();
+        if self.type_name != MISSING && generic_at == MISSING {
+            self.fail(self.type_name, "type parameter must occur in an argument type");
+        }
         let checked_panic = self.p.named(self.pos, "no_panic");
         if checked_panic { self.pos += 1; }
         while self.p.named(self.pos, "requires") && self.p.error.is_empty() {
@@ -548,7 +572,7 @@ struct Parser {
             self.p.entry = self.p.funcs.len();
         }
         self.p.funcs.push(Function {
-            name: name, start: start, arity: arity, output: output,
+            name: name, start: start, arity: arity, output: output, generic_at: generic_at,
             console: self.console != MISSING, writes: writes,
             checked_panic: checked_panic, result: result, body: body,
         });
@@ -560,12 +584,12 @@ pub fn parse(source: Text) -> Program {
     let mut parser = Parser {
         p: Program {
             source: source, tokens: tokens, nodes: Nodes.new(),
-            types: Index.new(), offsets: Index.new(),
+            types: Index.new(), offsets: Index.new(), variable_counts: Index.new(), has_generics: false,
             records: Records.new(), fields: Fields.new(), records_by_symbol: Index.new(),
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
         },
-        pos: 0, scope: Index.new(), console: MISSING, first_node: 0,
+        pos: 0, scope: Index.new(), console: MISSING, type_name: MISSING, first_node: 0,
     };
     while parser.p.error.is_empty() && parser.eat(t.STRUCT) { parser.record_decl(); }
     while parser.kind() != t.EOF && parser.p.error.is_empty() {

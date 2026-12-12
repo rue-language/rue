@@ -1,5 +1,6 @@
 """Small compiler scaling probes, independent of the ADR-0071 build metric."""
 import argparse
+import json
 from pathlib import Path
 import platform
 import shutil
@@ -31,13 +32,48 @@ def measure(operation):
     return f"{median:8.2f} ± {mad:5.2f}"
 
 
+def generic_workload(distinct):
+    # Hold source length, number of calls, and aggregate widths constant.
+    # Vary only which of the declared nominal types appears at each call.
+    records = "".join(f"struct R{i:02d} {{ x:u64, y:u64 }}\n" for i in range(64))
+    helper = ("fn select<T>(n:u64, a:T, b:T)->T no_panic "
+              "{ if n == 0 { a } else { b } }\n")
+    callers = "".join(
+        f"fn site{i:02d}()->u64 no_panic {{ select(1, R{i%distinct:02d} {{ x:1, y:2 }}, "
+        f"R{i%distinct:02d} {{ x:42, y:7 }}).x }}\n" for i in range(64))
+    return records + helper + callers + "fn main()->u64 no_panic { site63() }\n"
+
+
+def generic_cost(compiler, source):
+    compiler.require_x64()
+    print("64 records and 64 callers, median ± MAD in ms, 11 fresh runs after one warmup")
+    print("instances    bytes       check          through asm    .text B")
+    obj = source.with_suffix(".o")
+    for n in [1, 8, 32, 64]:
+        source.write_text(generic_workload(n), encoding="utf-8")
+        rows = [json.loads(s) for s in compiler.request("instances", source).splitlines()]
+        if sum(row["function"] == "select" for row in rows) != n:
+            raise RuntimeError("unexpected number of specializations")
+        check = measure(lambda: compiler.request("check", source))
+        asm = measure(lambda: compiler.request("asm", source))
+        subprocess.run(["cc", "-c", "-x", "assembler", "-", "-o", obj],
+                       input=compiler.request("asm", source), text=True, check=True)
+        sections = subprocess.check_output(["size", "-A", obj], text=True)
+        size = next(line.split()[1] for line in sections.splitlines() if line.startswith(".text "))
+        print(f"{n:9d} {source.stat().st_size:8d} {check} {asm} {int(size):8d}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path)
+    parser.add_argument("--generics", action="store_true",
+                        help="measure generic instantiation with x64 cc and GNU size")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         compiler = Compiler(temp, args.frontend)
         source = Path(temp) / "scale.ruex"
+        if args.generics:
+            return generic_cost(compiler, source)
         binary = Path(temp) / "scale"
         x64 = platform.system() == "Linux" and platform.machine() == "x86_64" and shutil.which("cc")
         print("Fresh process, median ± MAD in ms, 11 samples after one warmup")

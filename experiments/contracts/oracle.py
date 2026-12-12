@@ -10,6 +10,7 @@ import operator
 from pathlib import Path
 import re
 import sys
+from typing import Optional
 
 
 MAX = (1 << 64) - 1
@@ -40,6 +41,8 @@ class EvaluationLimit(RuntimeError):
 @dataclass
 class Function:
     params: dict
+    type_parameter: Optional[str]
+    result_type: str
     requires: list
     ensures: list
     body: tuple
@@ -49,6 +52,10 @@ class Function:
 class Record:
     name: str
     values: tuple
+
+
+def value_type(value):
+    return value.name if isinstance(value, Record) else "u64"
 
 
 class Parser:
@@ -98,9 +105,9 @@ class Parser:
             raise SourceError(f"expected comparison, found {token!r}")
         return token
 
-    def type_name(self):
+    def type_name(self, type_parameter):
         name = self.name()
-        if name != "u64" and name not in self.records:
+        if name not in ("u64", type_parameter) and name not in self.records:
             raise SourceError(f"unknown type {name!r}")
         return name
 
@@ -134,6 +141,12 @@ class Parser:
             if name in functions:
                 raise SourceError(f"duplicate function {name!r}")
             self.accept("!")
+            type_parameter = None
+            if self.accept("<"):
+                type_parameter = self.name()
+                if type_parameter in ("u64", "Console") or type_parameter in self.records:
+                    raise SourceError(f"type parameter {type_parameter!r} conflicts with an existing type")
+                self.expect(">")
             self.expect("(")
             self.console = None
             if self.accept("borrow"):
@@ -148,12 +161,14 @@ class Parser:
                 if param in params:
                     raise SourceError(f"duplicate parameter {param!r}")
                 self.expect(":")
-                params[param] = self.type_name()
+                params[param] = self.type_name(type_parameter)
                 if not self.accept(","):
                     break
             self.expect(")")
+            if type_parameter is not None and type_parameter not in params.values():
+                raise SourceError(f"{name} must use {type_parameter} in a parameter type")
             self.expect("->")
-            self.type_name()
+            result_type = self.type_name(type_parameter)
             self.accept("no_panic")
             requires = []
             while self.accept("requires"):
@@ -169,7 +184,7 @@ class Parser:
             self.scope = set(params)
             body = self.body(tail=True)
             self.expect("}")
-            functions[name] = Function(params, requires, ensures, body)
+            functions[name] = Function(params, type_parameter, result_type, requires, ensures, body)
         if not functions:
             raise SourceError("expected at least one function")
         return functions
@@ -284,17 +299,11 @@ class Program:
 
     def run(self, name="main", *args, emit=None):
         """Evaluate one bounded call, passing each Console value to emit if provided."""
-        fn = self.functions.get(name)
-        if fn is None or len(fn.params) != len(args):
-            raise SourceError(f"unknown function or wrong argument count for {name!r}")
-        for arg, expected in zip(args, fn.params.values()):
-            if expected == "u64":
-                if type(arg) is not int or not 0 <= arg <= MAX:
-                    raise SourceError("arguments of type u64 must be u64 integers")
-            else:
-                if not isinstance(arg, Record) or arg.name != expected:
-                    raise SourceError(f"expected an argument of type {expected}")
-                self.check_fields(expected, arg.values)
+        for arg in args:
+            if isinstance(arg, Record) and arg.name in self.records:
+                self.check_fields(arg.name, arg.values)
+            elif type(arg) is not int or not 0 <= arg <= MAX:
+                raise SourceError("arguments must be u64 integers or records declared by the program")
         fuel = [10_000]
         try:
             return self.call(name, args, fuel, emit)
@@ -317,11 +326,24 @@ class Program:
         fn = self.functions.get(name)
         if fn is None or len(fn.params) != len(args):
             raise SourceError(f"unknown function or wrong argument count for {name!r}")
+        substitution = None
+        for (param, expected), arg in zip(fn.params.items(), args):
+            actual = value_type(arg)
+            if expected == fn.type_parameter:
+                if substitution is not None and actual != substitution:
+                    raise SourceError(f"{name} inferred both {substitution} and {actual} for {expected}")
+                substitution = actual
+            elif actual != expected:
+                raise SourceError(f"{name} expected an argument of type {expected} for {param}, got {actual}")
         env = dict(zip(fn.params, args))
         for param, op, number in fn.requires:
             if not RELATION[op](env[param], number):
                 raise ContractViolation(f"{name} requires {param} {op} {number}")
         result = self.value(fn.body, env, fuel, emit)
+        expected = substitution if fn.result_type == fn.type_parameter else fn.result_type
+        actual = value_type(result)
+        if actual != expected:
+            raise SourceError(f"{name} returned {actual}, expected {expected}")
         for op, number in fn.ensures:
             if not RELATION[op](result, number):
                 raise ContractViolation(f"{name} ensures result {op} {number}, got {result}")

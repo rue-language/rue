@@ -1,0 +1,19 @@
+// The same disruption flag selects an alternate gate and a delay in minutes.
+struct Gate {
+    pier: u64 <= 9,
+    position: u64 <= 9,
+}
+
+fn choose<Option>(disrupted: u64, preferred: Option, alternate: Option) -> Option no_panic
+    requires disrupted <= 1
+{
+    if disrupted == 0 { preferred } else { alternate }
+}
+
+fn main!(borrow out: Console) -> u64 no_panic ensures result <= 99 {
+    let disrupted = 1;
+    let gate = choose(disrupted, Gate { pier: 2, position: 6 }, Gate { pier: 4, position: 2 });
+    let delay_minutes = choose(disrupted, 0, 20);
+    out.print!(delay_minutes);
+    gate.pier * 10 + gate.position
+}
