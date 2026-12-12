@@ -1,0 +1,3 @@
+fn quotient(n: u64, d: u64) -> u64 no_panic {
+    n / d
+}

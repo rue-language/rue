@@ -1,0 +1,21 @@
+// A compiling change that removes a promise about main.
+// Replace this file with any other candidate to compare declarations.
+fn main() -> u64 {
+    percent(21, 50)
+}
+
+fn percent(part: u64, total: u64) -> u64 no_panic
+    requires part <= 184467440737095516
+    ensures result <= 100
+{
+    if total == 0 { return 0; }
+    cap(divide(part * 100, total))
+}
+
+fn divide(n: u64, d: u64) -> u64 no_panic requires d != 0 {
+    n / d
+}
+
+fn cap(n: u64) -> u64 no_panic ensures result <= 100 {
+    if n > 100 { 100 } else { n }
+}

@@ -1,0 +1,141 @@
+// Modular check. Verify every definition under its declared preconditions,
+// then use only the public promises at call sites (including forward calls).
+const std = @import("std");
+const t = @import("ruelex/token.rue");
+const s = @import("syntax.rue");
+const b = @import("bounds.rue");
+const Text = std.strbuf.StrBuf;
+const Facts = std.arraybuf.ArrayBuf(b.Range);
+
+fn interval(x: b.Range) -> Text {
+    let mut out = Text.new();
+    out.push_str("[");
+    out.push_str(@to_string(x.lo));
+    out.push_str(", ");
+    out.push_str(@to_string(x.hi));
+    out.push_str("]");
+    out
+}
+
+fn mismatch(reason: Text, actual: b.Range, needed: b.Range) -> Text {
+    let mut msg = reason;
+    msg.push_str(": inferred ");
+    msg.push_str(interval(actual));
+    msg.push_str(", need ");
+    msg.push_str(interval(needed));
+    msg
+}
+
+struct Checker {
+    facts: Facts,
+    strict: bool,
+    error: Text,
+
+    fn fail(inout self, borrow p: s.Program, at: u64, why: Text) {
+        if self.error.is_empty() { self.error = p.diagnostic(at, why); }
+    }
+
+    fn call(inout self, borrow p: s.Program, e: s.Node, live: bool) -> b.Range {
+        let index = p.lookup(e.at);
+        if index == s.MISSING {
+            self.fail(borrow p, e.at, "unknown function");
+            return b.none();
+        }
+        let callee = p.function(index);
+        let mut list = e.left;
+        let mut i: u64 = 0;
+        while list != s.MISSING && i < callee.arity {
+            let item = p.node(list);
+            let actual = self.visit(borrow p, item.left, live);
+            let param = p.param(callee.start + i);
+            if live && !actual.within(param.allowed) {
+                let mut reason = Text.new();
+                reason.push_str("cannot establish requires for ");
+                reason.push_str(p.word(callee.name));
+                reason.push_str(".");
+                reason.push_str(p.word(param.name));
+                self.fail(borrow p, item.at, mismatch(reason, actual, param.allowed));
+            }
+            list = item.right;
+            i += 1;
+        }
+        if list != s.MISSING || i != callee.arity {
+            self.fail(borrow p, e.at, "wrong number of arguments");
+        }
+        if live && self.strict && !callee.checked_panic {
+            let mut msg = Text.new();
+            msg.push_str("no_panic: missing guarantee on call to ");
+            msg.push_str(p.word(callee.name));
+            self.fail(borrow p, e.at, msg);
+        }
+        callee.result
+    }
+
+    fn arm(inout self, borrow p: s.Program, slot: u64, facts: b.Range, id: u64, live: bool) -> b.Range {
+        let old = self.facts.get_or(slot, b.none());
+        self.facts.set(slot, facts);
+        // Dead paths still have to resolve calls and satisfy arity.
+        let result = self.visit(borrow p, id, live && !facts.empty());
+        self.facts.set(slot, old);
+        if facts.empty() { b.none() } else { result }
+    }
+
+    fn visit(inout self, borrow p: s.Program, id: u64, live: bool) -> b.Range {
+        if !self.error.is_empty() { return b.none(); }
+        let e = p.node(id);
+        if e.kind == t.INT { return b.exact(e.left); }
+        if e.kind == t.IDENT { return self.facts.get_or(e.left, b.none()); }
+        if e.kind == s.CALL { return self.call(borrow p, e, live); }
+        if e.kind == t.IF {
+            let c = p.node(e.left);
+            let slot = c.left;
+            let prior = self.facts.get_or(slot, b.none());
+            let yes = b.refine(prior, c.kind, c.right);
+            let no = b.refine(prior, b.negate(c.kind), c.right);
+            let first = self.arm(borrow p, slot, yes, e.right, live);
+            let second = self.arm(borrow p, slot, no, e.otherwise, live);
+            return b.join(first, second);
+        }
+        let a = self.visit(borrow p, e.left, live);
+        let rhs = self.visit(borrow p, e.right, live);
+        let result = b.arithmetic(a, e.kind, rhs);
+        if live && self.strict && result.risk != b.SAFE {
+            let mut msg = Text.new();
+            if result.risk == b.ZERO {
+                msg.push_str("no_panic: divisor may be zero");
+            } else if result.risk == b.UNDERFLOW {
+                msg.push_str("no_panic: subtraction may underflow");
+            } else {
+                msg.push_str("no_panic: arithmetic may overflow");
+            }
+            msg.push_str(" with ");
+            msg.push_str(interval(a));
+            msg.push_str(" ");
+            msg.push_str(p.word(e.at));
+            msg.push_str(" ");
+            msg.push_str(interval(rhs));
+            self.fail(borrow p, e.at, msg);
+        }
+        result.range
+    }
+}
+
+pub fn verify(borrow p: s.Program) -> Text {
+    let mut checker = Checker { facts: Facts.new(), strict: false, error: Text.new() };
+    let mut i: u64 = 0;
+    while i < p.params.len() {
+        checker.facts.push(p.param(i).allowed);
+        i += 1;
+    }
+    i = 0;
+    while i < p.funcs.len() && checker.error.is_empty() {
+        let f = p.function(i);
+        checker.strict = f.checked_panic;
+        let actual = checker.visit(borrow p, f.body, true);
+        if !actual.within(f.result) {
+            checker.fail(borrow p, f.name, mismatch("cannot establish ensures", actual, f.result));
+        }
+        i += 1;
+    }
+    checker.error
+}

@@ -1,0 +1,57 @@
+// The host sees files. Parsing, checking and lowering consume one snapshot.
+const std = @import("std");
+const syntax = @import("syntax.rue");
+const check = @import("check.rue");
+const emit = @import("emit.rue");
+const Text = std.strbuf.StrBuf;
+const Bytes = std.arraybuf.ArrayBuf(u8);
+const Opt = std.option.Option(Text);
+const Open = std.result.Result(std.fs.File, std.fs.FileError);
+const Read = std.result.Result(u64, std.fs.FileError);
+
+fn read_file(borrow path: Text) -> Opt {
+    let mut file = match std.fs.File.open(borrow path) {
+        Open.Ok(f) => f,
+        Open.Err(e) => { return Opt.None; },
+    };
+    let mut data = Bytes.new();
+    loop {
+        data.reserve(65536);
+        let n = match file.read(inout data) {
+            Read.Ok(count) => count,
+            Read.Err(e) => { let _ = file.close(); return Opt.None; },
+        };
+        if n == 0 { break; }
+    }
+    let _ = file.close();
+    Opt.Some(Text.from_bytes(borrow data))
+}
+
+fn flag(borrow mode: Text, expected: Text) -> bool { mode.equals(borrow expected) }
+
+fn main() -> i32 {
+    if std.env.arg_count() != 3 {
+        println("usage: contracts check|contracts|emit FILE");
+        return 2;
+    }
+    let mode = match std.env.arg(1) { Opt.Some(v) => v, Opt.None => { return 2; } };
+    let path = match std.env.arg(2) { Opt.Some(v) => v, Opt.None => { return 2; } };
+    let source = match read_file(borrow path) {
+        Opt.Some(text) => text,
+        Opt.None => { println("cannot read source"); return 2; },
+    };
+    let p = syntax.parse(source);
+    if !p.error.is_empty() { println(p.error); return 1; }
+    let error = check.verify(borrow p);
+    if !error.is_empty() { println(error); return 1; }
+    if flag(borrow mode, "contracts") {
+        print(emit.contracts(borrow p));
+    } else if flag(borrow mode, "emit") {
+        if p.entry == syntax.MISSING { println("expected fn main() -> u64"); return 1; }
+        print(emit.lower(borrow p));
+    } else if !flag(borrow mode, "check") {
+        println("expected check, contracts or emit");
+        return 2;
+    }
+    0
+}

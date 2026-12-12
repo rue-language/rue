@@ -1,0 +1,364 @@
+// Syntax is private to the experiment. Token indices keep source locations
+// available through analysis and emission without copying identifier text.
+const std = @import("std");
+const t = @import("ruelex/token.rue");
+const lex = @import("ruelex/lex.rue");
+const bounds = @import("bounds.rue");
+const Text = std.strbuf.StrBuf;
+const Index = std.arraybuf.ArrayBuf(u64);
+const Params = std.arraybuf.ArrayBuf(Param);
+const Functions = std.arraybuf.ArrayBuf(Function);
+const Nodes = std.arraybuf.ArrayBuf(Node);
+pub const MISSING: u64 = 18446744073709551615;
+
+@copy
+pub struct Param {
+    name: u64,
+    allowed: bounds.Range,
+}
+
+@copy
+pub struct Function {
+    name: u64,
+    start: u64,
+    arity: u64,
+    checked_panic: bool,
+    result: bounds.Range,
+    body: u64,
+}
+
+// A call points at a linked list of arguments. IF uses left for the
+// comparison, right for the true arm and otherwise for the false arm.
+pub const CALL: u64 = 1000;
+pub const ARG: u64 = 1001;
+@copy
+pub struct Node {
+    kind: u64,
+    at: u64,
+    left: u64,
+    right: u64,
+    otherwise: u64,
+}
+
+pub struct Program {
+    source: Text,
+    tokens: t.Tokens,
+    nodes: Nodes,
+    params: Params,
+    funcs: Functions,
+    functions_by_symbol: Index,
+    entry: u64,
+    error: Text,
+
+    fn token(borrow self, i: u64) -> t.Token {
+        self.tokens.get_or(i, t.Token {
+            kind: t.EOF, start: self.source.len(), end: self.source.len(),
+            value: 0, aux: 0, ctx: t.CTX_NONE,
+        })
+    }
+
+    fn word(borrow self, i: u64) -> Text {
+        let sym = self.token(i);
+        self.source.substring(sym.start, sym.end - sym.start)
+    }
+
+    fn named(borrow self, i: u64, word: Text) -> bool {
+        let sym = self.token(i);
+        if sym.kind != t.IDENT { return false; }
+        let actual = self.word(i);
+        actual.equals(borrow word)
+    }
+
+    fn node(borrow self, i: u64) -> Node {
+        self.nodes.get_or(i, Node { kind: t.ERROR, at: 0, left: 0, right: 0, otherwise: 0 })
+    }
+
+    fn param(borrow self, i: u64) -> Param {
+        self.params.get_or(i, Param { name: 0, allowed: bounds.none() })
+    }
+
+    fn function(borrow self, i: u64) -> Function {
+        self.funcs.get_or(i, Function {
+            name: 0, start: 0, arity: 0, checked_panic: false, result: bounds.none(), body: 0,
+        })
+    }
+
+    fn lookup(borrow self, name: u64) -> u64 {
+        self.functions_by_symbol.get_or(self.token(name).value, MISSING)
+    }
+
+    fn diagnostic(borrow self, at: u64, message: Text) -> Text {
+        let stop = self.token(at).start;
+        let mut line: u64 = 1;
+        let mut column: u64 = 1;
+        let mut i: u64 = 0;
+        while i < stop {
+            if Text.byte_at_borrowed(borrow self.source, i) == 10 {
+                line += 1;
+                column = 1;
+            } else { column += 1; }
+            i += 1;
+        }
+        let mut out = Text.new();
+        out.push_str(@to_string(line));
+        out.push_str(":");
+        out.push_str(@to_string(column));
+        out.push_str(": ");
+        out.push_str(message);
+        out
+    }
+}
+
+struct Parser {
+    p: Program,
+    pos: u64,
+    start: u64,
+    first_node: u64,
+
+    fn fail(inout self, at: u64, message: Text) {
+        if self.p.error.is_empty() {
+            self.p.error = self.p.diagnostic(at, message);
+        }
+    }
+
+    fn kind(borrow self) -> u64 { self.p.token(self.pos).kind }
+    fn eat(inout self, k: u64) -> bool {
+        if self.kind() != k { return false; }
+        self.pos += 1;
+        true
+    }
+
+    fn need(inout self, k: u64, message: Text) -> u64 {
+        let at = self.pos;
+        if !self.eat(k) { self.fail(at, message); }
+        at
+    }
+
+    fn add(inout self, k: u64, at: u64, a: u64, b: u64, c: u64) -> u64 {
+        let id = self.p.nodes.len();
+        // Also bound left-nested trees built without parser recursion.
+        if id - self.first_node >= 256 {
+            self.fail(at, "function body exceeds 256 syntax nodes");
+            return MISSING;
+        }
+        self.p.nodes.push(Node { kind: k, at: at, left: a, right: b, otherwise: c });
+        id
+    }
+
+    fn find_param(borrow self, name: u64) -> u64 {
+        let mut i = self.start;
+        while i < self.p.params.len() {
+            if self.p.token(self.p.param(i).name).value == self.p.token(name).value {
+                return i;
+            }
+            i += 1;
+        }
+        MISSING
+    }
+
+    fn variable(inout self, at: u64) -> u64 {
+        let slot = self.find_param(at);
+        if slot == MISSING { self.fail(at, "unknown parameter"); }
+        slot
+    }
+
+    // ruelex clamps oversized integer tokens. Revalidate the spelling before
+    // admitting a constant as evidence, and emit only the parsed value.
+    fn number(inout self) -> u64 {
+        let at = self.need(t.INT, "expected a decimal u64");
+        let tok = self.p.token(at);
+        let mut n: u64 = 0;
+        let mut i = tok.start;
+        while i < tok.end {
+            let b: u64 = @intCast(Text.byte_at_borrowed(borrow self.p.source, i));
+            if b < 48 || b > 57 {
+                self.fail(at, "only decimal digits are supported");
+                return 0;
+            }
+            let d = b - 48;
+            if n > (bounds.MAX - d) / 10 {
+                self.fail(at, "literal exceeds u64");
+                return 0;
+            }
+            n = n * 10 + d;
+            i += 1;
+        }
+        n
+    }
+
+    fn comparison(inout self) -> u64 {
+        let op = self.kind();
+        if op != t.LT && op != t.LTEQ && op != t.GT && op != t.GTEQ
+            && op != t.EQEQ && op != t.BANGEQ {
+            self.fail(self.pos, "expected a comparison");
+        } else { self.pos += 1; }
+        op
+    }
+
+    fn contract(inout self, prior: bounds.Range) -> bounds.Range {
+        let at = self.pos;
+        let op = self.comparison();
+        let n = self.number();
+        if op == t.BANGEQ && n != 0 && n != bounds.MAX {
+            self.fail(at, "contract != needs zero or u64 maximum");
+        }
+        let narrowed = bounds.refine(prior, op, n);
+        if narrowed.empty() { self.fail(at, "empty contract interval"); }
+        narrowed
+    }
+
+    fn args(inout self, depth: u64) -> u64 {
+        if self.eat(t.RPAREN) { return MISSING; }
+        if depth >= 64 { self.fail(self.pos, "argument nesting limit"); return MISSING; }
+        let at = self.pos;
+        let arg = self.expr(0, depth + 1, false);
+        let mut next = MISSING;
+        if self.eat(t.COMMA) {
+            next = self.args(depth + 1);
+        } else {
+            let _ = self.need(t.RPAREN, "expected ')' after arguments");
+        }
+        self.add(ARG, at, arg, next, 0)
+    }
+
+    fn atom(inout self, depth: u64, tail: bool) -> u64 {
+        let at = self.pos;
+        if self.kind() == t.INT {
+            let n = self.number();
+            return self.add(t.INT, at, n, 0, 0);
+        }
+        if self.eat(t.IDENT) {
+            if self.eat(t.LPAREN) {
+                let args = self.args(depth + 1);
+                return self.add(CALL, at, args, 0, 0);
+            }
+            let slot = self.variable(at);
+            return self.add(t.IDENT, at, slot, 0, 0);
+        }
+        if self.eat(t.LPAREN) {
+            let id = self.expr(0, depth + 1, false);
+            let _ = self.need(t.RPAREN, "expected ')'");
+            return id;
+        }
+        if self.eat(t.IF) {
+            let name = self.need(t.IDENT, "expected parameter in condition");
+            let slot = self.variable(name);
+            let op = self.comparison();
+            let n = self.number();
+            let cond = self.add(op, name, slot, n, 0);
+            let _ = self.need(t.LBRACE, "expected '{' after condition");
+            let guard = self.eat(t.RETURN);
+            if guard && !tail {
+                self.fail(at, "return guard must be in tail position");
+            }
+            let yes = self.expr(0, depth + 1, false);
+            if guard { let _ = self.need(t.SEMI, "expected ';' after return"); }
+            let _ = self.need(t.RBRACE, "expected '}' after true arm");
+            if !guard {
+                let _ = self.need(t.ELSE, "expected 'else'");
+                let _ = self.need(t.LBRACE, "expected '{' after else");
+            }
+            let no = self.expr(0, depth + 1, tail && guard);
+            if !guard { let _ = self.need(t.RBRACE, "expected '}' after false arm"); }
+            return self.add(t.IF, at, cond, yes, no);
+        }
+        self.fail(at, "expected u64 expression");
+        MISSING
+    }
+
+    fn expr(inout self, precedence: u64, depth: u64, tail: bool) -> u64 {
+        if depth >= 64 { self.fail(self.pos, "expression nesting limit"); }
+        if !self.p.error.is_empty() { return MISSING; }
+        let mut lhs = self.atom(depth, tail);
+        let mut chain: u64 = 0;
+        while self.p.error.is_empty() {
+            let k = self.kind();
+            let bp: u64 = if k == t.PLUS || k == t.MINUS { 1 }
+                else if k == t.STAR || k == t.SLASH || k == t.PERCENT { 2 }
+                else { 0 };
+            if bp <= precedence { break; }
+            let at = self.pos;
+            self.pos += 1;
+            chain += 1;
+            if chain > 64 { self.fail(at, "expression chain limit"); break; }
+            let rhs = self.expr(bp, depth + 1, false);
+            lhs = self.add(k, at, lhs, rhs, 0);
+        }
+        lhs
+    }
+
+    fn declaration(inout self) {
+        let _ = self.need(t.FN, "expected 'fn'");
+        let name = self.need(t.IDENT, "expected function name");
+        if self.p.lookup(name) != MISSING { self.fail(name, "duplicate function"); }
+        let _ = self.need(t.LPAREN, "expected '('");
+        self.start = self.p.params.len();
+        while self.kind() != t.RPAREN && self.p.error.is_empty() {
+            let arg = self.need(t.IDENT, "expected parameter name");
+            if self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
+            let _ = self.need(t.COLON, "expected ':'");
+            let _ = self.need(t.TYPE_U64, "only u64 parameters are supported");
+            self.p.params.push(Param { name: arg, allowed: bounds.full() });
+            if !self.eat(t.COMMA) { break; }
+        }
+        let _ = self.need(t.RPAREN, "expected ')'");
+        let _ = self.need(t.ARROW, "expected '->'");
+        let _ = self.need(t.TYPE_U64, "expected u64 return type");
+        let checked_panic = self.p.named(self.pos, "no_panic");
+        if checked_panic { self.pos += 1; }
+        while self.p.named(self.pos, "requires") && self.p.error.is_empty() {
+            self.pos += 1;
+            let arg = self.need(t.IDENT, "expected parameter after requires");
+            let slot = self.variable(arg);
+            if slot == MISSING { return; }
+            let param = self.p.param(slot);
+            let allowed = self.contract(param.allowed);
+            self.p.params.set(slot, Param { name: param.name, allowed: allowed });
+        }
+        let mut result = bounds.full();
+        while self.p.named(self.pos, "ensures") && self.p.error.is_empty() {
+            self.pos += 1;
+            if !self.p.named(self.pos, "result") { self.fail(self.pos, "expected 'result'"); }
+            self.pos += 1;
+            result = self.contract(result);
+        }
+        let _ = self.need(t.LBRACE, "expected '{' before function body");
+        self.first_node = self.p.nodes.len();
+        let body = self.expr(0, 0, true);
+        let _ = self.need(t.RBRACE, "expected '}' after function body");
+        if !self.p.error.is_empty() { return; }
+        // ruelex assigns dense symbol indices. Only trust an identifier
+        // token here, never a failed parse's numeric token payload.
+        let symbol = self.p.token(name).value;
+        while self.p.functions_by_symbol.len() <= symbol {
+            self.p.functions_by_symbol.push(MISSING);
+        }
+        self.p.functions_by_symbol.set(symbol, self.p.funcs.len());
+        let arity = self.p.params.len() - self.start;
+        if self.p.named(name, "main") {
+            if arity != 0 { self.fail(name, "main takes no arguments"); }
+            self.p.entry = self.p.funcs.len();
+        }
+        self.p.funcs.push(Function {
+            name: name, start: self.start, arity: arity,
+            checked_panic: checked_panic, result: result, body: body,
+        });
+    }
+}
+
+pub fn parse(source: Text) -> Program {
+    let tokens = lex.scan(source.to_bytes());
+    let mut parser = Parser {
+        p: Program {
+            source: source, tokens: tokens, nodes: Nodes.new(),
+            params: Params.new(), funcs: Functions.new(),
+            functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
+        },
+        pos: 0, start: 0, first_node: 0,
+    };
+    while parser.kind() != t.EOF && parser.p.error.is_empty() {
+        parser.declaration();
+    }
+    if parser.p.funcs.is_empty() { parser.fail(0, "expected at least one function"); }
+    parser.p
+}

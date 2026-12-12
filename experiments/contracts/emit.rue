@@ -1,0 +1,118 @@
+// Lower the checked tree to stable Rue. Use fresh function and parameter
+// names, parsed integer values and known operator tokens only.
+const std = @import("std");
+const t = @import("ruelex/token.rue");
+const s = @import("syntax.rue");
+const b = @import("bounds.rue");
+const Text = std.strbuf.StrBuf;
+
+fn function_name(borrow p: s.Program, at: u64, inout out: Text) {
+    out.push_str("rue_fn_");
+    out.push_str(@to_string(p.token(at).value));
+}
+
+fn param_name(id: u64, inout out: Text) {
+    out.push_str("arg_");
+    out.push_str(@to_string(id));
+}
+
+fn expr(borrow p: s.Program, id: u64, inout out: Text) {
+    let e = p.node(id);
+    if e.kind == t.INT {
+        out.push_str(@to_string(e.left));
+    } else if e.kind == t.IDENT {
+        param_name(e.left, inout out);
+    } else if e.kind == s.CALL {
+        function_name(borrow p, e.at, inout out);
+        out.push_str("(");
+        let mut list = e.left;
+        while list != s.MISSING {
+            let arg = p.node(list);
+            expr(borrow p, arg.left, inout out);
+            list = arg.right;
+            if list != s.MISSING { out.push_str(", "); }
+        }
+        out.push_str(")");
+    } else if e.kind == t.IF {
+        let cond = p.node(e.left);
+        out.push_str("(if ");
+        param_name(cond.left, inout out);
+        out.push_str(" ");
+        out.push_str(p.word(cond.at + 1));
+        out.push_str(" ");
+        out.push_str(@to_string(cond.right));
+        out.push_str(" { ");
+        expr(borrow p, e.right, inout out);
+        out.push_str(" } else { ");
+        expr(borrow p, e.otherwise, inout out);
+        out.push_str(" })");
+    } else {
+        out.push_str("(");
+        expr(borrow p, e.left, inout out);
+        out.push_str(" ");
+        out.push_str(p.word(e.at));
+        out.push_str(" ");
+        expr(borrow p, e.right, inout out);
+        out.push_str(")");
+    }
+}
+
+pub fn lower(borrow p: s.Program) -> Text {
+    let mut out = Text.new();
+    let mut i: u64 = 0;
+    while i < p.funcs.len() {
+        let f = p.function(i);
+        out.push_str("fn ");
+        function_name(borrow p, f.name, inout out);
+        out.push_str("(");
+        let mut j: u64 = 0;
+        while j < f.arity {
+            if j != 0 { out.push_str(", "); }
+            param_name(f.start + j, inout out);
+            out.push_str(": u64");
+            j += 1;
+        }
+        out.push_str(") -> u64 { ");
+        expr(borrow p, f.body, inout out);
+        out.push_str(" }\n");
+        i += 1;
+    }
+    out.push_str("fn main() -> i32 { @dbg(");
+    function_name(borrow p, p.function(p.entry).name, inout out);
+    out.push_str("()); 0 }\n");
+    out
+}
+
+fn pair(r: b.Range, inout out: Text) {
+    out.push_str("[");
+    out.push_str(@to_string(r.lo));
+    out.push_str(",");
+    out.push_str(@to_string(r.hi));
+    out.push_str("]");
+}
+
+// One JSON record per definition. Parameter order matters, spelling does
+// not. All identifiers come from the lexer's ASCII identifier alphabet.
+pub fn contracts(borrow p: s.Program) -> Text {
+    let mut out = Text.new();
+    let mut i: u64 = 0;
+    while i < p.funcs.len() {
+        let f = p.function(i);
+        out.push_str("{\"function\":\"");
+        out.push_str(p.word(f.name));
+        out.push_str("\",\"no_panic\":");
+        if f.checked_panic { out.push_str("true"); } else { out.push_str("false"); }
+        out.push_str(",\"requires\":[");
+        let mut j: u64 = 0;
+        while j < f.arity {
+            if j != 0 { out.push_str(","); }
+            pair(p.param(f.start + j).allowed, inout out);
+            j += 1;
+        }
+        out.push_str("],\"ensures\":");
+        pair(f.result, inout out);
+        out.push_str("}\n");
+        i += 1;
+    }
+    out
+}

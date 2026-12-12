@@ -1,0 +1,97 @@
+// Inclusive u64 intervals. An inverted interval is an unreachable path.
+// All endpoint calculations are themselves checked u64 operations.
+const t = @import("ruelex/token.rue");
+pub const MAX: u64 = 18446744073709551615;
+
+@copy
+pub struct Range {
+    lo: u64,
+    hi: u64,
+
+    fn empty(borrow self) -> bool { self.lo > self.hi }
+    fn within(borrow self, other: Range) -> bool {
+        self.empty() || (self.lo >= other.lo && self.hi <= other.hi)
+    }
+}
+
+pub fn full() -> Range { Range { lo: 0, hi: MAX } }
+pub fn none() -> Range { Range { lo: 1, hi: 0 } }
+pub fn exact(n: u64) -> Range { Range { lo: n, hi: n } }
+fn min(x: u64, y: u64) -> u64 { if x < y { x } else { y } }
+fn max(x: u64, y: u64) -> u64 { if x > y { x } else { y } }
+
+pub fn join(a: Range, b: Range) -> Range {
+    if a.empty() { return b; }
+    if b.empty() { return a; }
+    Range { lo: min(a.lo, b.lo), hi: max(a.hi, b.hi) }
+}
+
+pub fn negate(op: u64) -> u64 {
+    if op == t.LT { t.GTEQ }
+    else if op == t.GTEQ { t.LT }
+    else if op == t.GT { t.LTEQ }
+    else if op == t.LTEQ { t.GT }
+    else if op == t.EQEQ { t.BANGEQ }
+    else { t.EQEQ }
+}
+
+// Branches may discard precision at interior holes. Interface contracts
+// must be representable exactly, so the parser rejects such exclusions.
+pub fn refine(a: Range, op: u64, n: u64) -> Range {
+    if a.empty() { return a; }
+    if op == t.LT {
+        if n == 0 { return none(); }
+        return Range { lo: a.lo, hi: min(a.hi, n - 1) };
+    }
+    if op == t.GT {
+        if n == MAX { return none(); }
+        return Range { lo: max(a.lo, n + 1), hi: a.hi };
+    }
+    if op == t.LTEQ { return Range { lo: a.lo, hi: min(a.hi, n) }; }
+    if op == t.GTEQ { return Range { lo: max(a.lo, n), hi: a.hi }; }
+    if op == t.EQEQ {
+        if n < a.lo || n > a.hi { return none(); }
+        return exact(n);
+    }
+    if a.lo == n { return refine(a, t.GT, n); }
+    if a.hi == n { return refine(a, t.LT, n); }
+    a
+}
+
+pub const SAFE: u64 = 0;
+pub const ZERO: u64 = 1;
+pub const OVERFLOW: u64 = 2;
+pub const UNDERFLOW: u64 = 3;
+
+pub struct Outcome {
+    range: Range,
+    risk: u64,
+}
+
+fn safe(lo: u64, hi: u64) -> Outcome {
+    Outcome { range: Range { lo: lo, hi: hi }, risk: SAFE }
+}
+
+fn unknown(risk: u64) -> Outcome {
+    Outcome { range: full(), risk: risk }
+}
+
+pub fn arithmetic(a: Range, op: u64, b: Range) -> Outcome {
+    if a.empty() || b.empty() { return Outcome { range: none(), risk: SAFE }; }
+    if op == t.PLUS {
+        if a.hi > MAX - b.hi { return unknown(OVERFLOW); }
+        return safe(a.lo + b.lo, a.hi + b.hi);
+    }
+    if op == t.MINUS {
+        if a.lo < b.hi { return unknown(UNDERFLOW); }
+        return safe(a.lo - b.hi, a.hi - b.lo);
+    }
+    if op == t.STAR {
+        if b.hi != 0 && a.hi > MAX / b.hi { return unknown(OVERFLOW); }
+        return safe(a.lo * b.lo, a.hi * b.hi);
+    }
+    if b.lo == 0 { return unknown(ZERO); }
+    if op == t.SLASH { return safe(a.lo / b.hi, a.hi / b.lo); }
+    if op == t.PERCENT { return safe(0, min(a.hi, b.hi - 1)); }
+    @panic("unknown arithmetic operator")
+}
