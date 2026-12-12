@@ -315,11 +315,16 @@ struct Checker {
             return self.facts.get_or(place(borrow p, e), field.allowed);
         }
         if e.kind == s.CALL { return self.call(borrow p, e, live); }
-        if e.kind == s.PRINT {
+        if e.kind == s.PRINT || e.kind == s.WRITE || e.kind == s.TEXT {
             if !self.writes {
                 self.fail(borrow p, e.at, "Console output requires '!' on the enclosing function");
             }
-            let _ = self.visit(borrow p, e.left, live);
+            if e.kind != s.TEXT {
+                let value = self.visit(borrow p, e.left, live);
+                if live && self.strict && e.kind == s.WRITE && value.hi > 255 {
+                    self.fail(borrow p, e.at, "no_panic: write! expects a byte in [0, 255]");
+                }
+            }
             return self.visit(borrow p, e.right, live);
         }
         if e.kind == t.LET {
@@ -405,7 +410,7 @@ fn within_length(borrow p: s.Program, id: u64, slot: u64, inout aliases: Binding
         return holds;
     }
     if e.kind == s.ARRAY { return within_length(borrow p, e.otherwise, slot, inout aliases); }
-    if e.kind == s.PRINT { return within_length(borrow p, e.right, slot, inout aliases); }
+    if e.kind == s.PRINT || e.kind == s.WRITE || e.kind == s.TEXT { return within_length(borrow p, e.right, slot, inout aliases); }
     if e.kind == t.IF {
         return within_length(borrow p, e.right, slot, inout aliases) &&
             within_length(borrow p, e.otherwise, slot, inout aliases);

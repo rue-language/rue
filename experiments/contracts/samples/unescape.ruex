@@ -1,0 +1,49 @@
+// Invalid digits return 16. Invalid pairs return 256.
+fn nibble(b: u64) -> u64 no_panic requires b <= 255 ensures result <= 16 {
+    if b >= 48 { if b <= 57 { b - 48 } else { nibble_alpha(b) } } else { nibble_alpha(b) }
+}
+
+fn nibble_alpha(b: u64) -> u64 no_panic requires b <= 255 ensures result <= 16 {
+    if b >= 65 { if b <= 70 { b - 65 + 10 } else { nibble_lower(b) } } else { nibble_lower(b) }
+}
+
+fn nibble_lower(b: u64) -> u64 no_panic requires b <= 255 ensures result <= 16 {
+    if b >= 97 { if b <= 102 { b - 97 + 10 } else { 16 } } else { 16 }
+}
+
+fn decode(high: u64, low: u64) -> u64 no_panic
+    requires high <= 255 requires low <= 255
+    ensures result <= 256
+{
+    let h = nibble(high);
+    let l = nibble(low);
+    if h == 16 { return 256; }
+    if l == 16 { return 256; }
+    h * 16 + l
+}
+
+fn process!(borrow out: Console, borrow input: [u64], i: u64) -> u64 {
+    if i >= input.len() { return 0; }
+    let b = input[i];
+    if b > 255 { return 2; }
+    if b == 37 {
+        if input.len() - i < 3 { 2 } else {
+            let a = input[i + 1];
+            let c = input[i + 2];
+            if a > 255 { 2 } else {
+                if c > 255 { 2 } else {
+                    let value = decode(a, c);
+                    if value == 256 { 2 } else {
+                        out.write!(value);
+                        process!(borrow out, borrow input, i + 3)
+                    }
+                }
+            }
+        }
+    } else {
+        out.write!(b);
+        process!(borrow out, borrow input, i + 1)
+    }
+}
+
+fn main!(borrow out: Console, borrow input: [u64]) -> u64 { process!(borrow out, borrow input, 0) }

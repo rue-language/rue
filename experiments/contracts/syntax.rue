@@ -82,6 +82,10 @@ pub const VIEW: u64 = 1006;
 pub const LEN: u64 = 1007;
 pub const INDEX: u64 = 1008;
 pub const COUNT: u64 = 1009;
+// Both continue at right. WRITE's left is a byte expression and TEXT's
+// left identifies a checked ASCII string literal in the source.
+pub const WRITE: u64 = 1010;
+pub const TEXT: u64 = 1011;
 @copy
 pub struct Node {
     kind: u64,
@@ -99,6 +103,7 @@ pub struct Program {
     offsets: Index,
     variable_counts: Index,
     has_generics: bool,
+    has_bytes_output: bool,
     records: Records,
     fields: Fields,
     records_by_symbol: Index,
@@ -118,6 +123,29 @@ pub struct Program {
     fn word(borrow self, i: u64) -> Text {
         let sym = self.token(i);
         self.source.substring(sym.start, sym.end - sym.start)
+    }
+
+    fn streaming(borrow self) -> bool {
+        self.entry != MISSING && self.function(self.entry).arity == 1
+    }
+
+    fn decoded(borrow self, i: u64) -> Text {
+        let tok = self.token(i);
+        let mut pos = tok.start + 1;
+        let mut bytes = Text.new();
+        while pos + 1 < tok.end {
+            let mut c = Text.byte_at_borrowed(borrow self.source, pos);
+            if c == 92 {
+                pos += 1;
+                c = Text.byte_at_borrowed(borrow self.source, pos);
+                if c == 110 { c = 10; }
+                else if c == 114 { c = 13; }
+                else if c == 116 { c = 9; }
+            }
+            bytes.push(c);
+            pos += 1;
+        }
+        bytes
     }
 
     fn named(borrow self, i: u64, word: Text) -> bool {
@@ -474,23 +502,48 @@ struct Parser {
         self.add(ARG, at, arg, next, 0)
     }
 
+    // ruelex already validates escape syntax. Exclude raw control bytes,
+    // non-ASCII source bytes and the extra NUL escape it also accepts.
+    fn text_literal(inout self) -> u64 {
+        let at = self.pos;
+        self.pos += 1;
+        let tok = self.p.token(at);
+        let mut pos = tok.start + 1;
+        while pos + 1 < tok.end {
+            let c = Text.byte_at_borrowed(borrow self.p.source, pos);
+            if c < 32 || c > 126 { self.fail(at, "write! expects a printable ASCII literal"); }
+            if c == 92 {
+                pos += 1;
+                if Text.byte_at_borrowed(borrow self.p.source, pos) == 48 {
+                    self.fail(at, "write a zero byte with write!(0)");
+                }
+            }
+            pos += 1;
+        }
+        at
+    }
+
     // Local slots are never reused. A let owns the rest of its block,
     // so popping its slot restores the correct scope for the next arm.
     fn block(inout self, depth: u64, tail: bool) -> u64 {
         if depth >= 64 { self.fail(self.pos, "expression nesting limit"); }
         if !self.p.error.is_empty() { return MISSING; }
         if self.kind() == t.IDENT && self.p.token(self.pos + 1).kind == t.DOT &&
-            self.p.named(self.pos + 2, "print") &&
+            (self.p.named(self.pos + 2, "print") || self.p.named(self.pos + 2, "write")) &&
             (self.is_console(self.pos) || self.p.token(self.pos + 3).kind == t.BANG) {
             let receiver = self.capability();
+            let write = self.p.named(self.pos + 1, "write");
+            if write { self.p.has_bytes_output = true; }
             self.pos += 2;
-            let _ = self.need(t.BANG, "Console output requires print!");
-            let _ = self.need(t.LPAREN, "expected '(' after print!");
-            let value = self.expr(0, depth + 1, false);
-            let _ = self.need(t.RPAREN, "expected ')' after print! argument");
-            let _ = self.need(t.SEMI, "expected ';' after print!");
+            let _ = self.need(t.BANG, "Console output requires '!'");
+            let _ = self.need(t.LPAREN, "expected '(' after output operation");
+            let literal = write && self.kind() == t.STRING;
+            let kind = if literal { TEXT } else if write { WRITE } else { PRINT };
+            let value = if literal { self.text_literal() } else { self.expr(0, depth + 1, false) };
+            let _ = self.need(t.RPAREN, "expected ')' after output argument");
+            let _ = self.need(t.SEMI, "expected ';' after output operation");
             let rest = self.block(depth + 1, tail);
-            return self.add(PRINT, receiver, value, rest, 0);
+            return self.add(kind, receiver, value, rest, 0);
         }
         if !self.eat(t.LET) { return self.expr(0, depth, tail); }
         let name = self.need(t.IDENT, "expected name after let");
@@ -706,7 +759,9 @@ struct Parser {
         }
         self.p.functions_by_symbol.set(symbol, self.p.funcs.len());
         if self.p.named(name, "main") {
-            if arity != 0 { self.fail(name, "main takes no arguments"); }
+            if arity > 1 || (arity == 1 && self.p.param(start).ty != SLICE_BASE + U64) {
+                self.fail(name, "main takes no arguments except an optional borrowed [u64] input");
+            }
             if output != U64 { self.fail(name, "main must return u64"); }
             self.p.entry = self.p.funcs.len();
         }
@@ -724,6 +779,7 @@ pub fn parse(source: Text) -> Program {
         p: Program {
             source: source, tokens: tokens, nodes: Nodes.new(),
             types: Index.new(), offsets: Index.new(), variable_counts: Index.new(), has_generics: false,
+            has_bytes_output: false,
             records: Records.new(), fields: Fields.new(), records_by_symbol: Index.new(),
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),

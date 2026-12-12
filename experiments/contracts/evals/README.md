@@ -34,3 +34,20 @@ The independent Python model constructs a histogram of edge sources. The program
 | Always return zero | 216 |
 
 A bound can protect downstream allocations while still accepting a function that always returns zero. Only the behavioral test distinguishes that implementation here. Larger graphs remain outside this enumeration.
+
+## Percent decoding
+
+Two agents received the same brief in independent contexts. One wrote an explicit lookup specification for two ASCII hexadecimal digits. The other built a filter that turns percent escapes into bytes. Both could consult the language guide and run the checker. Neither saw the other's code. The brief pinned the function's domain to two bytes and allowed results from 0 through 256, with 256 reserved for invalid pairs.
+
+The first implementation failed checking because a helper subtracted 97 without a lower bound. Adding only the missing 97 through 102 precondition let the checker verify that helper and its callers. The [first decoder](hex_first.ruex) retains that version. It accepts letters in the low digit only when the high digit is lowercase. That loses 16 choices of high digit times 12 low-digit letters. The executable spec found all 192 disagreements, starting with `%0A` where the decoder returned 256 instead of 10.
+
+The implementation agent then received a suggestion to check each digit separately with a bounded invalid marker. Its revision passed the checker on its first attempt. The [revised filter](../samples/unescape.ruex) and [spec](hex_spec.ruex) are formatted for reading with equivalent guards. The spec lists all 22 valid ASCII codes separately. The revised implementation uses arithmetic on three ranges.
+
+Run from `experiments/contracts` after building the frontend described in the [guide](../README.md).
+
+```sh
+python3 ruex.py --frontend /tmp/ruex verify evals/hex_first.ruex --against evals/hex_spec.ruex --function decode --oracle
+python3 ruex.py --frontend /tmp/ruex verify samples/unescape.ruex --against evals/hex_spec.ruex --function decode --oracle
+```
+
+The first exits 3. The second exits 0 after 65,536 comparisons. The native and interpreted results agree on both sides. A separate filter test covers malformed and truncated escapes, mixed case, embedded NUL, literal `+` and all 256 output bytes repeated 1,024 times on x64. This is one trial with a supplied contract and a hint during repair. It cannot estimate general agent success rates or show that both agents interpreted the brief correctly.

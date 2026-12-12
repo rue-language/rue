@@ -51,7 +51,7 @@ A file has optional record declarations and one or more `fn name(params) -> Type
 
 Value parameters have the form `name: u64` or `name: RecordName`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
 
-`check` and `contracts` accept libraries. Executable emission requires a `main` returning u64 with no arguments other than an optional borrowed Console. The generated entry prints that value. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
+`check` and `contracts` accept libraries. Executable emission requires a `main` returning u64. The ordinary entry accepts an optional borrowed Console and prints the result. A [stream entry](#binary-input-and-output) can also borrow stdin and return an exit status. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
 **Scope of the claims.** The checker covers modeled arithmetic and indexing traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The Rust compiler still seeds this experiment. A reproducible self-host build is an open milestone.
 
@@ -170,7 +170,23 @@ Try `python3 ruex.py --frontend /tmp/ruex run samples/report.ruex --backend x64`
 
 The entry point can accept one borrowed console. A function can forward the borrow as its first argument, never manufacture it, store it in a numeric binding or return it. The first parameter declares what the caller must supply. A bang declares the function may write. Removing the bang from a printing function, omitting it at a call site or forwarding the call from a plain function is an error. A plain function can borrow the console and pass it to another plain function. The checker enforces this rule in dead code too. Panic is an independent property. A write can be panic-free under the modeled arithmetic rules.
 
-This experiment has exactly one console and one write operation. Capability parameters are erased after checking. Both backends evaluate arguments and operands left to right. A print statement emits an unsigned decimal and a newline, then continues with the rest of the block. The check covers the language's permission to request output. It gives no guarantee about the OS accepting it. The final display of a program result belongs to the runner.
+This experiment has one console with decimal and raw byte output. Capability parameters are erased after checking. Both backends evaluate arguments and operands left to right. A print statement emits an unsigned decimal and a newline, then continues with the rest of the block. The check covers the language's permission to request output. It gives no guarantee about the OS accepting it. The final display of a program result belongs to the runner.
+
+## Binary input and output
+
+A command-line filter declares a final `borrow input: [u64]` parameter on `main`, after any Console parameter. It receives a read-only view with one value per byte of stdin. The runner reads up to 16 MiB before calling the program. The returned value becomes its exit status for 0 through 255, or 1 for larger values. There is no automatic result print.
+
+`out.write!(value);` writes a single byte. Above 255 it traps, so `no_panic` requires a proof of that bound. `out.write!("Rue\n");` accepts printable ASCII text with `\n`, `\r`, `\t`, `\"` and `\\` escapes. These literals are specific to `write!`. Use `out.write!(0);` for NUL. Both forms require a borrowed Console and an enclosing bang, just like `print!`.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex build samples/unescape.ruex --backend x64 -o /tmp/unescape
+printf '%s' 'Rue%20works%21%0A' | /tmp/unescape
+python3 ruex.py --frontend /tmp/ruex verify samples/unescape.ruex --against evals/hex_spec.ruex --function decode --oracle
+```
+
+The [filter](samples/unescape.ruex) prints `Rue works!` and a newline. It preserves ordinary bytes, including `+`. An incomplete or invalid escape stops it with status 2 after any earlier output. The [blind agent trial](evals/README.md#percent-decoding) compares its two-digit decoder across every pair of byte values. It does not prove arbitrary stream behavior.
+
+The native [adapter](stream.c) stores each byte in an eight-byte word. The host uses the seed compiler's file API through `/dev/stdin` and `/dev/stdout`, which must be reopenable. It allocates `ArrayBuf` storage for slices in stream programs. Its output path opens the device per write and is intended for cross-checking. The native backend reuses the frame for a scalar self-call in tail position with the same specialization, unless a borrowed argument points into a local array. Deep non-tail recursion can still exhaust the stack. The interpreter also has a 10,000-step budget per invocation.
 
 ## Two kinds of review
 

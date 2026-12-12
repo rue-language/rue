@@ -2,6 +2,7 @@
 
 Run with ``python3 oracle.py FILE``. The interpreter checks declared requires,
 ensures and record field refinements during concrete execution.
+Stream entry points read bytes from stdin and return an exit status.
 """
 
 import argparse
@@ -10,12 +11,15 @@ import operator
 from pathlib import Path
 import re
 import sys
-from typing import Optional
+from typing import Callable, Optional, Union
 
 
 MAX = (1 << 64) - 1
-TOKEN = re.compile(r"[ \t\r\n]+|//[^\n]*|[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
+MAX_INPUT = 16 * 1024 * 1024
+TOKEN = re.compile(r'[ \t\r\n]+|//[^\n]*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'
+                   r"[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
                    r"->|==|!=|<=|>=|[(){}\[\]:;,.!=+*/%<>|-]|.")
+ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t"}
 RELATION = {"==": operator.eq, "!=": operator.ne, "<": operator.lt,
             "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul,
@@ -57,7 +61,14 @@ class Record:
 @dataclass(frozen=True)
 class Slice:
     element_type: str
-    values: tuple
+    values: Union[bytes, tuple]
+
+
+@dataclass
+class Execution:
+    emit: Optional[Callable[[int], None]]
+    write: Optional[Callable[[bytes], None]]
+    fuel: int = 10_000
 
 
 def value_type(value):
@@ -106,6 +117,24 @@ class Parser:
         if len(digits) > 20 or int(digits) > MAX:
             raise SourceError("literal exceeds u64")
         return int(digits)
+
+    def string(self):
+        token = self.take()
+        if len(token) < 2 or not token.endswith('"'):
+            raise SourceError("expected a complete string literal")
+        result = bytearray()
+        characters = iter(token[1:-1])
+        for char in characters:
+            if char == "\\":
+                escaped = next(characters, None)
+                if escaped not in ESCAPES:
+                    raise SourceError(f"unsupported string escape {escaped!r}")
+                result.append(ord(ESCAPES[escaped]))
+            else:
+                if not " " <= char <= "~":
+                    raise SourceError("string literals require printable ASCII")
+                result.append(ord(char))
+        return bytes(result)
 
     def relation(self):
         token = self.take()
@@ -235,10 +264,16 @@ class Parser:
             else:
                 self.expect(self.console)
                 self.expect(".")
-                self.expect("print")
+                operation = self.name()
+                if operation not in ("print", "write"):
+                    raise SourceError("expected Console print! or write!")
                 self.expect("!")
                 self.expect("(")
-                statements.append(("print", None, self.expression()))
+                if operation == "write" and self.current.startswith('"'):
+                    argument = ("bytes", self.string())
+                else:
+                    argument = self.expression()
+                statements.append((operation, None, argument))
                 self.expect(")")
             self.expect(";")
         result = self.expression(tail)
@@ -368,16 +403,28 @@ class Program:
         except RecursionError as exc:
             raise SourceError("input exceeds interpreter nesting limit") from exc
 
-    def run(self, name="main", *args, emit=None):
-        """Evaluate one bounded call, passing each Console value to emit if provided."""
+    @property
+    def is_stream(self):
+        main = self.functions.get("main")
+        return main is not None and main.result_type == "u64" and tuple(main.params.values()) == ("[u64]",)
+
+    def run(self, name="main", *args, emit=None, write=None, input_bytes=None):
+        """Evaluate a bounded call, forwarding decimal values and byte chunks to the supplied sinks."""
         for arg in args:
             if isinstance(arg, Record) and arg.name in self.records:
                 self.check_fields(arg.name, arg.values)
             elif type(arg) is not int or not 0 <= arg <= MAX:
                 raise SourceError("arguments must be u64 integers or records declared by the program")
-        fuel = [10_000]
+        if name == "main" and self.is_stream:
+            if args or (input_bytes is not None and not isinstance(input_bytes, bytes)):
+                raise SourceError("stream main expects input_bytes as bytes")
+            if input_bytes is not None and len(input_bytes) > MAX_INPUT:
+                raise SourceError("stream input exceeds 16 MiB")
+            args = (Slice("u64", input_bytes or b""),)
+        elif input_bytes is not None:
+            raise SourceError("input_bytes requires a stream main")
         try:
-            return self.call(name, args, fuel, emit)
+            return self.call(name, args, Execution(emit, write))
         except RecursionError as exc:
             raise EvaluationLimit("interpreter stack limit exceeded") from exc
 
@@ -393,7 +440,7 @@ class Program:
                 if not RELATION[op](value, limit):
                     raise ContractViolation(f"{name}.{field} requires {op} {limit}, got {value}")
 
-    def call(self, name, args, fuel, emit):
+    def call(self, name, args, execution):
         fn = self.functions.get(name)
         if fn is None or len(fn.params) != len(args):
             raise SourceError(f"unknown function or wrong argument count for {name!r}")
@@ -412,7 +459,7 @@ class Program:
         for param, op, number in fn.requires:
             if not RELATION[op](env[param], number):
                 raise ContractViolation(f"{name} requires {param} {op} {number}")
-        result = self.value(fn.body, env, fuel, emit)
+        result = self.value(fn.body, env, execution)
         expected = substitution if fn.result_type == fn.type_parameter else fn.result_type
         actual = value_type(result)
         if actual != expected:
@@ -433,18 +480,18 @@ class Program:
             raise SourceError(f"{name!r} is not an array or borrowed slice")
         return view
 
-    def predicate(self, condition, env, fuel, emit):
+    def predicate(self, condition, env, execution):
         op, left, right = condition
-        lhs = self.value(left, env, fuel, emit)
-        rhs = self.value(right, env, fuel, emit)
+        lhs = self.value(left, env, execution)
+        rhs = self.value(right, env, execution)
         return RELATION[op](lhs, rhs)
 
-    def value(self, expr, env, fuel, emit):
-        fuel[0] -= 1
-        if fuel[0] < 0:
+    def value(self, expr, env, execution):
+        execution.fuel -= 1
+        if execution.fuel < 0:
             raise EvaluationLimit("interpreter step limit exceeded")
         kind, *parts = expr
-        if kind == "number":
+        if kind in ("number", "bytes"):
             return parts[0]
         if kind == "name":
             if parts[0] not in env:
@@ -457,11 +504,11 @@ class Program:
             return self.slice(("name", parts[0]), env)
         if kind == "call":
             name, args = parts
-            values = [self.value(arg, env, fuel, emit) for arg in args]
-            return self.call(name, values, fuel, emit)
+            values = [self.value(arg, env, execution) for arg in args]
+            return self.call(name, values, execution)
         if kind == "array":
             element, items = parts
-            values = tuple(self.value(item, env, fuel, emit) for item in items)
+            values = tuple(self.value(item, env, execution) for item in items)
             if any(value_type(item) != element for item in values):
                 raise SourceError(f"array initializer needs elements of type {element}")
             return Slice(element, values)
@@ -470,7 +517,7 @@ class Program:
         if kind == "index":
             receiver, index = parts
             values = self.slice(receiver, env).values
-            position = self.value(index, env, fuel, emit)
+            position = self.value(index, env, execution)
             if position >= len(values):
                 raise Trap(f"index {position} out of bounds for length {len(values)}")
             return values[position]
@@ -480,16 +527,16 @@ class Program:
             count = 0
             for item in self.slice(receiver, env).values:
                 scope[binding] = item
-                count += self.predicate(condition, scope, fuel, emit)
+                count += self.predicate(condition, scope, execution)
             return count
         if kind == "record":
             name, fields = parts
-            values = tuple(self.value(field, env, fuel, emit) for field in fields)
+            values = tuple(self.value(field, env, execution) for field in fields)
             self.check_fields(name, values)
             return Record(name, values)
         if kind == "field":
             expr, name = parts
-            record = self.value(expr, env, fuel, emit)
+            record = self.value(expr, env, execution)
             if isinstance(record, Record):
                 for field, value in zip(self.records[record.name], record.values):
                     if field == name:
@@ -502,16 +549,27 @@ class Program:
                 if statement == "let":
                     if name in scope:
                         raise SourceError(f"duplicate binding {name!r}")
-                    scope[name] = self.value(expr, scope, fuel, emit)
+                    scope[name] = self.value(expr, scope, execution)
+                elif statement == "print":
+                    value = self.value(expr, scope, execution)
+                    if execution.emit is not None:
+                        execution.emit(value)
                 else:
-                    value = self.value(expr, scope, fuel, emit)
-                    if emit is not None:
-                        emit(value)
-            return self.value(result, scope, fuel, emit)
+                    value = self.value(expr, scope, execution)
+                    if not isinstance(value, bytes):
+                        if type(value) is not int:
+                            raise SourceError("write! expects a byte value or string literal")
+                        if value > 255:
+                            raise Trap(f"arithmetic overflow writing byte {value}")
+                        value = bytes((value,))
+                    if execution.write is not None:
+                        execution.write(value)
+            return self.value(result, scope, execution)
         if kind == "if":
             condition, yes, no = parts
-            return self.value(yes if self.predicate(condition, env, fuel, emit) else no, env, fuel, emit)
-        left, right = (self.value(part, env, fuel, emit) for part in parts)
+            branch = yes if self.predicate(condition, env, execution) else no
+            return self.value(branch, env, execution)
+        left, right = (self.value(part, env, execution) for part in parts)
         if kind in ("/", "%") and right == 0:
             raise Trap(f"zero divisor in {left} {kind} {right}")
         result = ARITHMETIC[kind](left, right)
@@ -524,12 +582,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
+
+    def write(data):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+    def emit(value):
+        write(f"{value}\n".encode("ascii"))
+
     try:
-        program = Program(args.source.read_text(encoding="utf-8"))
-        print(program.run(emit=lambda value: print(value, flush=True)))
+        program = Program(args.source.read_bytes().decode("utf-8"))
+        input_bytes = None
+        if program.is_stream:
+            try:
+                input_bytes = sys.stdin.buffer.read(MAX_INPUT + 1)
+            except OSError as exc:
+                print(f"could not read stream input: {exc}", file=sys.stderr)
+                return 1
+            if len(input_bytes) > MAX_INPUT:
+                print("stream input exceeds 16 MiB", file=sys.stderr)
+                return 1
+        result = program.run(emit=emit, write=write, input_bytes=input_bytes)
+        if program.is_stream:
+            return result if result <= 255 else 1
+        emit(result)
     except Trap as exc:
         print(f"trap: {exc}", file=sys.stderr)
-        return 1
+        return 101
     except (OSError, ValueError, EvaluationLimit) as exc:
         print(exc, file=sys.stderr)
         return 2

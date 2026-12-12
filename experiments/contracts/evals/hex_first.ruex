@@ -1,0 +1,50 @@
+// Deliberately wrong. The only semantic change from the first attempt
+// is the input bound on decode_lowalpha needed to pass checking.
+fn decode(high: u64, low: u64) -> u64 no_panic
+    requires high <= 255 requires low <= 255
+    ensures result <= 256
+{
+    if high >= 48 {
+        if high <= 57 {
+            if low >= 48 {
+                if low <= 57 { (high - 48) * 16 + (low - 48) } else { decode_upper(high, low) }
+            } else { decode_upper(high, low) }
+        } else { decode_upper(high, low) }
+    } else { decode_upper(high, low) }
+}
+
+fn decode_upper(high: u64, low: u64) -> u64 no_panic
+    requires high <= 255 requires low <= 255
+    ensures result <= 256
+{
+    if high >= 65 {
+        if high <= 70 {
+            if low >= 48 {
+                if low <= 57 { (high - 65 + 10) * 16 + (low - 48) } else { decode_lower(high, low) }
+            } else { decode_lower(high, low) }
+        } else { decode_lower(high, low) }
+    } else { decode_lower(high, low) }
+}
+
+fn decode_lower(high: u64, low: u64) -> u64 no_panic
+    requires high <= 255 requires low <= 255
+    ensures result <= 256
+{
+    if high >= 97 {
+        if high <= 102 {
+            if low >= 48 {
+                if low <= 57 { (high - 97 + 10) * 16 + (low - 48) } else { decode_lowalpha(high, low) }
+            } else { decode_lowalpha(high, low) }
+        } else { 256 }
+    } else { 256 }
+}
+
+fn decode_lowalpha(high: u64, low: u64) -> u64 no_panic
+    requires high >= 97 requires high <= 102 requires low <= 255
+    ensures result <= 256
+{
+    if low >= 65 {
+        if low <= 70 { (high - 97 + 10) * 16 + (low - 65 + 10) }
+        else { if low >= 97 { if low <= 102 { (high - 97 + 10) * 16 + (low - 97 + 10) } else { 256 } } else { 256 } }
+    } else { 256 }
+}

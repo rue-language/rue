@@ -39,6 +39,19 @@ class ConsoleEffects(unittest.TestCase):
                 run = subprocess.run([binary], capture_output=True, text=True, timeout=5)
                 self.assertEqual((run.returncode, run.stdout, run.stderr), (0, expected, ""))
 
+    def test_raw_writes_are_checked_even_with_a_console(self):
+        signature = "fn send!(borrow out:Console, n:u64) -> u64 no_panic "
+        body = "{ out.write!(n); 0 }"
+        self.check(signature + "requires n <= 255 " + body)
+        self.check(signature + "{ if n > 255 { return 1; } out.write!(n); 0 }")
+        self.assertIn("expects a byte", self.check(signature + body, 1))
+        self.assertIn("expects a byte", self.check(signature + "requires n <= 256 " + body, 1))
+        for statement in ('out.write!(65);', 'out.write!("ok");'):
+            source = "fn f(borrow out:Console) -> u64 { " + statement + " 0 }"
+            self.assertIn("requires '!'", self.check(source, 1))
+        for literal in (r'"\0"', r'"\x00"', '"π"', '"a\nb"'):
+            self.check(signature + "{ out.write!(" + literal + "); 0 }", 1)
+
     def test_report(self):
         self.assert_output(HERE / "samples" / "report.ruex", "18\n60\n42\n")
 

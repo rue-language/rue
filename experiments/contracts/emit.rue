@@ -33,19 +33,27 @@ fn element_name(borrow p: s.Program, inst: sp.Instance, slice_ty: u64, inout out
 
 fn array_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     let param = p.param(slot);
-    out.push_str("[");
-    element_name(borrow p, inst, param.ty, inout out);
-    out.push_str("; ");
-    out.push_str(@to_string(param.extent));
-    out.push_str("]");
+    if p.streaming() {
+        out.push_str("_rue_std.arraybuf.ArrayBuf(");
+        element_name(borrow p, inst, param.ty, inout out);
+        out.push_str(")");
+    } else {
+        out.push_str("[");
+        element_name(borrow p, inst, param.ty, inout out);
+        out.push_str("; ");
+        out.push_str(@to_string(param.extent));
+        out.push_str("]");
+    }
 }
 
 fn parameter_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     let param = p.param(slot);
     if s.is_slice(param.ty) {
-        out.push_str("[");
+        if p.streaming() { out.push_str("_rue_std.arraybuf.ArrayBuf("); }
+        else { out.push_str("["); }
         element_name(borrow p, inst, param.ty, inout out);
-        out.push_str("]");
+        if p.streaming() { out.push_str(")"); }
+        else { out.push_str("]"); }
     } else {
         type_name(inst.concrete(param.ty), inout out);
     }
@@ -93,6 +101,58 @@ fn record_declarations(borrow p: s.Program, inout out: Text) {
     }
 }
 
+fn output_helpers(inout out: Text) {
+    out.push_str("fn _rue_write_bytes(borrow bytes: _rue_std.arraybuf.ArrayBuf(u8)) {\n");
+    out.push_str("    let Open = _rue_std.result.Result(_rue_std.fs.File, _rue_std.fs.FileError);\n");
+    out.push_str("    let path = _rue_std.strbuf.StrBuf.from_str(borrow \"/dev/stdout\");\n");
+    out.push_str("    let mut file = match _rue_std.fs.File.append(borrow path) { Open.Ok(f) => f, Open.Err(e) => _rue_std.exit(1) };\n");
+    out.push_str("    let Write = _rue_std.result.Result((), _rue_std.fs.FileError);\n");
+    out.push_str("    match file.write_all(borrow bytes) { Write.Ok(_) => { let _ = file.close(); }, Write.Err(e) => { let _ = file.close(); _rue_std.exit(1); } };\n");
+    out.push_str("}\n");
+    out.push_str("fn _rue_write_byte(value: u64) {\n");
+    out.push_str("    if value > 255 { @panic(\"integer overflow\"); }\n");
+    out.push_str("    let Bytes = _rue_std.arraybuf.ArrayBuf(u8);\n");
+    out.push_str("    let mut bytes = Bytes.new(); bytes.push(@intCast(value)); _rue_write_bytes(borrow bytes);\n");
+    out.push_str("}\n");
+    out.push_str("fn _rue_print_number(value: u64) {\n");
+    out.push_str("    let text = @to_string(value); let mut bytes = text.to_bytes(); bytes.push(10); _rue_write_bytes(borrow bytes);\n");
+    out.push_str("}\n");
+    out.push_str("fn _rue_write_text(borrow value: _rue_std.strbuf.StrBuf) {\n");
+    out.push_str("    let bytes = value.to_bytes(); _rue_write_bytes(borrow bytes);\n");
+    out.push_str("}\n");
+}
+
+fn input_helpers(inout out: Text) {
+    out.push_str("fn _rue_stream_input() -> _rue_std.arraybuf.ArrayBuf(u64) {\n");
+    out.push_str("    let Bytes = _rue_std.arraybuf.ArrayBuf(u8);\n");
+    out.push_str("    let Open = _rue_std.result.Result(_rue_std.fs.File, _rue_std.fs.FileError);\n");
+    out.push_str("    let Read = _rue_std.result.Result(u64, _rue_std.fs.FileError);\n");
+    out.push_str("    let path = _rue_std.strbuf.StrBuf.from_str(borrow \"/dev/stdin\");\n");
+    out.push_str("    let mut file = match _rue_std.fs.File.open(borrow path) { Open.Ok(f) => f, Open.Err(e) => _rue_std.exit(1) };\n");
+    out.push_str("    let mut raw = Bytes.new();\n");
+    out.push_str("    loop {\n");
+    out.push_str("        if raw.len() >= 16777216 {\n");
+    out.push_str("            let mut probe = Bytes.with_capacity(1);\n");
+    out.push_str("            let n = match file.read(inout probe) { Read.Ok(n) => n, Read.Err(e) => { let _ = file.close(); _rue_std.exit(1); } };\n");
+    out.push_str("            if n != 0 { let _ = file.close(); _rue_std.exit(1); }\n");
+    out.push_str("            break;\n");
+    out.push_str("        }\n");
+    out.push_str("        let room = 16777216 - raw.len();\n");
+    out.push_str("        let want = if room < 65536 { room } else { 65536 };\n");
+    out.push_str("        let mut chunk = Bytes.with_capacity(want);\n");
+    out.push_str("        let n = match file.read(inout chunk) { Read.Ok(n) => n, Read.Err(e) => { let _ = file.close(); _rue_std.exit(1); } };\n");
+    out.push_str("        if n == 0 { break; }\n");
+    out.push_str("        raw.extend_from(borrow chunk);\n");
+    out.push_str("    }\n");
+    out.push_str("    let _ = file.close();\n");
+    out.push_str("    let U64s = _rue_std.arraybuf.ArrayBuf(u64);\n");
+    out.push_str("    let mut values = U64s.with_capacity(raw.len());\n");
+    out.push_str("    let mut i: u64 = 0;\n");
+    out.push_str("    while i < raw.len() { values.push(@intCast(raw.get_or(i, 0))); i += 1; }\n");
+    out.push_str("    values\n");
+    out.push_str("}\n");
+}
+
 fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
@@ -116,19 +176,36 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         param_name(e.left, inout out);
     } else if e.kind == s.LEN {
         let param = p.param(e.left);
-        if param.extent != s.MISSING {
+        if !p.streaming() && param.extent != s.MISSING {
             out.push_str(@to_string(param.extent));
         } else {
             param_name(e.left, inout out);
             out.push_str(".len()");
         }
     } else if e.kind == s.INDEX {
-        param_name(e.left, inout out);
-        out.push_str("[");
-        out.push_str("_rue_operand(");
-        expr(borrow p, inst, e.right, inout out);
-        out.push_str(")");
-        out.push_str("]");
+        if p.streaming() {
+            let option_name = e.at;
+            out.push_str(" ({ let ");
+            numbered_local("_rue_Option_", option_name, inout out);
+            out.push_str(" = _rue_std.option.Option(");
+            type_name(inst.concrete(s.element(p.param(e.left).ty)), inout out);
+            out.push_str("); match ");
+            param_name(e.left, inout out);
+            out.push_str(".get(_rue_operand(");
+            expr(borrow p, inst, e.right, inout out);
+            out.push_str(")) { ");
+            numbered_local("_rue_Option_", option_name, inout out);
+            out.push_str(".Some(v) => v, ");
+            numbered_local("_rue_Option_", option_name, inout out);
+            out.push_str(".None => @panic(\"index out of bounds\") } })");
+        } else {
+            param_name(e.left, inout out);
+            out.push_str("[");
+            out.push_str("_rue_operand(");
+            expr(borrow p, inst, e.right, inout out);
+            out.push_str(")");
+            out.push_str("]");
+        }
     } else if e.kind == s.COUNT {
         let suffix = e.at;
         let element_ty = inst.concrete(s.element(p.param(e.left).ty));
@@ -136,11 +213,19 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         numbered_local("_rue_count_", suffix, inout out);
         out.push_str(": u64 = 0; let mut ");
         numbered_local("_rue_index_", suffix, inout out);
-        out.push_str(": u64 = 0; while ");
+        out.push_str(": u64 = 0; ");
+        if p.streaming() {
+            out.push_str("let ");
+            numbered_local("_rue_Option_", suffix, inout out);
+            out.push_str(" = _rue_std.option.Option(");
+            type_name(element_ty, inout out);
+            out.push_str("); ");
+        }
+        out.push_str("while ");
         numbered_local("_rue_index_", suffix, inout out);
         out.push_str(" < ");
         let array = p.param(e.left);
-        if array.extent != s.MISSING {
+        if !p.streaming() && array.extent != s.MISSING {
             out.push_str(@to_string(array.extent));
         } else {
             param_name(e.left, inout out);
@@ -150,13 +235,26 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         param_name(e.right, inout out);
         out.push_str(": ");
         type_name(element_ty, inout out);
-        out.push_str(" = ");
-        param_name(e.left, inout out);
-        out.push_str("[");
-        out.push_str("_rue_operand(");
-        numbered_local("_rue_index_", suffix, inout out);
-        out.push_str(")");
-        out.push_str("]; if ");
+        if p.streaming() {
+            out.push_str(" = match ");
+            param_name(e.left, inout out);
+            out.push_str(".get(_rue_operand(");
+            numbered_local("_rue_index_", suffix, inout out);
+            out.push_str(")) { ");
+            numbered_local("_rue_Option_", suffix, inout out);
+            out.push_str(".Some(v) => v, ");
+            numbered_local("_rue_Option_", suffix, inout out);
+            out.push_str(".None => @panic(\"index out of bounds\") }");
+        } else {
+            out.push_str(" = ");
+            param_name(e.left, inout out);
+            out.push_str("[");
+            out.push_str("_rue_operand(");
+            numbered_local("_rue_index_", suffix, inout out);
+            out.push_str(")");
+            out.push_str("]");
+        }
+        out.push_str("; if ");
         predicate(borrow p, inst, e.otherwise, inout out);
         out.push_str(" { ");
         numbered_local("_rue_count_", suffix, inout out);
@@ -187,9 +285,43 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         out.push_str(").");
         field_name(e.right, inout out);
     } else if e.kind == s.PRINT {
-        out.push_str("({ @dbg(_rue_operand(");
+        if p.has_bytes_output {
+            out.push_str("({ _rue_print_number(_rue_operand(");
+            expr(borrow p, inst, e.left, inout out);
+            out.push_str(")); ");
+        } else {
+            out.push_str("({ @dbg(_rue_operand(");
+            expr(borrow p, inst, e.left, inout out);
+            out.push_str(")); ");
+        }
+        expr(borrow p, inst, e.right, inout out);
+        out.push_str(" })");
+    } else if e.kind == s.WRITE {
+        out.push_str("({ _rue_write_byte(");
         expr(borrow p, inst, e.left, inout out);
-        out.push_str(")); ");
+        out.push_str("); ");
+        expr(borrow p, inst, e.right, inout out);
+        out.push_str(" })");
+    } else if e.kind == s.TEXT {
+        let literal = p.decoded(e.left);
+        out.push_str("({ let ");
+        numbered_local("_rue_text_", e.at, inout out);
+        out.push_str(" = _rue_std.strbuf.StrBuf.from_str(borrow \"");
+        let mut i: u64 = 0;
+        while i < literal.len() {
+            let c: u64 = @intCast(Text.byte_at_borrowed(borrow literal, i));
+            if c == 10 { out.push_str("\\n"); }
+            else if c == 13 { out.push_str("\\r"); }
+            else if c == 9 { out.push_str("\\t"); }
+            else if c == 92 { out.push_str("\\\\"); }
+            else if c == 34 { out.push_str("\\\""); }
+            else { out.push(@intCast(c)); }
+            i += 1;
+        }
+        out.push_str("\"); ");
+        out.push_str("_rue_write_text(borrow ");
+        numbered_local("_rue_text_", e.at, inout out);
+        out.push_str("); ");
         expr(borrow p, inst, e.right, inout out);
         out.push_str(" })");
     } else if e.kind == t.LET {
@@ -203,19 +335,34 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else if e.kind == s.ARRAY {
-        out.push_str("({ let ");
-        param_name(e.left, inout out);
-        out.push_str(": ");
-        array_type(borrow p, inst, e.left, inout out);
-        out.push_str(" = [");
+        if p.streaming() {
+            out.push_str("({ let _rue_ArrayBuf_ = _rue_std.arraybuf.ArrayBuf(");
+            element_name(borrow p, inst, p.param(e.left).ty, inout out);
+            out.push_str("); let mut ");
+            param_name(e.left, inout out);
+            out.push_str(" = _rue_ArrayBuf_.new(); ");
+        } else {
+            out.push_str("({ let ");
+            param_name(e.left, inout out);
+            out.push_str(": ");
+            array_type(borrow p, inst, e.left, inout out);
+            out.push_str(" = [");
+        }
         let mut list = e.right;
         while list != s.MISSING {
             let arg = p.node(list);
-            expr(borrow p, inst, arg.left, inout out);
+            if p.streaming() {
+                param_name(e.left, inout out);
+                out.push_str(".push(");
+                expr(borrow p, inst, arg.left, inout out);
+                out.push_str("); ");
+            } else {
+                expr(borrow p, inst, arg.left, inout out);
+            }
             list = arg.right;
-            if list != s.MISSING { out.push_str(", "); }
+            if !p.streaming() && list != s.MISSING { out.push_str(", "); }
         }
-        out.push_str("]; ");
+        if !p.streaming() { out.push_str("]; "); }
         expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else if e.kind == t.IF {
@@ -245,8 +392,13 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
 
 pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
+    if p.has_bytes_output || p.streaming() {
+        out.push_str("const _rue_std = @import(\"std\");\n");
+    }
     record_declarations(borrow p, inout out);
     out.push_str("fn _rue_operand(v: u64) -> u64 { v }\n");
+    if p.has_bytes_output { output_helpers(inout out); }
+    if p.streaming() { input_helpers(inout out); }
     let mut i: u64 = 0;
     while i < plan.len() {
         let inst = plan.at(i);
@@ -270,9 +422,21 @@ pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
         out.push_str(" }\n");
         i += 1;
     }
-    out.push_str("fn main() -> i32 { @dbg(");
-    function_name(p.entry, inout out);
-    out.push_str("()); 0 }\n");
+    if p.streaming() {
+        out.push_str("fn main() -> i32 { let _rue_input = _rue_stream_input(); let _rue_result = ");
+        function_name(p.entry, inout out);
+        out.push_str("(borrow _rue_input); if _rue_result <= 255 { @intCast(_rue_result) } else { 1 } }\n");
+    } else {
+        if p.has_bytes_output {
+            out.push_str("fn main() -> i32 { _rue_print_number(");
+            function_name(p.entry, inout out);
+            out.push_str("()); 0 }\n");
+        } else {
+            out.push_str("fn main() -> i32 { @dbg(");
+            function_name(p.entry, inout out);
+            out.push_str("()); 0 }\n");
+        }
+    }
     out
 }
 

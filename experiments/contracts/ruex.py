@@ -55,8 +55,10 @@ class Compiler:
         if backend == "x64":
             self.require_x64()
             asm = self.request("asm", source)
-            subprocess.run(["cc", "-x", "assembler", "-o", output, "-"],
-                           input=asm, text=True, check=True)
+            command = ["cc", "-x", "assembler", "-"]
+            if ".globl rue_stream" in asm.splitlines():
+                command += ["-x", "c", HERE / "stream.c"]
+            subprocess.run([*command, "-o", output], input=asm, text=True, check=True)
             return
         if backend != "host":
             raise ValueError(f"unknown backend: {backend}")

@@ -152,8 +152,8 @@ fn infer(inout p: s.Program, id: u64) -> u64 {
         let binding = p.param(e.left);
         p.params.set(e.left, s.Param { name: binding.name, ty: value, extent: s.MISSING, allowed: binding.allowed });
         ty = infer(inout p, e.otherwise);
-    } else if e.kind == s.PRINT {
-        require_type(inout p, e.left, s.U64);
+    } else if e.kind == s.PRINT || e.kind == s.WRITE || e.kind == s.TEXT {
+        if e.kind != s.TEXT { require_type(inout p, e.left, s.U64); }
         ty = infer(inout p, e.right);
     } else if e.kind == t.IF {
         require_type(inout p, e.left, s.U64);

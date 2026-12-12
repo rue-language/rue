@@ -11,6 +11,7 @@ from ruex import review
 
 MAX_CASES = 1_000_000
 ORACLE_SECONDS = 30
+NATIVE_SECONDS = 10
 
 
 class Inconclusive(Exception):
@@ -35,9 +36,9 @@ def sweep(compiler, source, name, domain, count):
     bounds = array("Q", (v for pair in domain for v in pair))
     try:
         run = subprocess.run([binary.resolve()], cwd=source.parent, input=bounds.tobytes(),
-                             capture_output=True, timeout=10)
+                             capture_output=True, timeout=NATIVE_SECONDS)
     except subprocess.TimeoutExpired:
-        raise Inconclusive(f"{source.name} exceeded the 10 second execution budget") from None
+        raise Inconclusive(f"{source.name} exceeded the {NATIVE_SECONDS} second execution budget") from None
     if run.returncode != 0 or len(run.stdout) != 8 * count:
         raise Inconclusive(f"{source.name} failed to return all results (exit {run.returncode})")
     return array("Q", run.stdout)

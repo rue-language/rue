@@ -1,0 +1,43 @@
+// Explicit ASCII mapping from the independent specification trial.
+fn hex_value(code: u64) -> u64 no_panic
+    requires code <= 255
+    ensures result <= 16
+{
+    if code == 48 { return 0; }
+    if code == 49 { return 1; }
+    if code == 50 { return 2; }
+    if code == 51 { return 3; }
+    if code == 52 { return 4; }
+    if code == 53 { return 5; }
+    if code == 54 { return 6; }
+    if code == 55 { return 7; }
+    if code == 56 { return 8; }
+    if code == 57 { return 9; }
+    if code == 65 { return 10; }
+    if code == 66 { return 11; }
+    if code == 67 { return 12; }
+    if code == 68 { return 13; }
+    if code == 69 { return 14; }
+    if code == 70 { return 15; }
+    if code == 97 { return 10; }
+    if code == 98 { return 11; }
+    if code == 99 { return 12; }
+    if code == 100 { return 13; }
+    if code == 101 { return 14; }
+    if code == 102 { return 15; }
+    16
+}
+
+fn decode(high: u64, low: u64) -> u64 no_panic
+    requires high <= 255
+    requires low <= 255
+    ensures result <= 256
+{
+    let high_value = hex_value(high);
+    let low_value = hex_value(low);
+    if high_value == 16 { 256 } else {
+        if low_value == 16 { 256 } else {
+            high_value * 16 + low_value
+        }
+    }
+}

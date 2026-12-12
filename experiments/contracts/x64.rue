@@ -147,7 +147,7 @@ fn array_init(borrow p: s.Program, inst: sp.Instance, slot: u64, first: u64, ino
     let mut list = first;
     while list != s.MISSING {
         let arg = p.node(list);
-        expr(borrow p, inst, arg.left, inout out);
+        expr(borrow p, inst, arg.left, false, inout out);
         store_value(borrow p, ty, base, params_end, inout out);
         base += width;
         list = arg.right;
@@ -165,7 +165,7 @@ fn slice_count(borrow p: s.Program, inst: sp.Instance, id: u64, e: s.Node, inout
     branch_label("    jae .Lcount_end_", function, id, "\n", inout out);
     slice_element(borrow p, inst, e.left, inout out);
     store_local(borrow p, inst, e.right, inout out);
-    expr(borrow p, inst, e.otherwise, inout out);
+    expr(borrow p, inst, e.otherwise, false, inout out);
     out.push_str("    addq %rax, (%rsp)\n    incq 8(%rsp)\n");
     branch_label("    jmp .Lcount_", function, id, "\n", inout out);
     branch_label(".Lcount_end_", function, id, ":\n", inout out);
@@ -212,7 +212,7 @@ fn push_values(borrow p: s.Program, inst: sp.Instance, first: u64, inout out: Te
     let mut list = first;
     while list != s.MISSING {
         let arg = p.node(list);
-        expr(borrow p, inst, arg.left, inout out);
+        expr(borrow p, inst, arg.left, false, inout out);
         if inst.concrete(p.ty(arg.left)) == s.U64 {
             out.push_str("    pushq %rax\n");
         }
@@ -220,21 +220,63 @@ fn push_values(borrow p: s.Program, inst: sp.Instance, first: u64, inout out: Te
     }
 }
 
+fn borrows_local_array(borrow p: s.Program, first: u64) -> bool {
+    let mut list = first;
+    while list != s.MISSING {
+        let arg = p.node(list);
+        let value = p.node(arg.left);
+        if value.kind == s.VIEW && p.param(value.left).extent != s.MISSING { return true; }
+        list = arg.right;
+    }
+    false
+}
+
+fn self_jump(borrow p: s.Program, inst: sp.Instance, words: u64, inout out: Text) {
+    // All arguments have been evaluated, so updating the old slots cannot
+    // affect other arguments, including when parameters are swapped.
+    let mut word: u64 = 0;
+    while word < words {
+        numbered("    popq ", 16 + word * 8, "(%rbp)\n", inout out);
+        word += 1;
+    }
+    out.push_str("    leave\n");
+    numbered("    jmp .Lfn_", inst.native_id(borrow p), "\n", inout out);
+}
+
+fn write_text(borrow p: s.Program, inst: sp.Instance, id: u64, token: u64, inout out: Text) {
+    let bytes = p.decoded(token);
+    let length = bytes.len();
+    if length == 0 { return; }
+    let function = inst.native_id(borrow p);
+    out.push_str(".pushsection .rodata\n");
+    branch_label(".Ltext_", function, id, ":\n", inout out);
+    let mut i: u64 = 0;
+    while i < length {
+        let byte: u64 = @intCast(Text.byte_at_borrowed(borrow bytes, i));
+        numbered("    .byte ", byte, "\n", inout out);
+        i += 1;
+    }
+    out.push_str(".popsection\n");
+    branch_label("    leaq .Ltext_", function, id, "(%rip), %rdi\n", inout out);
+    numbered("    movabsq $", length, ", %rsi\n", inout out);
+    out.push_str("    call .Lwrite_text\n");
+}
+
 // Scalars leave their value in %rax. Records and borrowed views leave their
 // words on the stack in declaration order, with the last word at (%rsp).
-fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
+fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, tail: bool, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
         literal(e.left, inout out);
     } else if e.kind == t.IDENT {
         load(borrow p, inst, e.left, inout out);
     } else if e.kind == t.LET {
-        expr(borrow p, inst, e.right, inout out);
+        expr(borrow p, inst, e.right, false, inout out);
         store_local(borrow p, inst, e.left, inout out);
-        expr(borrow p, inst, e.otherwise, inout out);
+        expr(borrow p, inst, e.otherwise, tail, inout out);
     } else if e.kind == s.ARRAY {
         array_init(borrow p, inst, e.left, e.right, inout out);
-        expr(borrow p, inst, e.otherwise, inout out);
+        expr(borrow p, inst, e.otherwise, tail, inout out);
     } else if e.kind == s.VIEW {
         slice_base(borrow p, inst, e.left, inout out);
         out.push_str("    pushq %rcx\n");
@@ -244,16 +286,23 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         slice_length(borrow p, inst, e.left, inout out);
         out.push_str("    movq %rcx, %rax\n");
     } else if e.kind == s.INDEX {
-        expr(borrow p, inst, e.right, inout out);
+        expr(borrow p, inst, e.right, false, inout out);
         slice_length(borrow p, inst, e.left, inout out);
         out.push_str("    cmpq %rcx, %rax\n    jae .Lbounds\n");
         slice_element(borrow p, inst, e.left, inout out);
     } else if e.kind == s.COUNT {
         slice_count(borrow p, inst, id, e, inout out);
     } else if e.kind == s.PRINT {
-        expr(borrow p, inst, e.left, inout out);
+        expr(borrow p, inst, e.left, false, inout out);
         out.push_str("    call .Lprint_u64\n");
-        expr(borrow p, inst, e.right, inout out);
+        expr(borrow p, inst, e.right, tail, inout out);
+    } else if e.kind == s.WRITE {
+        expr(borrow p, inst, e.left, false, inout out);
+        out.push_str("    call .Lwrite_byte\n");
+        expr(borrow p, inst, e.right, tail, inout out);
+    } else if e.kind == s.TEXT {
+        write_text(borrow p, inst, id, e.left, inout out);
+        expr(borrow p, inst, e.right, tail, inout out);
     } else if e.kind == s.CALL {
         let target = inst.target(borrow p, e);
         let output = target.concrete(p.function(target.base).output);
@@ -261,50 +310,83 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
             reserve(p.width(output), inout out);
         }
         push_values(borrow p, inst, e.left, inout out);
-        numbered("    call .Lfn_", target.native_id(borrow p), "\n", inout out);
-        release(arg_words(borrow p, target), inout out);
+        let words = arg_words(borrow p, target);
+        // A view into this frame needs it to stay alive through the call.
+        if tail && output == s.U64 && target.base == inst.base && target.arg == inst.arg
+            && !borrows_local_array(borrow p, e.left) {
+            self_jump(borrow p, inst, words, inout out);
+        } else {
+            numbered("    call .Lfn_", target.native_id(borrow p), "\n", inout out);
+            release(words, inout out);
+        }
     } else if e.kind == s.RECORD {
         push_values(borrow p, inst, e.right, inout out);
     } else if e.kind == s.FIELD {
-        expr(borrow p, inst, e.left, inout out);
+        expr(borrow p, inst, e.left, false, inout out);
         let width = p.width(inst.concrete(p.ty(e.left)));
         let offset = (width - 1 - e.right) * 8;
         numbered("    movq ", offset, "(%rsp), %rax\n", inout out);
         release(width, inout out);
     } else if e.kind == t.IF {
         let function = inst.native_id(borrow p);
-        expr(borrow p, inst, e.left, inout out);
+        expr(borrow p, inst, e.left, false, inout out);
         out.push_str("    testq %rax, %rax\n");
         branch_label("    jz .Lelse_", function, id, "\n", inout out);
-        expr(borrow p, inst, e.right, inout out);
+        expr(borrow p, inst, e.right, tail, inout out);
         branch_label("    jmp .Lend_", function, id, "\n", inout out);
         branch_label(".Lelse_", function, id, ":\n", inout out);
-        expr(borrow p, inst, e.otherwise, inout out);
+        expr(borrow p, inst, e.otherwise, tail, inout out);
         branch_label(".Lend_", function, id, ":\n", inout out);
     } else {
-        expr(borrow p, inst, e.left, inout out);
+        expr(borrow p, inst, e.left, false, inout out);
         out.push_str("    pushq %rax\n");
-        expr(borrow p, inst, e.right, inout out);
+        expr(borrow p, inst, e.right, false, inout out);
         operands(inout out);
         binary(e.kind, inout out);
     }
 }
 
-fn runtime(inout out: Text) {
+fn align_libc(inout out: Text) {
     // Private frames can reach this helper at either stack alignment.
-    out.push_str(".Lprint_u64:\n    pushq %rbp\n    movq %rsp, %rbp\n    andq $-16, %rsp\n");
+    out.push_str("    pushq %rbp\n    movq %rsp, %rbp\n    andq $-16, %rsp\n");
+}
+
+fn stdout_arg(register: Text, inout out: Text) {
+    out.push_str("    movq stdout@GOTPCREL(%rip), %rax\n    movq (%rax), ");
+    out.push_str(register);
+    out.push_str("\n");
+}
+
+fn runtime(inout out: Text) {
+    out.push_str(".Lprint_u64:\n");
+    align_libc(inout out);
     out.push_str("    movq %rax, %rsi\n    leaq .Lformat(%rip), %rdi\n");
     out.push_str("    xorl %eax, %eax\n    call printf@PLT\n");
-    // Publish each line before a later trap can terminate with exit_group.
-    out.push_str("    movq stdout@GOTPCREL(%rip), %rax\n    movq (%rax), %rdi\n");
+    stdout_arg("%rdi", inout out);
     out.push_str("    call fflush@PLT\n    leave\n    ret\n");
 
-    // Raw syscalls can be reached from any private frame, even mid-expression.
+    // Use the same stream as decimal output to preserve statement order.
+    out.push_str(".Lwrite_byte:\n    cmpq $255, %rax\n    ja .Loverflow\n");
+    align_libc(inout out);
+    out.push_str("    movl %eax, %edi\n");
+    stdout_arg("%rsi", inout out);
+    out.push_str("    call fputc@PLT\n    leave\n    ret\n");
+    out.push_str(".Lwrite_text:\n");
+    align_libc(inout out);
+    out.push_str("    movq %rsi, %rdx\n    movl $1, %esi\n");
+    stdout_arg("%rcx", inout out);
+    out.push_str("    call fwrite@PLT\n    leave\n    ret\n");
+
     out.push_str(".Loverflow:\n    leaq .Loverflow_msg(%rip), %rsi\n");
     out.push_str("    movl $.Loverflow_len, %edx\n    jmp .Lpanic\n");
     out.push_str(".Lzero:\n    leaq .Lzero_msg(%rip), %rsi\n    movl $.Lzero_len, %edx\n    jmp .Lpanic\n");
     out.push_str(".Lbounds:\n    leaq .Lbounds_msg(%rip), %rsi\n    movl $.Lbounds_len, %edx\n");
-    out.push_str(".Lpanic:\n    movl $1, %eax\n    movl $2, %edi\n    syscall\n");
+    // A trap can arrive at either stack alignment. Save the diagnostic
+    // across the flush before the raw exit syscall skips stdio cleanup.
+    out.push_str(".Lpanic:\n    movq %rsi, %r12\n    movq %rdx, %r13\n    andq $-16, %rsp\n");
+    stdout_arg("%rdi", inout out);
+    out.push_str("    call fflush@PLT\n    movq %r12, %rsi\n    movq %r13, %rdx\n");
+    out.push_str("    movl $1, %eax\n    movl $2, %edi\n    syscall\n");
     out.push_str("    movl $231, %eax\n    movl $101, %edi\n    syscall\n    ud2\n");
     out.push_str(".section .rodata\n.Lformat:\n    .asciz \"%lu\\n\"\n");
     out.push_str(".Loverflow_msg:\n    .ascii \"error: integer overflow\\n\"\n");
@@ -337,7 +419,7 @@ fn functions(borrow p: s.Program, borrow plan: sp.Plan, inout out: Text) {
         let end = if next < p.funcs.len() { p.function(next).start } else { p.params.len() };
         let locals = inst.offset(borrow p, end) - parameter_end(borrow p, inst);
         reserve(locals, inout out);
-        expr(borrow p, inst, f.body, inout out);
+        expr(borrow p, inst, f.body, true, inout out);
         let output = inst.concrete(f.output);
         if output != s.U64 {
             // Keep the last field at the lowest address in the return area,
@@ -358,10 +440,18 @@ fn functions(borrow p: s.Program, borrow plan: sp.Plan, inout out: Text) {
 
 pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
-    out.push_str(".text\n.globl main\n.type main, @function\nmain:\n    pushq %rbp\n");
-    numbered("    call .Lfn_", p.entry, "\n", inout out);
-    out.push_str("    call .Lprint_u64\n    xorl %eax, %eax\n");
-    out.push_str("    popq %rbp\n    ret\n.size main, . - main\n");
+    if p.streaming() {
+        out.push_str(".text\n.globl rue_stream\n.type rue_stream, @function\nrue_stream:\n");
+        out.push_str("    pushq %rdi\n    pushq %rsi\n");
+        numbered("    call .Lfn_", p.entry, "\n", inout out);
+        release(2, inout out);
+        out.push_str("    ret\n.size rue_stream, . - rue_stream\n");
+    } else {
+        out.push_str(".text\n.globl main\n.type main, @function\nmain:\n    pushq %rbp\n");
+        numbered("    call .Lfn_", p.entry, "\n", inout out);
+        out.push_str("    call .Lprint_u64\n    xorl %eax, %eax\n");
+        out.push_str("    popq %rbp\n    ret\n.size main, . - main\n");
+    }
     functions(borrow p, borrow plan, inout out);
     out
 }

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from testing import compiler_for_tests
 from ruex import HERE
@@ -50,11 +51,25 @@ class Verify(unittest.TestCase):
             (spec.replace("f(", "f(borrow log: Console, "), "effects or capabilities"),
             (spec.replace("fn f", "fn g"), "no function"),
             ("fn f()->u64 no_panic { 2 }", "changed arity"),
-            ("fn f(x:u64)->u64 no_panic { f(x) }", "failed to return")]:
+        ]:
             with self.subTest(candidate=candidate), self.assertRaisesRegex(Inconclusive, reason):
                 self.trial(spec, candidate)
         with self.assertRaisesRegex(Inconclusive, "domain exceeds"):
             self.trial(spec.replace("requires x <= 2", ""), spec)
+
+    def test_infinite_tail_recursion_times_out(self):
+        spec = "fn f(x:u64)->u64 no_panic requires x <= 2 { x }"
+        with patch("verify.NATIVE_SECONDS", 0.25):
+            with self.assertRaisesRegex(Inconclusive, "execution budget"):
+                self.trial(spec, "fn f(x:u64)->u64 no_panic { f(x) }")
+
+    def test_independent_hex_decoder_trial(self):
+        spec = HERE / "evals/hex_spec.ruex"
+        first = compare(self.compiler, HERE / "evals/hex_first.ruex", spec, "decode")
+        self.assertEqual(first["mismatches"], 192)
+        self.assertEqual(first["first"], {"args": [48, 65], "actual": 256, "expected": 10})
+        revised = compare(self.compiler, HERE / "samples/unescape.ruex", spec, "decode")
+        self.assertEqual((revised["cases"], revised["mismatches"]), (65536, 0))
 
     def test_pixel_round_trip(self):
         source = HERE / "samples/records.ruex"
