@@ -292,6 +292,10 @@ for_expr       = "for" ( IDENT | "_" ) "in" expression "{" block "}" ;
 break_expr     = "break" [ expression ] ;   (* an operand parses but is always
                                                rejected in semantic analysis *)
 return_expr    = "return" [ expression ] ;
+(* Directly within an `if`/`while` condition, a `for` iterable or a `match`
+   scrutinee, and not nested inside parentheses, brackets or braces there,
+   a `break` or `return` immediately followed by `{` takes no operand: the
+   `{` begins the construct's body (4.9:12). Elsewhere it begins the operand. *)
 array_literal  = "[" ( [ expression { "," expression } [ "," ] ]
                      | expression ";" repeat_count ) "]" ;
 repeat_count   = INTEGER | IDENT ;  (* repeat form: a literal or named compile-time constant (no call form) *)
