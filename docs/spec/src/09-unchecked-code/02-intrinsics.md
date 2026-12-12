@@ -101,7 +101,8 @@ stores exactly the eight bits of its `u8` value there and disturbs no
 neighbouring byte, and `@align_of(u8)` is `1` so every address is aligned for
 it. Combined with the one-byte `@ptr_offset` stride of 9.2:7, that is how an
 arbitrary byte of an allocation is addressed; Rue has no separate byte-read or
-byte-write intrinsic (ADR-0059).
+byte-write intrinsic (ADR-0059). A read whose pointee type is uninhabited is
+the exception: it accesses no memory and traps whatever `p` holds (9.2:6f).
 
 {{ rule(id="9.2:6c", cat="dynamic-semantics") }}
 
@@ -156,7 +157,10 @@ it is `!` (3.4:9); an array `[T; n]` with `n > 0` and `T` uninhabited; a
 struct with an uninhabited field; or an enum each of whose variants carries an
 uninhabited payload type, which includes the zero-variant enum (6.3:12). The
 read keeps its type `T` (9.2:6d): a `checked` block licenses the address, not
-the existence of a value of a type that has none. `[T; 0]` has exactly one
+the existence of a value of a type that has none. Because the read touches no
+memory, the trap does not depend on the address: it is defined behavior for any
+pointer `p` holds, null, misaligned and dangling ones included, and the storage
+obligations of 9.2:6b and 9.2:14k do not apply to it. `[T; 0]` has exactly one
 value whatever `T` is, so a read of it completes, as does a read of a struct
 whose only `!`-mentioning field is such an array.
 
@@ -377,8 +381,10 @@ operands, result, and value semantics are exactly those of the aligned pair —
 the read returns `T` and the write returns `()` — except that the caller does
 not promise the address satisfies `@align_of(T)`. Reading or writing an
 underaligned address is well defined for these two intrinsics and undefined
-behavior (§9.1, ADR-0028) for the aligned pair. They exist to access packed and
-parsed data (integers embedded in a byte buffer) without a per-byte assembly.
+behavior (§9.1, ADR-0028) for the aligned pair. As for `@ptr_read`, a read
+whose pointee type is uninhabited accesses no memory and traps whatever `p`
+holds (9.2:6f). They exist to access packed and parsed data (integers embedded
+in a byte buffer) without a per-byte assembly.
 
 {{ rule(id="9.2:14l", cat="legality-rule") }}
 

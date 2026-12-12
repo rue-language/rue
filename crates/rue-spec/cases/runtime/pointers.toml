@@ -396,6 +396,81 @@ exit_code = 18
 # The `F.A(_)` arms bind an uninhabited payload, so their bodies are reported
 # unreachable; that warning is correct and not what this case pins.
 
+# 9.2:6f at run time: a read of each composite uninhabited shape traps instead
+# of producing a value, so nothing after it runs.
+[[case]]
+name = "{read}_uninhabited_{shape}_traps"
+spec = ["9.2:6f"]
+source = """
+{decl}
+fn main() -> i32 {
+    let p: ptr mut {pointee} = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    @dbg(1);
+    checked { @{read}(p) };
+    @dbg(2);
+    0
+}
+"""
+expected_stdout = "1\n"
+unreachable_trap = true
+params = [
+  { read = "ptr_read", shape = "never_array", decl = "", pointee = "[!; 2]", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "struct_with_never_field", decl = "struct S { a: i32, b: ! }", pointee = "S", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "enum_with_only_uninhabited_variants", decl = "enum E { A(!), B(i32, [!; 1]) }", pointee = "E", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "zero_variant_enum", decl = "enum E {}", pointee = "E", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", shape = "never_array", decl = "", pointee = "[!; 2]", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "struct_with_never_field", decl = "struct S { a: i32, b: ! }", pointee = "S", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "enum_with_only_uninhabited_variants", decl = "enum E { A(!), B(i32, [!; 1]) }", pointee = "E", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "zero_variant_enum", decl = "enum E {}", pointee = "E", spec_extra = ["9.2:14k"] },
+]
+
+# 9.2:6f: the read evaluates its operand before it traps, so the operand's
+# side effects happen and nothing after the read does.
+[[case]]
+name = "{read}_uninhabited_evaluates_operand_before_trap"
+spec = ["9.2:6f"]
+source = """
+struct S { a: i32, b: ! }
+fn locate(tag: i32) -> ptr mut S {
+    @dbg(tag);
+    checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) }
+}
+fn main() -> i32 {
+    checked { @{read}(locate(5)) };
+    @dbg(9);
+    0
+}
+"""
+expected_stdout = "5\n"
+unreachable_trap = true
+params = [
+  { read = "ptr_read", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+]
+
+# 9.2:6f: the read accesses no memory, so it traps the same way through a null
+# pointer, which is defined here and not undefined behaviour (Appendix B).
+[[case]]
+name = "{read}_uninhabited_through_null_traps"
+spec = ["9.2:6f", "9.2:6c"]
+source = """
+struct S { a: i32, b: ! }
+fn main() -> i32 {
+    let zero: u64 = 0;
+    let p: ptr mut S = checked { @int_to_ptr(zero) };
+    @dbg(1);
+    checked { @{read}(p) };
+    @dbg(2);
+    0
+}
+"""
+expected_stdout = "1\n"
+unreachable_trap = true
+params = [
+  { read = "ptr_read", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+]
+
 # =============================================================================
 # @int_to_ptr converts u64 address to pointer with explicit type annotation
 # =============================================================================
