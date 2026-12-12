@@ -1,0 +1,108 @@
+// Two passes give all functions full prototypes, including mutually
+// recursive functions. The C11 compiler checks the resulting calls.
+fn parameter!(borrow out: Console, borrow s: [u64], start: u64, cap: u64) -> u64 {
+    let view = if keyword(borrow s, start) == 6 { 1 } else { 0 };
+    if cap > view { return s.len() + 1; }
+    let name = skip(borrow s, start + 6 * view);
+    let ty = skip(borrow s, accept(borrow s, name_end(borrow s, name), 58));
+    let next = if cap == 1 {
+        out.write!("Console ");
+        need_word(borrow s, ty, 8)
+    } else {
+        if view == 1 {
+            out.write!("Slice ");
+            let elem = need_word(borrow s, accept(borrow s, ty, 91), 7);
+            accept(borrow s, elem, 93)
+        } else {
+            out.write!("U ");
+            need_word(borrow s, ty, 7)
+        }
+    };
+    out.write!("v_");
+    let id = ident!(borrow out, borrow s, name);
+    if id > s.len() { return id; }
+    next
+}
+
+fn parameters!(borrow out: Console, borrow s: [u64], pos: u64, cap: u64, n: u64) -> u64 {
+    let start = skip(borrow s, pos);
+    if start >= s.len() { return s.len() + 1; }
+    if ch(borrow s, start) == 41 {
+        let empty = if n == 0 { out.write!("void"); 0 } else { 0 };
+        if cap == 1 { s.len() + 1 } else { start + 1 }
+    } else {
+        let comma = if n > 0 { out.write!(","); 0 } else { 0 };
+        let end = if n >= 64 { s.len() + 1 } else { parameter!(borrow out, borrow s, start, cap) };
+        let p = skip(borrow s, end);
+        let next = if ch(borrow s, p) == 41 { p } else { accept(borrow s, p, 44) };
+        parameters!(borrow out, borrow s, next, 0, n + 1)
+    }
+}
+
+fn streaming(borrow s: [u64], pos: u64, bang: u64) -> u64 {
+    let first = skip(borrow s, pos);
+    if bang == 0 { return keyword(borrow s, first); }
+    let name = skip(borrow s, first + 6);
+    let colon = accept(borrow s, name_end(borrow s, name), 58);
+    let cap = need_word(borrow s, colon, 8);
+    keyword(borrow s, accept(borrow s, cap, 44))
+}
+
+fn entry!(borrow out: Console, bang: u64, stream: u64) -> u64 {
+    if stream == 6 {
+        out.write!("#include \"stream.c\"\nU rue_stream(const U *end,U len){return ");
+        let call = if bang == 1 { out.write!("w_main((Console){0},"); 0 } else { out.write!("f_main("); 0 };
+        out.write!("(Slice){end,len});}\n");
+        0
+    } else {
+        out.write!("int main(void){return display(");
+        let call = if bang == 1 { out.write!("w_main((Console){0})"); 0 } else { out.write!("f_main()"); 0 };
+        out.write!(");}\n");
+        0
+    }
+}
+
+fn definition!(borrow out: Console, borrow s: [u64], pos: u64, phase: u64) -> u64 {
+    let name = skip(borrow s, need_word(borrow s, pos, 1));
+    let p = skip(borrow s, name_end(borrow s, name));
+    let bang = bang_at(borrow s, p);
+    let start = accept(borrow s, p + bang, 40);
+    if start > s.len() { return start; }
+    out.write!("static U ");
+    let id = function_name!(borrow out, borrow s, name, bang);
+    if id > s.len() { return id; }
+    out.write!("(");
+    let close = parameters!(borrow out, borrow s, start, bang, 0);
+    let arrow = accept(borrow s, close, 45);
+    if ch(borrow s, arrow) != 62 { return s.len() + 1; }
+    let brace = skip(borrow s, need_word(borrow s, arrow + 1, 7));
+    if ch(borrow s, brace) != 123 { return s.len() + 1; }
+    if phase == 0 {
+        out.write!(");\n");
+        body_end(borrow s, brace)
+    } else {
+        out.write!("){U r;\n");
+        let value = block!(borrow out, borrow s, brace + 1, 1);
+        out.write!("return r;}\n");
+        let main_fn = if keyword(borrow s, name) == 12 {
+            entry!(borrow out, bang, streaming(borrow s, start, bang))
+        } else { 0 };
+        accept(borrow s, value, 125)
+    }
+}
+
+fn declarations!(borrow out: Console, borrow s: [u64], pos: u64, phase: u64) -> u64 {
+    let start = skip(borrow s, pos);
+    if start >= s.len() { return start; }
+    let end = definition!(borrow out, borrow s, start, phase);
+    declarations!(borrow out, borrow s, end, phase)
+}
+
+fn main!(borrow out: Console, borrow s: [u64]) -> u64 {
+    if skip(borrow s, 0) >= s.len() { return 1; }
+    out.write!("#include \"runtime.h\"\n");
+    let headers = declarations!(borrow out, borrow s, 0, 0);
+    if headers != s.len() { return 1; }
+    let defs = declarations!(borrow out, borrow s, 0, 1);
+    if defs == s.len() { 0 } else { 1 }
+}

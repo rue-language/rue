@@ -63,15 +63,40 @@ def generic_cost(compiler, source):
         print(f"{n:9d} {source.stat().st_size:8d} {check} {asm} {int(size):8d}")
 
 
+def selfhost_cost(compiler, work):
+    from selfhost import bootstrap, compile_source, emit
+
+    report = bootstrap(compiler, work)
+    path = work / "compiler.ruex"
+    source = path.read_bytes()
+    output = work / "measured"
+    stage = work / "stage3"
+    print(f"Compiler source {len(source)} bytes, generated C {report['c_bytes']} bytes")
+    print("Fresh process, median ± MAD in ms, 11 samples after one warmup")
+    print("Rue check        ", measure(lambda: compiler.request("check", path)))
+    print("Rue x64 build    ", measure(lambda: compiler.build(path, output, "x64")))
+    if emit(output, source) != (work / "stage2.c").read_bytes():
+        raise RuntimeError("native seed produced different C during measurement")
+    print("Stage 1 emit C   ", measure(lambda: emit(output, source)))
+    print("Stage 3 emit C   ", measure(lambda: emit(stage, source)))
+    print("Stage 3 + cc     ", measure(lambda: compile_source(stage, source, output)))
+    if output.read_bytes() != stage.read_bytes():
+        raise RuntimeError("measured compiler failed to reproduce itself")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path)
-    parser.add_argument("--generics", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--selfhost", action="store_true", help="time the compiler rebuilding itself")
+    mode.add_argument("--generics", action="store_true",
                         help="measure generic instantiation with x64 cc and GNU size")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         compiler = Compiler(temp, args.frontend)
         source = Path(temp) / "scale.ruex"
+        if args.selfhost:
+            return selfhost_cost(compiler, Path(temp))
         if args.generics:
             return generic_cost(compiler, source)
         binary = Path(temp) / "scale"

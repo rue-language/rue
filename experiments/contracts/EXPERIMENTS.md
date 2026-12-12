@@ -6,11 +6,11 @@ Work lives on `experiment/panic-contracts`. Each decision below applies only to 
 | --- | --- | --- |
 | 1. Can panic and refinement checks stay small? | Keep checked u64 intervals, explicit `no_panic` and local ordering facts. Generated control flow and native traps agree with the concrete interpreter. | Measure false rejections on indexing and loops. Keep runtime checks while validating the proof rules. |
 | 2. How much data modeling and generic machinery earns its cost? | Keep nominal records with checked field bounds. Both backends share the resolved types and layouts. The [canvas](samples/records.ruex) trial proves an index bound without restating coordinate requirements. | One opaque type parameter works for both records and numbers. Recheck the origin rule and code sharing if adding type-dependent operations or destructors. |
-| 3. Can scoped access express real iteration? | Keep read-only borrowed slices and ordered counting. The [outdegree port](samples/outdegree.ruex) proves a length-relative result bound and passes an independent histogram trial. | Test dynamic input and a compiler workload before deciding how to support mutation or a more general iteration protocol. |
-| 4. Can agents check behavior separately from interfaces? | Keep a separate finite `verify` command. It catches all three [billing mutants](evals/README.md) that pass `diff`. | Try a specification written by an agent that sees only the brief. Measure missed bugs, refusals and time. |
-| 5. Which effects deserve type-level visibility? | Keep arithmetic panic separate from a borrowed Console and a checked `!` for writes. The [report sample](samples/report.ruex) and negative trials exercise propagation and accidental writes. | Measure signature and call-site noise with a second authority before generalizing the effect syntax. |
-| 6. Can an independent backend keep up? | Keep direct x64 alongside host Rue and a separate interpreter for comparison. All three agree on the tested scalar and multiword values, including calls with 16-field records. | Compare on richer data, larger call graphs and the compiler itself. Check runtime speed as well as build latency. |
-| 7. Can the experiment build its compiler? | Open. Rust builds the Rue frontend today. Direct x64 builds programs without invoking Rust after that initial step. | Write a compiler workload entirely in the target language. Require two consecutive rebuilds to agree and run independent conformance tests on both outputs. |
+| 3. Can scoped access express real iteration? | Keep read-only borrowed slices and ordered counting. The [outdegree port](samples/outdegree.ruex) proves a length-relative result bound and passes an independent histogram trial. | The compiler reads dynamic input through a borrowed slice. Try replacing parser recursion with an explicit bounded iteration construct and compare code size, clarity and stack use. |
+| 4. Can agents check behavior separately from interfaces? | Keep a separate finite `verify` command. It catches all three [billing mutants](evals/README.md) that pass `diff`. | A [blind URL-decoder trial](evals/README.md#percent-decoding) found 192 wrong answers after a safety repair. Test whether changing the brief leads both agents to the same mistake. |
+| 5. Which effects deserve type-level visibility? | Keep arithmetic panic separate from a borrowed Console and a checked `!` for writes. The [report sample](samples/report.ruex), byte filter and compiler exercise propagation and accidental writes. Stdin is an immutable parameter supplied by the runner. | Measure signature and call-site noise with a second authority before generalizing the effect syntax. |
+| 6. Can an independent backend keep up? | Keep direct x64 alongside host Rue and a separate interpreter for comparison. All three agree on the tested scalar and multiword values, including calls with 16-field records. | The two compiler builds emit identical C on the bootstrap source. Compare code quality and runtime costs on larger programs before selecting an optimization pipeline. |
+| 7. Can the experiment build its compiler? | Keep the [self-hosted subset](bootstrap/README.md) as an executable test. It reaches identical C and native executables. The richer checker still uses a Rust seed. | Port static contract checking into the bootstrap language before considering a change of seed. Measure the cost of doing so without general heap ownership. |
 
 ## Findings from agent trials
 
@@ -60,3 +60,29 @@ The port targets the [actual Lattice edge-list scan](../../examples/lattice/topo
 A first attempt to lower an owner's length as a method call failed because the seed compiler exposes that method on borrowed views only. The host emitter now uses the known length directly for a local array. The dynamic length remains in the borrowed view. The [behavioral trial](evals/README.md#outdegree) catches four wrong implementations that pass all declared guarantees.
 
 A fresh local 1,000-function probe after adding slices measured 86.09 ± 4.37 ms to check and 165.74 ± 10.36 ms to build. This measures the ongoing cost to scalar code. It does not measure a complete Lattice build.
+
+## Self-hosting and build cost
+
+The [bootstrap compiler](bootstrap/README.md) is a 19,363-byte compiler workload written entirely in the experimental surface language. Its scanner, recursive descent parser and C emitter process their own source. A second build using the host backend agrees on all 32,330 bytes of generated C. Two subsequent generations agree on both the source and executable bytes. The C runtime and toolchain remain trusted. The full contracts frontend remains a separate Rue program built by the Rust compiler.
+
+Run `python3 bench.py --selfhost`. The local machine used x86-64 Linux with Debian GCC 14.2.0. Each row is the median and median absolute deviation of eleven fresh processes after a warmup. The frontend is already built. Timed translation includes reading the source and writing generated text through pipes. The final row includes the generated C, `cc -O1 -foptimize-sibling-calls` and linking.
+
+| Operation on the same compiler source | ms ± MAD |
+| --- | ---: |
+| Full frontend check | 16.21 ± 1.51 |
+| Full frontend through x64 assembly and link | 98.65 ± 13.17 |
+| Stage 1 generates C | 4.15 ± 0.76 |
+| Stage 3 generates C | 2.95 ± 0.20 |
+| Stage 3 generates C and builds a new compiler | 296.30 ± 25.73 |
+
+The compiler written in the bootstrap subset performs less semantic analysis than the full frontend. The translation-only rows omit all C type checking. A separate run of the 1,000-function scalar workload measured 92.14 ± 4.58 ms for checking and 159.46 ± 6.45 ms through direct native linking.
+
+**Decision.** Keep the C path for reproducibility and independent comparisons. Investigate direct native code generation for interactive builds. C compilation alone consumes most of a rebuild and the combined median already exceeds 250 ms on this small input. Neither path has run the required release-quality Lattice workload. No result here qualifies as an ADR-0071 measurement.
+
+**Failures that changed the design.** A reviewer found that a 500,000-byte comment or a 250,000-byte string could exhaust the compiler stack. The scanner now keeps its per-byte recursion in tail position. The x64 backend evaluates new arguments before reusing the original frame, keeps the frame for references to local arrays, and preserves the caller across specialization changes. Tests exercise argument swaps, effect order, forwarded borrows, 300,001 recursive steps and the original long inputs. Tail recursion also turned an infinite loop from a stack failure into a timeout. Both cause an inconclusive verification result. A lone carriage return in a comment previously changed a result from 2 to 3. All readers now agree that only LF ends the comment.
+
+## Recommendation after seven experiments
+
+Keep explicit panic promises, local arithmetic proofs, bounded records, scoped read-only views, capability passing and finite behavioral checks together for the next trial. They caught complementary errors in real programs. The [percent decoder](evals/README.md#percent-decoding) needed a stronger helper precondition before the checker accepted it. A separate executable specification then found an actual logic error that the type system allowed. Its repaired implementation agrees on every input to the two-digit decoder.
+
+Keep generics limited to representation-independent operations for now. Defer general resumable effect handlers, arbitrary logical predicates and a production self-hosting switch. The current evidence shows a use for typed authority and small, predictable checks. It leaves open how well larger programs can express resource ownership, handle fallible I/O and avoid accidental shared errors in specifications. A useful next test would be a mutable token buffer shared by the scanner and parser with a checked borrowing boundary.

@@ -1,0 +1,204 @@
+// Emit C statements, always leaving the value of an expression in r.
+// A parser returns the next unread byte or len + 1 for failure. Even
+// failed parses can emit a prefix. A caller must check the exit status.
+fn accept(borrow s: [u64], i: u64, expected: u64) -> u64 {
+    let p = skip(borrow s, i);
+    if ch(borrow s, p) == expected { p + 1 } else { s.len() + 1 }
+}
+
+fn need_word(borrow s: [u64], i: u64, code: u64) -> u64 {
+    let p = skip(borrow s, i);
+    if keyword(borrow s, p) != code { return s.len() + 1; }
+    name_end(borrow s, p)
+}
+
+// Only copy scanner-validated tokens. Escape '?' to prevent C11 trigraphs.
+fn copy!(borrow out: Console, borrow s: [u64], i: u64, end: u64) -> u64 {
+    if end > s.len() { return s.len() + 1; }
+    if i >= end { return end; }
+    let c = s[i];
+    if c == 63 {
+        out.write!("\\?");
+        copy!(borrow out, borrow s, i + 1, end)
+    } else {
+        out.write!(c);
+        copy!(borrow out, borrow s, i + 1, end)
+    }
+}
+
+fn ident!(borrow out: Console, borrow s: [u64], i: u64) -> u64 {
+    let end = name_end(borrow s, i);
+    if end == i { return s.len() + 1; }
+    copy!(borrow out, borrow s, i, end)
+}
+
+fn function_name!(borrow out: Console, borrow s: [u64], i: u64, bang: u64) -> u64 {
+    if bang == 1 {
+        out.write!("w_");
+        ident!(borrow out, borrow s, i)
+    } else {
+        out.write!("f_");
+        ident!(borrow out, borrow s, i)
+    }
+}
+
+// Each argument is saved before evaluating its successor. This defines
+// sequencing even when nested calls print or trap.
+fn arg_name!(borrow out: Console, n: u64) -> u64 {
+    out.write!("a");
+    let prefix = if n >= 10 { out.write!(48 + n / 10); 0 } else { 0 };
+    out.write!(48 + n % 10);
+    n
+}
+
+fn arg_list!(borrow out: Console, i: u64, count: u64) -> u64 {
+    if i == count { return count; }
+    let comma = if i > 0 { out.write!(","); 0 } else { 0 };
+    let index = arg_name!(borrow out, i);
+    arg_list!(borrow out, i + 1, count)
+}
+
+fn argument!(borrow out: Console, borrow s: [u64], pos: u64, n: u64, cap: u64) -> u64 {
+    if keyword(borrow s, pos) == 6 {
+        let ty = if cap == 1 { out.write!("Console "); 0 } else { out.write!("Slice "); 0 };
+        let refarg = arg_name!(borrow out, n);
+        out.write!("=v_");
+        let end = ident!(borrow out, borrow s, skip(borrow s, pos + 6));
+        out.write!(";");
+        end
+    } else {
+        let after = expr!(borrow out, borrow s, pos, 0, 0);
+        out.write!("U ");
+        let valuearg = arg_name!(borrow out, n);
+        out.write!("=r;");
+        after
+    }
+}
+
+fn arguments!(borrow out: Console, borrow s: [u64], pos: u64, name: u64, bang: u64, n: u64) -> u64 {
+    let start = skip(borrow s, pos);
+    if start >= s.len() { return s.len() + 1; }
+    if ch(borrow s, start) == 41 {
+        out.write!("r=");
+        let f = function_name!(borrow out, borrow s, name, bang);
+        out.write!("(");
+        let argc = arg_list!(borrow out, 0, n);
+        out.write!(");}\n");
+        start + 1
+    } else {
+        let cap = if n == 0 { bang } else { 0 };
+        let end = if n >= 64 { s.len() + 1 } else { argument!(borrow out, borrow s, start, n, cap) };
+        let p = skip(borrow s, end);
+        let next = if ch(borrow s, p) == 41 { p } else { accept(borrow s, p, 44) };
+        arguments!(borrow out, borrow s, next, name, bang, n + 1)
+    }
+}
+
+fn bang_at(borrow s: [u64], pos: u64) -> u64 {
+    if ch(borrow s, pos) != 33 { return 0; }
+    if ch(borrow s, pos + 1) == 61 { 0 } else { 1 }
+}
+
+fn variable!(borrow out: Console, borrow s: [u64], i: u64, end: u64, p: u64) -> u64 {
+    let c = ch(borrow s, p);
+    if c == 91 {
+        let index = expr!(borrow out, borrow s, p + 1, 0, 0);
+        out.write!("r=at(v_");
+        let base = copy!(borrow out, borrow s, i, end);
+        out.write!(",r);");
+        accept(borrow s, index, 93)
+    } else {
+        out.write!("r=v_");
+        let v = copy!(borrow out, borrow s, i, end);
+        if c == 46 {
+            let len_word = need_word(borrow s, p + 1, 11);
+            out.write!(".len;");
+            accept(borrow s, accept(borrow s, len_word, 40), 41)
+        } else {
+            out.write!(";");
+            end
+        }
+    }
+}
+
+fn named!(borrow out: Console, borrow s: [u64], i: u64) -> u64 {
+    let end = name_end(borrow s, i);
+    if end == i { return s.len() + 1; }
+    let p = skip(borrow s, end);
+    let bang = bang_at(borrow s, p);
+    let open = accept(borrow s, p + bang, 40);
+    if open <= s.len() {
+        out.write!("{");
+        arguments!(borrow out, borrow s, open, i, bang, 0)
+    } else {
+        variable!(borrow out, borrow s, i, end, p)
+    }
+}
+
+// Canonical decimal literals avoid C octal and reject out-of-range
+// values even in branches the optimizer could remove.
+fn decimal!(borrow out: Console, borrow s: [u64], i: u64, value: u64) -> u64 {
+    let c = ch(borrow s, i);
+    if scan_digit(c) == 0 {
+        let zero = if value == 0 { out.write!("0"); 0 } else { 0 };
+        out.write!("ULL;");
+        i
+    } else {
+        let digit = c - 48;
+        if value > (18446744073709551615 - digit) / 10 {
+            s.len() + 1
+        } else {
+            let n = value * 10 + digit;
+            let emitted = if n > 0 { out.write!(c); 0 } else { 0 };
+            decimal!(borrow out, borrow s, i + 1, n)
+        }
+    }
+}
+
+fn atom!(borrow out: Console, borrow s: [u64], start: u64, tail: u64) -> u64 {
+    let i = skip(borrow s, start);
+    let c = ch(borrow s, i);
+    if c == 40 { return accept(borrow s, expr!(borrow out, borrow s, i + 1, 0, 0), 41); }
+    if keyword(borrow s, i) == 3 { return branch!(borrow out, borrow s, i + 2, tail); }
+    if scan_digit(c) == 1 {
+        out.write!("r=");
+        decimal!(borrow out, borrow s, i, 0)
+    } else {
+        named!(borrow out, borrow s, i)
+    }
+}
+
+fn precedence(c: u64) -> u64 {
+    if c == 43 { return 1; }
+    if c == 45 { return 1; }
+    if c == 42 { return 2; }
+    if c == 47 { return 2; }
+    if c == 37 { 2 } else { 0 }
+}
+
+fn operation!(borrow out: Console, c: u64) -> u64 {
+    let plus = if c == 43 { out.write!("add"); 0 } else { 0 };
+    let minus = if c == 45 { out.write!("sub"); 0 } else { 0 };
+    let times = if c == 42 { out.write!("mul"); 0 } else { 0 };
+    let div_op = if c == 47 { out.write!("divide"); 0 } else { 0 };
+    let mod_op = if c == 37 { out.write!("rem"); 0 } else { 0 };
+    0
+}
+
+fn infix!(borrow out: Console, borrow s: [u64], pos: u64, min: u64) -> u64 {
+    let i = skip(borrow s, pos);
+    let c = ch(borrow s, i);
+    let bp = precedence(c);
+    if bp <= min { return i; }
+    out.write!("{U left=r;");
+    let end = expr!(borrow out, borrow s, i + 1, bp, 0);
+    out.write!("r=");
+    let op = operation!(borrow out, c);
+    out.write!("(left,r);}");
+    infix!(borrow out, borrow s, end, min)
+}
+
+fn expr!(borrow out: Console, borrow s: [u64], pos: u64, min: u64, tail: u64) -> u64 {
+    let next = atom!(borrow out, borrow s, pos, tail);
+    infix!(borrow out, borrow s, next, min)
+}

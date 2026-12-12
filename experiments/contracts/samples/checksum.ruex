@@ -1,0 +1,11 @@
+// A byte-oriented program accepted by both the full frontend and the
+// bootstrap compiler. The weighted checksum is reduced modulo 251.
+fn checksum(borrow bytes: [u64], i: u64, total: u64) -> u64 {
+    if i >= bytes.len() { return total; }
+    checksum(borrow bytes, i + 1, (total * 17 + bytes[i]) % 251)
+}
+
+fn main!(borrow out: Console, borrow bytes: [u64]) -> u64 {
+    out.print!(checksum(borrow bytes, 0, 0));
+    0
+}

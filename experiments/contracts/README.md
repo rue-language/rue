@@ -2,7 +2,9 @@
 
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
 
-The frontend, checker and both code generators are written in Rue. The existing Rust compiler builds the frontend. After that the x64 path needs only the frontend and a system assembler and linker via `cc`. The host path emits ordinary Rue for the existing compiler. All experimental files live here. This is a subset running alongside the main language.
+The **full experimental frontend** is written in Rue and built with the existing Rust compiler. Its direct x64 backend uses the system assembler and linker via `cc`. Its host backend emits ordinary Rue for the original compiler. Both run the same static checks.
+
+The smaller **[bootstrap compiler](bootstrap/README.md)** is written in the experimental language and rebuilds itself through C11. It exercises the language on a compiler workload. Static contracts, records and generics remain features of the full frontend.
 
 ## Try it
 
@@ -53,7 +55,7 @@ Value parameters have the form `name: u64` or `name: RecordName`. The optional f
 
 `check` and `contracts` accept libraries. Executable emission requires a `main` returning u64. The ordinary entry accepts an optional borrowed Console and prints the result. A [stream entry](#binary-input-and-output) can also borrow stdin and return an exit status. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
-**Scope of the claims.** The checker covers modeled arithmetic and indexing traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The Rust compiler still seeds this experiment. A reproducible self-host build is an open milestone.
+**Scope of the claims.** The checker covers modeled arithmetic and indexing traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The checked frontend still depends on the Rust compiler. The reproducible self-host build covers a smaller language without contract syntax.
 
 ## A checked data model
 
@@ -208,6 +210,18 @@ Add `--oracle` for a second reading of both source files. The independent parser
 python3 ruex.py --frontend /tmp/ruex verify evals/line_total.ruex --against evals/expected.ruex --function line_total --oracle
 ```
 
+## Rebuild the compiler
+
+The [bootstrap compiler](bootstrap/README.md) reads its own source and emits C11. A rebuild checks the generated C and executable bytes across generations. See the guide for the language subset, architecture and trust boundary.
+
+```sh
+python3 selfhost.py --frontend /tmp/ruex --out /tmp/rue-boot --cross-check-host
+python3 selfhost.py --stage /tmp/rue-boot/stage3 samples/checksum.ruex -o /tmp/checksum
+printf Rue | /tmp/checksum
+```
+
+The checksum prints 186. The second command uses the rebuilt compiler and a system C compiler.
+
 ## Reproduce the evidence
 
 ```sh
@@ -215,6 +229,7 @@ python3 -m unittest discover -v
 python3 evals/billing.py
 python3 evals/outdegree.py
 python3 bench.py
+python3 bench.py --selfhost
 ```
 
 Tests include 245 interval arithmetic cases against unbounded integers, generated control flow, overflow and zero-divisor traps, scope and contract regressions, execution against a separate interpreter, and mutations of the billing rule. See the [experiment log](EXPERIMENTS.md) for decisions, measurements and open questions.

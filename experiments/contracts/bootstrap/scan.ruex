@@ -1,0 +1,126 @@
+// The source slice contains one ASCII byte per element.
+fn ch(borrow s: [u64], i: u64) -> u64 {
+    if i < s.len() { s[i] } else { 256 }
+}
+
+// Like ruelex, only LF or EOF terminates a comment. A bare CR is data.
+fn scan_comment_end(borrow s: [u64], i: u64) -> u64 {
+    let c = ch(borrow s, i);
+    if c == 10 { return i; }
+    if c == 256 { return i; }
+    scan_comment_end(borrow s, i + 1)
+}
+
+fn skip(borrow s: [u64], i: u64) -> u64 {
+    let c = ch(borrow s, i);
+    if c == 32 { return skip(borrow s, i + 1); }
+    if c == 9 { return skip(borrow s, i + 1); }
+    if c == 10 { return skip(borrow s, i + 1); }
+    if c == 13 { return skip(borrow s, i + 1); }
+    if c != 47 { return i; }
+    if ch(borrow s, i + 1) != 47 { return i; }
+    skip(borrow s, scan_comment_end(borrow s, i + 2))
+}
+
+fn scan_name_start(c: u64) -> u64 {
+    if c == 95 { return 1; }
+    if c < 65 { return 0; }
+    if c <= 90 { return 1; }
+    if c < 97 { return 0; }
+    if c <= 122 { 1 } else { 0 }
+}
+
+fn scan_digit(c: u64) -> u64 {
+    if c < 48 { return 0; }
+    if c <= 57 { 1 } else { 0 }
+}
+
+fn scan_name_tail(borrow s: [u64], i: u64) -> u64 {
+    let c = ch(borrow s, i);
+    if scan_name_start(c) == 1 { return scan_name_tail(borrow s, i + 1); }
+    if scan_digit(c) == 1 { return scan_name_tail(borrow s, i + 1); }
+    i
+}
+
+fn name_end(borrow s: [u64], i: u64) -> u64 {
+    if scan_name_start(ch(borrow s, i)) == 0 { return i; }
+    scan_name_tail(borrow s, i + 1)
+}
+
+fn digits_end(borrow s: [u64], i: u64) -> u64 {
+    if scan_digit(ch(borrow s, i)) == 0 { return i; }
+    digits_end(borrow s, i + 1)
+}
+
+fn scan_escape(c: u64) -> u64 {
+    if c == 110 { return 1; } // n
+    if c == 114 { return 1; } // r
+    if c == 116 { return 1; } // t
+    if c == 92 { return 1; }  // backslash
+    if c == 34 { 1 } else { 0 } // double quote
+}
+
+fn scan_string(borrow s: [u64], i: u64) -> u64 {
+    let c = ch(borrow s, i);
+    if c == 34 { return i + 1; }
+    let escaped = if c == 92 { scan_escape(ch(borrow s, i + 1)) } else { 0 };
+    if escaped == 1 { return scan_string(borrow s, i + 2); }
+    if c == 92 { return s.len() + 1; }
+    if c < 32 { return s.len() + 1; }
+    if c > 126 { return s.len() + 1; }
+    scan_string(borrow s, i + 1)
+}
+
+fn string_end(borrow s: [u64], i: u64) -> u64 {
+    if ch(borrow s, i) != 34 { return s.len() + 1; }
+    scan_string(borrow s, i + 1)
+}
+
+// Keep the scan tail recursive even across quoted strings and comments.
+fn scan_body(borrow s: [u64], i: u64, depth: u64) -> u64 {
+    let c = ch(borrow s, i);
+    if c > 127 { return s.len() + 1; }
+    if c == 34 { return scan_body(borrow s, string_end(borrow s, i), depth); }
+    let comment = if c == 47 { ch(borrow s, i + 1) } else { 0 };
+    if comment == 47 { return scan_body(borrow s, scan_comment_end(borrow s, i + 2), depth); }
+    if c == 123 { return scan_body(borrow s, i + 1, depth + 1); }
+    if c == 125 {
+        if depth == 1 { i + 1 } else { scan_body(borrow s, i + 1, depth - 1) }
+    } else {
+        scan_body(borrow s, i + 1, depth)
+    }
+}
+
+fn body_end(borrow s: [u64], i: u64) -> u64 {
+    if ch(borrow s, i) != 123 { return s.len() + 1; }
+    scan_body(borrow s, i + 1, 1)
+}
+
+// Up to seven identifier bytes fit in a u64 with no leading zero byte.
+fn scan_word(borrow s: [u64], i: u64, end: u64, value: u64) -> u64 {
+    if i == end { return value; }
+    scan_word(borrow s, i + 1, end, value * 256 + ch(borrow s, i))
+}
+
+fn scan_keyword_code(word: u64) -> u64 {
+    if word == 26222 { return 1; }             // fn
+    if word == 7103860 { return 2; }           // let
+    if word == 26982 { return 3; }             // if
+    if word == 1701606245 { return 4; }        // else
+    if word == 125780071117422 { return 5; }   // return
+    if word == 108230800994167 { return 6; }   // borrow
+    if word == 7681588 { return 7; }           // u64
+    if word == 18981343613381733 { return 8; } // Console
+    if word == 482955849332 { return 9; }      // print
+    if word == 513020621925 { return 10; }     // write
+    if word == 7103854 { return 11; }          // len
+    if word == 1835100526 { return 12; }       // main
+    0
+}
+
+fn keyword(borrow s: [u64], i: u64) -> u64 {
+    let start = skip(borrow s, i);
+    let end = name_end(borrow s, start);
+    if end - start > 7 { return 0; }
+    scan_keyword_code(scan_word(borrow s, start, end, 0))
+}

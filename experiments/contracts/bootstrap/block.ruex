@@ -1,0 +1,85 @@
+// A guard consumes the remainder of its block. An ordinary conditional
+// is an expression and may be followed by an infix operator.
+fn comparison_end(borrow s: [u64], i: u64) -> u64 {
+    let c = ch(borrow s, i);
+    let eq = if ch(borrow s, i + 1) == 61 { 1 } else { 0 };
+    if c == 60 { return i + 1 + eq; }
+    if c == 62 { return i + 1 + eq; }
+    if eq == 0 { return s.len() + 1; }
+    if c == 61 { return i + 2; }
+    if c == 33 { i + 2 } else { s.len() + 1 }
+}
+
+fn guard!(borrow out: Console, borrow s: [u64], pos: u64, tail: u64) -> u64 {
+    if tail == 0 { return s.len() + 1; }
+    let value = expr!(borrow out, borrow s, pos, 0, 0);
+    let end = accept(borrow s, accept(borrow s, value, 59), 125);
+    out.write!("return r;}}\n");
+    block!(borrow out, borrow s, end, 1)
+}
+
+fn branch!(borrow out: Console, borrow s: [u64], pos: u64, tail: u64) -> u64 {
+    out.write!("{");
+    let op = expr!(borrow out, borrow s, pos, 0, 0);
+    let after = comparison_end(borrow s, op);
+    if after > s.len() { return after; }
+    out.write!("U lhs=r;");
+    let rhs = expr!(borrow out, borrow s, after, 0, 0);
+    let start = skip(borrow s, accept(borrow s, rhs, 123));
+    out.write!("if(lhs");
+    let copied = copy!(borrow out, borrow s, op, after);
+    out.write!("r){\n");
+    if keyword(borrow s, start) == 5 { return guard!(borrow out, borrow s, start + 6, tail); }
+    let yes = block!(borrow out, borrow s, start, 0);
+    let alt = need_word(borrow s, accept(borrow s, yes, 125), 4);
+    out.write!("}else{\n");
+    let no = block!(borrow out, borrow s, accept(borrow s, alt, 123), 0);
+    out.write!("}}\n");
+    accept(borrow s, no, 125)
+}
+
+fn binding!(borrow out: Console, borrow s: [u64], pos: u64) -> u64 {
+    let name = skip(borrow s, pos);
+    let init = accept(borrow s, name_end(borrow s, name), 61);
+    let end = expr!(borrow out, borrow s, init, 0, 0);
+    out.write!("U v_");
+    let id = ident!(borrow out, borrow s, name);
+    if id > s.len() { return id; }
+    out.write!("=r;\n");
+    accept(borrow s, end, 59)
+}
+
+fn output!(borrow out: Console, borrow s: [u64], name: u64, method: u64, kind: u64) -> u64 {
+    let bang = accept(borrow s, name_end(borrow s, method), 33);
+    let start = skip(borrow s, accept(borrow s, bang, 40));
+    let literal = if kind == 10 { if ch(borrow s, start) == 34 { 1 } else { 0 } } else { 0 };
+    let value = if literal == 1 {
+        out.write!("text(v_");
+        string_end(borrow s, start)
+    } else {
+        let end = expr!(borrow out, borrow s, start, 0, 0);
+        let op = if kind == 9 { out.write!("number(v_"); 0 } else { out.write!("put(v_"); 0 };
+        end
+    };
+    let receiver = ident!(borrow out, borrow s, name);
+    if receiver > s.len() { return receiver; }
+    out.write!(",");
+    let bytes = if literal == 1 { copy!(borrow out, borrow s, start, value) } else { out.write!("r"); 0 };
+    out.write!(");\n");
+    accept(borrow s, accept(borrow s, value, 41), 59)
+}
+
+fn block!(borrow out: Console, borrow s: [u64], pos: u64, tail: u64) -> u64 {
+    let i = skip(borrow s, pos);
+    if i >= s.len() { return s.len() + 1; }
+    if keyword(borrow s, i) == 2 { return block!(borrow out, borrow s, binding!(borrow out, borrow s, i + 3), tail); }
+    let method = skip(borrow s, accept(borrow s, name_end(borrow s, i), 46));
+    let kind = keyword(borrow s, method);
+    let statement = if kind == 9 { 1 } else { if kind == 10 { 1 } else { 0 } };
+    if statement == 1 {
+        let end = output!(borrow out, borrow s, i, method, kind);
+        block!(borrow out, borrow s, end, tail)
+    } else {
+        expr!(borrow out, borrow s, i, 0, tail)
+    }
+}
