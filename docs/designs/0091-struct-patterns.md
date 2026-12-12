@@ -19,6 +19,12 @@ relates: ["RUE-1884", "RUE-2175", "RUE-613", "RUE-246", "ADR-0005", "ADR-0037", 
 Accepted on 2026-09-10 by Steve (the RUE-1884 ruling). Phase 1, `let`
 patterns, is implemented behind the `struct_patterns` preview feature.
 
+Amended on 2026-12-12 (RUE-2540): a struct pattern over a declared-linear
+struct with no destructor is a complete consuming destructure, a new
+ownership rule stated in Decision item 3. It ships under the same preview
+gate. The core calculus has no matching rule yet; RUE-2557 decides whether to
+add one or keep these heads out of the verified fragment.
+
 ## Summary
 
 A struct pattern binds every field of a struct value by name:
@@ -119,6 +125,9 @@ at all: its first arm always runs, so that arm's block is the match's value.
   payload position (`R.Ok(Point { x, y })`), spec 4.7:42 through 4.7:45.
 - [ ] **Stabilization**: drop the preview gate now that phase 2 has landed
   and the spec cases run without it.
+- [ ] **Core calculus for declared-linear heads** - RUE-2557: settle the
+  RUE-2540 destructure rule in the calculus, or exclude these heads from the
+  verified fragment, before stabilization.
 
 ## Consequences
 
