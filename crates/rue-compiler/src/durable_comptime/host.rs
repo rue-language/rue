@@ -265,11 +265,35 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
     /// scalar `const X: f32 = 1e39;` is. A float still typed
     /// `comptime_float` is the literal's own text; a computed float carries
     /// its width and may be `inf`.
+    ///
+    /// A string literal at a child slot of any value type other than `str`
+    /// is E0206 "expected <slot>, found str", whether the slot is a scalar,
+    /// a struct, an enum, an array or a text buffer such as `Str(N)`: a
+    /// declaration-time string value is always `str` (6.5:16), so
+    /// `[Str(4); 1] = ["x"]` is rejected as the scalar
+    /// `const S: Str(4) = "x";` is, rather than failing to reduce (E1200).
     fn admit_child_value(
         value: &mut EvaluatedSemanticConst,
         slot: &DurableType,
         site: Option<&DurableComptimeDiagnosticSite>,
     ) -> rue_air::ComptimeHostResult<(), DurableComptimeHostFailure> {
+        if let EvaluatedSemanticConst::Value(typed) = value
+            && matches!(
+                (&typed.value, typed.ty.as_ref()),
+                (DurableConstValue::String(_), None)
+            )
+            && (Self::names_a_value_type(slot) || matches!(slot, DurableType::Array { .. }))
+            && !is_durable_str_type(slot)
+        {
+            let kind = rue_error::ErrorKind::TypeMismatch {
+                expected: durable_type_diagnostic_name(slot),
+                found: "str".to_owned(),
+            };
+            return Err(durable_host_error(match site {
+                Some(site) => DurableComptimeFailure::kind_at_site(site, kind),
+                None => DurableComptimeFailure::failure(SemanticNucleusFailure::Diagnostic(kind)),
+            }));
+        }
         Self::admit_value_at(value, slot, site, site)
     }
 
