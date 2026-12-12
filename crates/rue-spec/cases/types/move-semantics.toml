@@ -2851,7 +2851,7 @@ error_contains = "'y.mid' still holds a linear value"
 
 [[case]]
 name = "declared_linear_root_destructure_through_partially_moved_field_rejected"
-spec = ["3.8:26", "3.8:33"]
+spec = ["3.8:26", "3.8:33", "3.9:47"]
 description = "Three declared-linear levels: after the innermost is destructured, @drop of the middle one destructures the root, which is no longer fully owned (RUE-2335)"
 source = """
 struct S1 { x0: i64 }
