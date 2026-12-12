@@ -117,9 +117,9 @@ the program wrote before the trap. The CLI corpus accepts the same field with
 the same meaning. The oracle differential reports such cases as ineligible
 (`unreachable trap signal`): it does not compare native signal deaths, and the
 oracle does not model the reads that reach this trap today (a `ptr mut !` read
-stops at its PointerRead model gap). Such a read is undefined behaviour under
-Appendix B, so the one case using the field, in the CLI corpus, pins the
-compiler's current behaviour rather than a specification rule.
+stops at its PointerRead model gap). A read through a pointer to an
+uninhabited type traps this way by rule (9.2:6f), and the cases in
+`runtime/pointers.toml` pin it.
 
 #### Preview Feature Tests
 
