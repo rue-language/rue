@@ -266,12 +266,14 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
     /// `comptime_float` is the literal's own text; a computed float carries
     /// its width and may be `inf`.
     ///
-    /// A string literal at a child slot of any value type other than `str`
-    /// is E0206 "expected <slot>, found str", whether the slot is a scalar,
-    /// a struct, an enum, an array or a text buffer such as `Str(N)`: a
-    /// declaration-time string value is always `str` (6.5:16), so
-    /// `[Str(4); 1] = ["x"]` is rejected as the scalar
-    /// `const S: Str(4) = "x";` is, rather than failing to reduce (E1200).
+    /// A string literal at a child slot whose type is a struct, an enum or an
+    /// array is E0206 "expected <slot>, found str" rather than a failure to
+    /// reduce (E1200): a string literal is `str` (3.7:44) and no struct,
+    /// enum or array value can be built from one, so the slot names the
+    /// mismatch as the body type checker does. Text slots (`str` and
+    /// `Str(N)`) are left to `admit_value_at`: whether a string literal can
+    /// initialize a `Str(N)` slot at declaration time is undecided
+    /// (RUE-2581, RUE-2360).
     fn admit_child_value(
         value: &mut EvaluatedSemanticConst,
         slot: &DurableType,
@@ -282,8 +284,14 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
                 (&typed.value, typed.ty.as_ref()),
                 (DurableConstValue::String(_), None)
             )
-            && (Self::names_a_value_type(slot) || matches!(slot, DurableType::Array { .. }))
-            && !is_durable_str_type(slot)
+            && (is_durable_struct_type(slot)
+                || is_durable_enum_type(slot)
+                || matches!(slot, DurableType::Array { .. }))
+            && !matches!(
+                slot,
+                DurableType::BuiltinNominal { name, .. }
+                    if rue_air::is_string_view_struct_name(name)
+            )
         {
             let kind = rue_error::ErrorKind::TypeMismatch {
                 expected: durable_type_diagnostic_name(slot),
@@ -324,7 +332,11 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
         // "expected S, found {integer}", a float literal there
         // "expected S, found comptime_float", and a string literal at a
         // scalar slot (`[true, "x"]` at `[bool; 2]`) "expected bool, found
-        // str", the literal's own type (3.7:44).
+        // str", the literal's own type (3.7:44). The string-literal arm
+        // here covers scalar slots and the one in `admit_child_value` covers
+        // struct, enum and array child slots; the split is intentional and
+        // the two stay separate until whether a `Str(N)` slot takes a string
+        // literal is decided (RUE-2581, RUE-2360).
         if let EvaluatedSemanticConst::Value(typed) = value {
             let float_slot = matches!(slot, DurableType::F32 | DurableType::F64);
             let literal = match (&typed.value, typed.ty.as_ref()) {
