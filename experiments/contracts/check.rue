@@ -58,6 +58,7 @@ struct Checker {
     saved: Facts,
     facts: Facts,
     strict: bool,
+    writes: bool,
     error: Text,
 
     fn fail(inout self, borrow p: s.Program, at: u64, why: Text) {
@@ -71,6 +72,21 @@ struct Checker {
             return b.none();
         }
         let callee = p.function(index);
+        if callee.console != (e.right != s.MISSING) {
+            let mut message = p.word(callee.name);
+            if callee.console {
+                message.push_str(" expects 'borrow <console>' as its first argument");
+            } else {
+                message.push_str(" does not accept a Console argument");
+            }
+            self.fail(borrow p, e.at, message);
+        }
+        if callee.writes != (e.otherwise == 1) {
+            self.fail(borrow p, e.at, "call must match the function's '!' effect marker");
+        }
+        if callee.writes && !self.writes {
+            self.fail(borrow p, e.at, "call may write to Console, mark the enclosing function with '!'");
+        }
         let mut list = e.left;
         let mut i: u64 = 0;
         while list != s.MISSING && i < callee.arity {
@@ -180,6 +196,13 @@ struct Checker {
         if e.kind == t.INT { return b.exact(e.left); }
         if e.kind == t.IDENT { return self.facts.get_or(e.left, b.none()); }
         if e.kind == s.CALL { return self.call(borrow p, e, live); }
+        if e.kind == s.PRINT {
+            if !self.writes {
+                self.fail(borrow p, e.at, "Console output requires '!' on the enclosing function");
+            }
+            let _ = self.visit(borrow p, e.left, live);
+            return self.visit(borrow p, e.right, live);
+        }
         if e.kind == t.LET {
             let value = self.visit(borrow p, e.right, live);
             self.facts.set(e.left, value);
@@ -206,7 +229,17 @@ struct Checker {
             if rhs.lo > 0 && e.kind == t.SLASH { return b.exact(1); }
         }
         let result = b.arithmetic(a, e.kind, rhs);
-        if live && self.strict && result.risk != b.SAFE && !self.guarded(borrow p, e) {
+        if result.risk != b.SAFE && self.guarded(borrow p, e) {
+            // The two intervals overlap, but the guard rules out wraparound.
+            // A successful difference cannot exceed the largest minuend.
+            if e.kind == t.MINUS {
+                if a.hi < rhs.lo { return b.none(); }
+                return b.Range { lo: 0, hi: a.hi - rhs.lo };
+            }
+            if a.lo > b.MAX - rhs.lo { return b.none(); }
+            return b.Range { lo: a.lo + rhs.lo, hi: b.MAX };
+        }
+        if live && self.strict && result.risk != b.SAFE {
             let mut msg = Text.new();
             if result.risk == b.ZERO {
                 msg.push_str("no_panic: divisor may be zero");
@@ -230,7 +263,7 @@ struct Checker {
 pub fn verify(borrow p: s.Program) -> Text {
     let mut checker = Checker {
         path: Predicates.new(), bindings: Bindings.new(), saved: Facts.new(),
-        facts: Facts.new(), strict: false, error: Text.new(),
+        facts: Facts.new(), strict: false, writes: false, error: Text.new(),
     };
     let mut i: u64 = 0;
     while i < p.params.len() {
@@ -241,6 +274,7 @@ pub fn verify(borrow p: s.Program) -> Text {
     while i < p.funcs.len() && checker.error.is_empty() {
         let f = p.function(i);
         checker.strict = f.checked_panic;
+        checker.writes = f.writes;
         let actual = checker.visit(borrow p, f.body, true);
         if !actual.within(f.result) {
             checker.fail(borrow p, f.name, mismatch("cannot establish ensures", actual, f.result));

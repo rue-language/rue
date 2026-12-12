@@ -56,6 +56,10 @@ fn main() -> i32 {
         while i < p.funcs.len() {
             let name = p.word(p.function(i).name);
             if name.equals(borrow target) {
+                if p.function(i).console {
+                    println("cannot export a function with a Console capability");
+                    return 1;
+                }
                 print(x64.export_function(borrow p, i));
                 return 0;
             }

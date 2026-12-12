@@ -45,6 +45,8 @@ class Verify(unittest.TestCase):
         for candidate, reason in [
             (spec.replace("<= 2", "< 2"), "rejects previously"),
             (spec.replace("no_panic", ""), "no_panic"),
+            (spec.replace("f(", "f!(borrow log: Console, "), "effects or capabilities"),
+            (spec.replace("f(", "f(borrow log: Console, "), "effects or capabilities"),
             (spec.replace("fn f", "fn g"), "no function"),
             ("fn f()->u64 no_panic { 2 }", "changed arity"),
             ("fn f(x:u64)->u64 no_panic { f(x) }", "failed to return")]:

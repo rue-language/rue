@@ -73,6 +73,14 @@ class Contracts(unittest.TestCase):
             self.reject(head + f"{{ if {guard} {{ 0 }} else {{ a + b }} }}", "overflow")
         self.request(head + f"{{ if a > {MAX} - b {{ return {MAX}; }} a + b }}")
         self.request(head + "ensures result == 0 { a - a }")
+        delta = head + "requires a <= 100 requires b >= 10 ensures result <= 90 " + (
+            "{ if b <= a { a - b } else { 0 } }")
+        self.request(delta)
+        self.reject(delta.replace("90", "89"), "cannot establish ensures")
+        addition = head + "requires a >= 10 requires b >= 3 ensures result >= 13 " + (
+            f"{{ if b <= {MAX} - a {{ a + b }} else {{ 20 }} }}")
+        self.request(addition)
+        self.reject(addition.replace("13 ", "14 "), "cannot establish ensures")
         self.request(head + "ensures result == 1 { if b == 0 { 1 } else { b / b + b % b } }")
         self.request(head + "{ if a == b { b - a } else { 0 } }")
         self.request(head + "{ if a <= b { if b > 5 { b - a } else { 0 } } else { a - b } }")
@@ -148,6 +156,13 @@ class Contracts(unittest.TestCase):
                 (f"fn f()->u64 {{ {MAX+1} }}", "exceeds u64"),
                 ("fn f()->u64 {" + "(" * 80 + "0" + ")" * 80 + "}", "nesting limit")]:
             self.reject(code, why)
+
+    def test_export_rejects_authority(self):
+        self.source.write_text("fn f(borrow log: Console)->u64 no_panic { 0 }", encoding="utf-8")
+        result = subprocess.run([self.compiler.frontend, "export", self.source, "f"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot export", result.stdout)
 
     def test_contract_review(self):
         ratio = self.compiler.interface(SAMPLES / "ratio.ruex")

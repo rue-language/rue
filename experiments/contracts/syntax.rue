@@ -22,6 +22,8 @@ pub struct Function {
     name: u64,
     start: u64,
     arity: u64,
+    console: bool,
+    writes: bool,
     checked_panic: bool,
     result: bounds.Range,
     body: u64,
@@ -31,6 +33,10 @@ pub struct Function {
 // comparison, right for the true arm and otherwise for the false arm.
 pub const CALL: u64 = 1000;
 pub const ARG: u64 = 1001;
+// PRINT evaluates left then executes right. Capability parameters are
+// checked by name and erased. CALL carries the borrow token in right and
+// the spelling of the call (1 for a bang) in otherwise.
+pub const PRINT: u64 = 1002;
 @copy
 pub struct Node {
     kind: u64,
@@ -79,7 +85,7 @@ pub struct Program {
 
     fn function(borrow self, i: u64) -> Function {
         self.funcs.get_or(i, Function {
-            name: 0, start: 0, arity: 0, checked_panic: false, result: bounds.none(), body: 0,
+            name: 0, start: 0, arity: 0, console: false, writes: false, checked_panic: false, result: bounds.none(), body: 0,
         })
     }
 
@@ -113,6 +119,7 @@ struct Parser {
     p: Program,
     pos: u64,
     scope: Index,
+    console: u64,
     first_node: u64,
 
     fn fail(inout self, at: u64, message: Text) {
@@ -156,7 +163,18 @@ struct Parser {
         MISSING
     }
 
+    fn is_console(borrow self, name: u64) -> bool {
+        self.console != MISSING && self.p.token(self.console).value == self.p.token(name).value
+    }
+
+    fn capability(inout self) -> u64 {
+        let name = self.need(t.IDENT, "expected a borrowed Console name");
+        if !self.is_console(name) { self.fail(name, "expected a borrowed Console in scope"); }
+        name
+    }
+
     fn variable(inout self, at: u64) -> u64 {
+        if self.is_console(at) { self.fail(at, "a Console cannot be used as a value"); }
         let slot = self.find_param(at);
         if slot == MISSING { self.fail(at, "unknown parameter or local"); }
         slot
@@ -226,9 +244,21 @@ struct Parser {
     fn block(inout self, depth: u64, tail: bool) -> u64 {
         if depth >= 64 { self.fail(self.pos, "expression nesting limit"); }
         if !self.p.error.is_empty() { return MISSING; }
+        if self.kind() == t.IDENT && self.p.token(self.pos + 1).kind == t.DOT &&
+            self.p.named(self.pos + 2, "print") {
+            let receiver = self.capability();
+            self.pos += 2;
+            let _ = self.need(t.BANG, "Console output requires print!");
+            let _ = self.need(t.LPAREN, "expected '(' after print!");
+            let value = self.expr(0, depth + 1, false);
+            let _ = self.need(t.RPAREN, "expected ')' after print! argument");
+            let _ = self.need(t.SEMI, "expected ';' after print!");
+            let rest = self.block(depth + 1, tail);
+            return self.add(PRINT, receiver, value, rest, 0);
+        }
         if !self.eat(t.LET) { return self.expr(0, depth, tail); }
         let name = self.need(t.IDENT, "expected name after let");
-        if self.find_param(name) != MISSING {
+        if self.is_console(name) || self.find_param(name) != MISSING {
             self.fail(name, "duplicate local or parameter");
         }
         let _ = self.need(t.EQ, "expected '=' in let binding");
@@ -249,10 +279,23 @@ struct Parser {
             return self.add(t.INT, at, n, 0, 0);
         }
         if self.eat(t.IDENT) {
-            if self.eat(t.LPAREN) {
-                let args = self.args(depth + 1);
-                return self.add(CALL, at, args, 0, 0);
+            if self.kind() == t.DOT && self.p.named(self.pos + 1, "print") {
+                self.fail(at, "print! is a statement and cannot be used as a value");
+                return MISSING;
             }
+            let bang = self.eat(t.BANG);
+            if self.eat(t.LPAREN) {
+                let mut cap = MISSING;
+                if self.eat(t.BORROW) {
+                    cap = self.capability();
+                    if self.kind() != t.RPAREN {
+                        let _ = self.need(t.COMMA, "expected ',' after Console");
+                    }
+                }
+                let args = self.args(depth + 1);
+                return self.add(CALL, at, args, cap, if bang { 1 } else { 0 });
+            }
+            if bang { self.fail(at, "expected '(' after bang"); }
             let slot = self.variable(at);
             return self.add(t.IDENT, at, slot, 0, 0);
         }
@@ -313,12 +356,26 @@ struct Parser {
         let _ = self.need(t.FN, "expected 'fn'");
         let name = self.need(t.IDENT, "expected function name");
         if self.p.lookup(name) != MISSING { self.fail(name, "duplicate function"); }
+        let writes = self.eat(t.BANG);
         let _ = self.need(t.LPAREN, "expected '('");
         self.scope.clear();
+        self.console = MISSING;
+        if self.eat(t.BORROW) {
+            self.console = self.need(t.IDENT, "expected Console name");
+            let _ = self.need(t.COLON, "expected ':' after Console name");
+            if !self.p.named(self.pos, "Console") { self.fail(self.pos, "expected Console"); }
+            self.pos += 1;
+            if self.kind() != t.RPAREN {
+                let _ = self.need(t.COMMA, "expected ',' after Console parameter");
+            }
+        }
+        if writes && self.console == MISSING {
+            self.fail(name, "a writing function requires a borrowed Console");
+        }
         let start = self.p.params.len();
         while self.kind() != t.RPAREN && self.p.error.is_empty() {
             let arg = self.need(t.IDENT, "expected parameter name");
-            if self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
+            if self.is_console(arg) || self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
             let _ = self.need(t.COLON, "expected ':'");
             let _ = self.need(t.TYPE_U64, "only u64 parameters are supported");
             self.scope.push(self.p.params.len());
@@ -365,6 +422,7 @@ struct Parser {
         }
         self.p.funcs.push(Function {
             name: name, start: start, arity: arity,
+            console: self.console != MISSING, writes: writes,
             checked_panic: checked_panic, result: result, body: body,
         });
     }
@@ -378,7 +436,7 @@ pub fn parse(source: Text) -> Program {
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
         },
-        pos: 0, scope: Index.new(), first_node: 0,
+        pos: 0, scope: Index.new(), console: MISSING, first_node: 0,
     };
     while parser.kind() != t.EOF && parser.p.error.is_empty() {
         parser.declaration();

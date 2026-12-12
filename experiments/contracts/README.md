@@ -49,15 +49,39 @@ In `ratio`, the continuing path gives `d` the interval [1, 18446744073709551615]
 
 A file has one or more `fn name(params) -> u64` definitions. After the return type come optional `no_panic`, zero or more `requires parameter comparison decimal`, then zero or more `ensures result comparison decimal`. Each definition ends in a braced block.
 
-Parameters have the form `name: u64`. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
+Numeric parameters have the form `name: u64`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
 
-`check` and `contracts` accept libraries. Executable emission requires a nullary `main` returning u64. The generated entry prints that value. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
+`check` and `contracts` accept libraries. Executable emission requires a `main` returning u64 with no numeric arguments. The generated entry prints that value. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
 **Scope of the claims.** The checker covers modeled arithmetic traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The Rust compiler still seeds this experiment. A reproducible self-host build is an open milestone.
 
+## Authority, effects and the bang
+
+```rue
+fn report!(borrow out: Console, completed: u64, target: u64) -> u64 no_panic
+    requires target <= 100
+    ensures result <= 100
+{
+    let remaining = if completed <= target { target - completed } else { 0 };
+    out.print!(completed);
+    out.print!(target);
+    remaining
+}
+
+fn main!(borrow log: Console) -> u64 no_panic {
+    report!(borrow log, 18, 60)
+}
+```
+
+Try `python3 ruex.py --frontend /tmp/ruex run samples/report.ruex --backend x64`. The two explicit lines are 18 and 60. The runner prints the result 42.
+
+The entry point can accept one borrowed console. A function can forward the borrow as its first argument, never manufacture it, store it in a numeric binding or return it. The first parameter declares what the caller must supply. A bang declares the function may write. Removing the bang from a printing function, omitting it at a call site or forwarding the call from a plain function is an error. A plain function can borrow the console and pass it to another plain function. The checker enforces this rule in dead code too. Panic is an independent property. A write can be panic-free under the modeled arithmetic rules.
+
+This experiment has exactly one console and one write operation. Capability parameters are erased after checking. Both backends evaluate arguments and operands left to right. A print statement emits an unsigned decimal and a newline, then continues with the rest of the block. The check covers the language's permission to request output. It gives no guarantee about the OS accepting it. The final display of a program result belongs to the runner.
+
 ## Two kinds of review
 
-`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs and wider result intervals. Equivalent intervals, argument renames and reordered declarations are harmless here.
+`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters and changes to the bang. Equivalent intervals, argument renames and reordered declarations are harmless here.
 
 ```sh
 python3 ruex.py --frontend /tmp/ruex diff evals/line_total.ruex evals/wrong_rate.ruex
@@ -67,7 +91,13 @@ python3 ruex.py --frontend /tmp/ruex verify evals/wrong_rate.ruex --against eval
 
 The first command finds no declared change. The second compares all 250,100 possible input pairs and succeeds. The third returns 3. Its first counterexample is `{"args":[1,11],"expected":9,"actual":10}`.
 
-[verify.py](verify.py) checks both files from private snapshots. The named functions must declare `no_panic`, and the candidate must preserve the specification's declared guarantees. The specification controls the input domain. A [small C harness](sweep.c) enumerates its Cartesian product through a private checked-function export. This ABI trusts the harness to obey the input contract. The result is JSON with status `equal` (0), `different` (3), or `inconclusive` (2) on a refusal or incomplete execution. Invalid programs fail checking separately. Each execution has a ten-second budget and the domain is limited to one million cases. This is exhaustive comparison on one backend over those inputs. A mistaken specification or a shared compiler bug can still give false confidence. The [billing experiment](evals/README.md) adds a separate decimal model.
+[verify.py](verify.py) checks both files from private snapshots. The named functions must be free of console authority and declare `no_panic`, and the candidate must preserve the specification's declared guarantees. The specification controls the input domain. A [small C harness](sweep.c) enumerates its Cartesian product through a private checked-function export. This ABI trusts the harness to obey the input contract. The result is JSON with status `equal` (0), `different` (3), or `inconclusive` (2) on a refusal or incomplete execution. Invalid programs fail checking separately. Each execution has a ten-second budget and the domain is limited to one million cases. This is exhaustive comparison on one backend over those inputs. A mistaken specification or a shared compiler bug can still give false confidence. The [billing experiment](evals/README.md) adds a separate decimal model.
+
+Add `--oracle` for a second reading of both source files. The independent parser and interpreter replay **every** tuple against the same private snapshots. If either native result disagrees with the interpreter, the report is inconclusive and includes a counterexample. Each side gets a 30-second interpreter budget and each call gets a step limit. The default native-only mode is useful for iteration. Use the extra check for reviewing compiler changes.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex verify evals/line_total.ruex --against evals/expected.ruex --function line_total --oracle
+```
 
 ## Reproduce the evidence
 

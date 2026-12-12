@@ -33,6 +33,12 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
             if list != s.MISSING { out.push_str(", "); }
         }
         out.push_str(")");
+    } else if e.kind == s.PRINT {
+        out.push_str("({ @dbg(_rue_operand(");
+        expr(borrow p, e.left, inout out);
+        out.push_str(")); ");
+        expr(borrow p, e.right, inout out);
+        out.push_str(" })");
     } else if e.kind == t.LET {
         out.push_str("({ let ");
         param_name(e.left, inout out);
@@ -112,6 +118,8 @@ pub fn contracts(borrow p: s.Program) -> Text {
         out.push_str(p.word(f.name));
         out.push_str("\",\"no_panic\":");
         if f.checked_panic { out.push_str("true"); } else { out.push_str("false"); }
+        if f.console { out.push_str(",\"capabilities\":[\"Console\"]"); }
+        if f.writes { out.push_str(",\"effects\":[\"Console.write\"]"); }
         out.push_str(",\"requires\":[");
         let mut j: u64 = 0;
         while j < f.arity {

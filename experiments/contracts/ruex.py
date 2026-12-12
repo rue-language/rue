@@ -80,6 +80,12 @@ def review(old, new):
             yield f"{name}: removed function"
             continue
         after = new[name]
+        if before.get("capabilities", []) != after.get("capabilities", []):
+            yield f"{name}: changed capability parameters"
+        for effect in sorted(set(after.get("effects", [])) - set(before.get("effects", []))):
+            yield f"{name}: added effect {effect}"
+        if before.get("effects") and not after.get("effects"):
+            yield f"{name}: call no longer accepts '!'"
         if before["no_panic"] and not after["no_panic"]:
             yield f"{name}: dropped no_panic"
         if not contained(after["ensures"], before["ensures"]):
@@ -102,6 +108,8 @@ def main():
     verify.add_argument("source", type=Path)
     verify.add_argument("--against", type=Path, required=True)
     verify.add_argument("--function", required=True)
+    verify.add_argument("--oracle", action="store_true",
+                        help="also replay both functions through the independent interpreter")
     for mode in ("check", "emit", "asm", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
@@ -122,7 +130,7 @@ def main():
         if args.mode == "verify":
             from verify import compare, Inconclusive
             try:
-                report = compare(compiler, args.source, args.against, args.function)
+                report = compare(compiler, args.source, args.against, args.function, oracle=args.oracle)
             except Inconclusive as error:
                 report = {"function": args.function, "status": "inconclusive", "reason": str(error)}
             print(json.dumps(report))

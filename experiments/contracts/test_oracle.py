@@ -5,14 +5,36 @@ import platform
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from oracle import ContractViolation, EvaluationLimit, MAX, Program, SourceError, Trap
 from ruex import Compiler, HERE
+from verify import evaluate
 
 
 SAMPLES = HERE / "samples"
+CONSOLE = f"""
+fn main!(borrow log: Console) -> u64 no_panic {{
+    log.print!(pick(note!(borrow log, 4), note!(borrow log, 5)));
+    if 1 == 1 {{ return proxy(borrow log); }}
+    log.print!(0);
+    0
+}}
+
+fn note!(borrow out: Console, x: u64) -> u64 no_panic
+    requires x >= 4 requires x <= 5 ensures result >= 4 ensures result <= 5 {{
+    out.print!(x);
+    x
+}}
+
+fn quiet(borrow unused: Console) -> u64 no_panic {{ {MAX} }}
+fn proxy(borrow quiet: Console) -> u64 no_panic {{ quiet(borrow quiet) }}
+
+fn pick(x: u64, y: u64) -> u64 no_panic
+    requires x >= 4 requires x <= 5 requires y >= 4 requires y <= 5 {{ y }}
+"""
 
 
 class Interpreter(unittest.TestCase):
@@ -50,6 +72,15 @@ class Interpreter(unittest.TestCase):
             with self.subTest(expression=expression), self.assertRaises(SourceError):
                 Program(f"fn main() -> u64 {{ {expression} }}")
 
+    def test_console_capture(self):
+        program = Program(CONSOLE)
+        output = []
+        self.assertEqual(program.run(emit=output.append), MAX)
+        self.assertEqual(output, [4, 5, 5])
+        output.clear()
+        self.assertEqual(program.run("pick", 4, 5, emit=output.append), 5)
+        self.assertEqual(output, [])
+
 
 class Differential(unittest.TestCase):
     @classmethod
@@ -74,21 +105,37 @@ class Differential(unittest.TestCase):
             self.assertIn(diagnostic, run.stdout)
 
     def compare(self, source):
+        output = []
         try:
-            expected = Program(source).run()
+            output.append(Program(source).run(emit=output.append))
+            status = 0
         except Trap:
-            expected = None
+            status = 101
+        expected = "".join(f"{value}\n" for value in output)
         self.source.write_text(source, encoding="utf-8")
         for backend in self.backends:
             with self.subTest(backend=backend):
                 self.compiler.build(self.source, self.binary, backend=backend)
                 run = subprocess.run([self.binary], capture_output=True, text=True, timeout=5)
-                if expected is None:
-                    self.assertEqual(run.returncode, 101, (source, run.stdout, run.stderr))
-                    self.assertEqual(run.stdout, "")
-                else:
-                    self.assertEqual(run.returncode, 0, (source, run.stdout, run.stderr))
-                    self.assertEqual(run.stdout, f"{expected}\n", source)
+                self.assertEqual(run.returncode, status, (source, run.stdout, run.stderr))
+                self.assertEqual(run.stdout, expected, source)
+
+    def test_console_native_and_cli(self):
+        sample = SAMPLES / "report.ruex"
+        self.compare(sample.read_text(encoding="utf-8"))
+        self.compare(CONSOLE)
+        self.compare("fn main!(borrow log: Console)->u64 { log.print!(4); fail(0) } "
+                     "fn fail(d:u64)->u64 { 1 / d }")
+        run = subprocess.run([sys.executable, HERE / "oracle.py", sample],
+                             capture_output=True, text=True, timeout=5)
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "18\n60\n42\n", ""))
+
+    def test_verified_pure_function_with_console_neighbor(self):
+        if "x64" not in self.backends:
+            self.skipTest("requires x86-64 Linux and cc")
+        self.source.write_text(CONSOLE, encoding="utf-8")
+        _, results = evaluate(self.compiler, self.source, "pick", oracle=True)
+        self.assertEqual(list(results), [4, 5, 4, 5])
 
     def test_samples_and_rejections(self):
         for sample in ("ratio.ruex", "weakened.ruex"):

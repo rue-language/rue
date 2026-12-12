@@ -1,0 +1,14 @@
+// Report work completed and the target, then return work remaining.
+fn report!(borrow out: Console, completed: u64, target: u64) -> u64 no_panic
+    requires target <= 100
+    ensures result <= 100
+{
+    let remaining = if completed <= target { target - completed } else { 0 };
+    out.print!(completed);
+    out.print!(target);
+    remaining
+}
+
+fn main!(borrow log: Console) -> u64 no_panic {
+    report!(borrow log, 18, 60)
+}

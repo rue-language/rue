@@ -12,7 +12,7 @@ fn numbered(prefix: Text, number: u64, suffix: Text, inout out: Text) {
 
 // Private calls push arguments left to right. The last argument sits at
 // 16(%rbp) after the prologue and the caller reclaims the argument space.
-// Locals sit below %rbp in declaration order. Only main calls into libc.
+// Locals sit below %rbp in declaration order.
 fn local_offset(f: s.Function, slot: u64) -> u64 {
     (slot - (f.start + f.arity) + 1) * 8
 }
@@ -73,6 +73,10 @@ fn expr(borrow p: s.Program, f: s.Function, id: u64, inout out: Text) {
         expr(borrow p, f, e.right, inout out);
         numbered("    movq %rax, -", local_offset(f, e.left), "(%rbp)\n", inout out);
         expr(borrow p, f, e.otherwise, inout out);
+    } else if e.kind == s.PRINT {
+        expr(borrow p, f, e.left, inout out);
+        out.push_str("    call .Lprint_u64\n");
+        expr(borrow p, f, e.right, inout out);
     } else if e.kind == s.CALL {
         let target = p.lookup(e.at);
         let mut list = e.left;
@@ -106,13 +110,22 @@ fn expr(borrow p: s.Program, f: s.Function, id: u64, inout out: Text) {
 }
 
 fn runtime(inout out: Text) {
+    // Private frames can reach this helper at either stack alignment.
+    out.push_str(".Lprint_u64:\n    pushq %rbp\n    movq %rsp, %rbp\n    andq $-16, %rsp\n");
+    out.push_str("    movq %rax, %rsi\n    leaq .Lformat(%rip), %rdi\n");
+    out.push_str("    xorl %eax, %eax\n    call printf@PLT\n");
+    // Publish each line before a later trap can terminate with exit_group.
+    out.push_str("    movq stdout@GOTPCREL(%rip), %rax\n    movq (%rax), %rdi\n");
+    out.push_str("    call fflush@PLT\n    leave\n    ret\n");
+
     // Raw syscalls can be reached from any private frame, even mid-expression.
     out.push_str(".Loverflow:\n    leaq .Loverflow_msg(%rip), %rsi\n");
     out.push_str("    movl $.Loverflow_len, %edx\n    jmp .Lpanic\n");
     out.push_str(".Lzero:\n    leaq .Lzero_msg(%rip), %rsi\n    movl $.Lzero_len, %edx\n");
     out.push_str(".Lpanic:\n    movl $1, %eax\n    movl $2, %edi\n    syscall\n");
     out.push_str("    movl $231, %eax\n    movl $101, %edi\n    syscall\n    ud2\n");
-    out.push_str(".section .rodata\n.Loverflow_msg:\n    .ascii \"error: integer overflow\\n\"\n");
+    out.push_str(".section .rodata\n.Lformat:\n    .asciz \"%lu\\n\"\n");
+    out.push_str(".Loverflow_msg:\n    .ascii \"error: integer overflow\\n\"\n");
     out.push_str(".set .Loverflow_len, . - .Loverflow_msg\n");
     out.push_str(".Lzero_msg:\n    .ascii \"error: division by zero\\n\"\n");
     out.push_str(".set .Lzero_len, . - .Lzero_msg\n");
@@ -141,12 +154,9 @@ fn functions(borrow p: s.Program, inout out: Text) {
 
 pub fn lower(borrow p: s.Program) -> Text {
     let mut out = Text.new();
-    out.push_str(".section .rodata\n.Lformat:\n    .asciz \"%lu\\n\"\n");
-    // main aligns the System V ABI stack and zeroes %al for variadic printf.
     out.push_str(".text\n.globl main\n.type main, @function\nmain:\n    pushq %rbp\n");
     numbered("    call .Lfn_", p.entry, "\n", inout out);
-    out.push_str("    movq %rax, %rsi\n    leaq .Lformat(%rip), %rdi\n");
-    out.push_str("    xorl %eax, %eax\n    call printf@PLT\n    xorl %eax, %eax\n");
+    out.push_str("    call .Lprint_u64\n    xorl %eax, %eax\n");
     out.push_str("    popq %rbp\n    ret\n.size main, . - main\n");
     functions(borrow p, inout out);
     out

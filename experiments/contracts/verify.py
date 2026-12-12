@@ -4,10 +4,13 @@ import math
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
 
+from oracle import ContractViolation, EvaluationLimit, Program, SourceError, Trap
 from ruex import review
 
 MAX_CASES = 1_000_000
+ORACLE_SECONDS = 30
 
 
 class Inconclusive(Exception):
@@ -40,16 +43,39 @@ def sweep(compiler, source, name, domain, count):
     return array("Q", run.stdout)
 
 
-def evaluate(compiler, source, name, baseline=None):
+def cross_check(source, snapshot, name, domain, results):
+    deadline = monotonic() + ORACLE_SECONDS
+    try:
+        program = Program(snapshot.decode("utf-8"))
+    except (SourceError, UnicodeError) as error:
+        raise Inconclusive(f"{source}: oracle could not parse {name}: {error}") from None
+    for i, native in enumerate(results):
+        args = arguments(domain, i)
+        try:
+            interpreted = program.run(name, *args)
+        except (SourceError, ContractViolation, EvaluationLimit, Trap) as error:
+            raise Inconclusive(f"{source}: oracle failed for {name} with arguments {args}: {error}") from None
+        if monotonic() >= deadline:
+            raise Inconclusive(f"{source}: oracle exceeded its {ORACLE_SECONDS} second budget "
+                               f"at {name} with arguments {args}")
+        if native != interpreted:
+            raise Inconclusive(f"{source}: x64 and oracle disagree for {name} with arguments {args}: "
+                               f"x64 returned {native}, oracle returned {interpreted}")
+
+
+def evaluate(compiler, source, name, baseline=None, *, oracle=False):
     # Always use a private snapshot for checking and exporting. Never trust
     # an interface from a previous checkout or execute an unchecked argument.
     compiler.require_x64()
     with tempfile.TemporaryDirectory(dir=compiler.work) as tmp:
         copy = Path(tmp) / "input.ruex"
-        copy.write_bytes(source.read_bytes())
+        snapshot = source.read_bytes()
+        copy.write_bytes(snapshot)
         interface = compiler.interface(copy).get(name)
         if interface is None:
             raise Inconclusive(f"{source} has no function {name}")
+        if interface.get("capabilities") or interface.get("effects"):
+            raise Inconclusive(f"{source} must declare {name} without effects or capabilities")
         if not interface["no_panic"]:
             raise Inconclusive(f"{source} must declare {name} no_panic")
         if baseline is not None:
@@ -61,18 +87,22 @@ def evaluate(compiler, source, name, baseline=None):
         if count > MAX_CASES:
             raise Inconclusive(f"input domain exceeds {MAX_CASES} cases")
         results = sweep(compiler, copy, name, domain, count)
+        if oracle:
+            cross_check(source, snapshot, name, domain, results)
         lo, hi = interface["ensures"]
         if min(results) < lo or max(results) > hi:
             raise Inconclusive(f"{source} violated its checked result interval")
         return interface, results
 
 
-def compare(compiler, source, spec, name):
-    baseline, expected = evaluate(compiler, spec, name)
-    _, actual = evaluate(compiler, source, name, baseline)
+def compare(compiler, source, spec, name, *, oracle=False):
+    baseline, expected = evaluate(compiler, spec, name, oracle=oracle)
+    _, actual = evaluate(compiler, source, name, baseline, oracle=oracle)
     domain = baseline["requires"]
     report = {"function": name, "domain": domain, "backend": "x64", "cases": len(expected),
               "mismatches": 0, "first": None}
+    if oracle:
+        report["oracle"] = True
     for i, (want, got) in enumerate(zip(expected, actual)):
         if want != got:
             report["mismatches"] += 1

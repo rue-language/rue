@@ -14,7 +14,7 @@ import sys
 
 MAX = (1 << 64) - 1
 TOKEN = re.compile(r"[ \t\r\n]+|//[^\n]*|[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
-                   r"->|==|!=|<=|>=|[(){}:;,=+*/%<>-]|.")
+                   r"->|==|!=|<=|>=|[(){}:;,.!=+*/%<>-]|.")
 RELATION = {"==": operator.eq, "!=": operator.ne, "<": operator.lt,
             "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul,
@@ -51,10 +51,12 @@ class Parser:
         self.tokens = (token for token in tokens
                        if not token.isspace() and not token.startswith("//"))
         self.current = next(self.tokens, "")
+        self.following = next(self.tokens, "")
+        self.console = None
 
     def take(self):
         token = self.current
-        self.current = next(self.tokens, "")
+        self.current, self.following = self.following, next(self.tokens, "")
         return token
 
     def accept(self, token):
@@ -95,7 +97,15 @@ class Parser:
             name = self.name()
             if name in functions:
                 raise SourceError(f"duplicate function {name!r}")
+            self.accept("!")
             self.expect("(")
+            self.console = None
+            if self.accept("borrow"):
+                self.console = self.name()
+                self.expect(":")
+                self.expect("Console")
+                if self.current != ")":
+                    self.expect(",")
             params = []
             while self.current != ")":
                 param = self.name()
@@ -129,14 +139,23 @@ class Parser:
         return functions
 
     def body(self, tail=False):
-        bindings = []
-        while self.accept("let"):
-            name = self.name()
-            self.expect("=")
-            bindings.append((name, self.expression()))
+        statements = []
+        while self.current == "let" or (self.current == self.console and self.following == "."):
+            if self.accept("let"):
+                name = self.name()
+                self.expect("=")
+                statements.append(("let", name, self.expression()))
+            else:
+                self.expect(self.console)
+                self.expect(".")
+                self.expect("print")
+                self.expect("!")
+                self.expect("(")
+                statements.append(("print", None, self.expression()))
+                self.expect(")")
             self.expect(";")
         result = self.expression(tail)
-        return ("block", bindings, result)
+        return ("block", statements, result)
 
     def expression(self, tail=False):
         left = self.product(tail)
@@ -180,8 +199,15 @@ class Parser:
         if self.current and self.current[0].isdigit():
             return ("number", self.number())
         name = self.name()
+        writes = self.accept("!")
         if not self.accept("("):
+            if writes:
+                raise SourceError("expected '(' after bang")
             return ("name", name)
+        if self.accept("borrow"):
+            self.expect(self.console)
+            if self.current != ")":
+                self.expect(",")
         args = []
         while not self.accept(")"):
             args.append(self.expression())
@@ -198,17 +224,17 @@ class Program:
         except RecursionError as exc:
             raise SourceError("input exceeds interpreter nesting limit") from exc
 
-    def run(self, name="main", *args):
-        """Evaluate one call with a bounded execution budget."""
+    def run(self, name="main", *args, emit=None):
+        """Evaluate one bounded call, passing each Console value to emit if provided."""
         if any(type(arg) is not int or not 0 <= arg <= MAX for arg in args):
             raise SourceError("arguments must be u64 integers")
         fuel = [10_000]
         try:
-            return self.call(name, args, fuel)
+            return self.call(name, args, fuel, emit)
         except RecursionError as exc:
             raise EvaluationLimit("interpreter stack limit exceeded") from exc
 
-    def call(self, name, args, fuel):
+    def call(self, name, args, fuel, emit):
         fn = self.functions.get(name)
         if fn is None or len(fn.params) != len(args):
             raise SourceError(f"unknown function or wrong argument count for {name!r}")
@@ -216,13 +242,13 @@ class Program:
         for param, op, number in fn.requires:
             if not RELATION[op](env[param], number):
                 raise ContractViolation(f"{name} requires {param} {op} {number}")
-        result = self.value(fn.body, env, fuel)
+        result = self.value(fn.body, env, fuel, emit)
         for op, number in fn.ensures:
             if not RELATION[op](result, number):
                 raise ContractViolation(f"{name} ensures result {op} {number}, got {result}")
         return result
 
-    def value(self, expr, env, fuel):
+    def value(self, expr, env, fuel, emit):
         fuel[0] -= 1
         if fuel[0] < 0:
             raise EvaluationLimit("interpreter step limit exceeded")
@@ -235,20 +261,27 @@ class Program:
             return env[parts[0]]
         if kind == "call":
             name, args = parts
-            return self.call(name, [self.value(arg, env, fuel) for arg in args], fuel)
+            values = [self.value(arg, env, fuel, emit) for arg in args]
+            return self.call(name, values, fuel, emit)
         if kind == "block":
-            bindings, result = parts
+            statements, result = parts
             scope = env.copy()
-            for name, init in bindings:
-                if name in scope:
-                    raise SourceError(f"duplicate binding {name!r}")
-                scope[name] = self.value(init, scope, fuel)
-            return self.value(result, scope, fuel)
+            for statement, name, expr in statements:
+                if statement == "let":
+                    if name in scope:
+                        raise SourceError(f"duplicate binding {name!r}")
+                    scope[name] = self.value(expr, scope, fuel, emit)
+                else:
+                    value = self.value(expr, scope, fuel, emit)
+                    if emit is not None:
+                        emit(value)
+            return self.value(result, scope, fuel, emit)
         if kind == "if":
             (op, left, right), yes, no = parts
-            matches = RELATION[op](self.value(left, env, fuel), self.value(right, env, fuel))
-            return self.value(yes if matches else no, env, fuel)
-        left, right = (self.value(part, env, fuel) for part in parts)
+            lhs = self.value(left, env, fuel, emit)
+            rhs = self.value(right, env, fuel, emit)
+            return self.value(yes if RELATION[op](lhs, rhs) else no, env, fuel, emit)
+        left, right = (self.value(part, env, fuel, emit) for part in parts)
         if kind in ("/", "%") and right == 0:
             raise Trap(f"zero divisor in {left} {kind} {right}")
         result = ARITHMETIC[kind](left, right)
@@ -262,7 +295,8 @@ def main():
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
     try:
-        print(Program(args.source.read_text(encoding="utf-8")).run())
+        program = Program(args.source.read_text(encoding="utf-8"))
+        print(program.run(emit=lambda value: print(value, flush=True)))
     except Trap as exc:
         print(f"trap: {exc}", file=sys.stderr)
         return 1
