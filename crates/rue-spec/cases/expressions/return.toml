@@ -364,3 +364,30 @@ fn main() -> i32 {
 }
 """
 exit_code = 4
+
+# A `match` scrutinee is a condition head: `return {` takes no operand, so the
+# `{}` is the (empty) arm list rather than the operand (4.9:12).
+[[case]]
+name = "return_in_match_scrutinee_leaves_the_arm_list"
+spec = ["4.9:12"]
+source = """
+fn sink() { match return {} }
+fn main() -> i32 { sink(); 0 }
+"""
+compile_fail = true
+error_contains = "match expression has no arms"
+
+# A `for` iterable is a condition head: `return {` takes no operand, so it is
+# `return ()`, which a function returning `i32` rejects (4.9:12, 4.9:3).
+[[case]]
+name = "return_in_for_iterable_leaves_the_body"
+spec = ["4.9:12", "4.9:3"]
+source = """
+fn six() -> i32 {
+    for x in return {}
+    6
+}
+fn main() -> i32 { six() }
+"""
+compile_fail = true
+error_contains = "expected i32, found ()"

@@ -450,9 +450,10 @@ The decision points of the grammar, and the token that settles each:
    `,` or `]` selects the list form. The same rule decides an array type
    `[T; n]`, where the token after the element type is always `;`.
 5. **Optional operands of `return` and `break`.** The operand is absent
-   exactly when the token after the keyword is `{`, or one of the expression
-   terminators `;`, `,`, `)`, `]`, `}`, `=>`, or the end of input; any other
-   token begins the operand.
+   exactly when the token after the keyword is one of the expression
+   terminators `;`, `,`, `)`, `]`, `}`, `=>`, or the end of input, or is a
+   `{` directly within a condition head (4.9:12); any other token, including
+   a `{` anywhere else, begins the operand.
 6. **Payload group or constructor application in a pattern**
    (`Ok(v)` against `Result(i32, E).Ok(v)`). A parenthesised group after a
    path segment is scanned once to its matching `)`: a following `.` makes

@@ -141,7 +141,7 @@ Currently, `break` does not carry a value. A `break` expression **MUST NOT** hav
 
 {{ rule(id="4.8:32", cat="informative") }}
 
-Whether a `{` after `break` begins an operand is decided as for `return` (4.9:12): directly within an `if` or `while` condition, a `for` iterable or a `match` scrutinee, `break {` has no operand and the `{` begins the construct's body, so `if break {}` is a valid `if`; elsewhere the `{` begins an operand, which 4.8:22 rejects.
+Whether a `{` after `break` begins an operand is decided as for `return` (4.9:12): directly within an `if` or `while` condition, a `for` iterable or a `match` scrutinee, `break {` has no operand and the `{` begins the construct's body, so `if break {}` parses as an `if` whose body is `{}`; elsewhere the `{` begins an operand, which 4.8:22 rejects.
 
 {{ rule(id="4.8:11") }}
 
