@@ -2092,7 +2092,8 @@ them is a bug (RUE-305) — that is the point of pinning both.
                  φ = ⟨ ρ ; σ ⟩ ,  σ = [s1, …, sr]   -- a stack of r ≥ 1 open drop scopes; σ's top is the innermost scope
   Control stack  K ::= halt                    -- bottom: nothing pending; a returned value is the program result
                      | ret(E, φ) · K           -- a caller suspended in evaluation context E (§6.2), activation record φ, awaiting a callee's value
-                     | loopβ(e_body, φ) · K    -- a loop boundary: its body e_body and the activation record φ to resume; break unwinds to here
+                     | loopβ(E, e_body, φ) · K -- a loop boundary: the loop's evaluation context E (§6.2), its body e_body, and the
+                                             --   activation record φ to resume; break unwinds to here and yields ⟨⟩ to E
   Config         C ::= ⟨ H ; φ ; K ; e ⟩       -- the current activation record φ, evaluating expression e
                      | ↯κ                        -- halted in a trap of category κ ∈ { overflow, div-zero, rem-zero, bounds, cast-overflow, user } (exit 101)
                      | ✓n                        -- halted normally with process exit code n
@@ -2218,7 +2219,9 @@ discarding `E` (including any pending `endscope` markers inside it) and
 running the discarded scopes' drops from the activation record's drop scopes σ instead.
 That is why §6.7 registers every binding's cell in σ *as well as* in its
 `endscope` marker: the marker is the normal-path close, and σ is what survives
-when an unwinding form throws the marker away (RUE-1277).
+when an unwinding form throws the marker away (RUE-1277). The value
+(`v`, or `⟨⟩` for `break`) then goes to the context its target frame recorded:
+a caller's `ret(E, φ)` or a loop boundary's `loopβ(E, e, φ)` (§6.1).
 
 ### 6.3 Literals and the use of a place (copy / move)
 
@@ -2854,11 +2857,11 @@ context:
   ────────────────────────────────────────────────────────────────────────── (D-Return-Value)
   ⟨ H ; φ_g ; ret(E, φ)·K ; v ⟩ → ⟨ run-all-scope-drops(H, φ_g) ; φ ; K ; E[v] ⟩
 
-  K_g = loopβ(_,_)·…·loopβ(_,_)·ret(E, φ)·K        -- zero or more loop boundaries, discarded with the activation record
+  K_g = loopβ(_,_,_)·…·loopβ(_,_,_)·ret(E, φ)·K        -- zero or more loop boundaries, discarded with the activation record
   ────────────────────────────────────────────────────────────────────────── (D-Return)
   ⟨ H ; φ_g ; K_g ; E'[return v] ⟩ → ⟨ run-all-scope-drops(H, φ_g) ; φ ; K ; E[v] ⟩
 
-  K_main = loopβ(_,_)·…·loopβ(_,_)·halt
+  K_main = loopβ(_,_,_)·…·loopβ(_,_,_)·halt
   ────────────────────────────────────────────────────────────────────────── (D-Return-Main)
   ⟨ H ; φ_main ; K_main ; E'[return v] ⟩ → ⟨ run-all-scope-drops(H, φ_main) ; φ_main ; halt ; v ⟩
 ```
@@ -2906,24 +2909,30 @@ before the next, exactly as a `let` inside the loop body drops each turn (in the
 oracle the loop is `Goto`/`Branch`/`Switch` back-edges, and the
 compiler places a `Drop` on the back-edge that `run_drop` executes each turn).
 `break` unwinds to the nearest loop boundary, running the drops of every scope it
-discards, and the whole `loop` yields `⟨⟩`:
+discards, and the whole `loop` yields `⟨⟩` to its own evaluation context. Like
+`(D-Call)`, `(D-Loop-Enter)` is stated with the context `E` around the `loop`
+explicit and records it in the boundary, so `E` is neither entered by the body
+nor lost by a `break`:
 
 ```
   ─────────────────────────────────────────────────────────────────── (D-Loop-Enter)
-  ⟨ H ; φ ; K ; loop { e } ⟩ → ⟨ H ; push-scope(φ) ; loopβ(e, φ)·K ; e ⟩
+  ⟨ H ; φ ; K ; E[ loop { e } ] ⟩ → ⟨ H ; push-scope(φ) ; loopβ(E, e, φ)·K ; e ⟩
 
   ─────────────────────────────────────────────────────────────────── (D-Loop-Iter)
-  ⟨ H ; φ' ; loopβ(e, φ)·K ; v ⟩ → ⟨ run-scope-drops(H, φ') ; push-scope(φ) ; loopβ(e, φ)·K ; e ⟩
+  ⟨ H ; φ' ; loopβ(E, e, φ)·K ; v ⟩ → ⟨ run-scope-drops(H, φ') ; push-scope(φ) ; loopβ(E, e, φ)·K ; e ⟩
 
   ─────────────────────────────────────────────────────────────────── (D-Break)      -- unwinds scopes down to the loop boundary
-  ⟨ H ; φ' ; loopβ(e, φ)·K ; E'[break] ⟩ → ⟨ unwind-drops(H, φ', φ) ; φ ; K ; ⟨⟩ ⟩
+  ⟨ H ; φ' ; loopβ(E, e, φ)·K ; E'[break] ⟩ → ⟨ unwind-drops(H, φ', φ) ; φ ; K ; E[⟨⟩] ⟩
 ```
 
 <a id="core:6.10:2"></a>**[core:6.10:2]** Like `(D-Return)`, `(D-Break)` fires with `break` **in any evaluation context
 `E'`** (RUE-1277): `1 + (if c { break } else { 2 })` reduces by discarding
 `E'` — pending `endscope` markers included — and running the discarded
 bindings' drops from the drop scopes that §6.7 registered them in, via
-`unwind-drops`. The innermost loop boundary is necessarily the top of `K`
+`unwind-drops`, then hands `⟨⟩` to the context `E` the boundary recorded at
+`(D-Loop-Enter)`: `f(loop { break })` and `let y = loop { break }; e2` resume
+as `f(⟨⟩)` and `let y = ⟨⟩; e2`, as the compiler does (RUE-2398), just as a callee's
+value resumes the `E` of `ret(E, φ)`. The innermost loop boundary is necessarily the top of `K`
 (a `break` in a callee would be ill-formed, §5.7, and any inner loop the body
 entered pushed — and by exiting, popped — its own boundary above this one).
 
