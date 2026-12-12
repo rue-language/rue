@@ -3,17 +3,53 @@
 const std = @import("std");
 const t = @import("ruelex/token.rue");
 const s = @import("syntax.rue");
+const typing = @import("typing.rue");
 const b = @import("bounds.rue");
 const Text = std.strbuf.StrBuf;
 
 fn function_name(borrow p: s.Program, at: u64, inout out: Text) {
-    out.push_str("rue_fn_");
+    out.push_str("_rue_fn_");
     out.push_str(@to_string(p.token(at).value));
 }
 
 fn param_name(id: u64, inout out: Text) {
     out.push_str("_arg_");
     out.push_str(@to_string(id));
+}
+
+fn type_name(ty: u64, inout out: Text) {
+    if ty == s.U64 {
+        out.push_str("u64");
+    } else {
+        out.push_str("_rue_record_");
+        out.push_str(@to_string(ty));
+    }
+}
+
+fn field_name(index: u64, inout out: Text) {
+    out.push_str("_rue_field_");
+    out.push_str(@to_string(index));
+}
+
+fn record_declarations(borrow p: s.Program, inout out: Text) {
+    let mut i: u64 = 1;
+    while i <= p.records.len() {
+        let record = p.record(i);
+        out.push_str("@copy\nstruct ");
+        type_name(i, inout out);
+        out.push_str(" {\n");
+        let mut j: u64 = 0;
+        while j < record.count {
+            out.push_str("    ");
+            field_name(j, inout out);
+            out.push_str(": u64");
+            if j + 1 < record.count { out.push_str(","); }
+            out.push_str("\n");
+            j += 1;
+        }
+        out.push_str("}\n");
+        i += 1;
+    }
 }
 
 fn expr(borrow p: s.Program, id: u64, inout out: Text) {
@@ -33,6 +69,30 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
             if list != s.MISSING { out.push_str(", "); }
         }
         out.push_str(")");
+    } else if e.kind == s.RECORD {
+        let ty = e.left;
+        let record = p.record(ty);
+        type_name(ty, inout out);
+        out.push_str(" { ");
+        let mut list = e.right;
+        let mut i: u64 = 0;
+        while list != s.MISSING {
+            let arg = p.node(list);
+            if i != 0 { out.push_str(", "); }
+            field_name(i, inout out);
+            out.push_str(": ");
+            expr(borrow p, arg.left, inout out);
+            list = arg.right;
+            i += 1;
+        }
+        // Type checking guarantees that the argument list matches the record.
+        let _ = record;
+        out.push_str(" }");
+    } else if e.kind == s.FIELD {
+        out.push_str("(");
+        expr(borrow p, e.left, inout out);
+        out.push_str(").");
+        field_name(e.right, inout out);
     } else if e.kind == s.PRINT {
         out.push_str("({ @dbg(_rue_operand(");
         expr(borrow p, e.left, inout out);
@@ -42,7 +102,9 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
     } else if e.kind == t.LET {
         out.push_str("({ let ");
         param_name(e.left, inout out);
-        out.push_str(": u64 = ");
+        out.push_str(": ");
+        type_name(p.param(e.left).ty, inout out);
+        out.push_str(" = ");
         expr(borrow p, e.right, inout out);
         out.push_str("; ");
         expr(borrow p, e.otherwise, inout out);
@@ -74,6 +136,7 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
 
 pub fn lower(borrow p: s.Program) -> Text {
     let mut out = Text.new();
+    record_declarations(borrow p, inout out);
     out.push_str("fn _rue_operand(v: u64) -> u64 { v }\n");
     let mut i: u64 = 0;
     while i < p.funcs.len() {
@@ -85,10 +148,13 @@ pub fn lower(borrow p: s.Program) -> Text {
         while j < f.arity {
             if j != 0 { out.push_str(", "); }
             param_name(f.start + j, inout out);
-            out.push_str(": u64");
+            out.push_str(": ");
+            type_name(p.param(f.start + j).ty, inout out);
             j += 1;
         }
-        out.push_str(") -> u64 { ");
+        out.push_str(") -> ");
+        type_name(f.output, inout out);
+        out.push_str(" { ");
         expr(borrow p, f.body, inout out);
         out.push_str(" }\n");
         i += 1;
@@ -107,6 +173,31 @@ fn pair(r: b.Range, inout out: Text) {
     out.push_str("]");
 }
 
+fn type_json(borrow p: s.Program, ty: u64, inout out: Text) {
+    if ty == s.U64 {
+        out.push_str("\"u64\"");
+        return;
+    }
+    let record = p.record(ty);
+    out.push_str("{\"name\":\"");
+    out.push_str(p.word(record.name));
+    out.push_str("\",\"fields\":[");
+    let mut i: u64 = 0;
+    while i < record.count {
+        if i != 0 { out.push_str(","); }
+        let field = p.field(record.start + i);
+        out.push_str("[\"");
+        out.push_str(p.word(field.name));
+        out.push_str("\",");
+        out.push_str(@to_string(field.allowed.lo));
+        out.push_str(",");
+        out.push_str(@to_string(field.allowed.hi));
+        out.push_str("]");
+        i += 1;
+    }
+    out.push_str("]}");
+}
+
 // One JSON record per definition. Parameter order matters, spelling does
 // not. All identifiers come from the lexer's ASCII identifier alphabet.
 pub fn contracts(borrow p: s.Program) -> Text {
@@ -120,15 +211,30 @@ pub fn contracts(borrow p: s.Program) -> Text {
         if f.checked_panic { out.push_str("true"); } else { out.push_str("false"); }
         if f.console { out.push_str(",\"capabilities\":[\"Console\"]"); }
         if f.writes { out.push_str(",\"effects\":[\"Console.write\"]"); }
+        if !typing.scalar_signature(borrow p, f) {
+            out.push_str(",\"types\":{\"params\":[");
+            let mut k: u64 = 0;
+            while k < f.arity {
+                if k != 0 { out.push_str(","); }
+                type_json(borrow p, p.param(f.start + k).ty, inout out);
+                k += 1;
+            }
+            out.push_str("],\"result\":");
+            type_json(borrow p, f.output, inout out);
+            out.push_str("}");
+        }
         out.push_str(",\"requires\":[");
         let mut j: u64 = 0;
         while j < f.arity {
             if j != 0 { out.push_str(","); }
-            pair(p.param(f.start + j).allowed, inout out);
+            let param = p.param(f.start + j);
+            if param.ty == s.U64 { pair(param.allowed, inout out); }
+            else { pair(b.full(), inout out); }
             j += 1;
         }
         out.push_str("],\"ensures\":");
-        pair(f.result, inout out);
+        if f.output == s.U64 { pair(f.result, inout out); }
+        else { pair(b.full(), inout out); }
         out.push_str("}\n");
         i += 1;
     }

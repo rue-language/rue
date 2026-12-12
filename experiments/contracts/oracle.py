@@ -1,7 +1,7 @@
 """Concrete interpreter for Rue contracts examples, using Python integers.
 
-Run with ``python3 oracle.py FILE``. The interpreter checks declared requires
-and ensures on the calls it executes. It does no static proof or lowering.
+Run with ``python3 oracle.py FILE``. The interpreter checks declared requires,
+ensures and record field refinements during concrete execution.
 """
 
 import argparse
@@ -39,10 +39,16 @@ class EvaluationLimit(RuntimeError):
 
 @dataclass
 class Function:
-    params: list
+    params: dict
     requires: list
     ensures: list
     body: tuple
+
+
+@dataclass(frozen=True)
+class Record:
+    name: str
+    values: tuple
 
 
 class Parser:
@@ -53,6 +59,8 @@ class Parser:
         self.current = next(self.tokens, "")
         self.following = next(self.tokens, "")
         self.console = None
+        self.records = {}
+        self.scope = set()
 
     def take(self):
         token = self.current
@@ -90,7 +98,35 @@ class Parser:
             raise SourceError(f"expected comparison, found {token!r}")
         return token
 
+    def type_name(self):
+        name = self.name()
+        if name != "u64" and name not in self.records:
+            raise SourceError(f"unknown type {name!r}")
+        return name
+
+    def record_declaration(self):
+        name = self.name()
+        if name in ("Console", "u64") or name in self.records:
+            raise SourceError(f"duplicate type {name!r}")
+        self.expect("{")
+        fields = {}
+        while not self.accept("}"):
+            field = self.name()
+            if field in fields:
+                raise SourceError(f"duplicate field {name}.{field}")
+            self.expect(":")
+            self.expect("u64")
+            fields[field] = (self.relation(), self.number()) if self.current in RELATION else None
+            if not self.accept(","):
+                self.expect("}")
+                break
+        if not 1 <= len(fields) <= 16:
+            raise SourceError(f"{name} must declare 1 to 16 fields")
+        self.records[name] = fields
+
     def declarations(self):
+        while self.accept("struct"):
+            self.record_declaration()
         functions = {}
         while self.current:
             self.expect("fn")
@@ -106,19 +142,18 @@ class Parser:
                 self.expect("Console")
                 if self.current != ")":
                     self.expect(",")
-            params = []
+            params = {}
             while self.current != ")":
                 param = self.name()
                 if param in params:
                     raise SourceError(f"duplicate parameter {param!r}")
-                params.append(param)
                 self.expect(":")
-                self.expect("u64")
+                params[param] = self.type_name()
                 if not self.accept(","):
                     break
             self.expect(")")
             self.expect("->")
-            self.expect("u64")
+            self.type_name()
             self.accept("no_panic")
             requires = []
             while self.accept("requires"):
@@ -131,6 +166,7 @@ class Parser:
                 self.expect("result")
                 ensures.append((self.relation(), self.number()))
             self.expect("{")
+            self.scope = set(params)
             body = self.body(tail=True)
             self.expect("}")
             functions[name] = Function(params, requires, ensures, body)
@@ -139,12 +175,14 @@ class Parser:
         return functions
 
     def body(self, tail=False):
+        outer_scope = self.scope.copy()
         statements = []
         while self.current == "let" or (self.current == self.console and self.following == "."):
             if self.accept("let"):
                 name = self.name()
                 self.expect("=")
                 statements.append(("let", name, self.expression()))
+                self.scope.add(name)
             else:
                 self.expect(self.console)
                 self.expect(".")
@@ -155,6 +193,7 @@ class Parser:
                 self.expect(")")
             self.expect(";")
         result = self.expression(tail)
+        self.scope = outer_scope
         return ("block", statements, result)
 
     def expression(self, tail=False):
@@ -165,11 +204,17 @@ class Parser:
         return left
 
     def product(self, tail=False):
-        left = self.atom(tail)
+        left = self.postfix(tail)
         while self.current in ("*", "/", "%"):
             op = self.take()
-            left = (op, left, self.atom())
+            left = (op, left, self.postfix())
         return left
+
+    def postfix(self, tail=False):
+        value = self.atom(tail)
+        while self.accept("."):
+            value = ("field", value, self.name())
+        return value
 
     def atom(self, tail=False):
         if self.accept("("):
@@ -199,6 +244,17 @@ class Parser:
         if self.current and self.current[0].isdigit():
             return ("number", self.number())
         name = self.name()
+        if name in self.records and name not in self.scope and name != self.console and self.accept("{"):
+            values = []
+            for field in self.records[name]:
+                if values:
+                    self.expect(",")
+                self.expect(field)
+                self.expect(":")
+                values.append(self.expression())
+            self.accept(",")
+            self.expect("}")
+            return ("record", name, values)
         writes = self.accept("!")
         if not self.accept("("):
             if writes:
@@ -220,19 +276,42 @@ class Parser:
 class Program:
     def __init__(self, source):
         try:
-            self.functions = Parser(source).declarations()
+            parser = Parser(source)
+            self.functions = parser.declarations()
+            self.records = parser.records
         except RecursionError as exc:
             raise SourceError("input exceeds interpreter nesting limit") from exc
 
     def run(self, name="main", *args, emit=None):
         """Evaluate one bounded call, passing each Console value to emit if provided."""
-        if any(type(arg) is not int or not 0 <= arg <= MAX for arg in args):
-            raise SourceError("arguments must be u64 integers")
+        fn = self.functions.get(name)
+        if fn is None or len(fn.params) != len(args):
+            raise SourceError(f"unknown function or wrong argument count for {name!r}")
+        for arg, expected in zip(args, fn.params.values()):
+            if expected == "u64":
+                if type(arg) is not int or not 0 <= arg <= MAX:
+                    raise SourceError("arguments of type u64 must be u64 integers")
+            else:
+                if not isinstance(arg, Record) or arg.name != expected:
+                    raise SourceError(f"expected an argument of type {expected}")
+                self.check_fields(expected, arg.values)
         fuel = [10_000]
         try:
             return self.call(name, args, fuel, emit)
         except RecursionError as exc:
             raise EvaluationLimit("interpreter stack limit exceeded") from exc
+
+    def check_fields(self, name, values):
+        fields = self.records[name]
+        if len(values) != len(fields):
+            raise SourceError(f"{name} expects {len(fields)} fields")
+        for (field, bound), value in zip(fields.items(), values):
+            if type(value) is not int or not 0 <= value <= MAX:
+                raise SourceError(f"expected u64 in {name}.{field}")
+            if bound is not None:
+                op, limit = bound
+                if not RELATION[op](value, limit):
+                    raise ContractViolation(f"{name}.{field} requires {op} {limit}, got {value}")
 
     def call(self, name, args, fuel, emit):
         fn = self.functions.get(name)
@@ -263,6 +342,19 @@ class Program:
             name, args = parts
             values = [self.value(arg, env, fuel, emit) for arg in args]
             return self.call(name, values, fuel, emit)
+        if kind == "record":
+            name, fields = parts
+            values = tuple(self.value(field, env, fuel, emit) for field in fields)
+            self.check_fields(name, values)
+            return Record(name, values)
+        if kind == "field":
+            expr, name = parts
+            record = self.value(expr, env, fuel, emit)
+            if isinstance(record, Record):
+                for field, value in zip(self.records[record.name], record.values):
+                    if field == name:
+                        return value
+            raise SourceError(f"unknown field {name!r}")
         if kind == "block":
             statements, result = parts
             scope = env.copy()

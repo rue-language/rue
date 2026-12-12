@@ -1,0 +1,7 @@
+// Expected behavior for every valid offset into the 800-by-600 canvas.
+fn round_trip(index: u64) -> u64 no_panic
+    requires index < 480000
+    ensures result < 480000
+{
+    index
+}

@@ -47,13 +47,41 @@ In `ratio`, the continuing path gives `d` the interval [1, 18446744073709551615]
 
 ### Language boundary
 
-A file has one or more `fn name(params) -> u64` definitions. After the return type come optional `no_panic`, zero or more `requires parameter comparison decimal`, then zero or more `ensures result comparison decimal`. Each definition ends in a braced block.
+A file has optional record declarations and one or more `fn name(params) -> Type` definitions. After the return type come optional `no_panic`, zero or more `requires parameter comparison decimal`, then zero or more `ensures result comparison decimal`. Each definition ends in a braced block.
 
-Numeric parameters have the form `name: u64`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
+Value parameters have the form `name: u64` or `name: RecordName`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
 
 `check` and `contracts` accept libraries. Executable emission requires a `main` returning u64 with no numeric arguments. The generated entry prints that value. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
 **Scope of the claims.** The checker covers modeled arithmetic traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The Rust compiler still seeds this experiment. A reproducible self-host build is an open milestone.
+
+## A checked data model
+
+```rue
+struct CanvasPoint {
+    column: u64 < 800,
+    row: u64 < 600,
+}
+
+fn pixel_index(point: CanvasPoint) -> u64 no_panic ensures result < 480000 {
+    point.row * 800 + point.column
+}
+```
+
+Every live construction must establish the field bounds. This includes construction in functions that have no panic guarantee. A caller with a `CanvasPoint` already has the evidence that `pixel_index` needs. Fields of different values are tracked separately. A check on one point's row cannot establish a fact about another point.
+
+Declare records before functions. Each has one to sixteen ordered u64 fields with an optional comparison to a decimal constant. Construct a value with `CanvasPoint { column: 42, row: 0 }`. Write fields in declaration order. Values are immutable and copyable. A second declaration with identical fields describes a distinct type. Functions may take or return records. Numeric `requires` and `ensures` remain scalar. A projection uses the declared field bounds, so it can forget more precise facts about a particular initializer.
+
+[typing.rue](typing.rue) resolves field indices, types and slot layouts once. The host lowering uses ordinary copyable Rue structs. Native code passes fields by value in declaration order and reserves space in the caller's frame for a returned record. The checker and both backends consume the same typed tree.
+
+The [canvas program](samples/records.ruex) clamps a cursor, computes its index and reconstructs a point from the index. The independent specification of that round trip is the identity function.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex run samples/records.ruex --backend x64
+python3 ruex.py --frontend /tmp/ruex verify samples/records.ruex --against evals/identity.ruex --function round_trip --oracle
+```
+
+The first command prints 479323. The second checks all 480,000 possible offsets. The verification boundary accepts scalar arguments and results. A verified function can use records internally.
 
 ## Authority, effects and the bang
 
@@ -81,7 +109,7 @@ This experiment has exactly one console and one write operation. Capability para
 
 ## Two kinds of review
 
-`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters and changes to the bang. Equivalent intervals, argument renames and reordered declarations are harmless here.
+`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters, changes to the bang and any change to a record signature. The optional `types` object in the JSON summary contains record names, ordered fields and their inclusive ranges. Numeric interval entries for record values are full-range placeholders. Equivalent intervals, argument renames and reordered declarations are harmless here.
 
 ```sh
 python3 ruex.py --frontend /tmp/ruex diff evals/line_total.ruex evals/wrong_rate.ruex

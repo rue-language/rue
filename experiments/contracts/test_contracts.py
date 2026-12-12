@@ -4,7 +4,8 @@ import subprocess
 import tempfile
 import unittest
 
-from ruex import Compiler, HERE, review
+from testing import compiler_for_tests
+from ruex import HERE, review
 
 
 MAX = (1 << 64) - 1
@@ -16,7 +17,7 @@ class Contracts(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
-        cls.compiler = Compiler(cls.temp.name)
+        cls.compiler = compiler_for_tests(cls.temp.name)
         cls.source = Path(cls.temp.name) / "test.ruex"
 
     def request(self, program, expected=0, mode="check"):

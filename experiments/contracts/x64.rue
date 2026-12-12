@@ -10,20 +10,71 @@ fn numbered(prefix: Text, number: u64, suffix: Text, inout out: Text) {
     out.push_str(suffix);
 }
 
-// Private calls push arguments left to right. The last argument sits at
-// 16(%rbp) after the prologue and the caller reclaims the argument space.
-// Locals sit below %rbp in declaration order.
-fn local_offset(f: s.Function, slot: u64) -> u64 {
-    (slot - (f.start + f.arity) + 1) * 8
+fn arg_words(borrow p: s.Program, f: s.Function) -> u64 {
+    p.offset(f.start + f.arity) - p.offset(f.start)
 }
 
-fn load(f: s.Function, slot: u64, inout out: Text) {
-    let index = slot - f.start;
-    if index < f.arity {
-        let offset = 16 + (f.arity - 1 - index) * 8;
-        numbered("    movq ", offset, "(%rbp), %rax\n", inout out);
+fn reserve(words: u64, inout out: Text) {
+    if words != 0 {
+        numbered("    subq $", words * 8, ", %rsp\n", inout out);
+    }
+}
+
+fn release(words: u64, inout out: Text) {
+    if words != 0 {
+        numbered("    addq $", words * 8, ", %rsp\n", inout out);
+    }
+}
+
+// Arguments are pushed left to right, including each record's fields. The
+// last argument word is at 16(%rbp). The caller's result area sits above the
+// arguments. Locals sit below %rbp in declaration order.
+fn frame_word(word: u64, params_end: u64, inout out: Text) {
+    if word < params_end {
+        out.push_str(@to_string(16 + (params_end - 1 - word) * 8));
     } else {
-        numbered("    movq -", local_offset(f, slot), "(%rbp), %rax\n", inout out);
+        out.push_str("-");
+        out.push_str(@to_string((word - params_end + 1) * 8));
+    }
+    out.push_str("(%rbp)");
+}
+
+fn load(borrow p: s.Program, f: s.Function, slot: u64, inout out: Text) {
+    let params_end = p.offset(f.start + f.arity);
+    let ty = p.param(slot).ty;
+    let base = p.offset(slot);
+    if ty == s.U64 {
+        out.push_str("    movq ");
+        frame_word(base, params_end, inout out);
+        out.push_str(", %rax\n");
+    } else {
+        let width = p.width(ty);
+        let mut field: u64 = 0;
+        while field < width {
+            out.push_str("    pushq ");
+            frame_word(base + field, params_end, inout out);
+            out.push_str("\n");
+            field += 1;
+        }
+    }
+}
+
+fn store_local(borrow p: s.Program, f: s.Function, slot: u64, inout out: Text) {
+    let params_end = p.offset(f.start + f.arity);
+    let ty = p.param(slot).ty;
+    let base = p.offset(slot);
+    if ty == s.U64 {
+        out.push_str("    movq %rax, ");
+        frame_word(base, params_end, inout out);
+        out.push_str("\n");
+    } else {
+        let mut field = p.width(ty);
+        while field != 0 {
+            field -= 1;
+            out.push_str("    popq ");
+            frame_word(base + field, params_end, inout out);
+            out.push_str("\n");
+        }
     }
 }
 
@@ -62,16 +113,29 @@ fn binary(kind: u64, inout out: Text) {
     }
 }
 
-// Every expression leaves its value in %rax and restores the stack pointer.
+fn push_values(borrow p: s.Program, f: s.Function, first: u64, inout out: Text) {
+    let mut list = first;
+    while list != s.MISSING {
+        let arg = p.node(list);
+        expr(borrow p, f, arg.left, inout out);
+        if p.ty(arg.left) == s.U64 {
+            out.push_str("    pushq %rax\n");
+        }
+        list = arg.right;
+    }
+}
+
+// Scalars leave their value in %rax. Records leave their fields on the stack
+// in declaration order, with the last field at (%rsp).
 fn expr(borrow p: s.Program, f: s.Function, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
         literal(e.left, inout out);
     } else if e.kind == t.IDENT {
-        load(f, e.left, inout out);
+        load(borrow p, f, e.left, inout out);
     } else if e.kind == t.LET {
         expr(borrow p, f, e.right, inout out);
-        numbered("    movq %rax, -", local_offset(f, e.left), "(%rbp)\n", inout out);
+        store_local(borrow p, f, e.left, inout out);
         expr(borrow p, f, e.otherwise, inout out);
     } else if e.kind == s.PRINT {
         expr(borrow p, f, e.left, inout out);
@@ -79,18 +143,21 @@ fn expr(borrow p: s.Program, f: s.Function, id: u64, inout out: Text) {
         expr(borrow p, f, e.right, inout out);
     } else if e.kind == s.CALL {
         let target = p.lookup(e.at);
-        let mut list = e.left;
-        while list != s.MISSING {
-            let arg = p.node(list);
-            expr(borrow p, f, arg.left, inout out);
-            out.push_str("    pushq %rax\n");
-            list = arg.right;
+        let callee = p.function(target);
+        if callee.output != s.U64 {
+            reserve(p.width(callee.output), inout out);
         }
+        push_values(borrow p, f, e.left, inout out);
         numbered("    call .Lfn_", target, "\n", inout out);
-        let arity = p.function(target).arity;
-        if arity != 0 {
-            numbered("    addq $", arity * 8, ", %rsp\n", inout out);
-        }
+        release(arg_words(borrow p, callee), inout out);
+    } else if e.kind == s.RECORD {
+        push_values(borrow p, f, e.right, inout out);
+    } else if e.kind == s.FIELD {
+        expr(borrow p, f, e.left, inout out);
+        let width = p.width(p.ty(e.left));
+        let offset = (width - 1 - e.right) * 8;
+        numbered("    movq ", offset, "(%rsp), %rax\n", inout out);
+        release(width, inout out);
     } else if e.kind == t.IF {
         expr(borrow p, f, e.left, inout out);
         out.push_str("    testq %rax, %rax\n");
@@ -141,11 +208,21 @@ fn functions(borrow p: s.Program, inout out: Text) {
         // Each function owns the slots from its first parameter to the next
         // function's first slot. The parameter prefix arrives on the stack.
         let end = if i + 1 < p.funcs.len() { p.function(i + 1).start } else { p.params.len() };
-        let locals = end - (f.start + f.arity);
-        if locals != 0 {
-            numbered("    subq $", locals * 8, ", %rsp\n", inout out);
-        }
+        let locals = p.offset(end) - p.offset(f.start + f.arity);
+        reserve(locals, inout out);
         expr(borrow p, f, f.body, inout out);
+        if f.output != s.U64 {
+            // Keep the last field at the lowest address in the return area,
+            // where the caller's stack pointer lands when it drops the arguments.
+            let result = 16 + arg_words(borrow p, f) * 8;
+            let width = p.width(f.output);
+            let mut field: u64 = 0;
+            while field < width {
+                numbered("    movq ", field * 8, "(%rsp), %rax\n", inout out);
+                numbered("    movq %rax, ", result + field * 8, "(%rbp)\n", inout out);
+                field += 1;
+            }
+        }
         out.push_str("    leave\n    ret\n");
         i += 1;
     }
@@ -166,16 +243,14 @@ pub fn lower(borrow p: s.Program) -> Text {
 pub fn export_function(borrow p: s.Program, index: u64) -> Text {
     let mut out = Text.new();
     out.push_str(".text\n.globl rue_apply\n.type rue_apply, @function\nrue_apply:\n");
-    let arity = p.function(index).arity;
+    let words = arg_words(borrow p, p.function(index));
     let mut arg: u64 = 0;
-    while arg < arity {
+    while arg < words {
         numbered("    pushq ", arg * 8, "(%rdi)\n", inout out);
         arg += 1;
     }
     numbered("    call .Lfn_", index, "\n", inout out);
-    if arity != 0 {
-        numbered("    addq $", arity * 8, ", %rsp\n", inout out);
-    }
+    release(words, inout out);
     out.push_str("    ret\n.size rue_apply, . - rue_apply\n");
     functions(borrow p, inout out);
     out

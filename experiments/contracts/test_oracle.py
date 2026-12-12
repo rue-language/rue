@@ -10,7 +10,8 @@ import tempfile
 import unittest
 
 from oracle import ContractViolation, EvaluationLimit, MAX, Program, SourceError, Trap
-from ruex import Compiler, HERE
+from testing import compiler_for_tests
+from ruex import HERE
 from verify import evaluate
 
 
@@ -88,7 +89,7 @@ class Differential(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="ruex-oracle-")
         cls.addClassCleanup(temp.cleanup)
         cls.work = Path(temp.name)
-        cls.compiler = Compiler(cls.work)
+        cls.compiler = compiler_for_tests(cls.work)
         cls.source = cls.work / "case.ruex"
         cls.binary = cls.work / "case"
         cls.backends = ["host"]

@@ -80,6 +80,8 @@ def review(old, new):
             yield f"{name}: removed function"
             continue
         after = new[name]
+        if before.get("types") != after.get("types"):
+            yield f"{name}: changed record signature or field bounds"
         if before.get("capabilities", []) != after.get("capabilities", []):
             yield f"{name}: changed capability parameters"
         for effect in sorted(set(after.get("effects", [])) - set(before.get("effects", []))):

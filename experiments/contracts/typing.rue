@@ -1,0 +1,158 @@
+// Resolve nominal types once before either backend sees the tree. Locals
+// have distinct slots even in sibling arms, so no type environment rollback
+// is necessary. Shape errors in unreachable branches still matter.
+const std = @import("std");
+const s = @import("syntax.rue");
+const t = @import("ruelex/token.rue");
+const Text = std.strbuf.StrBuf;
+
+fn fail(inout p: s.Program, at: u64, why: Text) {
+    if p.error.is_empty() { p.error = p.diagnostic(at, why); }
+}
+
+fn name(borrow p: s.Program, ty: u64) -> Text {
+    if ty == s.U64 { return "u64"; }
+    p.word(p.record(ty).name)
+}
+
+fn expect(inout p: s.Program, at: u64, actual: u64, needed: u64) {
+    if actual == needed || !p.error.is_empty() { return; }
+    let mut msg = Text.new();
+    msg.push_str("type mismatch: expected ");
+    msg.push_str(name(borrow p, needed));
+    msg.push_str(", found ");
+    msg.push_str(name(borrow p, actual));
+    fail(inout p, at, msg);
+}
+
+fn require_type(inout p: s.Program, id: u64, needed: u64) {
+    let ty = infer(inout p, id);
+    let at = p.node(id).at;
+    expect(inout p, at, ty, needed);
+}
+
+fn literal(inout p: s.Program, e: s.Node) {
+    let record = p.record(e.left);
+    let mut args = e.right;
+    let mut i: u64 = 0;
+    while i < record.count && args != s.MISSING && p.error.is_empty() {
+        let arg = p.node(args);
+        let field = p.field(record.start + i);
+        if p.token(field.name).value != p.token(arg.at).value {
+            let mut msg = Text.new();
+            msg.push_str("expected field '");
+            msg.push_str(p.word(field.name));
+            msg.push_str("' in declaration order");
+            fail(inout p, arg.at, msg);
+            return;
+        }
+        require_type(inout p, arg.left, s.U64);
+        i += 1;
+        args = arg.right;
+    }
+    if i != record.count || args != s.MISSING {
+        fail(inout p, e.at, "wrong number of fields in record literal");
+    }
+}
+
+fn projection(inout p: s.Program, id: u64, e: s.Node) {
+    let ty = infer(inout p, e.left);
+    if ty == s.U64 { fail(inout p, e.at, "u64 has no fields"); return; }
+    let record = p.record(ty);
+    let mut i: u64 = 0;
+    while i < record.count {
+        if p.token(p.field(record.start + i).name).value == p.token(e.at).value {
+            p.nodes.set(id, s.Node { kind: e.kind, at: e.at, left: e.left, right: i, otherwise: 0 });
+            return;
+        }
+        i += 1;
+    }
+    let mut msg = Text.new();
+    msg.push_str("unknown field ");
+    msg.push_str(p.word(e.at));
+    msg.push_str(" on ");
+    msg.push_str(p.word(record.name));
+    fail(inout p, e.at, msg);
+}
+
+fn call(inout p: s.Program, e: s.Node) -> u64 {
+    let index = p.lookup(e.at);
+    if index == s.MISSING { fail(inout p, e.at, "unknown function"); return s.U64; }
+    let f = p.function(index);
+    let mut list = e.left;
+    let mut i: u64 = 0;
+    while list != s.MISSING && i < f.arity && p.error.is_empty() {
+        let item = p.node(list);
+        let ty = p.param(f.start + i).ty;
+        require_type(inout p, item.left, ty);
+        i += 1;
+        list = item.right;
+    }
+    if list != s.MISSING || i != f.arity {
+        fail(inout p, e.at, "wrong number of arguments");
+    }
+    f.output
+}
+
+fn infer(inout p: s.Program, id: u64) -> u64 {
+    if !p.error.is_empty() { return s.U64; }
+    let e = p.node(id);
+    let mut ty = s.U64;
+    if e.kind == t.IDENT {
+        ty = p.param(e.left).ty;
+    } else if e.kind == s.RECORD {
+        literal(inout p, e);
+        ty = e.left;
+    } else if e.kind == s.FIELD {
+        projection(inout p, id, e);
+    } else if e.kind == s.CALL {
+        ty = call(inout p, e);
+    } else if e.kind == t.LET {
+        let value = infer(inout p, e.right);
+        let binding = p.param(e.left);
+        p.params.set(e.left, s.Param { name: binding.name, ty: value, allowed: binding.allowed });
+        ty = infer(inout p, e.otherwise);
+    } else if e.kind == s.PRINT {
+        require_type(inout p, e.left, s.U64);
+        ty = infer(inout p, e.right);
+    } else if e.kind == t.IF {
+        require_type(inout p, e.left, s.U64);
+        ty = infer(inout p, e.right);
+        require_type(inout p, e.otherwise, ty);
+    } else if e.kind != t.INT {
+        require_type(inout p, e.left, s.U64);
+        require_type(inout p, e.right, s.U64);
+    }
+    if ty != s.U64 { p.types.set(id, ty); }
+    ty
+}
+
+pub fn resolve(inout p: s.Program) {
+    let mut i: u64 = 0;
+    while i < p.funcs.len() && p.error.is_empty() {
+        let f = p.function(i);
+        require_type(inout p, f.body, f.output);
+        i += 1;
+    }
+    if !p.error.is_empty() { return; }
+    // A function owns the interval from its first slot to the next
+    // function's first slot, with all parameter words before its locals.
+    let mut offset: u64 = 0;
+    i = 0;
+    while i < p.params.len() {
+        p.offsets.push(offset);
+        offset += p.width(p.param(i).ty);
+        i += 1;
+    }
+    p.offsets.push(offset);
+}
+
+pub fn scalar_signature(borrow p: s.Program, f: s.Function) -> bool {
+    if f.output != s.U64 { return false; }
+    let mut i: u64 = 0;
+    while i < f.arity {
+        if p.param(f.start + i).ty != s.U64 { return false; }
+        i += 1;
+    }
+    true
+}

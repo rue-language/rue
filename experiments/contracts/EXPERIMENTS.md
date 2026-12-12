@@ -5,11 +5,11 @@ Work lives on `experiment/panic-contracts`. Each decision below applies only to 
 | Question | Evidence and current decision | Next falsification test |
 | --- | --- | --- |
 | 1. Can panic and refinement checks stay small? | Keep checked u64 intervals, explicit `no_panic` and local ordering facts. Generated control flow and native traps agree with the concrete interpreter. | Measure false rejections on indexing and loops. Keep runtime checks while validating the proof rules. |
-| 2. How much data modeling and generic machinery earns its cost? | Open. An independent review recommended one typed representation shared by both lowerings. | Use nominal records with a validated constructor, then specialize a parametric helper on two distinct types. Track code growth. |
+| 2. How much data modeling and generic machinery earns its cost? | Keep nominal records with checked field bounds. Both backends share the resolved types and layouts. The [canvas](samples/records.ruex) trial proves an index bound without restating coordinate requirements. | Specialize a parametric helper on two distinct types. Track code growth. |
 | 3. Can scoped access express real iteration? | Open. Immutable lexical bindings work. | Traverse Lattice-style adjacency offsets with a borrowed slice, reject invalid access, and compare outdegrees with an edge counter. |
 | 4. Can agents check behavior separately from interfaces? | Keep a separate finite `verify` command. It catches all three [billing mutants](evals/README.md) that pass `diff`. | Try a specification written by an agent that sees only the brief. Measure missed bugs, refusals and time. |
 | 5. Which effects deserve type-level visibility? | Keep arithmetic panic separate from a borrowed Console and a checked `!` for writes. The [report sample](samples/report.ruex) and negative trials exercise propagation and accidental writes. | Measure signature and call-site noise with a second authority before generalizing the effect syntax. |
-| 6. Can an independent backend keep up? | Keep direct x64 alongside host Rue and a separate interpreter for comparison. All three agree on the tested scalar fragment. | Compare on richer data, larger call graphs and the compiler itself. Check runtime speed as well as build latency. |
+| 6. Can an independent backend keep up? | Keep direct x64 alongside host Rue and a separate interpreter for comparison. All three agree on the tested scalar and multiword values, including calls with 16-field records. | Compare on richer data, larger call graphs and the compiler itself. Check runtime speed as well as build latency. |
 | 7. Can the experiment build its compiler? | Open. Rust builds the Rue frontend today. Direct x64 builds programs without invoking Rust after that initial step. | Write a compiler workload entirely in the target language. Require two consecutive rebuilds to agree and run independent conformance tests on both outputs. |
 
 ## Findings from agent trials
@@ -22,6 +22,8 @@ An adversarial review highlighted correlated backend bugs. A test now deliberate
 
 The console trial exposed a second proof limitation. A guarded difference of overlapping intervals was safe but lost its result bound. Keeping the largest possible minuend minus the smallest possible subtrahend now proves `remaining <= 100` in the sample. The trial also checks that a capability never shifts the numeric arguments in a contract.
 
+The records trial reconstructs a point from a linear index, then computes the index again. All 480,000 valid offsets matched the identity function on x64 with an independent interpreter replay. Multiplying by a stride of 799 still satisfies the result bounds. The executable spec finds 479,200 disagreements, starting at offset 800, which maps to 799.
+
 ## Timing baseline for the scalar compiler
 
 One local x86-64 Linux run of `python3 bench.py`. Times are milliseconds, median ± median absolute deviation of eleven fresh processes after one warmup. The checker column measures signature and body checks including source reading and parsing. The build adds a single entry function, emits assembly for all definitions and runs the system assembler and linker via `cc`. The driver verifies the resulting binary prints 42 outside the timed region.
@@ -33,3 +35,5 @@ One local x86-64 Linux run of `python3 bench.py`. Times are milliseconds, median
 | 1,000 | 112,890 | 83.62 ± 3.86 | 134.48 ± 3.42 |
 
 These are generated single-file functions, with no optimization pipeline, compiler bootstrap or cross-module work. The [250 ms goal](../../docs/designs/0071-release-quality-compiler-performance-contract.md) concerns a pinned release-quality Lattice build on the reference machine. The small probe can track local regressions. It cannot predict the Lattice result.
+
+After adding record types, another local run on the same 1,000-function generator measured 91.73 ± 9.18 ms to check and 140.97 ± 5.10 ms to build. The preceding compiler measured 114.91 ± 31.25 ms and 140.68 ± 9.72 ms in an adjacent run. Noise is too high here to attribute a speedup or a small regression to the type pass.

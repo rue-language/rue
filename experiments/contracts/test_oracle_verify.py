@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ruex import Compiler
+from testing import compiler_for_tests
 from verify import compare, evaluate, Inconclusive, sweep
 
 
@@ -22,7 +22,7 @@ class OracleVerify(unittest.TestCase):
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
-        cls.compiler = Compiler(temp.name)
+        cls.compiler = compiler_for_tests(temp.name)
         cls.spec = Path(temp.name) / "spec.ruex"
         cls.impl = Path(temp.name) / "impl.ruex"
 

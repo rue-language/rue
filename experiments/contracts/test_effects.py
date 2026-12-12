@@ -6,7 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
-from ruex import Compiler, HERE, review
+from testing import compiler_for_tests
+from ruex import HERE, review
 
 
 class ConsoleEffects(unittest.TestCase):
@@ -14,7 +15,7 @@ class ConsoleEffects(unittest.TestCase):
     def setUpClass(cls):
         work = tempfile.TemporaryDirectory()
         cls.addClassCleanup(work.cleanup)
-        cls.compiler = Compiler(work.name)
+        cls.compiler = compiler_for_tests(work.name)
         cls.source = Path(work.name) / "test.ruex"
 
     def check(self, program, status=0):

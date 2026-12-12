@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from ruex import Compiler
+from testing import compiler_for_tests
 
 
 MAX = (1 << 64) - 1
@@ -19,7 +19,7 @@ class X64(unittest.TestCase):
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
-        cls.compiler = Compiler(temp.name)
+        cls.compiler = compiler_for_tests(temp.name)
         cls.source = Path(temp.name) / "test.ruex"
 
     def run_backend(self, program, backend):

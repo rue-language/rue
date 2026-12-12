@@ -1,6 +1,7 @@
 // The host sees files. Parsing, checking and lowering consume one snapshot.
 const std = @import("std");
 const syntax = @import("syntax.rue");
+const typing = @import("typing.rue");
 const check = @import("check.rue");
 const x64 = @import("x64.rue");
 const emit = @import("emit.rue");
@@ -46,7 +47,8 @@ fn main() -> i32 {
         Opt.Some(text) => text,
         Opt.None => { println("cannot read source"); return 2; },
     };
-    let p = syntax.parse(source);
+    let mut p = syntax.parse(source);
+    typing.resolve(inout p);
     if !p.error.is_empty() { println(p.error); return 1; }
     let error = check.verify(borrow p);
     if !error.is_empty() { println(error); return 1; }
@@ -58,6 +60,10 @@ fn main() -> i32 {
             if name.equals(borrow target) {
                 if p.function(i).console {
                     println("cannot export a function with a Console capability");
+                    return 1;
+                }
+                if !typing.scalar_signature(borrow p, p.function(i)) {
+                    println("only scalar function signatures can be exported");
                     return 1;
                 }
                 print(x64.export_function(borrow p, i));

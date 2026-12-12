@@ -6,14 +6,33 @@ const lex = @import("ruelex/lex.rue");
 const bounds = @import("bounds.rue");
 const Text = std.strbuf.StrBuf;
 const Index = std.arraybuf.ArrayBuf(u64);
+const Records = std.arraybuf.ArrayBuf(Record);
+const Fields = std.arraybuf.ArrayBuf(Field);
 const Params = std.arraybuf.ArrayBuf(Param);
 const Functions = std.arraybuf.ArrayBuf(Function);
 const Nodes = std.arraybuf.ArrayBuf(Node);
 pub const MISSING: u64 = 18446744073709551615;
 
+// U64 is type zero. Record types are numbered from one in source order.
+pub const U64: u64 = 0;
+
+@copy
+pub struct Record {
+    name: u64,
+    start: u64,
+    count: u64,
+}
+
+@copy
+pub struct Field {
+    name: u64,
+    allowed: bounds.Range,
+}
+
 @copy
 pub struct Param {
     name: u64,
+    ty: u64,
     allowed: bounds.Range,
 }
 
@@ -22,6 +41,7 @@ pub struct Function {
     name: u64,
     start: u64,
     arity: u64,
+    output: u64,
     console: bool,
     writes: bool,
     checked_panic: bool,
@@ -37,6 +57,10 @@ pub const ARG: u64 = 1001;
 // checked by name and erased. CALL carries the borrow token in right and
 // the spelling of the call (1 for a bang) in otherwise.
 pub const PRINT: u64 = 1002;
+// RECORD has a type ID and a list of named arguments. FIELD projects
+// from left. Its right index is filled in by type resolution.
+pub const RECORD: u64 = 1003;
+pub const FIELD: u64 = 1004;
 @copy
 pub struct Node {
     kind: u64,
@@ -50,6 +74,11 @@ pub struct Program {
     source: Text,
     tokens: t.Tokens,
     nodes: Nodes,
+    types: Index,
+    offsets: Index,
+    records: Records,
+    fields: Fields,
+    records_by_symbol: Index,
     params: Params,
     funcs: Functions,
     functions_by_symbol: Index,
@@ -79,13 +108,31 @@ pub struct Program {
         self.nodes.get_or(i, Node { kind: t.ERROR, at: 0, left: 0, right: 0, otherwise: 0 })
     }
 
+    fn record_id(borrow self, name: u64) -> u64 {
+        self.records_by_symbol.get_or(self.token(name).value, MISSING)
+    }
+
+    fn record(borrow self, id: u64) -> Record {
+        self.records.get_or(id - 1, Record { name: 0, start: 0, count: 0 })
+    }
+
+    fn field(borrow self, i: u64) -> Field {
+        self.fields.get_or(i, Field { name: 0, allowed: bounds.none() })
+    }
+
+    fn ty(borrow self, id: u64) -> u64 { self.types.get_or(id, U64) }
+    fn width(borrow self, id: u64) -> u64 {
+        if id == U64 { 1 } else { self.record(id).count }
+    }
+    fn offset(borrow self, slot: u64) -> u64 { self.offsets.get_or(slot, MISSING) }
+
     fn param(borrow self, i: u64) -> Param {
-        self.params.get_or(i, Param { name: 0, allowed: bounds.none() })
+        self.params.get_or(i, Param { name: 0, ty: U64, allowed: bounds.none() })
     }
 
     fn function(borrow self, i: u64) -> Function {
         self.funcs.get_or(i, Function {
-            name: 0, start: 0, arity: 0, console: false, writes: false, checked_panic: false, result: bounds.none(), body: 0,
+            name: 0, start: 0, arity: 0, output: U64, console: false, writes: false, checked_panic: false, result: bounds.none(), body: 0,
         })
     }
 
@@ -148,6 +195,7 @@ struct Parser {
             self.fail(at, "function body exceeds 256 syntax nodes");
             return MISSING;
         }
+        self.p.types.push(U64);
         self.p.nodes.push(Node { kind: k, at: at, left: a, right: b, otherwise: c });
         id
     }
@@ -225,6 +273,67 @@ struct Parser {
         narrowed
     }
 
+    fn value_type(inout self) -> u64 {
+        if self.eat(t.TYPE_U64) { return U64; }
+        let name = self.need(t.IDENT, "expected u64 or a declared record type");
+        let ty = self.p.record_id(name);
+        if ty == MISSING { self.fail(name, "unknown record type"); }
+        ty
+    }
+
+    fn record_decl(inout self) {
+        let name = self.need(t.IDENT, "expected record name");
+        if self.p.record_id(name) != MISSING || self.p.named(name, "Console") {
+            self.fail(name, "duplicate or reserved record name");
+        }
+        let _ = self.need(t.LBRACE, "expected '{' after record name");
+        let start = self.p.fields.len();
+        while self.kind() != t.RBRACE && self.p.error.is_empty() {
+            let field = self.need(t.IDENT, "expected field name");
+            if self.p.fields.len() - start >= 16 { self.fail(field, "record exceeds 16 fields"); }
+            let mut i = start;
+            while i < self.p.fields.len() {
+                if self.p.token(self.p.field(i).name).value == self.p.token(field).value {
+                    self.fail(field, "duplicate field");
+                }
+                i += 1;
+            }
+            let _ = self.need(t.COLON, "expected ':' after field name");
+            let _ = self.need(t.TYPE_U64, "record fields must have type u64");
+            let mut allowed = bounds.full();
+            if self.kind() != t.COMMA && self.kind() != t.RBRACE {
+                allowed = self.contract(allowed);
+            }
+            self.p.fields.push(Field { name: field, allowed: allowed });
+            if !self.eat(t.COMMA) { break; }
+        }
+        let _ = self.need(t.RBRACE, "expected '}' after fields");
+        let count = self.p.fields.len() - start;
+        if count == 0 { self.fail(name, "record must have at least one field"); }
+        if !self.p.error.is_empty() { return; }
+        let symbol = self.p.token(name).value;
+        while self.p.records_by_symbol.len() <= symbol {
+            self.p.records_by_symbol.push(MISSING);
+        }
+        self.p.records.push(Record { name: name, start: start, count: count });
+        self.p.records_by_symbol.set(symbol, self.p.records.len());
+    }
+
+    fn initializer(inout self, depth: u64) -> u64 {
+        if self.eat(t.RBRACE) { return MISSING; }
+        if depth >= 64 { self.fail(self.pos, "field nesting limit"); return MISSING; }
+        let name = self.need(t.IDENT, "expected field in record literal");
+        let _ = self.need(t.COLON, "expected ':' before field value");
+        let value = self.expr(0, depth + 1, false);
+        let mut next = MISSING;
+        if self.eat(t.COMMA) {
+            next = self.initializer(depth + 1);
+        } else {
+            let _ = self.need(t.RBRACE, "expected '}' after field values");
+        }
+        self.add(ARG, name, value, next, 0)
+    }
+
     fn args(inout self, depth: u64) -> u64 {
         if self.eat(t.RPAREN) { return MISSING; }
         if depth >= 64 { self.fail(self.pos, "argument nesting limit"); return MISSING; }
@@ -245,7 +354,8 @@ struct Parser {
         if depth >= 64 { self.fail(self.pos, "expression nesting limit"); }
         if !self.p.error.is_empty() { return MISSING; }
         if self.kind() == t.IDENT && self.p.token(self.pos + 1).kind == t.DOT &&
-            self.p.named(self.pos + 2, "print") {
+            self.p.named(self.pos + 2, "print") &&
+            (self.is_console(self.pos) || self.p.token(self.pos + 3).kind == t.BANG) {
             let receiver = self.capability();
             self.pos += 2;
             let _ = self.need(t.BANG, "Console output requires print!");
@@ -265,7 +375,7 @@ struct Parser {
         let value = self.expr(0, depth + 1, false);
         let _ = self.need(t.SEMI, "expected ';' after let binding");
         let slot = self.p.params.len();
-        self.p.params.push(Param { name: name, allowed: bounds.full() });
+        self.p.params.push(Param { name: name, ty: U64, allowed: bounds.full() });
         self.scope.push(slot);
         let rest = self.block(depth + 1, tail);
         let _ = self.scope.pop_or(MISSING);
@@ -279,9 +389,17 @@ struct Parser {
             return self.add(t.INT, at, n, 0, 0);
         }
         if self.eat(t.IDENT) {
-            if self.kind() == t.DOT && self.p.named(self.pos + 1, "print") {
+            if self.kind() == t.DOT && self.p.named(self.pos + 1, "print") &&
+                (self.is_console(at) || self.p.token(self.pos + 2).kind == t.BANG) {
                 self.fail(at, "print! is a statement and cannot be used as a value");
                 return MISSING;
+            }
+            if self.kind() == t.LBRACE && self.p.record_id(at) != MISSING &&
+                self.find_param(at) == MISSING && !self.is_console(at) {
+                self.pos += 1;
+                let ty = self.p.record_id(at);
+                let fields = self.initializer(depth + 1);
+                return self.add(RECORD, at, ty, fields, 0);
             }
             let bang = self.eat(t.BANG);
             if self.eat(t.LPAREN) {
@@ -335,6 +453,11 @@ struct Parser {
         if depth >= 64 { self.fail(self.pos, "expression nesting limit"); }
         if !self.p.error.is_empty() { return MISSING; }
         let mut lhs = self.atom(depth, tail);
+        while self.p.error.is_empty() && self.eat(t.DOT) {
+            let field = self.need(t.IDENT, "expected field after '.'");
+            lhs = self.add(FIELD, field, lhs, MISSING, 0);
+            if self.kind() == t.EQ { self.fail(field, "record fields are immutable"); }
+        }
         let mut chain: u64 = 0;
         while self.p.error.is_empty() {
             let k = self.kind();
@@ -356,6 +479,7 @@ struct Parser {
         let _ = self.need(t.FN, "expected 'fn'");
         let name = self.need(t.IDENT, "expected function name");
         if self.p.lookup(name) != MISSING { self.fail(name, "duplicate function"); }
+        if self.p.record_id(name) != MISSING { self.fail(name, "name already used by a record"); }
         let writes = self.eat(t.BANG);
         let _ = self.need(t.LPAREN, "expected '('");
         self.scope.clear();
@@ -377,14 +501,14 @@ struct Parser {
             let arg = self.need(t.IDENT, "expected parameter name");
             if self.is_console(arg) || self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
             let _ = self.need(t.COLON, "expected ':'");
-            let _ = self.need(t.TYPE_U64, "only u64 parameters are supported");
+            let ty = self.value_type();
             self.scope.push(self.p.params.len());
-            self.p.params.push(Param { name: arg, allowed: bounds.full() });
+            self.p.params.push(Param { name: arg, ty: ty, allowed: bounds.full() });
             if !self.eat(t.COMMA) { break; }
         }
         let _ = self.need(t.RPAREN, "expected ')'");
         let _ = self.need(t.ARROW, "expected '->'");
-        let _ = self.need(t.TYPE_U64, "expected u64 return type");
+        let output = self.value_type();
         let checked_panic = self.p.named(self.pos, "no_panic");
         if checked_panic { self.pos += 1; }
         while self.p.named(self.pos, "requires") && self.p.error.is_empty() {
@@ -393,11 +517,13 @@ struct Parser {
             let slot = self.variable(arg);
             if slot == MISSING { return; }
             let param = self.p.param(slot);
+            if param.ty != U64 { self.fail(arg, "requires needs a u64 parameter"); }
             let allowed = self.contract(param.allowed);
-            self.p.params.set(slot, Param { name: param.name, allowed: allowed });
+            self.p.params.set(slot, Param { name: param.name, ty: param.ty, allowed: allowed });
         }
         let mut result = bounds.full();
         while self.p.named(self.pos, "ensures") && self.p.error.is_empty() {
+            if output != U64 { self.fail(self.pos, "ensures needs a u64 result"); }
             self.pos += 1;
             if !self.p.named(self.pos, "result") { self.fail(self.pos, "expected 'result'"); }
             self.pos += 1;
@@ -418,10 +544,11 @@ struct Parser {
         self.p.functions_by_symbol.set(symbol, self.p.funcs.len());
         if self.p.named(name, "main") {
             if arity != 0 { self.fail(name, "main takes no arguments"); }
+            if output != U64 { self.fail(name, "main must return u64"); }
             self.p.entry = self.p.funcs.len();
         }
         self.p.funcs.push(Function {
-            name: name, start: start, arity: arity,
+            name: name, start: start, arity: arity, output: output,
             console: self.console != MISSING, writes: writes,
             checked_panic: checked_panic, result: result, body: body,
         });
@@ -433,11 +560,14 @@ pub fn parse(source: Text) -> Program {
     let mut parser = Parser {
         p: Program {
             source: source, tokens: tokens, nodes: Nodes.new(),
+            types: Index.new(), offsets: Index.new(),
+            records: Records.new(), fields: Fields.new(), records_by_symbol: Index.new(),
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
         },
         pos: 0, scope: Index.new(), console: MISSING, first_node: 0,
     };
+    while parser.p.error.is_empty() && parser.eat(t.STRUCT) { parser.record_decl(); }
     while parser.kind() != t.EOF && parser.p.error.is_empty() {
         parser.declaration();
     }

@@ -74,6 +74,8 @@ def evaluate(compiler, source, name, baseline=None, *, oracle=False):
         interface = compiler.interface(copy).get(name)
         if interface is None:
             raise Inconclusive(f"{source} has no function {name}")
+        if "types" in interface:
+            raise Inconclusive(f"{source} must expose a scalar signature for {name}")
         if interface.get("capabilities") or interface.get("effects"):
             raise Inconclusive(f"{source} must declare {name} without effects or capabilities")
         if not interface["no_panic"]:

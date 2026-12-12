@@ -1,0 +1,29 @@
+// A point on an 800-by-600 canvas can index its row-major pixel buffer.
+struct CanvasPoint {
+    column: u64 < 800,
+    row: u64 < 600,
+}
+
+fn clamp_to_canvas(column: u64, row: u64) -> CanvasPoint no_panic {
+    let visible_column = if column < 800 { column } else { 799 };
+    let visible_row = if row < 600 { row } else { 599 };
+    CanvasPoint { column: visible_column, row: visible_row }
+}
+
+fn pixel_index(point: CanvasPoint) -> u64 no_panic ensures result <= 479999 {
+    point.row * 800 + point.column
+}
+
+// Rebuild a point from an offset, then recover that offset.
+fn round_trip(index: u64) -> u64 no_panic
+    requires index < 480000
+    ensures result < 480000
+{
+    let point = CanvasPoint { column: index % 800, row: index / 800 };
+    pixel_index(point)
+}
+
+fn main() -> u64 no_panic ensures result <= 479999 {
+    let cursor = clamp_to_canvas(123, 650);
+    round_trip(pixel_index(cursor))
+}

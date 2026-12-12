@@ -8,7 +8,8 @@ import sys
 import tempfile
 import unittest
 
-from ruex import Compiler, HERE
+from testing import compiler_for_tests
+from ruex import HERE
 from verify import compare, Inconclusive
 
 MAX = 2**64 - 1
@@ -21,7 +22,7 @@ class Verify(unittest.TestCase):
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
-        cls.compiler = Compiler(temp.name)
+        cls.compiler = compiler_for_tests(temp.name)
         cls.spec = Path(temp.name) / "spec.ruex"
         cls.impl = Path(temp.name) / "impl.ruex"
 
@@ -54,6 +55,19 @@ class Verify(unittest.TestCase):
                 self.trial(spec, candidate)
         with self.assertRaisesRegex(Inconclusive, "domain exceeds"):
             self.trial(spec.replace("requires x <= 2", ""), spec)
+
+    def test_pixel_round_trip(self):
+        source = HERE / "samples/records.ruex"
+        spec = HERE / "evals/identity.ruex"
+        report = compare(self.compiler, source, spec, "round_trip")
+        self.assertEqual((report["status"], report["cases"]), ("equal", 480000))
+        self.impl.write_text(source.read_text().replace("row * 800", "row * 799"), encoding="utf-8")
+        report = compare(self.compiler, self.impl, spec, "round_trip")
+        self.assertEqual(report["mismatches"], 479200)
+        self.assertEqual(report["first"], {"args": [800], "expected": 800, "actual": 799})
+        for fn in ["pixel_index", "clamp_to_canvas"]:
+            with self.assertRaisesRegex(Inconclusive, "scalar signature"):
+                compare(self.compiler, source, source, fn)
 
     def test_billing_cli(self):
         for name, count in [("line_total", 0), ("late_discount", 2500),
