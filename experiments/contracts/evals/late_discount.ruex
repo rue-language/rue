@@ -1,0 +1,13 @@
+// The discount starts one unit too late.
+fn line_total(unit_cents: u64, quantity: u64) -> u64 no_panic
+    requires unit_cents <= 2500
+    requires quantity <= 99
+    ensures result <= 247500
+{
+    let gross = unit_cents * quantity;
+    if quantity <= 10 { gross } else { (gross * 85 + 50) / 100 }
+}
+
+fn main() -> u64 no_panic {
+    line_total(5, 10)
+}

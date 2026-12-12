@@ -26,7 +26,36 @@ fn mismatch(reason: Text, actual: b.Range, needed: b.Range) -> Text {
     msg
 }
 
+// Keep the path predicates alongside the interval environment. Only use
+// relations between stable immutable slots. Two calls are never assumed equal.
+@copy
+struct Predicate {
+    lhs: u64,
+    op: u64,
+    rhs: u64,
+}
+const Predicates = std.arraybuf.ArrayBuf(Predicate);
+const Bindings = std.arraybuf.ArrayBuf(u64);
+
+fn same(x: s.Node, y: s.Node) -> bool {
+    x.kind == t.IDENT && y.kind == t.IDENT && x.left == y.left
+}
+
+fn less_equal(op: u64) -> bool { op == t.LT || op == t.LTEQ || op == t.EQEQ }
+
+// A <= MAX - B proves both A+B and B+A safe in the dominated arm.
+fn sum_guard(borrow p: s.Program, lhs: s.Node, rhs: s.Node, a: s.Node, other: s.Node) -> bool {
+    if rhs.kind != t.MINUS { return false; }
+    let cap = p.node(rhs.left);
+    if cap.kind != t.INT || cap.left != b.MAX { return false; }
+    let sub = p.node(rhs.right);
+    (same(lhs, a) && same(sub, other)) || (same(lhs, other) && same(sub, a))
+}
+
 struct Checker {
+    path: Predicates,
+    bindings: Bindings,
+    saved: Facts,
     facts: Facts,
     strict: bool,
     error: Text,
@@ -71,13 +100,78 @@ struct Checker {
         callee.result
     }
 
-    fn arm(inout self, borrow p: s.Program, slot: u64, facts: b.Range, id: u64, live: bool) -> b.Range {
-        let old = self.facts.get_or(slot, b.none());
-        self.facts.set(slot, facts);
-        // Dead paths still have to resolve calls and satisfy arity.
-        let result = self.visit(borrow p, id, live && !facts.empty());
-        self.facts.set(slot, old);
-        if facts.empty() { b.none() } else { result }
+    // Replay only interval arithmetic, never the original computation. Visit
+    // immutable initializers in binding order so a chain of lets costs one
+    // pass per arm. Calls and control flow retain their original bounds.
+    fn recompute(borrow self, borrow p: s.Program, id: u64) -> b.Range {
+        let e = p.node(id);
+        if e.kind == t.INT { return b.exact(e.left); }
+        if e.kind == t.IDENT { return self.facts.get_or(e.left, b.none()); }
+        if e.kind == s.CALL || e.kind == t.IF || e.kind == t.LET { return b.full(); }
+        let a = self.recompute(borrow p, e.left);
+        let rhs = self.recompute(borrow p, e.right);
+        b.arithmetic(a, e.kind, rhs).range
+    }
+
+    fn narrow_locals(inout self, borrow p: s.Program) {
+        let mut i: u64 = 0;
+        while i < self.bindings.len() {
+            let binding = p.node(self.bindings.get_or(i, s.MISSING));
+            let old = self.facts.get_or(binding.left, b.none());
+            self.saved.push(old);
+            let bound = self.recompute(borrow p, binding.right);
+            self.facts.set(binding.left, b.restrict(old, t.EQEQ, bound));
+            i += 1;
+        }
+    }
+
+    fn restore_locals(inout self, borrow p: s.Program) {
+        let mut i = self.bindings.len();
+        while i > 0 {
+            i -= 1;
+            let binding = p.node(self.bindings.get_or(i, s.MISSING));
+            let old = self.saved.pop_or(b.none());
+            self.facts.set(binding.left, old);
+        }
+    }
+
+    fn arm(inout self, borrow p: s.Program, pred: Predicate, a: b.Range, rhs: b.Range, id: u64, live: bool) -> b.Range {
+        let lhs_node = p.node(pred.lhs);
+        let rhs_node = p.node(pred.rhs);
+        let left = b.restrict(a, pred.op, rhs);
+        let right = b.restrict(rhs, b.reverse(pred.op), a);
+        let impossible = left.empty() || right.empty() ||
+            (same(lhs_node, rhs_node) && (pred.op == t.LT || pred.op == t.GT || pred.op == t.BANGEQ));
+        if lhs_node.kind == t.IDENT { self.facts.set(lhs_node.left, left); }
+        if rhs_node.kind == t.IDENT { self.facts.set(rhs_node.left, right); }
+        self.path.push(pred);
+        if live && !impossible { self.narrow_locals(borrow p); }
+        // Dead arms must still resolve names and check arity.
+        let result = self.visit(borrow p, id, live && !impossible);
+        if live && !impossible { self.restore_locals(borrow p); }
+        let _ = self.path.pop_or(pred);
+        if lhs_node.kind == t.IDENT { self.facts.set(lhs_node.left, a); }
+        if rhs_node.kind == t.IDENT { self.facts.set(rhs_node.left, rhs); }
+        if impossible { b.none() } else { result }
+    }
+
+    fn guarded(borrow self, borrow p: s.Program, e: s.Node) -> bool {
+        if e.kind != t.MINUS && e.kind != t.PLUS { return false; }
+        let x = p.node(e.left);
+        let y = p.node(e.right);
+        let mut i = self.path.len();
+        while i > 0 {
+            i -= 1;
+            let pred = self.path.get_or(i, Predicate { lhs: 0, op: 0, rhs: 0 });
+            if pred.op != t.BANGEQ {
+                let forward = less_equal(pred.op);
+                let lo = p.node(if forward { pred.lhs } else { pred.rhs });
+                let hi = p.node(if forward { pred.rhs } else { pred.lhs });
+                if e.kind == t.MINUS && same(hi, x) && same(lo, y) { return true; }
+                if e.kind == t.PLUS && sum_guard(borrow p, lo, hi, x, y) { return true; }
+            }
+        }
+        false
     }
 
     fn visit(inout self, borrow p: s.Program, id: u64, live: bool) -> b.Range {
@@ -86,20 +180,33 @@ struct Checker {
         if e.kind == t.INT { return b.exact(e.left); }
         if e.kind == t.IDENT { return self.facts.get_or(e.left, b.none()); }
         if e.kind == s.CALL { return self.call(borrow p, e, live); }
+        if e.kind == t.LET {
+            let value = self.visit(borrow p, e.right, live);
+            self.facts.set(e.left, value);
+            self.bindings.push(id);
+            let tail = self.visit(borrow p, e.otherwise, live);
+            let _ = self.bindings.pop_or(id);
+            return tail;
+        }
         if e.kind == t.IF {
             let c = p.node(e.left);
-            let slot = c.left;
-            let prior = self.facts.get_or(slot, b.none());
-            let yes = b.refine(prior, c.kind, c.right);
-            let no = b.refine(prior, b.negate(c.kind), c.right);
-            let first = self.arm(borrow p, slot, yes, e.right, live);
-            let second = self.arm(borrow p, slot, no, e.otherwise, live);
+            let x = self.visit(borrow p, c.left, live);
+            let y = self.visit(borrow p, c.right, live);
+            let yes = Predicate { lhs: c.left, op: c.kind, rhs: c.right };
+            let no = Predicate { lhs: c.left, op: b.negate(c.kind), rhs: c.right };
+            let first = self.arm(borrow p, yes, x, y, e.right, live);
+            let second = self.arm(borrow p, no, x, y, e.otherwise, live);
             return b.join(first, second);
         }
         let a = self.visit(borrow p, e.left, live);
         let rhs = self.visit(borrow p, e.right, live);
+        if same(p.node(e.left), p.node(e.right)) {
+            if e.kind == t.MINUS { return b.exact(0); }
+            if rhs.lo > 0 && e.kind == t.PERCENT { return b.exact(0); }
+            if rhs.lo > 0 && e.kind == t.SLASH { return b.exact(1); }
+        }
         let result = b.arithmetic(a, e.kind, rhs);
-        if live && self.strict && result.risk != b.SAFE {
+        if live && self.strict && result.risk != b.SAFE && !self.guarded(borrow p, e) {
             let mut msg = Text.new();
             if result.risk == b.ZERO {
                 msg.push_str("no_panic: divisor may be zero");
@@ -121,7 +228,10 @@ struct Checker {
 }
 
 pub fn verify(borrow p: s.Program) -> Text {
-    let mut checker = Checker { facts: Facts.new(), strict: false, error: Text.new() };
+    let mut checker = Checker {
+        path: Predicates.new(), bindings: Bindings.new(), saved: Facts.new(),
+        facts: Facts.new(), strict: false, error: Text.new(),
+    };
     let mut i: u64 = 0;
     while i < p.params.len() {
         checker.facts.push(p.param(i).allowed);

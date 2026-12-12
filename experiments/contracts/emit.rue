@@ -12,7 +12,7 @@ fn function_name(borrow p: s.Program, at: u64, inout out: Text) {
 }
 
 fn param_name(id: u64, inout out: Text) {
-    out.push_str("arg_");
+    out.push_str("_arg_");
     out.push_str(@to_string(id));
 }
 
@@ -33,15 +33,24 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
             if list != s.MISSING { out.push_str(", "); }
         }
         out.push_str(")");
+    } else if e.kind == t.LET {
+        out.push_str("({ let ");
+        param_name(e.left, inout out);
+        out.push_str(": u64 = ");
+        expr(borrow p, e.right, inout out);
+        out.push_str("; ");
+        expr(borrow p, e.otherwise, inout out);
+        out.push_str(" })");
     } else if e.kind == t.IF {
         let cond = p.node(e.left);
-        out.push_str("(if ");
-        param_name(cond.left, inout out);
-        out.push_str(" ");
-        out.push_str(p.word(cond.at + 1));
-        out.push_str(" ");
-        out.push_str(@to_string(cond.right));
-        out.push_str(" { ");
+        // Pin even two literal-only operands to u64 in the host language.
+        out.push_str("(if _rue_operand(");
+        expr(borrow p, cond.left, inout out);
+        out.push_str(") ");
+        out.push_str(p.word(cond.at));
+        out.push_str(" _rue_operand(");
+        expr(borrow p, cond.right, inout out);
+        out.push_str(") { ");
         expr(borrow p, e.right, inout out);
         out.push_str(" } else { ");
         expr(borrow p, e.otherwise, inout out);
@@ -59,6 +68,7 @@ fn expr(borrow p: s.Program, id: u64, inout out: Text) {
 
 pub fn lower(borrow p: s.Program) -> Text {
     let mut out = Text.new();
+    out.push_str("fn _rue_operand(v: u64) -> u64 { v }\n");
     let mut i: u64 = 0;
     while i < p.funcs.len() {
         let f = p.function(i);

@@ -1,0 +1,71 @@
+"""End-to-end acceptance and refusal cases for finite executable specs."""
+import json
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from ruex import Compiler, HERE
+from verify import compare, Inconclusive
+
+MAX = 2**64 - 1
+
+
+@unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64"
+                     and shutil.which("cc"), "requires x86-64 Linux and cc")
+class Verify(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.compiler = Compiler(temp.name)
+        cls.spec = Path(temp.name) / "spec.ruex"
+        cls.impl = Path(temp.name) / "impl.ruex"
+
+    def trial(self, spec, impl):
+        self.spec.write_text(spec, encoding="utf-8")
+        self.impl.write_text(impl, encoding="utf-8")
+        return compare(self.compiler, self.impl, self.spec, "f")
+
+    def test_entry_points(self):
+        spec = f"fn f()->u64 no_panic {{ {MAX} }}"
+        report = self.trial(spec, "fn main()->u64 { 1 } " + spec)
+        self.assertEqual((report["cases"], report["status"]), (1, "equal"))
+        spec = (f"fn f(x:u64, y:u64)->u64 no_panic requires x >= {MAX-1} "
+                "requires y >= 2 requires y < 5 { if y == 4 { x } else { 0 } }")
+        report = self.trial(spec, "fn f(a:u64, b:u64)->u64 no_panic { 0 }")
+        self.assertEqual((report["cases"], report["mismatches"]), (6, 2))
+        self.assertEqual(report["first"], {"args": [MAX-1, 4], "expected": MAX-1, "actual": 0})
+
+    def test_no_false_green(self):
+        spec = "fn f(x:u64)->u64 no_panic requires x <= 2 { x }"
+        for candidate, reason in [
+            (spec.replace("<= 2", "< 2"), "rejects previously"),
+            (spec.replace("no_panic", ""), "no_panic"),
+            (spec.replace("fn f", "fn g"), "no function"),
+            ("fn f()->u64 no_panic { 2 }", "changed arity"),
+            ("fn f(x:u64)->u64 no_panic { f(x) }", "failed to return")]:
+            with self.subTest(candidate=candidate), self.assertRaisesRegex(Inconclusive, reason):
+                self.trial(spec, candidate)
+        with self.assertRaisesRegex(Inconclusive, "domain exceeds"):
+            self.trial(spec.replace("requires x <= 2", ""), spec)
+
+    def test_billing_cli(self):
+        for name, count in [("line_total", 0), ("late_discount", 2500),
+                            ("wrong_rate", 224998), ("round_tie_down", 20875)]:
+            run = subprocess.run([sys.executable, HERE / "ruex.py", "--frontend",
+                                  self.compiler.frontend, "verify", HERE / "evals" / (name + ".ruex"),
+                                  "--against", HERE / "evals/expected.ruex", "--function", "line_total"],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 3 if count else 0, run.stderr)
+            report = json.loads(run.stdout)
+            self.assertEqual(report["cases"], 250100)
+            self.assertEqual(report["mismatches"], count)
+            self.assertEqual(report["status"], "different" if count else "equal")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

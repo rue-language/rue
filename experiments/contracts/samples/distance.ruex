@@ -1,0 +1,10 @@
+// The two differences are safe on different control-flow paths.
+fn distance(a: u64, b: u64) -> u64 no_panic {
+    if a < b { b - a } else { a - b }
+}
+
+fn main() -> u64 no_panic {
+    let a = 7 * 8;
+    let b = 14;
+    distance(a, b)
+}

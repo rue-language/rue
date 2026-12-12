@@ -2,6 +2,7 @@
 const std = @import("std");
 const syntax = @import("syntax.rue");
 const check = @import("check.rue");
+const x64 = @import("x64.rue");
 const emit = @import("emit.rue");
 const Text = std.strbuf.StrBuf;
 const Bytes = std.arraybuf.ArrayBuf(u8);
@@ -30,11 +31,16 @@ fn read_file(borrow path: Text) -> Opt {
 fn flag(borrow mode: Text, expected: Text) -> bool { mode.equals(borrow expected) }
 
 fn main() -> i32 {
-    if std.env.arg_count() != 3 {
-        println("usage: contracts check|contracts|emit FILE");
+    let count = std.env.arg_count();
+    if count != 3 && count != 4 {
+        println("usage: contracts check|contracts|emit|asm FILE or export FILE NAME");
         return 2;
     }
     let mode = match std.env.arg(1) { Opt.Some(v) => v, Opt.None => { return 2; } };
+    if flag(borrow mode, "export") != (count == 4) {
+        println("export takes FILE NAME, other commands take FILE");
+        return 2;
+    }
     let path = match std.env.arg(2) { Opt.Some(v) => v, Opt.None => { return 2; } };
     let source = match read_file(borrow path) {
         Opt.Some(text) => text,
@@ -44,13 +50,28 @@ fn main() -> i32 {
     if !p.error.is_empty() { println(p.error); return 1; }
     let error = check.verify(borrow p);
     if !error.is_empty() { println(error); return 1; }
+    if flag(borrow mode, "export") {
+        let target = match std.env.arg(3) { Opt.Some(v) => v, Opt.None => { return 2; } };
+        let mut i: u64 = 0;
+        while i < p.funcs.len() {
+            let name = p.word(p.function(i).name);
+            if name.equals(borrow target) {
+                print(x64.export_function(borrow p, i));
+                return 0;
+            }
+            i += 1;
+        }
+        println("unknown export");
+        return 1;
+    }
     if flag(borrow mode, "contracts") {
         print(emit.contracts(borrow p));
-    } else if flag(borrow mode, "emit") {
+    } else if flag(borrow mode, "emit") || flag(borrow mode, "asm") {
         if p.entry == syntax.MISSING { println("expected fn main() -> u64"); return 1; }
-        print(emit.lower(borrow p));
+        if flag(borrow mode, "asm") { print(x64.lower(borrow p)); }
+        else { print(emit.lower(borrow p)); }
     } else if !flag(borrow mode, "check") {
-        println("expected check, contracts or emit");
+        println("expected check, contracts, emit or asm");
         return 2;
     }
     0

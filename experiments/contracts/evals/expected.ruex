@@ -1,0 +1,17 @@
+// Model a discounted line as groups of 20 cents, each costing 17 cents.
+// Any remaining fraction of a cent rounds up at 10 twentieths.
+fn line_total(unit_cents: u64, quantity: u64) -> u64 no_panic
+    requires unit_cents <= 2500
+    requires quantity <= 99
+    ensures result <= 247500
+{
+    let subtotal = unit_cents * quantity;
+    if quantity >= 10 {
+        let group_cents = (subtotal / 20) * 17;
+        let remaining_twentieths = (subtotal % 20) * 17;
+        let floor_cents = group_cents + remaining_twentieths / 20;
+        if remaining_twentieths % 20 >= 10 { floor_cents + 1 } else { floor_cents }
+    } else {
+        subtotal
+    }
+}

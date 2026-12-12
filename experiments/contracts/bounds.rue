@@ -95,3 +95,23 @@ pub fn arithmetic(a: Range, op: u64, b: Range) -> Outcome {
     if op == t.PERCENT { return safe(0, min(a.hi, b.hi - 1)); }
     @panic("unknown arithmetic operator")
 }
+
+// Restrict the left operand of a comparison to every value for which
+// *some* choice on the right could make it true. Never assume correlation.
+pub fn restrict(a: Range, op: u64, rhs: Range) -> Range {
+    if a.empty() || rhs.empty() { return none(); }
+    if op == t.EQEQ {
+        return Range { lo: max(a.lo, rhs.lo), hi: min(a.hi, rhs.hi) };
+    }
+    if op == t.BANGEQ && rhs.lo != rhs.hi { return a; }
+    if op == t.LT || op == t.LTEQ { return refine(a, op, rhs.hi); }
+    refine(a, op, rhs.lo)
+}
+
+pub fn reverse(op: u64) -> u64 {
+    if op == t.LT { t.GT }
+    else if op == t.LTEQ { t.GTEQ }
+    else if op == t.GT { t.LT }
+    else if op == t.GTEQ { t.LTEQ }
+    else { op }
+}

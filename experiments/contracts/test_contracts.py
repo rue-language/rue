@@ -55,6 +55,44 @@ class Contracts(unittest.TestCase):
         self.reject("fn f(x:u64)->u64 no_panic { (if x == 0 { 0 } else { 1 / x }) + (1 / x) }",
                     "divisor may be zero")
 
+    def test_scoped_bindings(self):
+        self.assertEqual(self.native((SAMPLES / "distance.ruex").read_text()), 42)
+        self.assertEqual(self.native(f"fn main()->u64 no_panic {{ if {MAX} > 5 {{ 9 }} else {{ 0 }} }}"), 9)
+        self.reject("fn f(x:u64)->u64 { let x = x; x }", "duplicate local")
+        self.reject("fn f()->u64 { let x = x; x }", "unknown parameter or local")
+        self.reject("fn f(x:u64)->u64 { if x == 1 { let y = x; y } else { y } }",
+                    "unknown parameter or local")
+        self.reject("fn f(x:u64)->u64 no_panic { let unused = 1 / x; 1 }", "divisor")
+        self.reject("fn f(x:u64)->u64 no_panic { if 1 / x > 0 { 1 } else { 2 } }", "divisor")
+        self.reject("fn f(x:u64)->u64 { if x { 0 } else { 1 } }", "comparison")
+
+    def test_relational_guards(self):
+        head = "fn f(a:u64,b:u64)->u64 no_panic "
+        for guard in [f"a <= {MAX} - b", f"{MAX} - b >= a", f"b < {MAX} - a"]:
+            self.request(head + f"{{ if {guard} {{ b + a }} else {{ 0 }} }}")
+            self.reject(head + f"{{ if {guard} {{ 0 }} else {{ a + b }} }}", "overflow")
+        self.request(head + f"{{ if a > {MAX} - b {{ return {MAX}; }} a + b }}")
+        self.request(head + "ensures result == 0 { a - a }")
+        self.request(head + "ensures result == 1 { if b == 0 { 1 } else { b / b + b % b } }")
+        self.request(head + "{ if a == b { b - a } else { 0 } }")
+        self.request(head + "{ if a <= b { if b > 5 { b - a } else { 0 } } else { a - b } }")
+        self.reject(head + "{ if a >= b { a - b } else { a - b } }", "underflow")
+        self.reject(head + "{ if a != b { b - a } else { 0 } }", "underflow")
+        self.reject(head + "{ (if a < b { b - a } else { 1 }) / (a - b) }", "underflow")
+        self.reject(head + "{ if a <= b { a + b } else { 0 } }", "overflow")
+        self.reject(head + "{ a / a }", "divisor")
+
+    def test_immutable_recalculation(self):
+        source = (HERE / "evals" / "line_total.ruex").read_text()
+        self.request(source.replace("247500", "210375"))
+        self.reject(source.replace("247500", "210374"), "cannot establish ensures")
+        head = ("fn f(x:u64)->u64 no_panic requires x <= 100 ensures result <= 12 "
+                "{ let a = x * 2; let b = a + 2; ")
+        self.request(head + "if x <= 5 { b } else { 0 } }")
+        self.reject(head + "if x <= 5 { b } else { a } }", "cannot establish ensures")
+        self.reject(head + "let y = if x <= 5 { b } else { 0 }; b }", "cannot establish ensures")
+        self.request(head + "if b <= 12 { if x <= 10 { b } else { 0 } } else { 0 } }")
+
     def test_arithmetic_oracle(self):
         # Independent enumeration with unbounded Python integers, including
         # endpoint and overflow cases that cannot be evaluated in u64.

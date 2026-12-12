@@ -112,7 +112,7 @@ pub struct Program {
 struct Parser {
     p: Program,
     pos: u64,
-    start: u64,
+    scope: Index,
     first_node: u64,
 
     fn fail(inout self, at: u64, message: Text) {
@@ -146,19 +146,19 @@ struct Parser {
     }
 
     fn find_param(borrow self, name: u64) -> u64 {
-        let mut i = self.start;
-        while i < self.p.params.len() {
-            if self.p.token(self.p.param(i).name).value == self.p.token(name).value {
-                return i;
-            }
-            i += 1;
+        let symbol = self.p.token(name).value;
+        let mut i = self.scope.len();
+        while i > 0 {
+            i -= 1;
+            let slot = self.scope.get_or(i, MISSING);
+            if self.p.token(self.p.param(slot).name).value == symbol { return slot; }
         }
         MISSING
     }
 
     fn variable(inout self, at: u64) -> u64 {
         let slot = self.find_param(at);
-        if slot == MISSING { self.fail(at, "unknown parameter"); }
+        if slot == MISSING { self.fail(at, "unknown parameter or local"); }
         slot
     }
 
@@ -221,6 +221,27 @@ struct Parser {
         self.add(ARG, at, arg, next, 0)
     }
 
+    // Local slots are never reused. A let owns the rest of its block,
+    // so popping its slot restores the correct scope for the next arm.
+    fn block(inout self, depth: u64, tail: bool) -> u64 {
+        if depth >= 64 { self.fail(self.pos, "expression nesting limit"); }
+        if !self.p.error.is_empty() { return MISSING; }
+        if !self.eat(t.LET) { return self.expr(0, depth, tail); }
+        let name = self.need(t.IDENT, "expected name after let");
+        if self.find_param(name) != MISSING {
+            self.fail(name, "duplicate local or parameter");
+        }
+        let _ = self.need(t.EQ, "expected '=' in let binding");
+        let value = self.expr(0, depth + 1, false);
+        let _ = self.need(t.SEMI, "expected ';' after let binding");
+        let slot = self.p.params.len();
+        self.p.params.push(Param { name: name, allowed: bounds.full() });
+        self.scope.push(slot);
+        let rest = self.block(depth + 1, tail);
+        let _ = self.scope.pop_or(MISSING);
+        self.add(t.LET, name, slot, value, rest)
+    }
+
     fn atom(inout self, depth: u64, tail: bool) -> u64 {
         let at = self.pos;
         if self.kind() == t.INT {
@@ -241,24 +262,25 @@ struct Parser {
             return id;
         }
         if self.eat(t.IF) {
-            let name = self.need(t.IDENT, "expected parameter in condition");
-            let slot = self.variable(name);
+            let lhs = self.expr(0, depth + 1, false);
+            let cmp = self.pos;
             let op = self.comparison();
-            let n = self.number();
-            let cond = self.add(op, name, slot, n, 0);
+            let rhs = self.expr(0, depth + 1, false);
+            let cond = self.add(op, cmp, lhs, rhs, 0);
             let _ = self.need(t.LBRACE, "expected '{' after condition");
             let guard = self.eat(t.RETURN);
             if guard && !tail {
                 self.fail(at, "return guard must be in tail position");
             }
-            let yes = self.expr(0, depth + 1, false);
+            let yes = if guard { self.expr(0, depth + 1, false) }
+                else { self.block(depth + 1, false) };
             if guard { let _ = self.need(t.SEMI, "expected ';' after return"); }
             let _ = self.need(t.RBRACE, "expected '}' after true arm");
             if !guard {
                 let _ = self.need(t.ELSE, "expected 'else'");
                 let _ = self.need(t.LBRACE, "expected '{' after else");
             }
-            let no = self.expr(0, depth + 1, tail && guard);
+            let no = self.block(depth + 1, tail && guard);
             if !guard { let _ = self.need(t.RBRACE, "expected '}' after false arm"); }
             return self.add(t.IF, at, cond, yes, no);
         }
@@ -292,12 +314,14 @@ struct Parser {
         let name = self.need(t.IDENT, "expected function name");
         if self.p.lookup(name) != MISSING { self.fail(name, "duplicate function"); }
         let _ = self.need(t.LPAREN, "expected '('");
-        self.start = self.p.params.len();
+        self.scope.clear();
+        let start = self.p.params.len();
         while self.kind() != t.RPAREN && self.p.error.is_empty() {
             let arg = self.need(t.IDENT, "expected parameter name");
             if self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
             let _ = self.need(t.COLON, "expected ':'");
             let _ = self.need(t.TYPE_U64, "only u64 parameters are supported");
+            self.scope.push(self.p.params.len());
             self.p.params.push(Param { name: arg, allowed: bounds.full() });
             if !self.eat(t.COMMA) { break; }
         }
@@ -324,7 +348,8 @@ struct Parser {
         }
         let _ = self.need(t.LBRACE, "expected '{' before function body");
         self.first_node = self.p.nodes.len();
-        let body = self.expr(0, 0, true);
+        let arity = self.scope.len();
+        let body = self.block(0, true);
         let _ = self.need(t.RBRACE, "expected '}' after function body");
         if !self.p.error.is_empty() { return; }
         // ruelex assigns dense symbol indices. Only trust an identifier
@@ -334,13 +359,12 @@ struct Parser {
             self.p.functions_by_symbol.push(MISSING);
         }
         self.p.functions_by_symbol.set(symbol, self.p.funcs.len());
-        let arity = self.p.params.len() - self.start;
         if self.p.named(name, "main") {
             if arity != 0 { self.fail(name, "main takes no arguments"); }
             self.p.entry = self.p.funcs.len();
         }
         self.p.funcs.push(Function {
-            name: name, start: self.start, arity: arity,
+            name: name, start: start, arity: arity,
             checked_panic: checked_panic, result: result, body: body,
         });
     }
@@ -354,7 +378,7 @@ pub fn parse(source: Text) -> Program {
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
         },
-        pos: 0, start: 0, first_node: 0,
+        pos: 0, scope: Index.new(), first_node: 0,
     };
     while parser.kind() != t.EOF && parser.p.error.is_empty() {
         parser.declaration();

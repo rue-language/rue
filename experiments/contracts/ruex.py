@@ -1,8 +1,9 @@
-"""Build the experimental Rue frontend and drive the existing native backend."""
+"""Build the experimental Rue frontend and select a backend."""
 import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -13,12 +14,13 @@ ROOT = HERE.parents[1]
 
 
 class Compiler:
-    def __init__(self, work):
+    def __init__(self, work, frontend=None):
         self.work = Path(work)
         self.env = dict(os.environ, RUE_STD_PATH=str(ROOT / "std"))
-        self.host = os.environ.get("RUE") or subprocess.check_output(
-            [ROOT / "scripts" / "rue-bin"], text=True
-        ).strip()
+        self.host = os.environ.get("RUE")
+        if frontend is not None:
+            self.frontend = Path(frontend).resolve()
+            return
         self.frontend = self.work / "contracts"
         # Stage one import tree because Rue confines imports to the root
         # module's directory. The lexer stays owned by the ruelex example.
@@ -31,18 +33,33 @@ class Compiler:
         self.native(self.work / "main.rue", self.frontend)
 
     def native(self, source, output):
+        if not self.host:
+            self.host = subprocess.check_output([ROOT / "scripts" / "rue-bin"], text=True).strip()
         subprocess.run([self.host, source, "-o", output], env=self.env,
                        check=True, stdout=subprocess.DEVNULL)
 
-    def request(self, mode, source):
-        result = subprocess.run([self.frontend, mode, source], text=True,
+    def request(self, mode, source, *args):
+        result = subprocess.run([self.frontend, mode, source, *args], text=True,
                                 stdout=subprocess.PIPE)
         if result.returncode:
             print(f"{source}:{result.stdout.rstrip()}", file=sys.stderr)
             raise SystemExit(result.returncode)
         return result.stdout
 
-    def build(self, source, output):
+    @staticmethod
+    def require_x64():
+        if sys.platform != "linux" or platform.machine() != "x86_64":
+            raise SystemExit("x64 requires x86-64 Linux")
+
+    def build(self, source, output, backend="host"):
+        if backend == "x64":
+            self.require_x64()
+            asm = self.request("asm", source)
+            subprocess.run(["cc", "-x", "assembler", "-o", output, "-"],
+                           input=asm, text=True, check=True)
+            return
+        if backend != "host":
+            raise ValueError(f"unknown backend: {backend}")
         lowered = self.work / "lowered.rue"
         lowered.write_text(self.request("emit", source), encoding="utf-8")
         self.native(lowered, output)
@@ -78,17 +95,38 @@ def review(old, new):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--frontend", type=Path, help="use an existing Rue experiment executable")
     sub = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("check", "emit", "contracts", "run", "build", "diff"):
+    sub.add_parser("bootstrap").add_argument("-o", required=True, type=Path)
+    verify = sub.add_parser("verify", help="compare with an executable spec over every allowed input")
+    verify.add_argument("source", type=Path)
+    verify.add_argument("--against", type=Path, required=True)
+    verify.add_argument("--function", required=True)
+    for mode in ("check", "emit", "asm", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
         if mode == "diff":
             cmd.add_argument("candidate", type=Path)
+        if mode in ("build", "run"):
+            cmd.add_argument("--backend", choices=["host", "x64"], default="host")
         if mode == "build":
             cmd.add_argument("-o", required=True, type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ruex-") as work:
-        compiler = Compiler(work)
+        if args.mode == "bootstrap" and args.frontend:
+            parser.error("bootstrap always builds from source")
+        compiler = Compiler(work, args.frontend)
+        if args.mode == "bootstrap":
+            shutil.copy2(compiler.frontend, args.o)
+            return 0
+        if args.mode == "verify":
+            from verify import compare, Inconclusive
+            try:
+                report = compare(compiler, args.source, args.against, args.function)
+            except Inconclusive as error:
+                report = {"function": args.function, "status": "inconclusive", "reason": str(error)}
+            print(json.dumps(report))
+            return {"equal": 0, "different": 3, "inconclusive": 2}[report["status"]]
         if args.mode == "diff":
             issues = list(review(compiler.interface(args.source),
                                  compiler.interface(args.candidate)))
@@ -101,7 +139,7 @@ def main():
             output = args.o if args.mode == "build" else Path(work) / "program"
             if output.resolve() == args.source.resolve():
                 parser.error("choose an output distinct from the input")
-            compiler.build(args.source, output)
+            compiler.build(args.source, output, backend=args.backend)
             if args.mode == "run":
                 return subprocess.run([output]).returncode
         else:
