@@ -1139,7 +1139,7 @@ Every declaration of the mechanization with the calculus rules, sections, and pr
 | `RueCore.Statics` | `RueCore.Typed.indexDrop` | constructor | (@Drop-Copy), (Use-Untrackable-Dynamic-Copy), §5.1, §5.3 | — |
 | `RueCore.Statics` | `RueCore.Typed.dropCopy` | constructor | (@Drop-Copy), (@Drop), §5.1, §5.3 | — |
 | `RueCore.Statics` | `RueCore.Typed.dropRes` | constructor | (@Drop), (Use-Move), §4.2, §5.3, §6.11 | `3.9:34`, `3.9:39` |
-| `RueCore.Statics` | `RueCore.Typed.dropDeclared` | constructor | (@Drop), §5.1, §5.3, §6.3, §6.11 | `3.9:37`, `3.9:39`, `3.8:33` |
+| `RueCore.Statics` | `RueCore.Typed.dropDeclared` | constructor | (@Drop), §5.1, §5.3, §6.3, §6.11 | `3.9:47`, `3.8:33`, `3.9:39` |
 | `RueCore.Statics` | `RueCore.Typed.letIn` | constructor | (Let), §5.3, §5.6, §6.7 | — |
 | `RueCore.Statics` | `RueCore.Typed.letInDiv` | constructor | (Let), §5.3, §5.6 | — |
 | `RueCore.Statics` | `RueCore.Typed.letBot` | constructor | (Let-Bottom), (Sub-Never), §5.3, §5.7 | — |
@@ -1908,9 +1908,9 @@ Cited sections the calculus has no heading for:
 | `3.9:31` | `RueCore.checkStructDecl`, Checker.lean (module), `RueCore.Examples.dCopyDtor`, Gen.lean (module), Print.lean (module), `RueCore.Spec.dtor_once_stmt`, Statics.lean (module), `RueCore.StructDecl.Wf`, Syntax.lean (module), `RueCore.Attr.lift`, `RueCore.DtorNotCopy`, Trace.lean (module), `RueCore.WfDecls.dtorNotCopy`, `RueCore.dropContents_allCopy_dtor`, `RueCore.dtor_once`, TraceOrder.lean (module), `RueCore.dropEvents_allCopy` |
 | `3.9:33` | `RueCore.dropContents`, `RueCore.DropGlue` |
 | `3.9:34` | Corpus.lean (module), `RueCore.Corpus.dtorLine`, `RueCore.Event.consume`, `RueCore.dropContents`, Examples.lean (module), `RueCore.Examples.dLinearDtor`, `RueCore.Examples.partialUnderDtor`, `RueCore.Examples.overwritePastPartialLinear`, `RueCore.Examples.enumPayloadMovedIntoCall`, `RueCore.Examples.dDestrDtor`, `RueCore.Examples.destructureUnderDtor`, `RueCore.Explain.Premise.moveUnderDtor`, Gen.lean (module), `RueCore.Gen.projSlots`, `RueCore.Gen.pathOk`, Statics.lean (module), `RueCore.Typed.useMove`, `RueCore.Typed.useDeclared`, `RueCore.Typed.dropRes`, `RueCore.noDtorPrefix`, `RueCore.DropGlue`, TraceOrder.lean (module) |
-| `3.9:37` | `RueCore.Typed.dropDeclared` |
 | `3.9:39` | Print.lean (module), `RueCore.residualLinearBelow`, `RueCore.Typed.dropRes`, `RueCore.Typed.dropDeclared` |
 | `3.9:44` | `RueCore.checkStructDecl`, Checker.lean (module), `RueCore.Examples.dDestrDtor`, `RueCore.Examples.dDtorLinearField`, Gen.lean (module), Statics.lean (module), `RueCore.StructDecl.Wf` |
+| `3.9:47` | `RueCore.Typed.dropDeclared` |
 | `3.12:1` | `RueCore.FloatWidth`, `RueCore.FloatDatum.zero` |
 | `3.12:2a` | `RueCore.Examples.floatCopy`, `RueCore.Ty.qual` |
 | `3.12:7` | Float.lean (module), `RueCore.Typed.floatLit`, `RueCore.Expr` |
