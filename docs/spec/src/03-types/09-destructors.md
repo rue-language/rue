@@ -315,13 +315,17 @@ fn main() -> i32 {
 
 The `@drop(x)` intrinsic runs the drop glue of its operand `x` — the operand's destructor, if any, followed by the recursive drop of its still-owned fields and array elements — at the point of the call, and consumes `x`. If `x` is partially moved, moved-out sub-places are skipped and only the owned residue is destroyed. It is the deliberate, visible discard of a value: "the drop that would otherwise run at scope exit, invoked by hand." `@drop` is memory-safe and requires no `checked` context.
 
+{{ rule(id="3.9:47", cat="dynamic-semantics") }}
+
+When the operand `x` is a field or constant-index element reached through a value whose struct type is declared `linear`, `@drop(x)` is the destructure of 3.8:33, as any other use of `x` would be: it consumes the smallest enclosing declared-linear place, destroys that place's droppable residue immediately in declaration/ascending-index order, and drops the selected `x` last. That place, not only `x`, is then the consumed operand for 3.9:38 and 3.9:39, so in `@drop(h.a)` with `h` of a declared-`linear` struct type the destructors of `h`'s other fields run at the `@drop`, and a later use of `h.a` or of `h` is E0205. A residue that carries a linear obligation makes the `@drop` a compile-time error (3.8:60). An operand reached only through structs that are linear by infection (3.8:58) is not a destructure, and `@drop` consumes `x` alone. (Core calculus `docs/formal/01-core-calculus.md` §5.3, rule `(@Drop)` at a `Declared` plan.)
+
 {{ rule(id="3.9:38", cat="dynamic-semantics") }}
 
 `@drop(x)` consumes `x`: after it, `x` is moved-from, so using `x` again is a use-after-move error (E0205), and the scope-exit drop that would otherwise run for `x` is suppressed. For a partially moved `x`, this applies to the residue as a whole: each still-owned sub-place is dropped once at the `@drop` site, while each moved-out sub-place remains suppressed. Together these preserve the "dropped exactly once" invariant.
 
 {{ rule(id="3.9:39", cat="dynamic-semantics") }}
 
-Applied to a `linear` value, `@drop(x)` both runs the glue and satisfies the must-consume obligation (the value is no longer reported as an unconsumed linear value, E0406). Applied to an affine value, it runs the glue early — deterministic cleanup before the end of the enclosing scope. Applied to a `@copy` value, it is a no-op, because a `@copy` value carries no drop glue and no consumption obligation.
+Applied to a `linear` value, `@drop(x)` both runs the glue and satisfies the must-consume obligation (the value is no longer reported as an unconsumed linear value, E0406). Applied to an affine value, it runs the glue early — deterministic cleanup before the end of the enclosing scope. Applied to a `@copy` place, it is a no-op, because a `@copy` value carries no drop glue and no consumption obligation. A `@copy` leaf reached through a declared-`linear` prefix is not such a place: `@drop` of it consumes and destroys the enclosing declared-linear place (3.9:47).
 
 {{ rule(id="3.9:40", cat="example") }}
 
