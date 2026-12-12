@@ -256,8 +256,8 @@ metatheory row and `Step.lean`'s module docstring give the same list:
   entering the hole and a return-state one returning a value into it;
 - `endscope` pops its cells off the activation record by count, because bindings are de
   Bruijn indices where §6.7 relies on α-renaming;
-- the loop boundary sits above its context's frames, because §6.10's
-  `loopβ(e, φ)` records no context;
+- the loop boundary sits above its context's frames, which is how §6.10's
+  `loopβ(E, e, φ)` records its context `E`, as `ret(E, φ)` does (RUE-2398);
 - `push-scope` is one drop scope read by length, so (D-Loop-Iter) and
   (D-Break) drop the cells past the loop's record;
 - the use plan is recovered from the store rather than read off `μ`;
