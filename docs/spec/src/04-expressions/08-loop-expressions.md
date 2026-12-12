@@ -139,6 +139,10 @@ exit, and makes the loop evaluate to `()` (core calculus
 
 Currently, `break` does not carry a value. A `break` expression **MUST NOT** have a value operand; `break expr` is a compile-time error.
 
+{{ rule(id="4.8:32", cat="informative") }}
+
+Whether a `{` after `break` begins an operand is decided as for `return` (4.9:12): directly within an `if` or `while` condition, a `for` iterable or a `match` scrutinee, `break {` has no operand and the `{` begins the construct's body, so `if break {}` is a valid `if`; elsewhere the `{` begins an operand, which 4.8:22 rejects.
+
 {{ rule(id="4.8:11") }}
 
 ```rue

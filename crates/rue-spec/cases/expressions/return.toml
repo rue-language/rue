@@ -354,7 +354,7 @@ exit_code = 7
 # is the operand again (RUE-209, RUE-2449).
 [[case]]
 name = "return_in_condition_head_leaves_the_body"
-spec = ["4.9:2", "4.9:3"]
+spec = ["4.9:12", "4.9:3"]
 source = """
 fn sink() { while return {} }
 fn four() -> i32 { if (return { 4 }) { 1 } else { 2 } }
