@@ -18,7 +18,11 @@ return_expr = "return" expression? ;
 
 {{ rule(id="4.9:12", cat="normative") }}
 
-Directly within the condition of an `if` or `while`, the iterable of a `for`, or the scrutinee of a `match` (that is, within the innermost enclosing such head and not nested inside parentheses, brackets or braces), a `return` or `break` immediately followed by `{` has no operand; the `{` begins the construct's body. Elsewhere, a `{` after `return` or `break` begins the operand. This parallels the struct-literal restriction on `if` and `while` conditions (4.6:13, 4.8:30).
+Directly within the condition of an `if` or `while`, the iterable of a `for`, or the scrutinee of a `match` (that is, within the innermost enclosing such head and not nested inside parentheses, brackets or braces), a `return` or `break` immediately followed by `{` has no operand; the `{` begins the construct's body. Elsewhere, a `{` after `return` or `break` begins the operand.
+
+{{ rule(id="4.9:13", cat="informative") }}
+
+The exception in 4.9:12 parallels the struct-literal restriction on `if` and `while` conditions (4.6:13, 4.8:30): in each case a `{` directly within a condition head is read as the start of the construct's body.
 
 {{ rule(id="4.9:3", cat="normative") }}
 
