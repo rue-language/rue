@@ -17,6 +17,11 @@ pub const MISSING: u64 = 18446744073709551615;
 pub const U64: u64 = 0;
 // One universally quantified, opaque type per generic function.
 pub const VARIABLE: u64 = 18446744073709551614;
+// A slice is a second-class view. Its elements are concrete values, and
+// type variables can never be instantiated with a view.
+const SLICE_BASE: u64 = 9223372036854775808;
+pub fn is_slice(ty: u64) -> bool { ty >= SLICE_BASE && ty < VARIABLE }
+pub fn element(ty: u64) -> u64 { ty - SLICE_BASE }
 
 @copy
 pub struct Record {
@@ -35,6 +40,8 @@ pub struct Field {
 pub struct Param {
     name: u64,
     ty: u64,
+    // A local array owns its elements. Only its view crosses a call.
+    extent: u64,
     allowed: bounds.Range,
 }
 
@@ -50,6 +57,8 @@ pub struct Function {
     writes: bool,
     checked_panic: bool,
     result: bounds.Range,
+    // Optional result upper bound, by parameter index after Console erasure.
+    length_bound: u64,
     body: u64,
 }
 
@@ -65,6 +74,14 @@ pub const PRINT: u64 = 1002;
 // from left. Its right index is filled in by type resolution.
 pub const RECORD: u64 = 1003;
 pub const FIELD: u64 = 1004;
+// ARRAY owns a slot, a list of element expressions and a continuation.
+// VIEW and LEN refer to a binding by slot. INDEX adds an index expression.
+// COUNT binds one element in right, with the predicate in otherwise.
+pub const ARRAY: u64 = 1005;
+pub const VIEW: u64 = 1006;
+pub const LEN: u64 = 1007;
+pub const INDEX: u64 = 1008;
+pub const COUNT: u64 = 1009;
 @copy
 pub struct Node {
     kind: u64,
@@ -128,17 +145,24 @@ pub struct Program {
 
     fn ty(borrow self, id: u64) -> u64 { self.types.get_or(id, U64) }
     fn width(borrow self, id: u64) -> u64 {
+        if is_slice(id) { return 2; }
         if id == U64 || id == VARIABLE { 1 } else { self.record(id).count }
+    }
+    fn slot_width(borrow self, param: Param) -> u64 {
+        if param.extent != MISSING {
+            return param.extent * self.width(element(param.ty));
+        }
+        self.width(param.ty)
     }
     fn offset(borrow self, slot: u64) -> u64 { self.offsets.get_or(slot, MISSING) }
 
     fn param(borrow self, i: u64) -> Param {
-        self.params.get_or(i, Param { name: 0, ty: U64, allowed: bounds.none() })
+        self.params.get_or(i, Param { extent: MISSING, name: 0, ty: U64, allowed: bounds.none() })
     }
 
     fn function(borrow self, i: u64) -> Function {
         self.funcs.get_or(i, Function {
-            name: 0, start: 0, arity: 0, output: U64, generic_at: MISSING, console: false, writes: false, checked_panic: false, result: bounds.none(), body: 0,
+            name: 0, start: 0, arity: 0, output: U64, generic_at: MISSING, console: false, writes: false, checked_panic: false, result: bounds.none(), length_bound: MISSING, body: 0,
         })
     }
 
@@ -344,11 +368,103 @@ struct Parser {
         self.add(ARG, name, value, next, 0)
     }
 
+    fn slice_type(inout self) -> u64 {
+        let _ = self.need(t.LBRACKET, "expected '[Element]' for an array or slice");
+        let at = self.pos;
+        let ty = self.value_type();
+        let _ = self.need(t.RBRACKET, "expected ']' after the element type");
+        if ty == VARIABLE { self.fail(at, "slice elements must have a concrete type"); }
+        if !self.p.error.is_empty() { return U64; }
+        SLICE_BASE + ty
+    }
+
+    fn predicate(inout self, depth: u64) -> u64 {
+        let lhs = self.expr(0, depth + 1, false);
+        let cmp = self.pos;
+        let op = self.comparison();
+        let rhs = self.expr(0, depth + 1, false);
+        self.add(op, cmp, lhs, rhs, 0)
+    }
+
+    fn count_where(inout self, at: u64, slot: u64, depth: u64) -> u64 {
+        let _ = self.need(t.PIPE, "expected '|item|' after count_where(");
+        let name = self.need(t.IDENT, "expected the element name");
+        if self.is_console(name) || self.find_param(name) != MISSING {
+            self.fail(name, "duplicate iteration binding");
+        }
+        let _ = self.need(t.PIPE, "expected '|' after element name");
+        if !self.p.error.is_empty() { return MISSING; }
+        let item = self.p.params.len();
+        let ty = element(self.p.param(slot).ty);
+        self.p.params.push(Param { name: name, ty: ty, extent: MISSING, allowed: bounds.full() });
+        self.scope.push(item);
+        let cond = self.predicate(depth);
+        let _ = self.scope.pop_or(MISSING);
+        let _ = self.need(t.RPAREN, "expected ')' after count_where predicate");
+        self.add(COUNT, at, slot, item, cond)
+    }
+
+    fn array_operation(inout self, at: u64, slot: u64, depth: u64) -> u64 {
+        if !is_slice(self.p.param(slot).ty) {
+            self.fail(at, "expected an array or borrowed slice");
+            return MISSING;
+        }
+        if self.eat(t.LBRACKET) {
+            let index = self.expr(0, depth + 1, false);
+            let _ = self.need(t.RBRACKET, "expected ']' after index");
+            if self.kind() == t.EQ { self.fail(at, "array elements are immutable"); }
+            return self.add(INDEX, at, slot, index, 0);
+        }
+        let op = self.pos + 1;
+        self.pos += 3; // .name(
+        if self.p.named(op, "len") {
+            let _ = self.need(t.RPAREN, "len takes no arguments");
+            return self.add(LEN, at, slot, 0, 0);
+        }
+        if self.p.named(op, "count_where") { return self.count_where(at, slot, depth); }
+        self.fail(op, "expected len or count_where");
+        MISSING
+    }
+
+    // Bind the owner only after evaluating its entire initializer. An empty
+    // array has a type and length but no elements or reserved storage.
+    fn array_binding(inout self, name: u64, depth: u64, tail: bool) -> u64 {
+        let ty = self.slice_type();
+        let _ = self.need(t.EQ, "expected '=' in array binding");
+        let _ = self.need(t.LBRACKET, "expected array literal");
+        let mut elements = Index.new();
+        while self.kind() != t.RBRACKET && self.p.error.is_empty() {
+            let value = self.expr(0, depth + 1, false);
+            elements.push(value);
+            if !self.eat(t.COMMA) { break; }
+        }
+        let _ = self.need(t.RBRACKET, "expected ']' after elements");
+        let _ = self.need(t.SEMI, "expected ';' after array");
+        if !self.p.error.is_empty() { return MISSING; }
+        let slot = self.p.params.len();
+        self.p.params.push(Param { name: name, ty: ty, extent: elements.len(), allowed: bounds.full() });
+        let mut args = MISSING;
+        while elements.len() > 0 {
+            let value = elements.pop_or(MISSING);
+            let at = self.p.node(value).at;
+            args = self.add(ARG, at, value, args, 0);
+        }
+        self.scope.push(slot);
+        let rest = self.block(depth + 1, tail);
+        let _ = self.scope.pop_or(MISSING);
+        self.add(ARRAY, name, slot, args, rest)
+    }
+
     fn args(inout self, depth: u64) -> u64 {
         if self.eat(t.RPAREN) { return MISSING; }
         if depth >= 64 { self.fail(self.pos, "argument nesting limit"); return MISSING; }
         let at = self.pos;
-        let arg = self.expr(0, depth + 1, false);
+        let arg = if self.eat(t.BORROW) {
+            let name = self.need(t.IDENT, "borrow requires an array or slice name");
+            let slot = self.variable(name);
+            if !is_slice(self.p.param(slot).ty) { self.fail(name, "borrow requires an array or slice"); }
+            self.add(VIEW, name, slot, 0, 0)
+        } else { self.expr(0, depth + 1, false) };
         let mut next = MISSING;
         if self.eat(t.COMMA) {
             next = self.args(depth + 1);
@@ -381,11 +497,12 @@ struct Parser {
         if self.is_console(name) || self.find_param(name) != MISSING {
             self.fail(name, "duplicate local or parameter");
         }
+        if self.eat(t.COLON) { return self.array_binding(name, depth, tail); }
         let _ = self.need(t.EQ, "expected '=' in let binding");
         let value = self.expr(0, depth + 1, false);
         let _ = self.need(t.SEMI, "expected ';' after let binding");
         let slot = self.p.params.len();
-        self.p.params.push(Param { name: name, ty: U64, allowed: bounds.full() });
+        self.p.params.push(Param { extent: MISSING, name: name, ty: U64, allowed: bounds.full() });
         self.scope.push(slot);
         let rest = self.block(depth + 1, tail);
         let _ = self.scope.pop_or(MISSING);
@@ -414,7 +531,8 @@ struct Parser {
             let bang = self.eat(t.BANG);
             if self.eat(t.LPAREN) {
                 let mut cap = MISSING;
-                if self.eat(t.BORROW) {
+                if self.kind() == t.BORROW && self.is_console(self.pos + 1) {
+                    self.pos += 1;
                     cap = self.capability();
                     if self.kind() != t.RPAREN {
                         let _ = self.need(t.COMMA, "expected ',' after Console");
@@ -425,6 +543,13 @@ struct Parser {
             }
             if bang { self.fail(at, "expected '(' after bang"); }
             let slot = self.variable(at);
+            if self.kind() == t.LBRACKET ||
+                (self.kind() == t.DOT && self.p.token(self.pos + 2).kind == t.LPAREN) {
+                return self.array_operation(at, slot, depth);
+            }
+            if is_slice(self.p.param(slot).ty) {
+                self.fail(at, "array or slice cannot escape its scope, pass it with 'borrow'");
+            }
             return self.add(t.IDENT, at, slot, 0, 0);
         }
         if self.eat(t.LPAREN) {
@@ -433,11 +558,7 @@ struct Parser {
             return id;
         }
         if self.eat(t.IF) {
-            let lhs = self.expr(0, depth + 1, false);
-            let cmp = self.pos;
-            let op = self.comparison();
-            let rhs = self.expr(0, depth + 1, false);
-            let cond = self.add(op, cmp, lhs, rhs, 0);
+            let cond = self.predicate(depth);
             let _ = self.need(t.LBRACE, "expected '{' after condition");
             let guard = self.eat(t.RETURN);
             if guard && !tail {
@@ -503,7 +624,8 @@ struct Parser {
         let _ = self.need(t.LPAREN, "expected '('");
         self.scope.clear();
         self.console = MISSING;
-        if self.eat(t.BORROW) {
+        if self.kind() == t.BORROW && self.p.named(self.pos + 3, "Console") {
+            self.pos += 1;
             self.console = self.need(t.IDENT, "expected Console name");
             let _ = self.need(t.COLON, "expected ':' after Console name");
             if !self.p.named(self.pos, "Console") { self.fail(self.pos, "expected Console"); }
@@ -518,13 +640,14 @@ struct Parser {
         let start = self.p.params.len();
         let mut generic_at = MISSING;
         while self.kind() != t.RPAREN && self.p.error.is_empty() {
+            let by_view = self.eat(t.BORROW);
             let arg = self.need(t.IDENT, "expected parameter name");
             if self.is_console(arg) || self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
             let _ = self.need(t.COLON, "expected ':'");
-            let ty = self.value_type();
+            let ty = if by_view { self.slice_type() } else { self.value_type() };
             if ty == VARIABLE && generic_at == MISSING { generic_at = self.scope.len(); }
             self.scope.push(self.p.params.len());
-            self.p.params.push(Param { name: arg, ty: ty, allowed: bounds.full() });
+            self.p.params.push(Param { extent: MISSING, name: arg, ty: ty, allowed: bounds.full() });
             if !self.eat(t.COMMA) { break; }
         }
         let _ = self.need(t.RPAREN, "expected ')'");
@@ -543,15 +666,31 @@ struct Parser {
             let param = self.p.param(slot);
             if param.ty != U64 { self.fail(arg, "requires needs a u64 parameter"); }
             let allowed = self.contract(param.allowed);
-            self.p.params.set(slot, Param { name: param.name, ty: param.ty, allowed: allowed });
+            self.p.params.set(slot, Param { extent: MISSING, name: param.name, ty: param.ty, allowed: allowed });
         }
         let mut result = bounds.full();
+        let mut length_bound = MISSING;
         while self.p.named(self.pos, "ensures") && self.p.error.is_empty() {
             if output != U64 { self.fail(self.pos, "ensures needs a u64 result"); }
             self.pos += 1;
             if !self.p.named(self.pos, "result") { self.fail(self.pos, "expected 'result'"); }
             self.pos += 1;
-            result = self.contract(result);
+            if self.kind() == t.LTEQ && self.p.token(self.pos + 1).kind == t.IDENT {
+                self.pos += 1;
+                let at = self.need(t.IDENT, "expected slice parameter");
+                let slot = self.variable(at);
+                if slot == MISSING { return; }
+                if !is_slice(self.p.param(slot).ty) { self.fail(at, "expected a borrowed slice parameter"); }
+                if length_bound != MISSING { self.fail(at, "only one length bound is supported"); }
+                length_bound = slot - start;
+                let _ = self.need(t.DOT, "expected '.len()' after slice parameter");
+                if !self.p.named(self.pos, "len") { self.fail(self.pos, "expected len()"); }
+                self.pos += 1;
+                let _ = self.need(t.LPAREN, "expected '(' after len");
+                let _ = self.need(t.RPAREN, "expected ')' after len(");
+            } else {
+                result = self.contract(result);
+            }
         }
         let _ = self.need(t.LBRACE, "expected '{' before function body");
         self.first_node = self.p.nodes.len();
@@ -574,7 +713,7 @@ struct Parser {
         self.p.funcs.push(Function {
             name: name, start: start, arity: arity, output: output, generic_at: generic_at,
             console: self.console != MISSING, writes: writes,
-            checked_panic: checked_panic, result: result, body: body,
+            checked_panic: checked_panic, result: result, length_bound: length_bound, body: body,
         });
     }
 }

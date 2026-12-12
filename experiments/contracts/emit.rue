@@ -27,9 +27,49 @@ fn type_name(ty: u64, inout out: Text) {
     }
 }
 
+fn element_name(borrow p: s.Program, inst: sp.Instance, slice_ty: u64, inout out: Text) {
+    type_name(inst.concrete(s.element(slice_ty)), inout out);
+}
+
+fn array_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let param = p.param(slot);
+    out.push_str("[");
+    element_name(borrow p, inst, param.ty, inout out);
+    out.push_str("; ");
+    out.push_str(@to_string(param.extent));
+    out.push_str("]");
+}
+
+fn parameter_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let param = p.param(slot);
+    if s.is_slice(param.ty) {
+        out.push_str("[");
+        element_name(borrow p, inst, param.ty, inout out);
+        out.push_str("]");
+    } else {
+        type_name(inst.concrete(param.ty), inout out);
+    }
+}
+
 fn field_name(index: u64, inout out: Text) {
     out.push_str("_rue_field_");
     out.push_str(@to_string(index));
+}
+
+fn numbered_local(prefix: Text, id: u64, inout out: Text) {
+    out.push_str(prefix);
+    out.push_str(@to_string(id));
+}
+
+fn predicate(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
+    let cond = p.node(id);
+    out.push_str("_rue_operand(");
+    expr(borrow p, inst, cond.left, inout out);
+    out.push_str(") ");
+    out.push_str(p.word(cond.at));
+    out.push_str(" _rue_operand(");
+    expr(borrow p, inst, cond.right, inout out);
+    out.push_str(")");
 }
 
 fn record_declarations(borrow p: s.Program, inout out: Text) {
@@ -71,6 +111,60 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
             if list != s.MISSING { out.push_str(", "); }
         }
         out.push_str(")");
+    } else if e.kind == s.VIEW {
+        out.push_str("borrow ");
+        param_name(e.left, inout out);
+    } else if e.kind == s.LEN {
+        let param = p.param(e.left);
+        if param.extent != s.MISSING {
+            out.push_str(@to_string(param.extent));
+        } else {
+            param_name(e.left, inout out);
+            out.push_str(".len()");
+        }
+    } else if e.kind == s.INDEX {
+        param_name(e.left, inout out);
+        out.push_str("[");
+        out.push_str("_rue_operand(");
+        expr(borrow p, inst, e.right, inout out);
+        out.push_str(")");
+        out.push_str("]");
+    } else if e.kind == s.COUNT {
+        let suffix = e.at;
+        let element_ty = inst.concrete(s.element(p.param(e.left).ty));
+        out.push_str("({ let mut ");
+        numbered_local("_rue_count_", suffix, inout out);
+        out.push_str(": u64 = 0; let mut ");
+        numbered_local("_rue_index_", suffix, inout out);
+        out.push_str(": u64 = 0; while ");
+        numbered_local("_rue_index_", suffix, inout out);
+        out.push_str(" < ");
+        let array = p.param(e.left);
+        if array.extent != s.MISSING {
+            out.push_str(@to_string(array.extent));
+        } else {
+            param_name(e.left, inout out);
+            out.push_str(".len()");
+        }
+        out.push_str(" { let ");
+        param_name(e.right, inout out);
+        out.push_str(": ");
+        type_name(element_ty, inout out);
+        out.push_str(" = ");
+        param_name(e.left, inout out);
+        out.push_str("[");
+        out.push_str("_rue_operand(");
+        numbered_local("_rue_index_", suffix, inout out);
+        out.push_str(")");
+        out.push_str("]; if ");
+        predicate(borrow p, inst, e.otherwise, inout out);
+        out.push_str(" { ");
+        numbered_local("_rue_count_", suffix, inout out);
+        out.push_str(" += 1; } ");
+        numbered_local("_rue_index_", suffix, inout out);
+        out.push_str(" += 1; } ");
+        numbered_local("_rue_count_", suffix, inout out);
+        out.push_str(" })");
     } else if e.kind == s.RECORD {
         let ty = e.left;
         type_name(ty, inout out);
@@ -106,6 +200,22 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         out.push_str(" = ");
         expr(borrow p, inst, e.right, inout out);
         out.push_str("; ");
+        expr(borrow p, inst, e.otherwise, inout out);
+        out.push_str(" })");
+    } else if e.kind == s.ARRAY {
+        out.push_str("({ let ");
+        param_name(e.left, inout out);
+        out.push_str(": ");
+        array_type(borrow p, inst, e.left, inout out);
+        out.push_str(" = [");
+        let mut list = e.right;
+        while list != s.MISSING {
+            let arg = p.node(list);
+            expr(borrow p, inst, arg.left, inout out);
+            list = arg.right;
+            if list != s.MISSING { out.push_str(", "); }
+        }
+        out.push_str("]; ");
         expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else if e.kind == t.IF {
@@ -147,9 +257,10 @@ pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
         let mut j: u64 = 0;
         while j < f.arity {
             if j != 0 { out.push_str(", "); }
+            if s.is_slice(p.param(f.start + j).ty) { out.push_str("borrow "); }
             param_name(f.start + j, inout out);
             out.push_str(": ");
-            type_name(inst.concrete(p.param(f.start + j).ty), inout out);
+            parameter_type(borrow p, inst, f.start + j, inout out);
             j += 1;
         }
         out.push_str(") -> ");
@@ -174,6 +285,12 @@ fn pair(r: b.Range, inout out: Text) {
 }
 
 fn type_json(borrow p: s.Program, ty: u64, inout out: Text) {
+    if s.is_slice(ty) {
+        out.push_str("{\"borrowed_slice\":");
+        type_json(borrow p, s.element(ty), inout out);
+        out.push_str("}");
+        return;
+    }
     if ty == s.VARIABLE {
         out.push_str("{\"parameter\":0}");
         return;
@@ -215,6 +332,10 @@ pub fn contracts(borrow p: s.Program) -> Text {
         if f.checked_panic { out.push_str("true"); } else { out.push_str("false"); }
         if f.console { out.push_str(",\"capabilities\":[\"Console\"]"); }
         if f.writes { out.push_str(",\"effects\":[\"Console.write\"]"); }
+        if f.length_bound != s.MISSING {
+            out.push_str(",\"result_le_length_of\":");
+            out.push_str(@to_string(f.length_bound));
+        }
         if !typing.scalar_signature(borrow p, f) {
             out.push_str(",\"types\":{\"params\":[");
             let mut k: u64 = 0;

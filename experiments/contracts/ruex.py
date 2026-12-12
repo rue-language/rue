@@ -90,6 +90,9 @@ def review(old, new):
             yield f"{name}: call no longer accepts '!'"
         if before["no_panic"] and not after["no_panic"]:
             yield f"{name}: dropped no_panic"
+        length_bound = before.get("result_le_length_of")
+        if length_bound is not None and after.get("result_le_length_of") != length_bound:
+            yield f"{name}: dropped result bound by length of argument {length_bound + 1}"
         if not contained(after["ensures"], before["ensures"]):
             yield f"{name}: weaker result guarantee"
         params, changed = before["requires"], after["requires"]

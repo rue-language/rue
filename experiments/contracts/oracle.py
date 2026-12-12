@@ -15,7 +15,7 @@ from typing import Optional
 
 MAX = (1 << 64) - 1
 TOKEN = re.compile(r"[ \t\r\n]+|//[^\n]*|[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
-                   r"->|==|!=|<=|>=|[(){}:;,.!=+*/%<>-]|.")
+                   r"->|==|!=|<=|>=|[(){}\[\]:;,.!=+*/%<>|-]|.")
 RELATION = {"==": operator.eq, "!=": operator.ne, "<": operator.lt,
             "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul,
@@ -54,7 +54,15 @@ class Record:
     values: tuple
 
 
+@dataclass(frozen=True)
+class Slice:
+    element_type: str
+    values: tuple
+
+
 def value_type(value):
+    if isinstance(value, Slice):
+        return f"[{value.element_type}]"
     return value.name if isinstance(value, Record) else "u64"
 
 
@@ -111,6 +119,12 @@ class Parser:
             raise SourceError(f"unknown type {name!r}")
         return name
 
+    def element_type(self):
+        self.expect("[")
+        element = self.type_name(None)
+        self.expect("]")
+        return element
+
     def record_declaration(self):
         name = self.name()
         if name in ("Console", "u64") or name in self.records:
@@ -131,6 +145,27 @@ class Parser:
             raise SourceError(f"{name} must declare 1 to 16 fields")
         self.records[name] = fields
 
+    def postconditions(self, params, result_type):
+        ensures = []
+        length_bound = False
+        while self.accept("ensures"):
+            self.expect("result")
+            op = self.relation()
+            if self.current and self.current[0].isdigit():
+                bound = self.number()
+            else:
+                bound = self.name()
+                if (length_bound or result_type != "u64" or op != "<="
+                        or not params.get(bound, "").startswith("[")):
+                    raise SourceError("length postcondition needs 'result <= parameter.len()' on a borrowed slice")
+                self.expect(".")
+                self.expect("len")
+                self.expect("(")
+                self.expect(")")
+                length_bound = True
+            ensures.append((op, bound))
+        return ensures
+
     def declarations(self):
         while self.accept("struct"):
             self.record_declaration()
@@ -149,19 +184,19 @@ class Parser:
                 self.expect(">")
             self.expect("(")
             self.console = None
-            if self.accept("borrow"):
-                self.console = self.name()
-                self.expect(":")
-                self.expect("Console")
-                if self.current != ")":
-                    self.expect(",")
             params = {}
             while self.current != ")":
+                borrowed = self.accept("borrow")
                 param = self.name()
-                if param in params:
+                if param in params or param == self.console:
                     raise SourceError(f"duplicate parameter {param!r}")
                 self.expect(":")
-                params[param] = self.type_name(type_parameter)
+                if not borrowed:
+                    params[param] = self.type_name(type_parameter)
+                elif not params and self.console is None and self.accept("Console"):
+                    self.console = param
+                else:
+                    params[param] = f"[{self.element_type()}]"
                 if not self.accept(","):
                     break
             self.expect(")")
@@ -176,10 +211,7 @@ class Parser:
                 if param not in params:
                     raise SourceError(f"unknown parameter {param!r}")
                 requires.append((param, self.relation(), self.number()))
-            ensures = []
-            while self.accept("ensures"):
-                self.expect("result")
-                ensures.append((self.relation(), self.number()))
+            ensures = self.postconditions(params, result_type)
             self.expect("{")
             self.scope = set(params)
             body = self.body(tail=True)
@@ -195,8 +227,10 @@ class Parser:
         while self.current == "let" or (self.current == self.console and self.following == "."):
             if self.accept("let"):
                 name = self.name()
+                element = self.element_type() if self.accept(":") else None
                 self.expect("=")
-                statements.append(("let", name, self.expression()))
+                initializer = self.array(element) if element is not None else self.expression()
+                statements.append(("let", name, initializer))
                 self.scope.add(name)
             else:
                 self.expect(self.console)
@@ -225,10 +259,45 @@ class Parser:
             left = (op, left, self.postfix())
         return left
 
+    def comparison(self):
+        left = self.expression()
+        op = self.relation()
+        return (op, left, self.expression())
+
+    def array(self, element):
+        self.expect("[")
+        items = []
+        while not self.accept("]"):
+            items.append(self.expression())
+            if not self.accept(","):
+                self.expect("]")
+                break
+        return ("array", element, items)
+
     def postfix(self, tail=False):
         value = self.atom(tail)
-        while self.accept("."):
-            value = ("field", value, self.name())
+        while self.current in ("[", "."):
+            if self.accept("["):
+                value = ("index", value, self.expression())
+                self.expect("]")
+                continue
+            self.expect(".")
+            name = self.name()
+            if name == "len" and self.accept("("):
+                self.expect(")")
+                value = ("len", value)
+            elif name == "count_where" and self.accept("("):
+                self.expect("|")
+                binding = self.name()
+                self.expect("|")
+                outer_scope = self.scope
+                self.scope = outer_scope | {binding}
+                condition = self.comparison()
+                self.scope = outer_scope
+                self.expect(")")
+                value = ("count", value, binding, condition)
+            else:
+                value = ("field", value, name)
         return value
 
     def atom(self, tail=False):
@@ -237,9 +306,7 @@ class Parser:
             self.expect(")")
             return value
         if self.accept("if"):
-            left = self.expression()
-            op = self.relation()
-            right = self.expression()
+            condition = self.comparison()
             self.expect("{")
             if self.accept("return"):
                 if not tail:
@@ -255,7 +322,7 @@ class Parser:
                 self.expect("{")
                 no = self.body()
                 self.expect("}")
-            return ("if", (op, left, right), yes, no)
+            return ("if", condition, yes, no)
         if self.current and self.current[0].isdigit():
             return ("number", self.number())
         name = self.name()
@@ -275,13 +342,17 @@ class Parser:
             if writes:
                 raise SourceError("expected '(' after bang")
             return ("name", name)
-        if self.accept("borrow"):
-            self.expect(self.console)
+        if self.current == "borrow" and self.following == self.console:
+            self.take()
+            self.take()
             if self.current != ")":
                 self.expect(",")
         args = []
         while not self.accept(")"):
-            args.append(self.expression())
+            if self.accept("borrow"):
+                args.append(("borrow", self.name()))
+            else:
+                args.append(self.expression())
             if not self.accept(","):
                 self.expect(")")
                 break
@@ -330,6 +401,8 @@ class Program:
         for (param, expected), arg in zip(fn.params.items(), args):
             actual = value_type(arg)
             if expected == fn.type_parameter:
+                if isinstance(arg, Slice):
+                    raise SourceError(f"{name} cannot instantiate {expected} with a borrowed slice")
                 if substitution is not None and actual != substitution:
                     raise SourceError(f"{name} inferred both {substitution} and {actual} for {expected}")
                 substitution = actual
@@ -344,10 +417,27 @@ class Program:
         actual = value_type(result)
         if actual != expected:
             raise SourceError(f"{name} returned {actual}, expected {expected}")
-        for op, number in fn.ensures:
+        for op, bound in fn.ensures:
+            number = len(env[bound].values) if isinstance(bound, str) else bound
             if not RELATION[op](result, number):
-                raise ContractViolation(f"{name} ensures result {op} {number}, got {result}")
+                wanted = f"{bound}.len() ({number})" if isinstance(bound, str) else number
+                raise ContractViolation(f"{name} ensures result {op} {wanted}, got {result}")
         return result
+
+    def slice(self, receiver, env):
+        if receiver[0] != "name":
+            raise SourceError("expected a slice binding")
+        name = receiver[1]
+        view = env.get(name)
+        if not isinstance(view, Slice):
+            raise SourceError(f"{name!r} is not an array or borrowed slice")
+        return view
+
+    def predicate(self, condition, env, fuel, emit):
+        op, left, right = condition
+        lhs = self.value(left, env, fuel, emit)
+        rhs = self.value(right, env, fuel, emit)
+        return RELATION[op](lhs, rhs)
 
     def value(self, expr, env, fuel, emit):
         fuel[0] -= 1
@@ -359,11 +449,39 @@ class Program:
         if kind == "name":
             if parts[0] not in env:
                 raise SourceError(f"unknown binding {parts[0]!r}")
-            return env[parts[0]]
+            value = env[parts[0]]
+            if isinstance(value, Slice):
+                raise SourceError("a slice must be borrowed or used through a slice operation")
+            return value
+        if kind == "borrow":
+            return self.slice(("name", parts[0]), env)
         if kind == "call":
             name, args = parts
             values = [self.value(arg, env, fuel, emit) for arg in args]
             return self.call(name, values, fuel, emit)
+        if kind == "array":
+            element, items = parts
+            values = tuple(self.value(item, env, fuel, emit) for item in items)
+            if any(value_type(item) != element for item in values):
+                raise SourceError(f"array initializer needs elements of type {element}")
+            return Slice(element, values)
+        if kind == "len":
+            return len(self.slice(parts[0], env).values)
+        if kind == "index":
+            receiver, index = parts
+            values = self.slice(receiver, env).values
+            position = self.value(index, env, fuel, emit)
+            if position >= len(values):
+                raise Trap(f"index {position} out of bounds for length {len(values)}")
+            return values[position]
+        if kind == "count":
+            receiver, binding, condition = parts
+            scope = env.copy()
+            count = 0
+            for item in self.slice(receiver, env).values:
+                scope[binding] = item
+                count += self.predicate(condition, scope, fuel, emit)
+            return count
         if kind == "record":
             name, fields = parts
             values = tuple(self.value(field, env, fuel, emit) for field in fields)
@@ -391,10 +509,8 @@ class Program:
                         emit(value)
             return self.value(result, scope, fuel, emit)
         if kind == "if":
-            (op, left, right), yes, no = parts
-            lhs = self.value(left, env, fuel, emit)
-            rhs = self.value(right, env, fuel, emit)
-            return self.value(yes if RELATION[op](lhs, rhs) else no, env, fuel, emit)
+            condition, yes, no = parts
+            return self.value(yes if self.predicate(condition, env, fuel, emit) else no, env, fuel, emit)
         left, right = (self.value(part, env, fuel, emit) for part in parts)
         if kind in ("/", "%") and right == 0:
             raise Trap(f"zero divisor in {left} {kind} {right}")

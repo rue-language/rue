@@ -13,6 +13,13 @@ fn fail(inout p: s.Program, at: u64, why: Text) {
 fn name(borrow p: s.Program, ty: u64) -> Text {
     if ty == s.U64 { return "u64"; }
     if ty == s.VARIABLE { return "the type parameter"; }
+    if s.is_slice(ty) {
+        let mut msg = Text.new();
+        msg.push_str("borrow [");
+        msg.push_str(name(borrow p, s.element(ty)));
+        msg.push_str("]");
+        return msg;
+    }
     p.word(p.record(ty).name)
 }
 
@@ -91,6 +98,10 @@ fn call(inout p: s.Program, e: s.Node) -> u64 {
         let ty = p.param(f.start + i).ty;
         if ty == s.VARIABLE {
             let actual = infer(inout p, item.left);
+            if s.is_slice(actual) {
+                fail(inout p, item.at, "a borrowed slice cannot instantiate a value type parameter");
+                return s.U64;
+            }
             if argument == s.MISSING { argument = actual; }
             expect(inout p, item.at, actual, argument);
         } else {
@@ -118,10 +129,28 @@ fn infer(inout p: s.Program, id: u64) -> u64 {
         projection(inout p, id, e);
     } else if e.kind == s.CALL {
         ty = call(inout p, e);
+    } else if e.kind == s.ARRAY {
+        let element = s.element(p.param(e.left).ty);
+        let mut args = e.right;
+        while args != s.MISSING && p.error.is_empty() {
+            let arg = p.node(args);
+            require_type(inout p, arg.left, element);
+            args = arg.right;
+        }
+        ty = infer(inout p, e.otherwise);
+    } else if e.kind == s.VIEW {
+        ty = p.param(e.left).ty;
+    } else if e.kind == s.LEN {
+        ty = s.U64;
+    } else if e.kind == s.INDEX {
+        require_type(inout p, e.right, s.U64);
+        ty = s.element(p.param(e.left).ty);
+    } else if e.kind == s.COUNT {
+        require_type(inout p, e.otherwise, s.U64);
     } else if e.kind == t.LET {
         let value = infer(inout p, e.right);
         let binding = p.param(e.left);
-        p.params.set(e.left, s.Param { name: binding.name, ty: value, allowed: binding.allowed });
+        p.params.set(e.left, s.Param { name: binding.name, ty: value, extent: s.MISSING, allowed: binding.allowed });
         ty = infer(inout p, e.otherwise);
     } else if e.kind == s.PRINT {
         require_type(inout p, e.left, s.U64);
@@ -158,7 +187,7 @@ pub fn resolve(inout p: s.Program) {
         let ty = p.param(i).ty;
         if p.has_generics { p.variable_counts.push(count); }
         if ty == s.VARIABLE { count += 1; }
-        offset += p.width(ty);
+        offset += p.slot_width(p.param(i));
         i += 1;
     }
     p.offsets.push(offset);

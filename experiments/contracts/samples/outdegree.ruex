@@ -1,0 +1,18 @@
+// An edge points from the prerequisite task to the task that follows it.
+// Keep the task indices used by the Lattice topology pass.
+struct Edge { before: u64, after: u64 }
+
+fn outdegree(borrow edges: [Edge], task: u64) -> u64 no_panic
+    ensures result <= edges.len()
+{
+    edges.count_where(|edge| edge.before == task)
+}
+
+fn main() -> u64 no_panic ensures result <= 3 {
+    let edges: [Edge] = [
+        Edge { before: 0, after: 1 },
+        Edge { before: 1, after: 2 },
+        Edge { before: 1, after: 3 }
+    ];
+    outdegree(borrow edges, 1)
+}

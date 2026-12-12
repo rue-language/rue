@@ -97,12 +97,20 @@ struct Checker {
         }
         let mut list = e.left;
         let mut possible = b.none();
+        let mut result = callee.result;
         let mut i: u64 = 0;
         while list != s.MISSING && i < callee.arity {
             let item = p.node(list);
             let actual = self.visit(borrow p, item.left, live);
             let param = p.param(callee.start + i);
             if param.ty == s.VARIABLE { possible = b.join(possible, actual); }
+            if i == callee.length_bound {
+                // The type checker requires a named VIEW in this position.
+                // A forwarded view has an unknown extent (the full u64 range).
+                let actual_slot = p.node(item.left).left;
+                let extent = p.param(actual_slot).extent;
+                if extent != s.MISSING { result = b.refine(result, t.LTEQ, extent); }
+            }
             if live && !actual.within(param.allowed) {
                 let mut reason = Text.new();
                 reason.push_str("cannot establish requires for ");
@@ -123,7 +131,7 @@ struct Checker {
         // Parametricity: there is no operation that creates a value of
         // the unknown type. On normal return it came from a T parameter.
         // A concrete result such as u64 has no such restriction.
-        if callee.output == s.VARIABLE { possible } else { callee.result }
+        if callee.output == s.VARIABLE { possible } else { result }
     }
 
     // Replay only interval arithmetic, never the original computation. Visit
@@ -135,7 +143,8 @@ struct Checker {
         if e.kind == t.IDENT || e.kind == s.FIELD {
             return self.facts.get_or(place(borrow p, e), b.full());
         }
-        if e.kind == s.CALL || e.kind == t.IF || e.kind == t.LET { return b.full(); }
+        if e.kind != t.PLUS && e.kind != t.MINUS && e.kind != t.STAR &&
+            e.kind != t.PERCENT && e.kind != t.SLASH { return b.full(); }
         let a = self.recompute(borrow p, e.left);
         let rhs = self.recompute(borrow p, e.right);
         b.arithmetic(a, e.kind, rhs).range
@@ -228,6 +237,32 @@ struct Checker {
         }
     }
 
+    // A guard must refer to this exact immutable binding. Do not reuse a
+    // length test on an unrelated view, or equate repeated computations.
+    fn index_proven(borrow self, borrow p: s.Program, access: s.Node, index: b.Range) -> bool {
+        let extent = p.param(access.left).extent;
+        if extent != s.MISSING && index.hi < extent { return true; }
+        let mut i = self.path.len();
+        while i > 0 {
+            i -= 1;
+            let pred = self.path.get_or(i, Predicate { lhs: 0, op: 0, rhs: 0 });
+            let a = p.node(pred.lhs);
+            let bside = p.node(pred.rhs);
+            let flip = a.kind == s.LEN && a.left == access.left;
+            let length = if flip { a } else { bside };
+            if length.kind != s.LEN || length.left != access.left { continue; }
+            let bound = if flip { bside } else { a };
+            let op = if flip { b.reverse(pred.op) } else { pred.op };
+            if op == t.LT && same(borrow p, p.node(access.right), bound) { return true; }
+            if bound.kind == t.INT {
+                if op == t.LT && index.hi <= bound.left { return true; }
+                if (op == t.LTEQ || op == t.EQEQ) && index.hi < bound.left { return true; }
+                if op == t.BANGEQ && bound.left == 0 && index.hi == 0 { return true; }
+            }
+        }
+        false
+    }
+
     fn visit(inout self, borrow p: s.Program, id: u64, live: bool) -> b.Range {
         if !self.error.is_empty() { return b.none(); }
         let e = p.node(id);
@@ -235,6 +270,40 @@ struct Checker {
         if e.kind == t.IDENT {
             if p.ty(id) != s.U64 { return b.full(); }
             return self.facts.get_or(p.offset(e.left), b.none());
+        }
+        if e.kind == s.ARRAY {
+            let mut args = e.right;
+            while args != s.MISSING && self.error.is_empty() {
+                let arg = p.node(args);
+                let _ = self.visit(borrow p, arg.left, live);
+                args = arg.right;
+            }
+            return self.visit(borrow p, e.otherwise, live);
+        }
+        if e.kind == s.VIEW { return b.full(); }
+        if e.kind == s.LEN {
+            let length = p.param(e.left).extent;
+            if length == s.MISSING { return b.full(); }
+            return b.exact(length);
+        }
+        if e.kind == s.INDEX {
+            let index = self.visit(borrow p, e.right, live);
+            if live && self.strict && !self.index_proven(borrow p, e, index) {
+                let mut why = Text.new();
+                why.push_str("no_panic: index may be out of bounds, guard with index < ");
+                why.push_str(p.word(e.at));
+                why.push_str(".len()");
+                self.fail(borrow p, e.at, why);
+            }
+            return b.full();
+        }
+        if e.kind == s.COUNT {
+            let cond = p.node(e.otherwise);
+            let length = p.param(e.left).extent;
+            let _ = self.visit(borrow p, cond.left, live && length != 0);
+            let _ = self.visit(borrow p, cond.right, live && length != 0);
+            // One predicate evaluation per element, at most one increment.
+            return b.Range { lo: 0, hi: length };
         }
         if e.kind == s.RECORD {
             self.construct(borrow p, e, live);
@@ -313,6 +382,47 @@ struct Checker {
     }
 }
 
+// A small structural proof for result <= xs.len(). Keep the identity of
+// the view across immutable aliases and forwarding calls. Always check both
+// arms conservatively. The main pass has already validated all expressions.
+fn within_length(borrow p: s.Program, id: u64, slot: u64, inout aliases: Bindings) -> bool {
+    let e = p.node(id);
+    if e.kind == t.INT { return e.left == 0; }
+    if e.kind == s.LEN || e.kind == s.COUNT { return e.left == slot; }
+    if e.kind == t.IDENT {
+        let mut i = aliases.len();
+        while i > 0 {
+            i -= 1;
+            if aliases.get_or(i, s.MISSING) == e.left { return true; }
+        }
+        return false;
+    }
+    if e.kind == t.LET {
+        let bounded = within_length(borrow p, e.right, slot, inout aliases);
+        if bounded { aliases.push(e.left); }
+        let holds = within_length(borrow p, e.otherwise, slot, inout aliases);
+        if bounded { let _ = aliases.pop_or(s.MISSING); }
+        return holds;
+    }
+    if e.kind == s.ARRAY { return within_length(borrow p, e.otherwise, slot, inout aliases); }
+    if e.kind == s.PRINT { return within_length(borrow p, e.right, slot, inout aliases); }
+    if e.kind == t.IF {
+        return within_length(borrow p, e.right, slot, inout aliases) &&
+            within_length(borrow p, e.otherwise, slot, inout aliases);
+    }
+    if e.kind == s.CALL {
+        let f = p.function(p.lookup(e.at));
+        if f.result.hi == 0 { return true; }
+        if f.length_bound == s.MISSING { return false; }
+        let mut arg = e.left;
+        let mut i: u64 = 0;
+        while i < f.length_bound { arg = p.node(arg).right; i += 1; }
+        let view = p.node(p.node(arg).left);
+        return view.kind == s.VIEW && view.left == slot;
+    }
+    false
+}
+
 pub fn verify(borrow p: s.Program) -> Text {
     let mut checker = Checker {
         path: Predicates.new(), bindings: Bindings.new(), saved: Facts.new(),
@@ -321,7 +431,16 @@ pub fn verify(borrow p: s.Program) -> Text {
     let mut i: u64 = 0;
     while i < p.params.len() {
         let param = p.param(i);
-        if param.ty == s.U64 || param.ty == s.VARIABLE {
+        if s.is_slice(param.ty) {
+            // Keep the fact offsets aligned with the abstract frame. Neither
+            // a local array nor a view is itself a scalar expression.
+            let mut word: u64 = 0;
+            let words = p.slot_width(param);
+            while word < words {
+                checker.facts.push(b.full());
+                word += 1;
+            }
+        } else if param.ty == s.U64 || param.ty == s.VARIABLE {
             checker.facts.push(param.allowed);
         } else {
             let record = p.record(param.ty);
@@ -341,6 +460,17 @@ pub fn verify(borrow p: s.Program) -> Text {
         let actual = checker.visit(borrow p, f.body, true);
         if !actual.within(f.result) {
             checker.fail(borrow p, f.name, mismatch("cannot establish ensures", actual, f.result));
+        }
+        if checker.error.is_empty() && f.length_bound != s.MISSING && actual.hi != 0 {
+            let slot = f.start + f.length_bound;
+            let mut aliases = Bindings.new();
+            if !within_length(borrow p, f.body, slot, inout aliases) {
+                let mut message = Text.new();
+                message.push_str("cannot establish ensures result <= ");
+                message.push_str(p.word(p.param(slot).name));
+                message.push_str(".len()");
+                checker.fail(borrow p, f.name, message);
+            }
         }
         i += 1;
     }

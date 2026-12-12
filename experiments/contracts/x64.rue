@@ -19,9 +19,13 @@ fn branch_label(prefix: Text, function: u64, node: u64, suffix: Text, inout out:
     numbered("_", node, suffix, inout out);
 }
 
-fn arg_words(borrow p: s.Program, inst: sp.Instance) -> u64 {
+fn parameter_end(borrow p: s.Program, inst: sp.Instance) -> u64 {
     let f = p.function(inst.base);
-    inst.offset(borrow p, f.start + f.arity) - inst.offset(borrow p, f.start)
+    inst.offset(borrow p, f.start + f.arity)
+}
+
+fn arg_words(borrow p: s.Program, inst: sp.Instance) -> u64 {
+    parameter_end(borrow p, inst) - inst.offset(borrow p, p.function(inst.base).start)
 }
 
 fn reserve(words: u64, inout out: Text) {
@@ -50,8 +54,7 @@ fn frame_word(word: u64, params_end: u64, inout out: Text) {
 }
 
 fn load(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
-    let f = p.function(inst.base);
-    let params_end = inst.offset(borrow p, f.start + f.arity);
+    let params_end = parameter_end(borrow p, inst);
     let ty = inst.concrete(p.param(slot).ty);
     let base = inst.offset(borrow p, slot);
     if ty == s.U64 {
@@ -70,11 +73,7 @@ fn load(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     }
 }
 
-fn store_local(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
-    let f = p.function(inst.base);
-    let params_end = inst.offset(borrow p, f.start + f.arity);
-    let ty = inst.concrete(p.param(slot).ty);
-    let base = inst.offset(borrow p, slot);
+fn store_value(borrow p: s.Program, ty: u64, base: u64, params_end: u64, inout out: Text) {
     if ty == s.U64 {
         out.push_str("    movq %rax, ");
         frame_word(base, params_end, inout out);
@@ -88,6 +87,90 @@ fn store_local(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Tex
             out.push_str("\n");
         }
     }
+}
+
+fn store_local(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let ty = inst.concrete(p.param(slot).ty);
+    let base = inst.offset(borrow p, slot);
+    store_value(borrow p, ty, base, parameter_end(borrow p, inst), inout out);
+}
+
+// Owners occupy consecutive frame words. Element zero starts at the first
+// word, the highest address. Borrowed views carry that address and the length.
+fn slice_base(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let extent = p.param(slot).extent;
+    if extent == 0 {
+        out.push_str("    xorl %ecx, %ecx\n");
+        return;
+    }
+    if extent == s.MISSING { out.push_str("    movq "); }
+    else { out.push_str("    leaq "); }
+    frame_word(inst.offset(borrow p, slot), parameter_end(borrow p, inst), inout out);
+    out.push_str(", %rcx\n");
+}
+
+fn slice_length(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let extent = p.param(slot).extent;
+    if extent == s.MISSING {
+        out.push_str("    movq ");
+        frame_word(inst.offset(borrow p, slot) + 1, parameter_end(borrow p, inst), inout out);
+        out.push_str(", %rcx\n");
+    } else {
+        numbered("    movabsq $", extent, ", %rcx\n", inout out);
+    }
+}
+
+// With an in-bounds index in %rax, load the element using the ordinary
+// scalar or record value convention.
+fn slice_element(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let ty = s.element(inst.concrete(p.param(slot).ty));
+    let width = p.width(ty);
+    numbered("    imulq $", width * 8, ", %rax\n", inout out);
+    slice_base(borrow p, inst, slot, inout out);
+    out.push_str("    subq %rax, %rcx\n");
+    if ty == s.U64 {
+        out.push_str("    movq (%rcx), %rax\n");
+    } else {
+        let mut field: u64 = 0;
+        while field < width {
+            numbered("    pushq -", field * 8, "(%rcx)\n", inout out);
+            field += 1;
+        }
+    }
+}
+
+fn array_init(borrow p: s.Program, inst: sp.Instance, slot: u64, first: u64, inout out: Text) {
+    let ty = s.element(inst.concrete(p.param(slot).ty));
+    let width = p.width(ty);
+    let params_end = parameter_end(borrow p, inst);
+    let mut base = inst.offset(borrow p, slot);
+    let mut list = first;
+    while list != s.MISSING {
+        let arg = p.node(list);
+        expr(borrow p, inst, arg.left, inout out);
+        store_value(borrow p, ty, base, params_end, inout out);
+        base += width;
+        list = arg.right;
+    }
+}
+
+fn slice_count(borrow p: s.Program, inst: sp.Instance, id: u64, e: s.Node, inout out: Text) {
+    let function = inst.native_id(borrow p);
+    // Keep index and count on the stack across calls in the predicate.
+    out.push_str("    pushq $0\n    pushq $0\n");
+    branch_label(".Lcount_", function, id, ":\n", inout out);
+    out.push_str("    movq 8(%rsp), %rax\n");
+    slice_length(borrow p, inst, e.left, inout out);
+    out.push_str("    cmpq %rcx, %rax\n");
+    branch_label("    jae .Lcount_end_", function, id, "\n", inout out);
+    slice_element(borrow p, inst, e.left, inout out);
+    store_local(borrow p, inst, e.right, inout out);
+    expr(borrow p, inst, e.otherwise, inout out);
+    out.push_str("    addq %rax, (%rsp)\n    incq 8(%rsp)\n");
+    branch_label("    jmp .Lcount_", function, id, "\n", inout out);
+    branch_label(".Lcount_end_", function, id, ":\n", inout out);
+    out.push_str("    popq %rax\n");
+    release(1, inout out);
 }
 
 fn literal(value: u64, inout out: Text) {
@@ -137,8 +220,8 @@ fn push_values(borrow p: s.Program, inst: sp.Instance, first: u64, inout out: Te
     }
 }
 
-// Scalars leave their value in %rax. Records leave their fields on the stack
-// in declaration order, with the last field at (%rsp).
+// Scalars leave their value in %rax. Records and borrowed views leave their
+// words on the stack in declaration order, with the last word at (%rsp).
 fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
@@ -149,6 +232,24 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         expr(borrow p, inst, e.right, inout out);
         store_local(borrow p, inst, e.left, inout out);
         expr(borrow p, inst, e.otherwise, inout out);
+    } else if e.kind == s.ARRAY {
+        array_init(borrow p, inst, e.left, e.right, inout out);
+        expr(borrow p, inst, e.otherwise, inout out);
+    } else if e.kind == s.VIEW {
+        slice_base(borrow p, inst, e.left, inout out);
+        out.push_str("    pushq %rcx\n");
+        slice_length(borrow p, inst, e.left, inout out);
+        out.push_str("    pushq %rcx\n");
+    } else if e.kind == s.LEN {
+        slice_length(borrow p, inst, e.left, inout out);
+        out.push_str("    movq %rcx, %rax\n");
+    } else if e.kind == s.INDEX {
+        expr(borrow p, inst, e.right, inout out);
+        slice_length(borrow p, inst, e.left, inout out);
+        out.push_str("    cmpq %rcx, %rax\n    jae .Lbounds\n");
+        slice_element(borrow p, inst, e.left, inout out);
+    } else if e.kind == s.COUNT {
+        slice_count(borrow p, inst, id, e, inout out);
     } else if e.kind == s.PRINT {
         expr(borrow p, inst, e.left, inout out);
         out.push_str("    call .Lprint_u64\n");
@@ -201,7 +302,8 @@ fn runtime(inout out: Text) {
     // Raw syscalls can be reached from any private frame, even mid-expression.
     out.push_str(".Loverflow:\n    leaq .Loverflow_msg(%rip), %rsi\n");
     out.push_str("    movl $.Loverflow_len, %edx\n    jmp .Lpanic\n");
-    out.push_str(".Lzero:\n    leaq .Lzero_msg(%rip), %rsi\n    movl $.Lzero_len, %edx\n");
+    out.push_str(".Lzero:\n    leaq .Lzero_msg(%rip), %rsi\n    movl $.Lzero_len, %edx\n    jmp .Lpanic\n");
+    out.push_str(".Lbounds:\n    leaq .Lbounds_msg(%rip), %rsi\n    movl $.Lbounds_len, %edx\n");
     out.push_str(".Lpanic:\n    movl $1, %eax\n    movl $2, %edi\n    syscall\n");
     out.push_str("    movl $231, %eax\n    movl $101, %edi\n    syscall\n    ud2\n");
     out.push_str(".section .rodata\n.Lformat:\n    .asciz \"%lu\\n\"\n");
@@ -209,6 +311,8 @@ fn runtime(inout out: Text) {
     out.push_str(".set .Loverflow_len, . - .Loverflow_msg\n");
     out.push_str(".Lzero_msg:\n    .ascii \"error: division by zero\\n\"\n");
     out.push_str(".set .Lzero_len, . - .Lzero_msg\n");
+    out.push_str(".Lbounds_msg:\n    .ascii \"error: index out of bounds\\n\"\n");
+    out.push_str(".set .Lbounds_len, . - .Lbounds_msg\n");
     out.push_str(".section .note.GNU-stack,\"\",@progbits\n");
 }
 
@@ -231,7 +335,7 @@ fn functions(borrow p: s.Program, borrow plan: sp.Plan, inout out: Text) {
         // function's first slot. The parameter prefix arrives on the stack.
         let next = inst.base + 1;
         let end = if next < p.funcs.len() { p.function(next).start } else { p.params.len() };
-        let locals = inst.offset(borrow p, end) - inst.offset(borrow p, f.start + f.arity);
+        let locals = inst.offset(borrow p, end) - parameter_end(borrow p, inst);
         reserve(locals, inout out);
         expr(borrow p, inst, f.body, inout out);
         let output = inst.concrete(f.output);

@@ -6,7 +6,7 @@ Work lives on `experiment/panic-contracts`. Each decision below applies only to 
 | --- | --- | --- |
 | 1. Can panic and refinement checks stay small? | Keep checked u64 intervals, explicit `no_panic` and local ordering facts. Generated control flow and native traps agree with the concrete interpreter. | Measure false rejections on indexing and loops. Keep runtime checks while validating the proof rules. |
 | 2. How much data modeling and generic machinery earns its cost? | Keep nominal records with checked field bounds. Both backends share the resolved types and layouts. The [canvas](samples/records.ruex) trial proves an index bound without restating coordinate requirements. | One opaque type parameter works for both records and numbers. Recheck the origin rule and code sharing if adding type-dependent operations or destructors. |
-| 3. Can scoped access express real iteration? | Open. Immutable lexical bindings work. | Traverse Lattice-style adjacency offsets with a borrowed slice, reject invalid access, and compare outdegrees with an edge counter. |
+| 3. Can scoped access express real iteration? | Keep read-only borrowed slices and ordered counting. The [outdegree port](samples/outdegree.ruex) proves a length-relative result bound and passes an independent histogram trial. | Test dynamic input and a compiler workload before deciding how to support mutation or a more general iteration protocol. |
 | 4. Can agents check behavior separately from interfaces? | Keep a separate finite `verify` command. It catches all three [billing mutants](evals/README.md) that pass `diff`. | Try a specification written by an agent that sees only the brief. Measure missed bugs, refusals and time. |
 | 5. Which effects deserve type-level visibility? | Keep arithmetic panic separate from a borrowed Console and a checked `!` for writes. The [report sample](samples/report.ruex) and negative trials exercise propagation and accidental writes. | Measure signature and call-site noise with a second authority before generalizing the effect syntax. |
 | 6. Can an independent backend keep up? | Keep direct x64 alongside host Rue and a separate interpreter for comparison. All three agree on the tested scalar and multiword values, including calls with 16-field records. | Compare on richer data, larger call graphs and the compiler itself. Check runtime speed as well as build latency. |
@@ -52,3 +52,11 @@ Run `python3 bench.py --generics` on x86-64 Linux with GNU `size`. This holds 64
 | 64 | 9,912 | 5,502 | 7.52 ± 0.32 |
 
 Each duplicate cost 70 bytes here. The native backend can share the code because every operation on T depends only on its calling convention. The type checker and host backend preserve each nominal identity. Differential tests pass distinct values through mutual recursion, including a scalar and a one-field record with different return conventions. The timing spread gives no evidence of a compile-time speedup.
+
+## Scoped iteration
+
+The port targets the [actual Lattice edge-list scan](../../examples/lattice/topology.rue), which visits every edge and compares its `before` task. Borrowing is explicit and second class. The native backend passes two words, an address and a length. The array lives in its owner's frame. Neither backend requires a heap allocation for this operation. Reuse, forwarding, nested counts with observable output, malformed length guards, empty lists, and index traps are covered by tests.
+
+A first attempt to lower an owner's length as a method call failed because the seed compiler exposes that method on borrowed views only. The host emitter now uses the known length directly for a local array. The dynamic length remains in the borrowed view. The [behavioral trial](evals/README.md#outdegree) catches four wrong implementations that pass all declared guarantees.
+
+A fresh local 1,000-function probe after adding slices measured 86.09 ± 4.37 ms to check and 165.74 ± 10.36 ms to build. This measures the ongoing cost to scalar code. It does not measure a complete Lattice build.

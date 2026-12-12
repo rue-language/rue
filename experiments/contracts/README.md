@@ -51,9 +51,9 @@ A file has optional record declarations and one or more `fn name(params) -> Type
 
 Value parameters have the form `name: u64` or `name: RecordName`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
 
-`check` and `contracts` accept libraries. Executable emission requires a `main` returning u64 with no numeric arguments. The generated entry prints that value. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
+`check` and `contracts` accept libraries. Executable emission requires a `main` returning u64 with no arguments other than an optional borrowed Console. The generated entry prints that value. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
-**Scope of the claims.** The checker covers modeled arithmetic traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The Rust compiler still seeds this experiment. A reproducible self-host build is an open milestone.
+**Scope of the claims.** The checker covers modeled arithmetic and indexing traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The Rust compiler still seeds this experiment. A reproducible self-host build is an open milestone.
 
 ## A checked data model
 
@@ -112,6 +112,42 @@ python3 bench.py --generics
 
 [The specialization pass](specialize.rue) walks calls starting at every ordinary function. It visits each distinct pair of a generic definition and concrete argument once, including across recursive calls. `instances` reports the nominal types, word counts and native body IDs as JSON Lines. IDs are local to a compilation. The host backend keeps nominally distinct functions. The x64 backend shares code between same-width records after checking. A one-field record and a scalar use different return conventions. Code generation refuses expansion beyond 4,096 generic versions or 262,144 expanded generic syntax nodes. Checking and signature review do not expand generics.
 
+## Scoped borrowing and traversal
+
+The [Lattice implementation](../../examples/lattice/topology.rue) counts the edges leaving a task. Here is the [experimental port](samples/outdegree.ruex).
+
+```rue
+struct Edge { before: u64, after: u64 }
+
+fn outdegree(borrow edges: [Edge], task: u64) -> u64 no_panic
+    ensures result <= edges.len()
+{
+    edges.count_where(|edge| edge.before == task)
+}
+
+fn main() -> u64 no_panic ensures result <= 3 {
+    let edges: [Edge] = [
+        Edge { before: 0, after: 1 },
+        Edge { before: 1, after: 2 },
+        Edge { before: 1, after: 3 }
+    ];
+    outdegree(borrow edges, 1)
+}
+```
+
+The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be u64 or a concrete record. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
+
+`count_where` visits every element once in order. Its scoped binding is visible only in the comparison. The predicate may capture surrounding values and call functions under the usual effect and panic rules. The count never exceeds the length. Indexing `xs[i]` checks the bound at runtime and aborts with status 101 on failure. In a `no_panic` function, use a guard such as `if i >= xs.len() { return 0; }` or an index known to fit a local array. A guard for a different view does not suffice.
+
+One postcondition can be relative to a named input slice. The checker proves `result <= xs.len()` for zero, lengths, counts and calls carrying the same guarantee. It follows immutable bindings and requires both branches to satisfy the promise. When the caller supplies a three-element array, the result has an upper bound of three. Summaries record the zero-based parameter position in `result_le_length_of`, excluding the console. The review command flags a removed bound or a change of the referenced argument.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex run samples/outdegree.ruex --backend x64
+python3 evals/outdegree.py
+```
+
+The sample prints 2. The [graph trial](evals/README.md#outdegree) checks which edges count, a stronger property than the result bound.
+
 ## Authority, effects and the bang
 
 ```rue
@@ -161,6 +197,7 @@ python3 ruex.py --frontend /tmp/ruex verify evals/line_total.ruex --against eval
 ```sh
 python3 -m unittest discover -v
 python3 evals/billing.py
+python3 evals/outdegree.py
 python3 bench.py
 ```
 
