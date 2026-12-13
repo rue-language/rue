@@ -39,6 +39,12 @@ fn pick(x: u64, y: u64) -> u64 no_panic
 
 
 class Interpreter(unittest.TestCase):
+    def test_reserved_names_and_non_ascii_spaces(self):
+        for source in ("fn f(mut:u64)->u64 { mut }", "fn f()->u64 { let interface = 1; 1 }",
+                       "fn f()->u64 { let u64 = 1; u64 }", "fn\u00a0f()->u64 { 0 }"):
+            with self.subTest(source=source), self.assertRaises(SourceError):
+                Program(source)
+
     def test_expression_semantics(self):
         for expression, expected in [
             ("100 - 20 / 2 * 3 - 4 % 3", 69),

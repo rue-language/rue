@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 
+import carry
 from bridge import CMPS, HERE, OPS, Mismatch, certificate, extract, replay, run_lean
 from gold import Compiler, MAX, build_lean, check, compare, inputs, spec_digest
 
@@ -14,6 +15,8 @@ SAMPLES = HERE.parent / "samples"
 THEOREMS = (
     "transfer_sound", "narrow_sound", "infer_sound", "certify_sound", "certify_inhabited",
     "Fast.op_correct", "Fast.run_correct", "Fast.erase_checks",
+    "Plan.lower_correct", "Plan.runCode_correct", "Plan.erase_checks", "Plan.decode_encode",
+    "Plan.bytes_correct", "Plan.bytes_safe",
     "Machine.lower_correct", "execute_correct", "Realizes.compiled", "Law.linked",
     "Laws.advance_correct", "Laws.clockSpec_correct", "Laws.distance_correct", "Laws.saturate_correct",
 )
@@ -37,8 +40,12 @@ def audit_kernel():
     subprocess.run(["lake", "env", "leanchecker", "-v", "RueGold"], cwd=HERE,
                    check=True, timeout=180)
     queries = ["RueGold." + name for name in THEOREMS]
-    fixture = (HERE / "examples/Clock.lean").read_text()
+    bundle = HERE / "examples/clock-plan"
+    core, reference, _ = carry.source_view((SAMPLES / "seconds.ruex").read_bytes(), "advance", "advance")
+    fixture = certificate(core, "advance", reference, carry.checked_bytes(bundle))
+    require((bundle / "Proof.lean").read_bytes() == fixture.encode(), "clock certificate drift")
     queries += ["Replay." + name for name in ("agrees", "machine_safe", "can_erase_checks",
+                                               "emitted", "bytecode", "exact_answer",
                                                "input_matches_export",
                                                "reference_matches_export")]
     text = fixture + "".join(f"\n#print axioms {name}" for name in queries) + "\n"
@@ -157,6 +164,76 @@ def audit_generated(work, native, seed):
             "interval_certified": certified}
 
 
+def audit_packages(work, native, seed):
+    """An independently supplied source and claim must constrain the entire package."""
+    clock = SAMPLES / "seconds.ruex"
+    fixture = HERE / "examples/clock-plan"
+    bundle = work / "candidate"
+    args = dict(frontend=native.frontend, seed=seed.frontend if seed else None)
+    result = carry.build(clock, "advance", bundle, law="advance", exhaustive=True, **args)
+    carry.match_package(bundle, {p.name: p.read_bytes() for p in fixture.iterdir()})
+    require(result["tested"] == 86400 and result["native_rejections"] == 4, result)
+    require(result["arithmetic_sites"] == [
+        {"offset": 37, "op": "-", "omitted_guard": "underflow"},
+        {"offset": 57, "op": "+", "omitted_guard": "overflow"}], result)
+    claim = dict(source=clock, name="advance", folder=bundle, law="advance")
+    obj = work / "clock.o"
+    verified = carry.verify(**claim, output=obj)
+    require(obj.read_bytes().startswith(b"\x7fELF") and verified["embedded_equivalence"], verified)
+    rejects(FileExistsError, carry.verify, **claim, output=obj)
+    rejects(ValueError, carry.verify, **claim, output=bundle / "inside.o")
+    rejects(Mismatch, carry.verify, **claim, expect_source="0"*64)
+    rejects(Mismatch, carry.verify, **claim, expect_spec="0"*64)
+    rejects(Mismatch, carry.verify, clock, "advance", bundle)  # no silent downgrade to safety
+    rejects(ValueError, carry.source_view, clock.read_bytes().replace(
+        b"spec advance {", b"spec advance over [3] through 5 {"), "advance", "advance")
+    rejects(ValueError, carry.source_view,
+            b"fn f(x:u64)->u64 requires x>=1 requires x!=1 { x }", "f", None)
+    source = work / "changed.ruex"
+    source.write_bytes(clock.read_bytes().replace(b"seconds + 60", b"seconds + 59"))
+    rejects(Mismatch, carry.verify, source, "advance", bundle, law="advance")
+
+    # Regenerate the proof locally from the proposed bytes. Even valid,
+    # well-formed plans with the wrong opcode must fail in the kernel.
+    code = carry.checked_bytes(bundle)
+    wrong = bytearray(code)
+    wrong[57] = 17
+    core, reference, _ = carry.source_view(clock.read_bytes(), "advance", "advance")
+    for mutated in (bytes(wrong), code + b"\0", code[:-1]):
+        rejects(Mismatch, replay, work, certificate(core, "advance", reference, mutated))
+        rejects(ValueError, run_lean, core, [], "advance", mutated)
+
+    # No file from an untrusted package is interpreted as Lean or assembly.
+    for filename in ("native.s", "Proof.lean", "claim.json", "core.json", "reference.json", "code.hex"):
+        path = bundle / filename
+        original = path.read_bytes()
+        path.write_bytes((wrong.hex() + "\n").encode() if filename == "code.hex" else original+b" ")
+        unsafe = work / "unverified.o"
+        rejects(Mismatch, carry.verify, **claim, output=unsafe)
+        require(not unsafe.exists(), filename)
+        path.write_bytes(original)
+
+    # Exercise both exact and interval proofs, including a scoped local and
+    # a divisor that would be unsafe if the calling convention ignored its bound.
+    cases = []
+    source.write_text("fn f(x:u64,d:u64)->u64 no_panic requires x<8 requires d>0 requires d<5 "
+                      "{ let y = x + 3; y % d }")
+    for path, name, law in [(SAMPLES / "saturate.ruex", "saturate", "saturate"),
+                            (SAMPLES / "distance.ruex", "distance", "distance"),
+                            (SAMPLES / "ratio.ruex", "divide", None), (source, "f", None)]:
+        target = work / ("package-" + name)
+        built = carry.build(path, name, target, law=law, **args)
+        got = carry.verify(path, name, target, law=law)
+        require(got["plan_sha256"] == built["plan_sha256"], got)
+        cases.append(built["tested"])
+    source.write_text("fn f(x:u64)->u64 { 10 / x }")
+    failed = work / "no-output"
+    rejects(ValueError, carry.build, source, "f", failed, **args)
+    require(not failed.exists(), "unsafe code escaped")
+    return {"proved_packages": len(cases)+1, "native_inputs": sum(cases)+result["tested"],
+            "tampered_files_rejected": 6}
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--frontend", type=Path, required=True)
@@ -171,8 +248,9 @@ def main():
         audit_boundary(work, native, seed)
         generated = audit_generated(work, native, seed)
         laws, witness = audit_laws(work, native, seed)
+        packages = audit_packages(work, native, seed)
         print(json.dumps({"spec_sha256": spec_digest(), "axiom_checks": count, "generated": generated,
-                          "law_cases": laws, "mutation": witness, "seed": bool(seed)}, indent=2))
+                          "packages": packages, "law_cases": laws, "mutation": witness, "seed": bool(seed)}, indent=2))
 
 
 if __name__ == "__main__":

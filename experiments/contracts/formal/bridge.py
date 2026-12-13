@@ -1,6 +1,8 @@
 """Compare independent views of one immutable source file, then replay a proof."""
 from hashlib import sha256
 import json
+import os
+import signal
 from pathlib import Path
 import re
 import subprocess
@@ -34,12 +36,12 @@ def bounds(predicates):
         if type(n) is not int or not 0 <= n <= MAX:
             raise SourceError("expected a word bound")
         if op == "!=":
-            if n == lo:
-                lo += 1
-            elif n == hi:
-                hi -= 1
-            elif lo < n < hi:
-                raise SourceError("interior exclusion")
+            if n == 0:
+                lo = max(lo, 1)
+            elif n == MAX:
+                hi = min(hi, MAX - 1)
+            else:
+                raise SourceError("!= requires zero or the largest word")
         if op in ("==", ">", ">="):
             lo = max(lo, n + (op == ">"))
         if op in ("==", "<", "<="):
@@ -122,8 +124,10 @@ def extract(compiler, path, name, seed=None):
     return core, program
 
 
-def run_lean(core, rows, law=None):
+def run_lean(core, rows, law=None, plan=None):
     payload = dict(core, inputs=rows)
+    if plan is not None:
+        payload["plan"] = list(plan)
     if law is not None:
         payload["law"] = law
     result = subprocess.run([HERE / ".lake/build/bin/rue-gold"], input=canonical(payload),
@@ -134,6 +138,8 @@ def run_lean(core, rows, law=None):
     if (data["function"] != core["function"] or data["declared_no_panic"] != core["no_panic"]
             or len(data["results"]) != len(rows)):
         raise Mismatch("invalid Lean result envelope")
+    if plan is not None and data.get("byte_checks") != len(rows):
+        raise Mismatch("missing bytecode execution checks")
     return data
 
 
@@ -188,7 +194,28 @@ def binding(core, law, label):
     return lines
 
 
-def certificate(core, law=None, reference=None):
+def plan_binding(plan, law):
+    # The payload is the exact sequence produced by the Rue compiler.
+    # This theorem quantifies over inputs, independently of any test rows.
+    chunks = [", ".join(map(str, plan[i:i+16])) for i in range(0, len(plan), 16)]
+    lines = ["def code : List UInt8 :=", "  [" + ",\n   ".join(chunks) + "]", "",
+             "theorem encodable : Plan.valid input = true := by decide +kernel",
+             "set_option maxRecDepth 8192 in",
+             "theorem emitted : Plan.encode input = code := by decide +kernel", "",
+             "theorem bytecode (env) (h : Fits input.inputs env) :",
+             "    ∃ n, Plan.runBytes env code = some n ∧",
+             "      eval env input.body = .ok n ∧ Holds input.post n :=",
+             "  Plan.bytes_safe safe encodable emitted env h", ""]
+    if law:
+        lines.extend(["theorem exact_answer (env) (h : Fits input.inputs env) :",
+                      f"    Plan.runBytes env code = some (Law.{law}.model env) := by",
+                      "  obtain ⟨n, ran, returned, _⟩ := bytecode env h",
+                      "  rw [(input_behavior env h).1, Except.ok.injEq] at returned",
+                      "  rw [returned, ran]", ""])
+    return lines
+
+
+def certificate(core, law=None, reference=None, plan=None):
     """A closed term for the kernel. Do not trust the executable's Boolean result."""
     lines = ["import RueGold", "open RueGold", "", "namespace Replay", "",
              *binding(core, law, "input")]
@@ -215,19 +242,32 @@ def certificate(core, law=None, reference=None):
                       "  rw [execute_correct, execute_correct, (input_behavior env h).1,",
                       "      (reference_behavior env h).1]",
                       "  exact ⟨rfl, rfl⟩", ""])
+    if plan is not None:
+        lines.extend(plan_binding(plan, law))
     return "\n".join([*lines, "end Replay", ""])
 
 
 def replay(work, proof):
     path = work / "Replay.lean"
     path.write_text(proof, encoding="utf-8")
-    # Bound the Lean process itself, even when lake launches it as a child.
-    run = subprocess.run(["lake", "env", "timeout", "-k", "2", "45", "lean",
-                          "-M", "1536", "-s", "65536", "-DwarningAsError=true", path.resolve()],
-                         cwd=HERE, capture_output=True, timeout=60)
+    # Give Lake and its Lean child a single deadline. No GNU timeout
+    # dependency for reviewers on macOS.
+    command = ["lake", "env", "lean", "-M", "1536", "-s", "65536",
+               "-DwarningAsError=true", path.resolve()]
+    with subprocess.Popen(command, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as run:
+        try:
+            log, _ = run.communicate(timeout=45)
+        except subprocess.TimeoutExpired as error:
+            try:
+                os.killpg(run.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            run.communicate()
+            raise RuntimeError("Lean replay exceeded its resource budget") from error
     if run.returncode:
-        output = (run.stdout + run.stderr)[:900].decode(errors="replace")
-        if run.returncode in (124, 137) or any(message in output for message in (
+        output = log[:900].decode(errors="replace")
+        if run.returncode < 0 or run.returncode in (124, 137) or any(message in output for message in (
                 "excessive memory", "stack overflow", "maximum recursion", "timeout", "out of memory")):
             raise RuntimeError("Lean replay exceeded its resource budget")
         raise Mismatch(f"kernel rejected replay: {output}")

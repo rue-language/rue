@@ -107,10 +107,10 @@ def bridge_digest():
     return digest(canonical({p.name: digest(p.read_bytes()) for p in files}))
 
 
-def compare(snapshot, core, parsed, rows, native, bootstrap, law=None):
+def compare(snapshot, core, parsed, rows, native, bootstrap, law=None, plan=None):
     """Execute both Lean semantics and all selected compilers on the same vectors."""
     name = core["function"]
-    result = run_lean(core, rows, law)
+    result = run_lean(core, rows, law, plan)
     answers = result["results"]
     traps = sum(type(v) is not int for v in answers)
     if result["word_checks"] != len(rows) - traps:

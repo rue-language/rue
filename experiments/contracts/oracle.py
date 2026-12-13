@@ -17,6 +17,11 @@ from typing import Callable, Optional, Union
 
 MAX = (1 << 64) - 1
 MAX_INPUT = 16 * 1024 * 1024
+RESERVED = frozenset("""
+    _ borrow fn inout let linear mut if else while loop for in match return yield break
+    comptime continue true false struct enum impl self Self drop pub const checked ptr
+    i8 i16 i32 i64 u8 u16 u32 u64 bool type f32 f64 interface unchecked
+""".split())
 TOKEN = re.compile(r'[ \t\r\n]+|//[^\n]*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'
                    r"[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
                    r"->|=>|==|!=|<=|>=|[(){}\[\]:;,.!=+*/%<>|-]|.")
@@ -120,7 +125,7 @@ class Parser:
         located = "spec" in source
         for match in TOKEN.finditer(source):
             token = match.group()
-            if token.isspace() or token.startswith("//"):
+            if token[0] in " \t\r\n" or token.startswith("//"):
                 continue
             if located:
                 self.positions.append(match.start())
@@ -146,7 +151,7 @@ class Parser:
 
     def name(self):
         token = self.take()
-        if token == "_" or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", token):
+        if token in RESERVED or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", token):
             raise SourceError(f"expected name, found {token!r}")
         return token
 
@@ -184,8 +189,10 @@ class Parser:
         return token
 
     def type_name(self, type_parameter):
+        if self.accept("u64"):
+            return "u64"
         name = self.name()
-        if name not in ("u64", type_parameter) and name not in self.records and name not in self.enums:
+        if name != type_parameter and name not in self.records and name not in self.enums:
             raise SourceError(f"unknown type {name!r}")
         return name
 
@@ -248,7 +255,7 @@ class Parser:
                 raise SourceError(f"duplicate variant {name}.{tag}")
             payload = bound = None
             if self.accept("("):
-                payload = self.name()
+                payload = "u64" if self.accept("u64") else self.name()
                 if payload == "u64":
                     bound = self.scalar_bound()
                 elif payload not in self.records:

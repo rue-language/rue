@@ -81,6 +81,19 @@ def requestedLaw (j : Json) : Decode (Option Law) := do
   | .ok (.str "saturate") => return some Law.saturate
   | _ => throw "unknown law"
 
+def requestedPlan (j : Json) (program : Program) : Decode (Option Machine.Code) := do
+  let .ok data := j.getObjVal? "plan" | return none
+  let xs ← data.getArr?
+  if xs.size > 4096 then throw "word plan too large"
+  let bytes ← xs.mapM fun x => do
+    let n ← x.getNat?
+    if n > 255 then throw "invalid byte"
+    return UInt8.ofNat n
+  if !Plan.valid program || Plan.encode program != bytes.toList then
+    throw "compiler bytes differ from Lean lowering"
+  let some code := Plan.decode bytes.toList | throw "invalid word plan"
+  return some code
+
 def request (j : Json) : Decode Json := do
   let name ← (← j.getObjVal? "function").getStr?
   let marked ← (← j.getObjVal? "no_panic").getBool?
@@ -89,6 +102,7 @@ def request (j : Json) : Decode Json := do
   let e ← expr? 512 ranges.size (← j.getObjVal? "body")
   let law ← requestedLaw j
   let program : Program := ⟨ranges.toList, post, e⟩
+  let plan ← requestedPlan j program
   if let some l := law then
     if !marked || program.inputs != l.program.inputs || post != l.program.post then
       throw "law requires the reviewed domain, result bounds and no_panic"
@@ -98,12 +112,16 @@ def request (j : Json) : Decode Json := do
   let mut results := #[]
   let mut counterexample := Json.null
   let mut wordChecks := 0
+  let mut byteChecks := 0
   for row in rows do
     let args ← input? ranges row
     let checked := eval args e
     if let .ok n := checked then
       if (Fast.run (args.map UInt64.ofNat) e).toNat != n then throw "word arithmetic disagreement"
       wordChecks := wordChecks + 1
+      if let some code := plan then
+        if Plan.runCode args code != some n then throw "unchecked word plan disagreement"
+        byteChecks := byteChecks + 1
     let outcome := formatResult checked
     if formatResult (execute args e) != outcome then throw "stack machine disagreement"
     if let some l := law then
@@ -116,7 +134,8 @@ def request (j : Json) : Decode Json := do
     | some r => toJson [r.lo, r.hi]
   let linked := law.any (fun l => decide (program = l.program))
   return Json.mkObj [("linked", toJson linked), ("counterexample", counterexample),
-    ("function", .str name), ("declared_no_panic", toJson marked), ("word_checks", toJson wordChecks),
+    ("function", .str name), ("declared_no_panic", toJson marked),
+    ("word_checks", toJson wordChecks), ("byte_checks", toJson byteChecks),
     ("certified", toJson (certify ranges.toList post e)), ("inferred", inferred),
     ("results", .arr results)]
 

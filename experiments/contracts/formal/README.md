@@ -1,5 +1,7 @@
 # An executable specification for scalar Rue
 
+For a guided first run, see [how to review Rue](../REVIEW.md). The [proof-carrying compiler](CARRY.md) now proves the behavior of the exact unchecked word bytes as well as the scalar expression. You can verify a [complete example](examples/clock-plan/claim.json) without a Rue compiler.
+
 Start with [the clock](../samples/seconds.ruex). One function subtracts 86,340 near midnight and adds 60 otherwise. Its isolated Rue `spec` uses a remainder. The specification in [Laws.lean](RueGold/Laws.lean) asks a third question in mathematical naturals.
 
 ```lean
@@ -24,7 +26,7 @@ lake env leanchecker -v RueGold
 cd ..
 ```
 
-To check actual source, use x86-64 Linux, Python 3.9+, `cc`, GNU `timeout` and the [rebuilt experimental compiler](../README.md#rebuild-the-compiler). In the commands below `/tmp/ruex` is the seed. Omit `--seed` to run with just the self-hosted compiler.
+To check actual source, use x86-64 Linux, Python 3.9+, `cc` and the [rebuilt experimental compiler](../README.md#rebuild-the-compiler). In the commands below `/tmp/ruex` is the seed. Omit `--seed` to run with just the self-hosted compiler.
 
 ```sh
 frontend=/tmp/rue-native/stage3
@@ -68,7 +70,7 @@ The latter two have direct proofs even though the interval checker is inconclusi
 1. [The native compiler](../native/core.ruex) checks the module, then emits [one scalar tree](../native/IR.md#checked-scalar-export). The [bridge](bridge.py) reconstructs it from the independent Python parser, compares canonical bytes including the newline and checks the public contracts. For a selected reference it also checks spec byte offsets and extracts the isolated source from the same snapshot.
 2. [Core](RueGold/Core.lean) evaluates word expressions left to right in mathematical naturals. It checks every intermediate result. A fault stops evaluation immediately. [The stack machine](RueGold/Machine.lean) instead lowers to instructions. It shares the primitive operations. `Machine.lower_correct` covers arbitrary continuations, environments and operand stacks. `execute_correct` preserves both the answer and the first fault.
 3. [Transfer](RueGold/Transfer.lean), [Refine](RueGold/Refine.lean) and [Checker](RueGold/Checker.lean) define the executable analysis. `transfer_sound` covers arithmetic. `narrow_sound` ensures the taken branch keeps every possible input. `infer_sound` lifts these results to expressions. `certify_sound` proves safety when checking succeeds and `certify_inhabited` supplies a witness.
-4. [Fast](RueGold/Fast.lean) evaluates with `UInt64` operations and no arithmetic guards. `Fast.run_correct` covers successful executions. `Fast.erase_checks` lifts this to **all** allowed inputs of a safe function. The default native backends retain runtime checks. The theorem justifies erasure in this word model only.
+4. [Fast](RueGold/Fast.lean) evaluates with `UInt64` operations and no arithmetic guards. `Fast.run_correct` covers successful executions. `Fast.erase_checks` lifts this to **all** allowed inputs of a safe function. The default native backends retain runtime checks. [Plan](RueGold/Plan.lean) proves that the separately emitted word program also preserves the answer on every admissible input, through actual decoding. Native assembly remains outside the theorem.
 5. [Replay](examples/Clock.lean) reconstructs a closed term. The kernel checks that [Wire.encode](RueGold/Wire.lean) produces the exact UTF-8 bytes of each export. It then checks either a reduction of `certify` or an equality to a proved term. Short literal chunks keep kernel reduction costs down. The JSON decoder and hash comments do not serve as proof rules.
 6. [The driver](gold.py) also compares concrete executions across the Lean evaluator, stack machine, Python interpreter, native ELF and assembly, and optionally seed assembly. It checks the unchecked evaluator on every successful row. Division and remainder by zero are distinct in Lean and Python. The native runtime uses one diagnostic for both. The [audit](audit.py) replays the library, checks axiom dependencies against `propext`, `Quot.sound` and `Classical.choice`, exercises all 30 comparison/arithmetic combinations, and tries to reuse invalid proofs.
 

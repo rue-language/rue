@@ -1,0 +1,30 @@
+{
+  "arithmetic_sites": [
+    {
+      "offset": 37,
+      "omitted_guard": "underflow",
+      "op": "-"
+    },
+    {
+      "offset": 57,
+      "omitted_guard": "overflow",
+      "op": "+"
+    }
+  ],
+  "claim": "advance",
+  "embedded_equivalence": true,
+  "files": {
+    "Proof.lean": "a5e3d5eec0d6bb70179c519b894905c72e4ed3aace2a6c9024f36bfc235982a6",
+    "code.hex": "c76d53f534de2ca9de62a17252e6a1b85a70273d1b24c10b5821b86d1ec7155c",
+    "core.json": "ac58b558a06a3ac9a57036cd2df5d8396050644ceed200b8fbff9b9113b775b4",
+    "native.s": "e24e27e1c1a644beb58318d52129a642c5e91ccdd8c3eb16706d57752b24f5a0",
+    "reference.json": "615547f0a2a9a1d96e6fb74b4a2b7fdc8b9922a9744f0bd3ef95cf9ea82a3566"
+  },
+  "function": "advance",
+  "plan_bytes": 60,
+  "plan_sha256": "3d4ead43d5f50e575759d2c39e91c55d37cdb9757b15440694120f26a8b22714",
+  "proof": "Replay.bytecode",
+  "schema": "rue.word.v1",
+  "source_sha256": "6b44526de73e7e155598805306d74ba906d57b9f92cd9bce41b336157461312a",
+  "spec_sha256": "43f07f7cbf78c83bf353f40ad8040689c695589551560d4f8506c13546979776"
+}
