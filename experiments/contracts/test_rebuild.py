@@ -193,7 +193,43 @@ fn f(a:u64,b:u64)->u64 no_panic requires a < 10 ensures result < 10 {
                 self.assertFalse(core["no_panic"])
                 self.assertEqual(core["body"], ["if", cmp, v(0), v(1), ["bin", op, v(0), v(1)], ["lit", 0]])
 
-    def test_core_rejects_unsupported_features_before_json(self):
+    def test_plan_operators_and_arms(self):
+        left = b"\x02" + (0).to_bytes(8, "little")
+        right = b"\x02" + (1).to_bytes(8, "little")
+        high = b"\x01" + b"\xff"*8
+        for op, a in enumerate(("+", "-", "*", "/", "%"), 16):
+            for branch, cmp in enumerate(("==", "!=", "<", "<=", ">", ">="), 32):
+                # Unmarked functions can export candidates, including ones
+                # with a possible trap. They still require a separate proof.
+                self.input.write_text(f"fn f(x:u64,y:u64)->u64 {{ if x {cmp} y {{ y {a} x }}"
+                                      " else { 18446744073709551615 } }")
+                plan = subprocess.check_output([self.stage, "plan", self.input, "f"], timeout=5)
+                self.assertEqual(plan, left + right + bytes([branch]) + right + left + bytes([op, 0])
+                                 + high + b"\0\0", (cmp, a))
+
+    def test_plan_local_scope_and_guard(self):
+        self.input.write_text("""
+fn f(a:u64, b:u64)->u64 no_panic {
+    let x = a;
+    if b == 0 { return x; }
+    let y = x / b;
+    if y > 81985529216486895 { y } else { b }
+}""")
+        def load(i):
+            return b"\x02" + i.to_bytes(8, "little")
+
+        # Enter x, test b, return x or bind y. The inner branch must
+        # finish before leaving y, and only then can execution leave x.
+        expected = (load(0) + bytes([3]) + load(2) + b"\x01" + bytes(8) + bytes([32])
+                    + load(0) + bytes([0]) + load(0) + load(2) + bytes([19, 3])
+                    + load(0) + bytes.fromhex("01 ef cd ab 89 67 45 23 01") + bytes([36])
+                    + load(0) + bytes([0]) + load(3) + bytes([0, 4, 0, 4, 0]))
+        for n in (1, 2, 3):
+            plan = subprocess.check_output([self.out / f"stage{n}", "plan", self.input, "f"],
+                                           timeout=5, env={"PATH": ""})
+            self.assertEqual(plan, expected)
+
+    def test_core_and_plan_reject_unsupported_features_before_output(self):
         for code, src in [
             (222, "fn other()->u64 {0}"),
             (107, "fn f<T>(x:T)->T {x}"),
@@ -207,6 +243,8 @@ fn f(a:u64,b:u64)->u64 no_panic requires a < 10 ensures result < 10 {
             self.assertEqual(run.returncode, 1)
             self.assertRegex(run.stdout, rb"^error %d at byte [0-9]+, .+\n$" % code)
             self.assertNotIn(b"{", run.stdout)
+            plan = subprocess.run([self.stage, "plan", self.input, "f"], capture_output=True, timeout=5)
+            self.assertEqual((plan.returncode, plan.stdout, plan.stderr), (1, run.stdout, b""))
 
     def test_build_refuses_symlinks_and_input_collisions(self):
         out = self.work / "unsafe"

@@ -1,0 +1,62 @@
+// Binary input to the proof checker. This pass emits a candidate plan,
+// including for unmarked functions. No instruction may be trusted until
+// a separate proof establishes safety and checks the exact encoding.
+
+// The core validator admits only arithmetic and comparison operators.
+fn plan_opcode(op:u64)->u64 no_panic ensures result <= 37 {
+    if op == 43 { return 16; } // +
+    if op == 45 { return 17; } // -
+    if op == 42 { return 18; } // *
+    if op == 47 { return 19; } // /
+    if op == 37 { return 20; } // %
+    if op == 260 { return 32; } // ==
+    if op == 261 { return 33; } // !=
+    if op == 60 { return 34; } // <
+    if op == 262 { return 35; } // <=
+    if op == 62 { return 36; } // >
+    37 // >=
+}
+
+fn plan_expr!(borrow out:Console, borrow db:[Node], first:u64, scope:u64, id:u64)->u64 {
+    let e = db[id];
+    if e.op <= 11 {
+        let value = if e.op == 10 {
+            out.write!(1);
+            e.x
+        } else {
+            out.write!(2);
+            core_slot(borrow db, first, scope, e.x)
+        };
+        elf_le!(borrow out, value, 8)
+    } else {
+        if e.op == 20 {
+            let init = plan_expr!(borrow out, borrow db, first, scope, e.y);
+            out.write!(3);
+            let body = plan_expr!(borrow out, borrow db, first, e.x, e.z);
+            out.write!(4);
+            0
+        } else {
+            plan_infix!(borrow out, borrow db, first, scope, e)
+        }
+    }
+}
+
+fn plan_infix!(borrow out:Console, borrow db:[Node], first:u64, scope:u64, e:Node)->u64 {
+    let op = if e.op == 17 { db[e.x] } else { e };
+    let left = plan_expr!(borrow out, borrow db, first, scope, op.x);
+    let right = plan_expr!(borrow out, borrow db, first, scope, op.y);
+    out.write!(plan_opcode(op.op));
+    if e.op != 17 { return 0; }
+    // Each arm ends with halt. The enclosing block then continues.
+    let yes = plan_expr!(borrow out, borrow db, first, scope, e.y);
+    out.write!(0);
+    let no = plan_expr!(borrow out, borrow db, first, scope, e.z);
+    out.write!(0);
+    0
+}
+
+fn plan!(borrow out:Console, borrow db:[Node], f:Node)->u64 {
+    let body = plan_expr!(borrow out, borrow db, f.x, sig_last(f), f.z);
+    out.write!(0);
+    0
+}

@@ -80,6 +80,20 @@ The parser processes one function at a time in declaration order. Children prece
 
 Parameters begin at slot zero. A let initializer uses the surrounding scope. Its body places the new binding at slot zero, shifting the rest by one. Export visits both branches even if the checker knows one is unreachable. Missing names, unsupported signatures and unsupported bodies fail before serialization. The target has pure u64 parameters and result, with no calls, effects or type parameters. The `no_panic` marker is optional.
 
+## Word code
+
+The [plan emitter](plan.ruex) runs after the same validation as `core`. Its stdout is binary. Only use it on success. An unmarked function can produce a candidate even if some inputs panic. The [consumer](../formal/CARRY.md) requires a proof for the whole domain before it can omit runtime checks.
+
+| Decimal opcode | Operation |
+| --- | --- |
+| 0 | End the current block. Branch arms and the top-level program each have their own terminator. |
+| 1, 2 | Push a literal or load a slot. An eight-byte little-endian unsigned operand follows. |
+| 3, 4 | Pop an operand into a new slot zero, or remove the newest slot while preserving the result. |
+| 16, 17, 18, 19, 20 | Add, subtract, multiply, divide or take the remainder. Pop right and then left. |
+| 32, 33, 34, 35, 36, 37 | Compare two words using `==`, `!=`, `<`, `<=`, `>` or `>=`. Only the selected arm executes. |
+
+The encoding of a branch is the opcode followed by the full yes block, the full no block and the enclosing continuation. The program starts with the parameter slots in declaration order and an empty operand stack. The contract travels separately from the bytes. See [Plan.lean](../formal/RueGold/Plan.lean) for the executable decoder, machine and round-trip theorem.
+
 ## Pass entry points
 
 Each checking pass returns 1 for success and 0 after recording the first error via `invalid!(inout db, at, code)`. [Diagnostic messages](diagnostic.ruex) group errors by pass. Codes 100–199 cover declarations, 200–299 parsing, 300–399 types and effects, 400–499 contracts, 500 specialization limits and 600–699 specifications.

@@ -1,6 +1,6 @@
 # Panic guarantees in the compiler
 
-The seed and each native generation check the compiler's own `no_panic` declarations. The [rebuild](README.md#what-rebuild-means) compares their interfaces. The current compiler checks 198 of 469 functions. At `bb5ad0b` it checked 31 of 352. See `no_panic_functions` in `report.json` for the current count, or run `./stage3 contracts compiler.ruex` in the build directory to inspect individual functions.
+The seed and each native generation check the compiler's own `no_panic` declarations. The [rebuild](README.md#what-rebuild-means) compares their interfaces. The current compiler checks 199 of 473 functions. At `bb5ad0b` it checked 31 of 352. See `no_panic_functions` in `report.json` for the current count, or run `./stage3 contracts compiler.ruex` in the build directory to inspect individual functions.
 
 * [Name indexing](module.ruex) and [lookup](arena.ruex) check token spans, hash inputs, bucket offsets and collision links. Decimal parsing checks multiplication by ten before adding the next digit.
 * [Interval arithmetic](interval.ruex), [path guards](guard.ruex) and the [verifier](verify.ruex) are checked through `verify!`. An unavailable fact cannot establish a bound. The proof visitor takes a checked 0 or 1 flag for whether the function under analysis declares `no_panic`.

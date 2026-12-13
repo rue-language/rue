@@ -1,5 +1,5 @@
 // Export only the checked scalar fragment. Find the first unsupported
-// expression before writing any JSON, including in dead branches.
+// expression before writing any JSON or plan bytes, including in dead branches.
 fn core_unsupported_pair(borrow db:[Node], left:u64, right:u64)->u64 {
     let bad = core_unsupported(borrow db, left);
     if bad != 0 { return bad; }
@@ -95,6 +95,7 @@ fn core!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow 
     }
     let bad = core_unsupported(borrow db, f.z);
     if bad != 0 { return report!(borrow out, borrow source, borrow tokens, db[bad].at, 108); }
+    if request_mode(borrow source) == 9 { return plan!(borrow out, borrow db, f); }
     out.write!("{\"function\":");
     let name = json_name!(borrow out, borrow source, tokens[f.at]);
     out.write!(",\"no_panic\":");
