@@ -11,7 +11,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
-from applications.midi import sweep as midi
+from applications.midi import polyphony, sweep as midi
 from formal.data import check_data as data
 from formal.data.shapes import programs
 from formal.flow import check as flow
@@ -283,14 +283,105 @@ def scan_check(work, compiler):
     return plan
 
 
+def loan_check(work, compiler):
+    path = EXAMPLES/"observe.ruex"
+    pinned = json.loads((EXAMPLES/"observe.json").read_text())
+    require(data.encode(data.definitions(Program(path.read_text()))) == data.encode(pinned),
+            "observe differs from its proven body")
+    values = (0, 1, 255, 256, 32768, 65535)
+    rows = [[a, b] for a in values for b in values]
+    results = compare(path, "observe", rows, compiler)
+    for row, answer in zip(rows, results):
+        require(answer["value"] == ["record", "Readings", row] and not answer["output"],
+                ("wrong snapshot", row, answer))
+    # Both reads are legal after the set, but then the old reading is lost.
+    wrong = work/"late.ruex"
+    wrong.write_text(path.read_text().replace("before: saved", "before: inspect(borrow log[0])"))
+    require(data.encode(data.definitions(Program(wrong.read_text()))) != data.encode(pinned),
+            "late read still matched the pin")
+    late, = compare(wrong, "observe", [[65535, 1]], compiler)
+    require(late["value"] == ["record", "Readings", [1, 1]], "snapshot mutation")
+
+    order = EXAMPLES/"order.ruex"
+    good, = compare(order, "main", [[]], compiler)
+    require(good["value"] == 131070 and bytes(good["output"]) == b"1\n2\n3\n", "index order")
+    fail = work/"trap.ruex"
+    fail.write_text(order.read_text().replace("index!(borrow out, 1)", "index!(borrow out, 1) + 1"))
+    bad, = compare(fail, "main", [[]], compiler)
+    require(bad == {"error": "out of bounds", "output": list(b"1\n")}, "index trap order")
+    return {"pairs": len(rows), "mutation": {"expected": [65535, 1], "actual": late["value"][2]},
+            "index_output": good["output"], "trap_prefix": bad["output"]}
+
+
+def loan_terms():
+    """Handwritten terms exercise permissions without either source parser."""
+    n = ["number", 0]
+    ref = ["loan", ["index", "xs", n]]
+    def call(*args):
+        return ["call", "f", list(args), False, False]
+
+    def block(*stmts):
+        return ["block", list(stmts), n]
+
+    def trial(expr, ok, *, reverse=False):
+        params = [["x", "&u64"], ["y", "u64"]]
+        if reverse:
+            params.reverse()
+        src = dict(types=[], functions=[
+            dict(name="f", params=params, result="u64", body=["name", "x"]),
+            dict(name="test", params=[], result="u64", body=["block", [
+                ["let", "xs", ["buffer", "u64"]], ["push", "xs", [None, n]],
+                ["let", "ys", ["buffer", "u64"]], ["mut", "z", "u64", 0, 2**64-1, n]], expr])])
+        try:
+            r = data.run_lean(src, "test", [[]])
+        except ValueError as error:
+            require(not ok and "Lean declined" in str(error), (error, expr))
+            return
+        require(ok and r["results"][0].get("value") == 0, ("wrong acceptance", expr, r))
+
+    invalid = [call(n, n), call(["loan", n], n), call(["borrow", "xs"], n),
+               call(["loan", ["name", "z"]], n), call(["block", [], ref], n),
+               call(ref, ["if", ["bool", False], ref, n]), ref,
+               block(["let", "escaped", ref]), block(["push", "xs", [None, ref]]),
+               call(["borrow", "z"], block(["assign", "z", n]))]
+    for expr in invalid:
+        trial(expr, False)
+    count = len(invalid)
+    for mutation in (["set", "xs", [n, n]], ["push", "xs", [None, n]]):
+        for body in (block(mutation), ["if", ["bool", False], block(mutation), n],
+                     call(["borrow", "z"], block(mutation))):
+            trial(call(ref, body), False)
+            trial(call(body, ref), False, reverse=True)
+            trial(call(["loan", ["index", "xs", body]], n), False)
+            count += 3
+    trial(call(ref, block(["push", "ys", [None, n]])), True)
+    trial(call(ref, call(ref, n)), True)
+    entry = dict(types=[], functions=[dict(name="main", params=[["x", "&u64"]],
+                                            result="u64", body=["name", "x"])])
+    try:
+        data.run_lean(entry, "main", [[7]])
+    except ValueError as error:
+        require("invalid entry parameters" in str(error), error)
+    else:
+        raise data.Different("loan escaped through entry ABI")
+    return {"rejected": count + 1, "accepted": 2}
+
+
 def lean_proofs(plan):
     subprocess.run(["lake", "env", "leanchecker", "-v", "RueData"], check=True,
                    cwd=HERE, stdout=sys.stderr, timeout=240)
-    # Recheck the serialized fixture even if the cached library predates it.
-    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "RueData/Pin.lean"],
-                   check=True, cwd=HERE, stdout=sys.stderr, timeout=90)
-    names = ["RueData.record_projection", "RueData.variant_selection", "MIDI.round_trip", "MIDI.all_bytes"]
+    # Recheck both serialized fixtures even after a cached build.
+    for module in ("Pin", "Observe"):
+        subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", f"RueData/{module}.lean"],
+                       check=True, cwd=HERE, stdout=sys.stderr, timeout=90)
+    names = ["RueData.record_projection", "RueData.variant_selection", "MIDI.round_trip", "MIDI.all_bytes",
+             "Polyphony.pinned", "Polyphony.checked_slot", "Polyphony.same_counter", "Polyphony.all_slots"]
+    names.extend("RueData." + name for name in (
+        "acceptsScalar_iff restrict_lookup reserve_shared reserve_other reserve_nested "
+        "reserve_rejects_writes loan_once loan_direct_only").split())
     for prefix, theorems in {
+            "Handle": "fits round_trip subloan compose bytes_read stack_read wrong_offset",
+            "Observe": "well_typed decoded snapshot",
             "Sample": "well_typed decoded latest_ready latest_empty latest_failed",
             "Layout": "overlay_length overlay_slot payload_minimal slot_in_stride pack_length "
                       "read_pack pack_variant pack_append disjoint_elements load_pack packed_reads",
@@ -300,8 +391,13 @@ def lean_proofs(plan):
     changed = list(plan)
     changed[9] = 10
     # Only integer byte lists derived locally enter the Lean command.
+    # The two independent pins each have a CLI named main. Include only
+    # the note proof namespace in the combined dependency inspection.
+    note = (MIDI.parent/"NoteSlot.lean").read_text()
+    note = note[note.index("namespace Polyphony"):note.index("end Polyphony") + len("end Polyphony")]
     source = f"""import RueData
 {(MIDI.parent/"Bend.lean").read_text()}
+{note}
 open RueData.Scan
 example : accepts 0 {list(plan)} = true := by decide +kernel
 example : accepts 0 {changed} = false := by decide +kernel
@@ -330,10 +426,16 @@ def audit(work, frontend=None):
                   audited_theorems=lean_proofs(plan), samples=sample_check(work, compiler),
                   malformed=reject_bad_terms(), generated=generated_shapes(work, compiler),
                   copies=copy_check(work, compiler),
+                  observations=loan_check(work, compiler), loans=loan_terms(),
+                  polyphony=polyphony.sweep(frontend, work), counters=polyphony.proof(frontend),
                   packets=packet_check(work, compiler), midi=midi_check(compiler),
                   recording=frame_check(work, compiler), bend=midi.proof(frontend))
     if compiler:
         report["native_midi"] = midi.sweep(compiler.frontend, work)
+        probe = subprocess.run([sys.executable, ROOT/"evals/loan_guard.py", "--frontend",
+                                compiler.frontend], text=True, capture_output=True, timeout=60, check=True)
+        report["guard_pages"] = probe.stdout.splitlines()
+        require(len(report["guard_pages"]) == 2, "missing a native loan probe")
     return report
 
 

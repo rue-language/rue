@@ -106,6 +106,16 @@ def quick():
         require(code == 0 and bytes(out) == want, "MIDI velocity check")
     print("PASS  A 26-byte MIDI frame. Middle C ends at tick 480. The deliberate bug turns it on again.")
 
+    from applications.midi import polyphony
+    readings = Program((ROOT / "formal/data/examples/observe.ruex").read_text())
+    value = readings.run("observe", 65535, 1)
+    require(data.encode_value(value) == ["record", "Readings", [65535, 1]], "loan snapshot")
+    out = bytearray()
+    status = Program(polyphony.compose()).run(input_bytes=polyphony.CHORD, write=out.extend,
+                                              emit=lambda n: out.extend(f"{n}\n".encode()), fuel=200000)
+    require(status == 0 and bytes(out) == polyphony.EXPECTED, "MIDI polyphony")
+    print("PASS  Saved reading 65535 survived replacement by 1. Four notes overlapped at tick 60.")
+
 
 def data_review(work, native):
     from formal.data import audit_data
@@ -119,7 +129,13 @@ def data_review(work, native):
     copies = r["copies"]
     print(f"PASS  {copies['programs']} copy programs over {copies['distinct_strides']} distinct"
           f" strides matched {copies['numbers']:,} expected numbers.")
+    print(f"PASS  Lean proved the two readings for every u16 pair. Rejected {r['loans']['rejected']}"
+          " invalid loan programs. All 2,048 MIDI counters have distinct channel/key pairs.")
+    stats = r["polyphony"]
+    print(f"PASS  {stats['model_cases']} note analysis inputs matched the model.")
     if native:
+        print(f"PASS  Both guard-page probes and {stats['framed_cases'] + stats['cli_cases']:,}"
+              " note analysis cases per backend. Removing the channel changed busy ticks from 120 to 90.")
         m = r["native_midi"]
         print(f"PASS  Each backend matched {r['packets']['heap_bytes']} raw heap bytes across growth"
               f" and replacement, plus {m['framed_cases']+m['cli_cases']:,} MIDI cases.")
