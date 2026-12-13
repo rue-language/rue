@@ -937,6 +937,33 @@ def write_lifecycle_tests(directory):
     close(process)
 
 
+def alias_name_tests(process, directory):
+    """A token that reaches a declaration under another name is not a use of it."""
+    root = write_program(directory, "alias", {
+        "main.rue": (
+            'const util = @import("util.rue");\nconst choose = util.pick;\n\n'
+            "enum Mode { A, B }\n\nconst MODE: Mode = Mode.B;\n\n"
+            "fn main() -> i32 {\n    let m = match MODE {\n        Mode.A => 1,\n        Mode.B => 2,\n    };\n"
+            "    choose(1, 2) + util.pick(3, 4) + m\n}\n"
+        ),
+        "util.rue": "pub fn pick(a: i32, b: i32) -> i32 { a + b }\n",
+    }) / "main.rue"
+    # `match MODE` constructs `Mode.B` through the inlined constant; it is
+    # reported separately, never listed as a use of the variant.
+    result = program_call(process, "alias-variant", "references", {"root": str(root), "name": "Mode.B"})
+    assert [row[:2] for row in next(iter(result["sites"].values()))] == [[11, 14]], result
+    assert [row[1][:2] for row in result["coverage"]["throughOtherNames"]] == [[9, 19]], result
+    # The call through `choose` resolves to `pick`, but renaming `pick`
+    # must not rewrite the `choose` token; the alias's own `util.pick` is an
+    # unverified same-named token the caller can include.
+    result = program_call(process, "alias-rename", "rename", {
+        "root": str(root), "name": "util.rue::pick", "newName": "chosen", "unverified": "include", "commit": True,
+    })
+    assert result["committed"] is True, result
+    text = root.read_text(encoding="utf-8")
+    assert "const choose = util.chosen;" in text and "choose(1, 2) + util.chosen(3, 4)" in text, text
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -948,6 +975,7 @@ def program_tool_tests():
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
         argument_validation_tests(process, directory)
+        alias_name_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)
