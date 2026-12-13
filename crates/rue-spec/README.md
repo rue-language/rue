@@ -115,11 +115,11 @@ crash that a `known_bug` or `preview` marker cannot absorb. The field excludes
 `runtime_exit_code`; `expected_stdout` and `stderr_contains` still check what
 the program wrote before the trap. The CLI corpus accepts the same field with
 the same meaning. The oracle differential reports such cases as ineligible
-(`unreachable trap signal`): it does not compare native signal deaths, and the
-oracle does not model the reads that reach this trap today (a `ptr mut !` read
-stops at its PointerRead model gap). A read through a pointer to an
-uninhabited type traps this way by rule (9.2:6f), and the cases in
-`runtime/pointers.toml` pin it.
+(`unreachable trap signal`): it does not compare native signal deaths. No
+corpus case uses the field today. A read through a pointer to an uninhabited
+type, which once ended in this trap, is a runtime panic by rule (9.2:6f): its
+cases in `runtime/pointers.toml` use `runtime_error = "read of uninhabited
+type"`.
 
 #### Preview Feature Tests
 

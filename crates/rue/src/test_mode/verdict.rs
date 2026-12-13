@@ -38,6 +38,7 @@ const TRAP_MESSAGES: &[(&str, &str)] = &[
     ("error: integer cast overflow", "intcast_overflow"),
     ("error: index out of bounds", "bounds_check"),
     ("error: invalid UTF-8", "invalid_utf8"),
+    ("error: read of uninhabited type", "uninhabited_read"),
     ("stack overflow", "stack_overflow"),
 ];
 
@@ -592,6 +593,7 @@ mod tests {
             ("error: integer cast overflow\n", "intcast_overflow"),
             ("error: index out of bounds\n", "bounds_check"),
             ("error: invalid UTF-8\n", "invalid_utf8"),
+            ("error: read of uninhabited type\n", "uninhabited_read"),
             ("stack overflow\n", "stack_overflow"),
             ("segmentation fault at 0x0\n", "segfault"),
             ("segmentation fault at 0xdead0000\n", "segfault"),

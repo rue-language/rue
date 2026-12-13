@@ -303,13 +303,13 @@ fn main() -> i32 {
 exit_code = 42
 
 # 9.2:6f — a read through a pointer to an uninhabited type has no value to
-# produce and traps (RUE-2548). The trap is the `Unreachable` terminator a
-# `ptr mut !` read has always ended in: the process dies of SIGTRAP (AArch64
-# `brk`) or SIGILL (x86-64 `ud2`), not a `@panic` or a built-in runtime error,
-# so no runtime assertion here can name it. Each case pins the divergence the
-# trap follows from instead: control does not continue past the read, so the
-# statement after it is unreachable. The CFG shape itself (no memory access,
-# an `Unreachable` terminator) is pinned in rue-compiler's integration tests.
+# produce. Once its operand has been evaluated, the read is a runtime panic
+# (8.0:1, B.2:6): it accesses no memory, prints
+# `error: read of uninhabited type`, and exits 101 (RUE-2548). These first
+# cases pin the divergence at compile time: control does not continue past
+# the read, so the statement after it is unreachable. The CFG shape itself
+# (the panic call in place of the memory access, no fall-through) is pinned in
+# rue-compiler's integration tests.
 [[case]]
 name = "{read}_uninhabited_{shape}_diverges"
 spec = ["9.2:6f", "9.2:6d"]
@@ -341,9 +341,10 @@ params = [
   { read = "ptr_read_unaligned", shape = "zero_variant_enum", decl = "enum E {}", pointee = "E", spec_extra = ["9.2:14k"] },
 ]
 
-# 9.2:6f near misses: `[!; 0]` has exactly one value, a struct whose only
-# `!`-mentioning field is a zero-length array is inhabited, and so is an enum
-# with one variant that can be built. Each read completes and yields its value.
+# 9.2:6f near misses: `[!; 0]` has exactly one value, a struct none of whose
+# fields has an uninhabited type (its only `!`-mentioning field is a `[!; 0]`)
+# is inhabited, and so is an enum with one variant that can be built. Each
+# read completes and yields its value.
 [[case]]
 name = "ptr_read_zero_length_never_array_completes"
 spec = ["9.2:6f", "9.2:6b", "9.2:14k"]
@@ -396,11 +397,12 @@ exit_code = 18
 # The `F.A(_)` arms bind an uninhabited payload, so their bodies are reported
 # unreachable; that warning is correct and not what this case pins.
 
-# 9.2:6f at run time: a read of each composite uninhabited shape traps instead
-# of producing a value, so nothing after it runs.
+# 9.2:6f, B.2:6 at run time: a read of each uninhabited shape is a runtime
+# panic. The output before the read appears, nothing after it runs, and the
+# program exits 101 with the runtime's message.
 [[case]]
-name = "{read}_uninhabited_{shape}_traps"
-spec = ["9.2:6f"]
+name = "{read}_uninhabited_{shape}_panics"
+spec = ["9.2:6f", "B.2:6", "8.0:1"]
 source = """
 {decl}
 fn main() -> i32 {
@@ -412,52 +414,194 @@ fn main() -> i32 {
 }
 """
 expected_stdout = "1\n"
-unreachable_trap = true
+runtime_error = "read of uninhabited type"
 params = [
+  { read = "ptr_read", shape = "never", decl = "", pointee = "!", spec_extra = ["9.2:6b"] },
   { read = "ptr_read", shape = "never_array", decl = "", pointee = "[!; 2]", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "nested_never_array", decl = "", pointee = "[[!; 1]; 3]", spec_extra = ["9.2:6b"] },
   { read = "ptr_read", shape = "struct_with_never_field", decl = "struct S { a: i32, b: ! }", pointee = "S", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "struct_with_never_array_field", decl = "struct S { a: i32, b: [!; 2] }", pointee = "S", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "nested_struct", decl = "struct S { b: ! } struct N { a: i32, s: [S; 2] }", pointee = "N", spec_extra = ["9.2:6b"] },
   { read = "ptr_read", shape = "enum_with_only_uninhabited_variants", decl = "enum E { A(!), B(i32, [!; 1]) }", pointee = "E", spec_extra = ["9.2:6b"] },
   { read = "ptr_read", shape = "zero_variant_enum", decl = "enum E {}", pointee = "E", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", shape = "never", decl = "", pointee = "!", spec_extra = ["9.2:14k"] },
   { read = "ptr_read_unaligned", shape = "never_array", decl = "", pointee = "[!; 2]", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "nested_never_array", decl = "", pointee = "[[!; 1]; 3]", spec_extra = ["9.2:14k"] },
   { read = "ptr_read_unaligned", shape = "struct_with_never_field", decl = "struct S { a: i32, b: ! }", pointee = "S", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "struct_with_never_array_field", decl = "struct S { a: i32, b: [!; 2] }", pointee = "S", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "nested_struct", decl = "struct S { b: ! } struct N { a: i32, s: [S; 2] }", pointee = "N", spec_extra = ["9.2:14k"] },
   { read = "ptr_read_unaligned", shape = "enum_with_only_uninhabited_variants", decl = "enum E { A(!), B(i32, [!; 1]) }", pointee = "E", spec_extra = ["9.2:14k"] },
   { read = "ptr_read_unaligned", shape = "zero_variant_enum", decl = "enum E {}", pointee = "E", spec_extra = ["9.2:14k"] },
 ]
 
-# 9.2:6f: the read evaluates its operand before it traps, so the operand's
-# side effects happen and nothing after the read does.
+# 9.2:6f: the panic replaces the read even when its result is used at once —
+# a field projected out of it, an element indexed out of it, or a match on it.
 [[case]]
-name = "{read}_uninhabited_evaluates_operand_before_trap"
-spec = ["9.2:6f"]
+name = "{read}_uninhabited_{shape}_panics"
+spec = ["9.2:6f", "B.2:6"]
+source = """
+struct S { a: i32, b: ! }
+enum E { A(!), B(i32, [!; 1]) }
+fn main() -> i32 {
+    let ps: ptr mut S = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    let pa: ptr mut [!; 3] = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    let pe: ptr mut E = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    @dbg(1);
+    let x: i32 = {use};
+    @dbg(x);
+    0
+}
+"""
+expected_stdout = "1\n"
+runtime_error = "read of uninhabited type"
+params = [
+  { read = "ptr_read", shape = "field_projection", use = "checked { @ptr_read(ps) }.a", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "element_index", use = "checked { @ptr_read(pa) }[1]", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", shape = "match_scrutinee", use = "match checked { @ptr_read(pe) } { E.A(_) => 1, E.B(n, _) => n }", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", shape = "field_projection", use = "checked { @ptr_read_unaligned(ps) }.a", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "element_index", use = "checked { @ptr_read_unaligned(pa) }[1]", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", shape = "match_scrutinee", use = "match checked { @ptr_read_unaligned(pe) } { E.A(_) => 1, E.B(n, _) => n }", spec_extra = ["9.2:14k"] },
+]
+
+# 9.2:6f: a generic function instantiated at an uninhabited pointee type
+# panics at the read; the same function instantiated at `i32` reads normally.
+[[case]]
+name = "{read}_uninhabited_generic_instantiation_panics"
+spec = ["9.2:6f", "B.2:6"]
+source = """
+struct S { a: i32, b: ! }
+fn load(comptime T: type, p: ptr mut T) -> T { checked { @{read}(p) } }
+fn main() -> i32 {
+    let pi: ptr mut i32 = checked { @int_to_ptr(@ptr_to_int(@alloc(8, 8))) };
+    checked { @ptr_write(pi, 4) };
+    @dbg(load(i32, pi));
+    let ps: ptr mut S = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    let s = load(S, ps);
+    @dbg(s.a);
+    0
+}
+"""
+expected_stdout = "4\n"
+runtime_error = "read of uninhabited type"
+params = [
+  { read = "ptr_read", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+]
+
+# 9.2:6f: the read evaluates its operand before it panics, so the operand's
+# side effects — and those of every operand evaluated before it, here an
+# earlier call argument — happen, and nothing after the read does.
+[[case]]
+name = "{read}_uninhabited_evaluates_operand_before_panic"
+spec = ["9.2:6f", "B.2:6"]
 source = """
 struct S { a: i32, b: ! }
 fn locate(tag: i32) -> ptr mut S {
     @dbg(tag);
     checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) }
 }
+fn noisy(tag: i32) -> i32 { @dbg(tag); tag }
+fn take(a: i32, s: S, c: i32) -> i32 { a + s.a + c }
 fn main() -> i32 {
-    checked { @{read}(locate(5)) };
+    take(noisy(4), checked { @{read}(locate(5)) }, noisy(6));
     @dbg(9);
     0
 }
 """
-expected_stdout = "5\n"
-unreachable_trap = true
+expected_stdout = "4\n5\n"
+runtime_error = "read of uninhabited type"
 params = [
   { read = "ptr_read", spec_extra = ["9.2:6b"] },
   { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
 ]
 
-# 9.2:6f: the read accesses no memory, so it traps the same way through a null
-# pointer, which is defined here and not undefined behaviour (Appendix B).
 [[case]]
-name = "{read}_uninhabited_through_null_traps"
-spec = ["9.2:6f", "9.2:6c"]
+name = "{read}_uninhabited_evaluates_operand_before_panic_o1"
+spec = ["9.2:6f", "B.2:6"]
+source = """
+struct S { a: i32, b: ! }
+fn locate(tag: i32) -> ptr mut S {
+    @dbg(tag);
+    checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) }
+}
+fn noisy(tag: i32) -> i32 { @dbg(tag); tag }
+fn take(a: i32, s: S, c: i32) -> i32 { a + s.a + c }
+fn main() -> i32 {
+    take(noisy(4), checked { @{read}(locate(5)) }, noisy(6));
+    @dbg(9);
+    0
+}
+"""
+opt_level = 1
+expected_stdout = "4\n5\n"
+runtime_error = "read of uninhabited type"
+params = [
+  { read = "ptr_read", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+]
+
+[[case]]
+name = "{read}_uninhabited_evaluates_operand_before_panic_o2"
+spec = ["9.2:6f", "B.2:6"]
+source = """
+struct S { a: i32, b: ! }
+fn locate(tag: i32) -> ptr mut S {
+    @dbg(tag);
+    checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) }
+}
+fn noisy(tag: i32) -> i32 { @dbg(tag); tag }
+fn take(a: i32, s: S, c: i32) -> i32 { a + s.a + c }
+fn main() -> i32 {
+    take(noisy(4), checked { @{read}(locate(5)) }, noisy(6));
+    @dbg(9);
+    0
+}
+"""
+opt_level = 2
+expected_stdout = "4\n5\n"
+runtime_error = "read of uninhabited type"
+params = [
+  { read = "ptr_read", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+]
+
+[[case]]
+name = "{read}_uninhabited_evaluates_operand_before_panic_o3"
+spec = ["9.2:6f", "B.2:6"]
+source = """
+struct S { a: i32, b: ! }
+fn locate(tag: i32) -> ptr mut S {
+    @dbg(tag);
+    checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) }
+}
+fn noisy(tag: i32) -> i32 { @dbg(tag); tag }
+fn take(a: i32, s: S, c: i32) -> i32 { a + s.a + c }
+fn main() -> i32 {
+    take(noisy(4), checked { @{read}(locate(5)) }, noisy(6));
+    @dbg(9);
+    0
+}
+"""
+opt_level = 3
+expected_stdout = "4\n5\n"
+runtime_error = "read of uninhabited type"
+params = [
+  { read = "ptr_read", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+]
+
+# 9.2:6f, B.2:6: the read accesses no memory, so it panics the same way for
+# any pointer value — a null pointer, a misaligned address, and a dangling
+# pointer to a freed block are defined here, not undefined behaviour (B.3).
+[[case]]
+name = "{read}_uninhabited_through_{pointer}_panics"
+spec = ["9.2:6f", "B.2:6"]
 source = """
 struct S { a: i32, b: ! }
 fn main() -> i32 {
+    let block: ptr mut u8 = checked { @alloc(16, 8) };
     let zero: u64 = 0;
-    let p: ptr mut S = checked { @int_to_ptr(zero) };
+    let p: ptr mut S = checked { {make} };
     @dbg(1);
     checked { @{read}(p) };
     @dbg(2);
@@ -465,10 +609,14 @@ fn main() -> i32 {
 }
 """
 expected_stdout = "1\n"
-unreachable_trap = true
+runtime_error = "read of uninhabited type"
 params = [
-  { read = "ptr_read", spec_extra = ["9.2:6b"] },
-  { read = "ptr_read_unaligned", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read", pointer = "null", make = "@int_to_ptr(zero)", spec_extra = ["9.2:6b", "9.2:6c"] },
+  { read = "ptr_read", pointer = "misaligned", make = "@int_to_ptr(@ptr_to_int(@ptr_offset(block, 1)))", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", pointer = "dangling", make = "{ @free(block, 16, 8); @int_to_ptr(@ptr_to_int(block)) }", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read_unaligned", pointer = "null", make = "@int_to_ptr(zero)", spec_extra = ["9.2:14k", "9.2:6c"] },
+  { read = "ptr_read_unaligned", pointer = "misaligned", make = "@int_to_ptr(@ptr_to_int(@ptr_offset(block, 1)))", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", pointer = "dangling", make = "{ @free(block, 16, 8); @int_to_ptr(@ptr_to_int(block)) }", spec_extra = ["9.2:14k"] },
 ]
 
 # =============================================================================

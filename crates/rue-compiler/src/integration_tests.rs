@@ -1370,10 +1370,11 @@ drop fn StrBuf(self) { }
 
         #[test]
         fn read_of_uninhabited_pointee_diverges_without_a_memory_access() {
-            // RUE-2548 (spec 9.2:6f): a read through a pointer to a type with
-            // no values ends its block in `Unreachable`, which traps, and
-            // emits no read; a read of an inhabited pointee that merely
-            // mentions `!` stays an ordinary read.
+            // RUE-2548 (spec 9.2:6f, B.2:6): a read through a pointer to a
+            // type with no values emits no read; it becomes the
+            // `__rue_uninhabited_read` runtime panic call, and the block ends
+            // in `Unreachable` after it. A read of an inhabited pointee that
+            // merely mentions `!` stays an ordinary read.
             let declarations = "struct S { a: i32, b: ! } \
                                 struct T { a: i32, b: [!; 0] } \
                                 enum E { A(!), B(i32, [!; 1]) } \
@@ -1424,16 +1425,31 @@ drop fn StrBuf(self) { }
                     let returns = cfg.blocks().iter().any(|block| {
                         matches!(block.terminator, rue_cfg::Terminator::Return { .. })
                     });
-                    let traps = cfg
+                    let panics = cfg
                         .blocks()
                         .iter()
-                        .any(|block| matches!(block.terminator, rue_cfg::Terminator::Unreachable));
+                        .filter(|block| {
+                            matches!(block.terminator, rue_cfg::Terminator::Unreachable)
+                                && block.insts.last().is_some_and(|value| {
+                                    matches!(
+                                        cfg.get_inst(*value).data,
+                                        rue_cfg::CfgInstData::Call {
+                                            runtime: Some(
+                                                rue_air::RuntimeCallKind::UninhabitedRead
+                                            ),
+                                            ..
+                                        }
+                                    )
+                                })
+                        })
+                        .count();
                     if uninhabited {
                         assert_eq!(reads, 0, "@{read} of {pointee} must access no memory");
-                        assert!(traps, "@{read} of {pointee} must end in Unreachable");
+                        assert_eq!(panics, 1, "@{read} of {pointee} must panic, then end");
                         assert!(!returns, "@{read} of {pointee} must not fall through");
                     } else {
                         assert_eq!(reads, 1, "@{read} of {pointee} is an ordinary read");
+                        assert_eq!(panics, 0, "@{read} of {pointee} must not panic");
                         assert!(returns, "@{read} of {pointee} must complete");
                     }
                     for &target in Target::all() {

@@ -2012,16 +2012,12 @@ impl<'a> CfgBuilder<'a> {
                 // A read through a pointer to an uninhabited type — `!`,
                 // `[!; 2]`, a struct with a `!` field, an enum none of whose
                 // variants can be built — has no value to produce, even under
-                // `checked`. Control cannot continue past it: end the block in
-                // `Unreachable`, which traps, and emit no memory access. The
-                // operands above were still evaluated in order (RUE-2548).
+                // `checked`. It is a runtime panic for any pointer value (spec
+                // 9.2:6f): emit the `__rue_uninhabited_read` call in place of
+                // the memory access, after the operands above were evaluated
+                // in order, and end the block like any `-> !` call (RUE-2548).
                 if operation.reads_pointee() && self.type_pool.is_uninhabited(ty) {
-                    self.cfg
-                        .set_terminator(self.current_block, Terminator::Unreachable);
-                    return ExprResult {
-                        value: None,
-                        continuation: Continuation::Diverged,
-                    };
+                    return self.emit_uninhabited_read_panic(*name, span);
                 }
                 // Store args in extra array
                 let args_result = self.cfg.push_intrinsic_args(arg_vals);
@@ -2175,7 +2171,17 @@ impl<'a> CfgBuilder<'a> {
                             // spans pointing at the closing brace.
                             let value_span = self.air.get(*value).span;
                             let is_synthetic = value_span.start == value_span.end;
-                            if !is_synthetic {
+                            // Nor about a value whose span encloses the
+                            // diverging statement: that is a compiler-made
+                            // block around an operand, such as the temporary
+                            // a projection out of `checked { @ptr_read(p) }.a`
+                            // reads through. The projection is the rest of the
+                            // same expression, not code after it, and the
+                            // enclosing block warns about the statement that
+                            // does follow.
+                            let encloses_diverging = value_span.start <= diverging_span.start
+                                && diverging_span.end <= value_span.end;
+                            if !is_synthetic && !encloses_diverging {
                                 self.emit_unreachable_warning(value_span, diverging_span);
                             }
                         }
@@ -3584,6 +3590,32 @@ impl<'a> CfgBuilder<'a> {
     /// Preserve the effective, already-validated AIR call contract on the
     /// CFG value. The verifier later compares optimized operands with this
     /// snapshot instead of deriving a second signature from the call name.
+    /// Emit the runtime panic that replaces a read through a pointer to an
+    /// uninhabited type (spec 9.2:6f) and end the current block.
+    ///
+    /// The call is an ordinary `-> !` runtime call: it takes no arguments, the
+    /// optimizer keeps it as it keeps every call, and codegen lowers it in
+    /// both backends through the shared runtime-call plan. Its `name` is the
+    /// read's own intrinsic symbol, already in the body's symbol domain; a
+    /// runtime call is resolved and printed by its typed helper identity,
+    /// never by that name.
+    fn emit_uninhabited_read_panic(&mut self, name: Spur, span: rue_span::Span) -> ExprResult {
+        let value = self.emit(
+            CfgInstData::Call {
+                runtime: Some(rue_air::RuntimeCallKind::UninhabitedRead),
+                name,
+                args: CfgCallArgs::EMPTY,
+            },
+            Type::NEVER,
+            span,
+        );
+        self.cfg
+            .set_call_contract(value, CfgCallContract::new([], Type::NEVER));
+        self.cfg
+            .set_terminator(self.current_block, Terminator::Unreachable);
+        Self::diverged()
+    }
+
     fn call_contract(&self, args: &rue_air::AirCallArgs, result: Type) -> CfgCallContract {
         CfgCallContract::new(
             self.air.get_call_args(args).map(|arg| CfgCallContractArg {

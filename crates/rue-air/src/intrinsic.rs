@@ -659,7 +659,11 @@ impl IntrinsicOperation {
             | RuntimeCallKind::TestFailAssert
             | RuntimeCallKind::TestUsageError
             | RuntimeCallKind::Panic
-            | RuntimeCallKind::PanicNoMessage => return None,
+            | RuntimeCallKind::PanicNoMessage
+            // CFG construction emits this panic in place of a read through a
+            // pointer to an uninhabited type (9.2:6f); the read itself keeps
+            // its `PtrRead`/`PtrReadUnaligned` identity in AIR.
+            | RuntimeCallKind::UninhabitedRead => return None,
         })
     }
 
@@ -1044,8 +1048,9 @@ mod tests {
     // Every runtime call with no intrinsic spelling: the string and formatting
     // family, which sema selects from ordinary method calls, and the ADR-0083
     // test channel, which the synthesized dispatcher and the assertion sugar
-    // emit as direct calls rather than through an `IntrinsicOperation`.
-    const ORDINARY_CALL_ONLY: [RuntimeCallKind; 25] = [
+    // emit as direct calls rather than through an `IntrinsicOperation`, and
+    // the uninhabited-read panic CFG construction emits (9.2:6f).
+    const ORDINARY_CALL_ONLY: [RuntimeCallKind; 26] = [
         RuntimeCallKind::JoinInout,
         RuntimeCallKind::StrByteAt,
         RuntimeCallKind::StrCharScalar,
@@ -1071,6 +1076,7 @@ mod tests {
         RuntimeCallKind::TestFailComparison,
         RuntimeCallKind::TestFailAssert,
         RuntimeCallKind::TestUsageError,
+        RuntimeCallKind::UninhabitedRead,
     ];
 
     #[test]
@@ -1184,7 +1190,7 @@ mod tests {
             EXACT_RUNTIME_MAPPINGS.map(|(_, runtime)| runtime),
             "the exact intrinsic-to-runtime map drifted"
         );
-        assert_eq!(RuntimeCallKind::ALL.len(), 53);
+        assert_eq!(RuntimeCallKind::ALL.len(), 54);
 
         for kind in RuntimeCallKind::ALL {
             assert_eq!(

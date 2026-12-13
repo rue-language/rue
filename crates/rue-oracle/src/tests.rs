@@ -1408,6 +1408,7 @@ fn trap_kind_display_spellings_are_stable() {
         (TrapKind::IntegerCastOverflow, "integer cast overflow"),
         (TrapKind::IndexOutOfBounds, "index out of bounds"),
         (TrapKind::InvalidUtf8, "invalid UTF-8"),
+        (TrapKind::UninhabitedRead, "read of uninhabited type"),
         (TrapKind::UserPanic, "user panic"),
         (TrapKind::AssertionFailure, "assertion failure"),
         (TrapKind::Unreachable, "reached unreachable"),
@@ -3305,4 +3306,50 @@ fn callback_result_and_side_effects_are_observed_in_call_order() {
     fn each(visit: fn(i32)) -> i32 { visit(1); visit(2); 0 }
     fn main() -> i32 { each(show) }"#;
     assert_eq!(run(src).stdout, "1\n2\n");
+}
+
+#[test]
+fn read_of_uninhabited_pointee_is_a_modeled_runtime_panic() {
+    // Spec 9.2:6f / B.2:6 (RUE-2548): CFG construction replaces a read
+    // through a pointer to an uninhabited type with the
+    // `__rue_uninhabited_read` panic, so the oracle reports the same trap,
+    // stderr and exit code the native runtime does, after the operand's
+    // side effects and for any pointer value.
+    let decls = "struct S { a: i32, b: ! } \
+                 struct N { a: i32, s: [S; 2] } \
+                 enum E { A(!), B(i32, [!; 1]) } \
+                 enum V {}";
+    let pointers = [
+        "@int_to_ptr(@ptr_to_int(@alloc(16, 8)))",
+        "@int_to_ptr(zero)",
+    ];
+    for read in ["ptr_read", "ptr_read_unaligned"] {
+        for pointee in ["!", "[!; 2]", "[[!; 1]; 3]", "S", "N", "E", "V"] {
+            for pointer in pointers {
+                let src = format!(
+                    "{decls} fn main() -> i32 {{ \
+                         let zero: u64 = 0; \
+                         let p: ptr mut {pointee} = checked {{ {pointer} }}; \
+                         @dbg(1); checked {{ @{read}(p) }}; @dbg(2); 0 }}"
+                );
+                let out = run(&src);
+                assert_eq!(out.exit_code, 101, "@{read} of {pointee} via {pointer}");
+                assert_eq!(out.stdout, "1\n", "@{read} of {pointee} via {pointer}");
+                assert_eq!(out.stderr, "error: read of uninhabited type\n");
+                assert_eq!(out.panic, Some(TrapKind::UninhabitedRead));
+            }
+        }
+        let src = format!(
+            "struct S {{ a: i32, b: ! }} \
+             fn locate(tag: i32) -> ptr mut S {{ \
+                 @dbg(tag); checked {{ @int_to_ptr(@ptr_to_int(@alloc(16, 8))) }} }} \
+             fn noisy(tag: i32) -> i32 {{ @dbg(tag); tag }} \
+             fn take(a: i32, s: S, c: i32) -> i32 {{ a + s.a + c }} \
+             fn main() -> i32 {{ \
+                 take(noisy(4), checked {{ @{read}(locate(5)) }}, noisy(6)); @dbg(9); 0 }}"
+        );
+        let out = run(&src);
+        assert_eq!(out.stdout, "4\n5\n");
+        assert_eq!(out.panic, Some(TrapKind::UninhabitedRead));
+    }
 }

@@ -246,6 +246,8 @@ pub enum TrapKind {
     IntegerCastOverflow,
     IndexOutOfBounds,
     InvalidUtf8,
+    /// A read through a pointer to an uninhabited type (spec 9.2:6f).
+    UninhabitedRead,
     UserPanic,
     AssertionFailure,
     Unreachable,
@@ -259,6 +261,7 @@ impl fmt::Display for TrapKind {
             Self::IntegerCastOverflow => "integer cast overflow",
             Self::IndexOutOfBounds => "index out of bounds",
             Self::InvalidUtf8 => "invalid UTF-8",
+            Self::UninhabitedRead => "read of uninhabited type",
             Self::UserPanic => "user panic",
             Self::AssertionFailure => "assertion failure",
             Self::Unreachable => "reached unreachable",
@@ -1089,6 +1092,7 @@ impl Panic {
             TrapKind::IntegerCastOverflow => "error: integer cast overflow\n",
             TrapKind::IndexOutOfBounds => "error: index out of bounds\n",
             TrapKind::InvalidUtf8 => "error: invalid UTF-8\n",
+            TrapKind::UninhabitedRead => "error: read of uninhabited type\n",
             // User-authored panics and assertions require a dynamic diagnostic.
             // Reaching this fixed-message constructor would erase that
             // observation, so keep the invariant loud in debug builds.
@@ -1348,6 +1352,7 @@ fn unsupported_runtime_call_kind(kind: RuntimeCallKind) -> Option<UnsupportedRun
         | RuntimeCallKind::TestUsageError
         | RuntimeCallKind::Panic
         | RuntimeCallKind::PanicNoMessage
+        | RuntimeCallKind::UninhabitedRead
         | RuntimeCallKind::JoinInout => None,
     }
 }
@@ -1812,6 +1817,26 @@ impl<'a> Interp<'a> {
         result_ty: Type,
     ) -> Step<bool> {
         let expected = match kind {
+            // The panic CFG construction emits in place of a read through a
+            // pointer to an uninhabited type (9.2:6f): no operands, never
+            // returns.
+            RuntimeCallKind::UninhabitedRead => {
+                if !arg_types.is_empty() || !arg_modes.is_empty() {
+                    return Err(unsupported(
+                        UnsupportedKind::ContractViolation(ContractViolationKind::RuntimeCallArity),
+                        format!("runtime call '{}' arity", kind.helper().symbol()),
+                    ));
+                }
+                if result_ty != PANIC_CFG_RESULT_TYPE {
+                    return Err(unsupported(
+                        UnsupportedKind::ContractViolation(
+                            ContractViolationKind::RuntimeCallSignature,
+                        ),
+                        format!("runtime call '{}' signature", kind.helper().symbol()),
+                    ));
+                }
+                return Ok(true);
+            }
             RuntimeCallKind::PanicNoMessage => 2,
             RuntimeCallKind::Panic => 3,
             _ => return Ok(false),
@@ -1846,6 +1871,9 @@ impl<'a> Interp<'a> {
     /// messages, and the same two trap categories, the conditional `@assert`
     /// intrinsic wrote before the report was added.
     fn eval_test_channel_call(&mut self, kind: RuntimeCallKind, args: &[Value]) -> Step<Value> {
+        if kind == RuntimeCallKind::UninhabitedRead {
+            return Err(Flow::Panic(Panic::runtime(TrapKind::UninhabitedRead)));
+        }
         if kind == RuntimeCallKind::PanicNoMessage {
             return self.abort_with_stderr(TrapKind::UserPanic, &[b"panic\n"]);
         }

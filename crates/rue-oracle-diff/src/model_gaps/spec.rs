@@ -362,6 +362,23 @@ const ENTRIES: &[Entry] = &[
         intrinsic(UnsupportedIntrinsicKind::PointerRead),
         &[],
     ),
+    // RUE-2548 (9.2:6f): the dangling-pointer case re-forms a pointer to a
+    // freed block from its address. The oracle's heap names no live
+    // allocation for that address, so it stops with the typed `IntToPointer`
+    // gap before the read; every other uninhabited-read panic case in this
+    // section is fully modeled and diffed (`TrapKind::UninhabitedRead`).
+    Entry::new(
+        "runtime.pointers",
+        "ptr_read_uninhabited_through_dangling_panics",
+        intrinsic(UnsupportedIntrinsicKind::IntToPointer),
+        &[],
+    ),
+    Entry::new(
+        "runtime.pointers",
+        "ptr_read_unaligned_uninhabited_through_dangling_panics",
+        intrinsic(UnsupportedIntrinsicKind::IntToPointer),
+        &[],
+    ),
     // ADR-0059 phase 5 (RUE-963): the typed-access width and unaligned round
     // trip cases anchor their pointers via @int_to_ptr, which the oracle does
     // not model.
