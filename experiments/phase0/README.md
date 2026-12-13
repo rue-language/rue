@@ -7,22 +7,25 @@ by modeling small programs in Lean, proving their behavior and asking fresh
 agents to implement, change and challenge them. This package is self-contained.
 It imports Lean's standard library and no prior Rue compiler or language model.
 
-**Recommendation.** Start with finite values, structured control, scoped grants
-and checked protocols. Use one local simulation rule to justify each operation.
-Give calls concise, verified summaries. Derive stackless generators and the
-scoped handlers we tested. Keep unrestricted continuations, arbitrary shared
-memory and native code generation out of the first proof.
+**[Current recommendation](EXTENSION.md)**. A dependency can survive the
+operation that created it. Track who may act, what remains owed and which
+outcomes a caller may assume. Verify public promises at the provider.
+The strongest combined test so far is a pair of stored read leases that
+survive producer shutdown, a disjoint write and a partially completed
+generic traversal. The client can then release both and reuse the address.
 
 | Start here | What to look for |
 | --- | --- |
-| [Decision and challenge matrix](DECISION.md) | The candidate mathematical core, which alternatives failed, open risks and Phase One proposal |
+| [Phase Zero extension](EXTENSION.md) | The four decisions, evidence that changed the proposal, limits and the minimum to carry forward |
+| [Extension trials](trials/extension/README.md) | Five blind tasks and two reviews, including a hidden ownership counterexample |
+| [First decision and challenge matrix](DECISION.md) | The candidate mathematical core, which alternatives failed, open risks and Phase One proposal |
 | [Human review guide](REVIEW.md) | A five-minute example, a negative control, exact theorem names and trust assumptions |
 | [First experiment](DESIGN.md) | The original one-cell model, separation logic and motivations |
 | [Initial agent evaluations](trials/README.md) | How a review caught a silent flag read during suspension |
 | [Borrowed regions and costs](trials/regions.md) | Grants, arbitrary finite interleavings, late replies, shared queues and checker scaling |
 | [Local edits and library substitution](trials/composition-results.md) | How one additional fact made a 763-node workaround unnecessary |
 
-## One program, three questions
+## Earlier experiment — one program, three questions
 
 Take a four-byte packet. One worker lends the first pair to a device, suspends
 and later requests cancellation. A second worker can change the other pair
@@ -106,7 +109,8 @@ checker inputs. Timing is deliberately outside the regression gate.
 
 Look for 53,217 small branch programs, 28 and 36 schedules for the two
 borrow trials, 18,504 packet cases and 2,048 counter cases. These are finite
-tests. Theorems quantify over the inputs described in the [inventory](REVIEW.md).
+tests. Run `lake exe extension` for the latest examples alone, including 9,653
+tree and budget cases. Theorems quantify over the inputs described in the [inventory](REVIEW.md).
 
 Phase Zero concludes with a design recommendation. There is no proof about
 all future Rue programs or generated binaries. The next question is whether

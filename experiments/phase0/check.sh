@@ -7,3 +7,4 @@ lake env lean Audit.lean
 .lake/build/bin/probe
 .lake/build/bin/costs --check
 .lake/build/bin/study
+.lake/build/bin/extension

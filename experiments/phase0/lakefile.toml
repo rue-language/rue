@@ -1,6 +1,6 @@
 name = "phase0"
 version = "0.1.0"
-defaultTargets = ["PhaseZero", "probe", "costs", "study"]
+defaultTargets = ["PhaseZero", "probe", "costs", "study", "extension"]
 
 [[lean_lib]]
 name = "PhaseZero"
@@ -16,3 +16,7 @@ root = "Costs"
 [[lean_exe]]
 name = "study"
 root = "Study"
+
+[[lean_exe]]
+name = "extension"
+root = "Extension"

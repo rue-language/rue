@@ -1,3 +1,4 @@
+import PhaseZero.Published
 import PhaseZero.Parallel
 import PhaseZero.Split
 import PhaseZero.PacketTrial
@@ -149,12 +150,54 @@ def feedback : IO Unit := do
     let ns ← median (Compose.check precision 4) b expectedCheck 1024
     IO.println s!"  {label}  {ns}"
 
+namespace Boundary
+open Published
+
+def branches : Nat → Block Numbers.Op
+  | 0 => .one .half
+  | n+1 => let x := branches n; .branch x x
+
+structure Batch where
+  body : Body
+  api : Promise
+  clients : List UInt8
+
+def input (depth : Nat) : Batch :=
+  ⟨{Example.wide with code := branches depth}, Example.api,
+    (List.range 128).map (fun i => (i+1).toUInt8)⟩
+
+@[noinline] def recheck (b : Body) (d : Promise) (k : UInt8) : Bool :=
+  publish b d && link d true false k
+
+def attached (x : Batch) := x.clients.all (recheck x.body x.api)
+def links (x : Promise × List UInt8) := x.2.all (link x.1 true false)
+def once (x : Batch) := publish x.body x.api && links (x.api, x.clients)
+
+def compare (timed : Bool) : IO Unit := do
+  if timed then IO.println "128 clients, body nodes, per-client revalidation total ns, verify once + link ns, link only ns"
+  for depth in [0,5,9] do
+    let x := input depth
+    let rejected := {x with clients := x.clients ++ [129]}
+    let lies := {x with body := Example.plain}
+    unless attached x && once x && !attached rejected && !once rejected &&
+        !attached lies && !once lies && links (lies.api, lies.clients) do
+      throw (IO.userError "inconsistent linking check")
+    if timed then
+      let old ← median attached x true (max 1 (4096 / x.body.code.nodes))
+      let cached ← median once x true 256
+      let linked ← median links (x.api,x.clients) true 1024
+      IO.println s!"  {x.body.code.nodes}  {old}  {cached}  {linked}"
+  unless timed do IO.println "PASS  declared vs attached checks, oversized client and lying body"
+
+end Boundary
+
 end Costs
 
 def main (args : List String) : IO Unit := do
   unless args.isEmpty || args == ["--check"] do
     throw (IO.userError "usage: lake exe costs [--check]")
   Costs.verify
+  Costs.Boundary.compare args.isEmpty
   if args.isEmpty then
     Costs.benchmark
     Costs.feedback

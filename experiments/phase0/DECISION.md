@@ -1,4 +1,9 @@
-# Phase Zero decision
+# Initial Phase Zero decision
+
+**Read the [extension](EXTENSION.md) for the current recommendation.**
+This first round established the case for local summaries and scoped grants.
+The extension adds persistent dependencies, public promises, private
+obligations, recursion budgets and a broader control experiment.
 
 **Recommend a small structured calculus of value computations and scoped
 resource transfers.** Require a local contract at a boundary. Inside a
@@ -6,11 +11,11 @@ block, infer cheap facts. Preserve the facts that a caller needs to check
 its own work. Keep permission proofs out of execution when a simulation
 justifies their removal.
 
-The best argument for this design came from a change that added 64 to a
+One experiment on the value of exported facts added 64 to a
 returned byte. A callee had already halved it. An agent given only the type
 `Byte` could implement a permitted fallback, which gave a different answer.
-A reviewer found an exact, 763-node workaround in the full arithmetic
-calculus. An agent given the additional guarantee `result ≤ 127` needed
+A reviewer found one exact, 763-node workaround in the full arithmetic
+calculus. Its size is not a lower bound. An agent given the additional guarantee `result ≤ 127` needed
 a single arithmetic node. [The experiment](trials/composition-results.md)
 includes all three terms, the distinguishing input and the proofs.
 
@@ -106,7 +111,7 @@ per-worker code produce different outputs when the wait order changes.
 | Question | Evidence and falsifier | Decision |
 | --- | --- | --- |
 | Panic-free arithmetic | [Numbers](PhaseZero/Numbers.lean) proves monitored natural arithmetic agrees with byte execution. Checking only the first increment at 254 admits a later wrap. | Keep a small deterministic proof rule and an explicit fallible alternative. |
-| Mutable loops | The smoothing loop restores a bound for all counts. Even a safe short counter is missed. [Counter proof](PhaseZero/Numbers.lean) gives the exact fallible result. | Keep loop entry invariants. Defer general relational inference and unbounded recursion. |
+| Mutable loops | The smoothing loop restores a bound for all counts. Starting at zero, even one increment is rejected because it changes the loop entry bound. [Counter proof](PhaseZero/Numbers.lean) gives the exact fallible result. | Keep loop entry invariants. Defer general relational inference and unbounded recursion. |
 | Allocation identity | [Storage.retired_forever](PhaseZero/Storage.lean) excludes reuse of an old name. [Challenges.guessed](PhaseZero/Challenges.lean) succeeds with a guessed current generation. | Separate lifetime identity from authority. Do not require runtime generation tags by default. |
 | Grant provenance and borrowing | [Grant.origin, partition, confined](PhaseZero/Grant.lean) derive a subrange and its grant from the caller. [Attacks](PhaseZero/SplitTrials.lean) include literals, stale and missing grants, widening, gaps, overlap and unrelated joins. | Use scoped bindings with narrowable exclusive grants. Host issuance remains trusted. |
 | Suspension and cancellation | [Split.shuffle and recombine](PhaseZero/Split.lean) cover all finite interleavings of two checked projections. [Premature reuse](PhaseZero/Challenges.lean) admits a write before quiescence. | Separate a stop request from release of access. Preserve a suspended worker's obligations. |
@@ -118,7 +123,7 @@ per-worker code produce different outputs when the wait order changes.
 | Effects and handlers | [Calls.direct_expand, replay, conflicting_copies](PhaseZero/Calls.lean) test one scoped query, deep reinstatement and a continuation containing a wait. Replaying that wait on one evolving machine fails. Copies can both succeed and disagree. | Keep scoped authority and one-shot control. Derive these built-in handlers. Defer general handler values and multi-shot capture. |
 | Who may read a device? | [Poll.withoutPort](PhaseZero/Poll.lean) proves success of the expanded program against an always-refusing poll when admitted without a grant. A masking handler still reads the flag. | Keep effect handling separate from authority. This additional gate covers only polling. |
 | Useful composition | [Compose.safe](PhaseZero/Compose.lean) and [PacketTrial.checked](PhaseZero/PacketTrial.lean) connect borrowing, calls, a query, arithmetic and repetition. [Regression.invalidate](PhaseZero/Regression.lean) shows a stale fact admitting a wrap. | Export a small set of justified facts. Attach dependencies to the exact interface promise. |
-| Human confidence in agent changes | [Initial trials](trials/README.md), [split trials](trials/regions.md) and [composition trials](trials/composition-results.md) preserved plausible failures that passed weaker checks. | Require an independent policy for an intended answer. Track safety, policy and cost separately. |
+| Can an agent spot a policy change? | [Initial trials](trials/README.md), [split trials](trials/regions.md) and [composition trials](trials/composition-results.md) involved six early participants, three region participants and two packet authors with one reviewer. They exposed changes that passed weaker checks. Human trust remains unmeasured. | Require an independent policy for an intended answer. Track safety, policy and cost separately. |
 
 ## What would change the decision?
 

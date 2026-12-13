@@ -1,15 +1,99 @@
 # How to review the claims
 
-Begin with an example where two versions pass safety and disagree. Then
-inspect the general theorem. Decide whether its observation captures what
-you care about. Every example below uses the package in this directory.
+## Phase Zero extension
+
+The [current decision](EXTENSION.md) starts with a stored read dependency.
+Run `./check.sh` once with Lean 4.33.1 and Lake on PATH. For a quick replay
+of just the new observations, run `lake exe extension`. Look for a retained
+read of 20 followed by refusal after reuse, two different safe callback
+results, different first failures on equal-size trees, and a race that
+changes the outcome. The earlier packet review follows below.
+
+To inspect the actual proof statements and see how little a caller needs
+to know about the implementation, run the following from this directory.
+
+```sh
+lake env lean --stdin <<'LEAN'
+import PhaseZero
+open PhaseZero
+#check Views.stable
+#check Abstract.substitute
+#check Footprint.conserve
+#check Stored.pipeline
+#check Stored.Example.reusable
+#check Width.distinguish
+#check Recursive.contract
+#check Recursive.cleanup
+#check Transfer.history
+#check Transfer.Series.erase
+#print axioms Stored.pipeline
+#eval Published.publish Published.Example.logging Published.Example.api
+#eval Published.link Published.Example.api true false 128
+#eval Views.check Stored.Example.later (Stored.drain [Views.Example.a] [8])
+LEAN
+```
+
+Expect `false`, `true` and `none`. The logging body violates its promise.
+The client passes against that promise alone, so a complete link needs
+both checks. Dropping one of the two leases leaves the other outstanding
+and prevents reuse. [ExtensionTrials](PhaseZero/ExtensionTrials.lean)
+contains the independent witnesses and [the trial log](trials/extension/README.md)
+records the sample sizes and the ambiguity found by a participant.
+
+Try a negative control by removing the write exclusion. A temporary copy
+must fail to prove preservation. The original module remains unchanged.
+
+```sh
+tmp=$(mktemp -d)
+sed 's/i < b.size ∧ b.live.all (apart i)/i < b.size/' \
+  PhaseZero/Views.lean > "$tmp/UnsafeWrite.lean"
+lake env lean "$tmp/UnsafeWrite.lean"
+```
+
+The [extension executable](Extension.lean) also cross-checks bounded cases.
+
+| Check | Cases | What varies |
+| --- | ---: | --- |
+| Protected ranges against explicit index sets | 1,155 | Sizes 0 to 8, every interval including empty ranges, every write position through one past the end, one remaining reader after duplication |
+| Callback monitor and worker | 3,072 | All 256 initial bytes, four stop positions including no stop, three providers, fixed second and third inputs |
+| First failure, successful budgets and destruction | 9,653 | 197 ordered binary shapes of size 0 through 6, each with 49 combinations of slot and frame budgets |
+| Direct execution and isolated control transfers | 2,730 | Every script of zero through five answers over four choices, via local handler and private queue |
+
+These tests include shared definitions. The general claims, trust assumptions
+and counterexamples for each experiment are in [the decision](EXTENSION.md).
+
+### How much work crosses a call boundary?
+
+`lake exe costs` includes three ways to check 128 additions with literal
+increments 1 through 128. The [prepared callback](Costs.lean) branches to
+identical subtrees ending in a halving. Node count means recursive visits
+in one unshared traversal, even if nodes share storage. All 128 clients fit.
+The correctness gate also tries a 129th call and a provider with an invalid
+promise. The latter passes a client-only check, demonstrating why a cached
+proof must correspond to the actual provider.
+
+| Body visits per check | Recheck for every caller | Check once and link all | Link all with a verified promise available |
+| ---: | ---: | ---: | ---: |
+| 1 | 4,464 ns | 324 ns | 344 ns |
+| 63 | 202,472 ns | 2,239 ns | 342 ns |
+| 1,023 | 3,877,963 ns | 30,858 ns | 289 ns |
+
+One run in the cloud workspace. Each number is the median of seven batches
+of a compiled Lean workload, including loop and input reference overhead.
+The first column of timings uses max(1, floor(4096 / visits)) repetitions
+per batch, the next 256 and the last 1,024. Sub-microsecond differences
+are noisy. Rechecking is an intentionally redundant baseline. Cached
+inference could also avoid that cost. The reason to declare a public
+promise is **stability across edits**. No parser, dependency graph, proof
+elaboration or code generation is timed.
+
 
 ## Five minutes with the packet
 
 Run `./check.sh` with Lean 4.33.1 and Lake on PATH. You should see the
 original 53,217-tree sweep, the two region schedules, the packet comparison,
 the checked counter and visible constructor traces. The build also checks
-the proofs. After building, `lake exe study` runs the new examples alone.
+the proofs. After building, `lake exe study` runs the packet-era examples alone.
 
 The packet starts at `[0,0,0,0]`. No split transfer delivers a byte. A
 second device returns 4 with its stop flag clear. What should be committed?
@@ -93,7 +177,7 @@ contexts and equality of observations are part of each claim.
   kernel and the audit admits only standard `propext`, `Quot.sound` and
   `Classical.choice` dependencies. The reported declaration count includes
   generated lemmas. No new proof axioms are needed.
-* [Main](Main.lean), [Study](Study.lean) and [Costs](Costs.lean) are drivers
+* [Main](Main.lean), [Study](Study.lean), [Extension](Extension.lean) and [Costs](Costs.lean) are drivers
   for demonstrations, finite comparisons and timing. They are outside the
   proof package. Kernel replay does not verify the native Lean compiler
   or benchmark code.
