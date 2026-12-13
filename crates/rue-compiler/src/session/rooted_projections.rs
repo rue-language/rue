@@ -566,7 +566,7 @@ impl CompilerSession {
     /// test-image request can attribute one to the tests that reach it; every
     /// other caller flattens the rejection back into `CompileErrors` and is
     /// unchanged by the distinction.
-    fn rooted_body_graph_with_cancellation(
+    pub(super) fn rooted_body_graph_with_cancellation(
         &mut self,
         options: &CompileOptions,
         cancellation: rue_query::CancellationToken,
@@ -3882,7 +3882,7 @@ pub(crate) enum TestClosureAnalysisOutcome {
 /// at semantic analysis. `context` names the stage and reaches the reader only
 /// through an internal-error diagnostic; a park and a compile failure carry
 /// their own.
-fn semantic_control_errors(context: &str, control: SemanticRequestControl) -> CompileErrors {
+pub(super) fn semantic_control_errors(context: &str, control: SemanticRequestControl) -> CompileErrors {
     match control {
         SemanticRequestControl::Compile(errors) => errors,
         SemanticRequestControl::Abort(abort) => pipeline_abort_errors(context, abort),
