@@ -500,14 +500,6 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         .get("limit")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_LIMIT, |limit| limit as usize);
-    let commit = arguments
-        .get("commit")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let full_diff = arguments
-        .get("diff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     with_program(root, |program, analysis, timing| {
         let mut matches: Vec<Match> = Vec::new();
         for info in analysis.files.iter().filter(|info| info.editable) {
@@ -582,8 +574,12 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let outcome =
-            crate::edits::check_and_apply(program, analysis, changes, commit, full_diff, false)?;
+        let outcome = crate::edits::check_and_apply(
+            program,
+            analysis,
+            changes,
+            crate::edits::ApplyOptions::from_arguments(arguments, false),
+        )?;
         for (key, value) in outcome {
             result[key] = value;
         }

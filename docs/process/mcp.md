@@ -115,7 +115,10 @@ them to a private copy of the program's own files, analyses the executable and
 test roots there, and reports only the diagnostics the change introduces, with
 the changed lines (or the full diff on request). `commit: true` writes the
 files, each through a temporary file and a rename, only when no new
-diagnostic appears and no file changed since the analysis. Every refusal is a
+diagnostic appears and no file changed since the analysis. When a root
+already fails to analyse, its errors can hide what the edit breaks: the result
+reports `checked: "partial"` (otherwise `"full"`), and a commit is refused as
+`baseline-errors` unless the caller passes `allowUnchecked: true`. Every refusal is a
 normal result with a `refused` code, a `message` and, where useful, `detail`.
 
 A `find`/`rewrite` pattern is a Rue snippet with `$name` holes. Matching

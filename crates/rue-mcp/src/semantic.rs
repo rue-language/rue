@@ -1869,14 +1869,6 @@ fn valid_identifier(name: &str) -> bool {
 pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let new_name = string_arg(arguments, "newName")?;
-    let commit = arguments
-        .get("commit")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let full_diff = arguments
-        .get("diff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     // How to treat same-named tokens the compiler does not resolve: refuse
     // (default), rename them too, or leave them. Either choice is the
     // caller's claim; the check still compiles the result.
@@ -2021,8 +2013,12 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let outcome =
-            crate::edits::check_and_apply(program, analysis, changes, commit, full_diff, true)?;
+        let outcome = crate::edits::check_and_apply(
+            program,
+            analysis,
+            changes,
+            crate::edits::ApplyOptions::from_arguments(arguments, true),
+        )?;
         let mut result = json!({
             "target": target_label(&target, analysis),
             "from": old_name,
@@ -2176,14 +2172,6 @@ fn simple_argument(text: &str) -> bool {
 
 pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
-    let commit = arguments
-        .get("commit")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let full_diff = arguments
-        .get("diff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let changes = arguments
         .get("changes")
         .and_then(Value::as_array)
@@ -2514,8 +2502,12 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 )
             })
             .collect::<Vec<_>>();
-        let outcome =
-            crate::edits::check_and_apply(program, analysis, changes, commit, full_diff, true)?;
+        let outcome = crate::edits::check_and_apply(
+            program,
+            analysis,
+            changes,
+            crate::edits::ApplyOptions::from_arguments(arguments, true),
+        )?;
         let mut result = json!({"changed": summary});
         if reordered_effectful_sites > 0 {
             result["behaviour"] = json!(format!(

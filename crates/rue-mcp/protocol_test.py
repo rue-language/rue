@@ -718,12 +718,53 @@ def unresolved_position_tests(process, directory):
     assert [row[:2] + row[-1:] for row in rows] == [[22, 27, "init"], [23, 7, "write"], [24, 31, "read"]], rows
 
 
+PARTIAL_SOURCE = """fn least(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+fn main() -> i32 {
+    least(1, 2)
+}
+
+test "broken" {
+    let wrong: bool = 3;
+}
+"""
+
+
+def baseline_error_tests(process, directory):
+    """With a root that does not analyse, the check is partial and commit needs allowUnchecked."""
+    root = write_program(directory, "partial", {"main.rue": PARTIAL_SOURCE}) / "main.rue"
+    arguments = {"root": str(root), "name": "least", "newName": "smallest"}
+    result = program_call(process, "partial-dry-run", "rename", arguments)
+    assert result["checked"] == "partial" and result["committed"] is False, result
+    result = program_call(process, "partial-commit", "rename", dict(arguments, commit=True))
+    assert result["refused"] == "baseline-errors", result
+    assert result["detail"]["rejected"][0]["roots"] == "tests", result
+    result = program_call(process, "partial-rewrite", "rewrite", {
+        "root": str(root), "rules": [{"pattern": CHOOSE_PATTERN, "template": "if !($c) { $b } else { $a }"}],
+        "commit": True,
+    })
+    assert result["refused"] == "baseline-errors", result
+    assert root.read_text(encoding="utf-8") == PARTIAL_SOURCE
+    result = program_call(process, "partial-allowed", "rename", dict(arguments, commit=True, allowUnchecked=True))
+    assert result["checked"] == "partial" and result["committed"] is True, result
+    assert root.read_text(encoding="utf-8") == PARTIAL_SOURCE.replace("least", "smallest")
+
+    clean = write_program(directory, "full", {"main.rue": PARTIAL_SOURCE.split("test")[0]}) / "main.rue"
+    result = program_call(process, "full-commit", "rename", {
+        "root": str(clean), "name": "least", "newName": "smallest", "commit": True,
+    })
+    assert result["checked"] == "full" and result["committed"] is True, result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         rename_capture_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
+        baseline_error_tests(process, directory)
         std_copy_tests(directory)
     close(process)
 
