@@ -1507,7 +1507,9 @@ fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
     match target {
         ResolvedUseTarget::Definition(id) => match id.kind {
             "struct" | "enum" => {
-                vec!["type names in casts, generic arguments, aliases and unannotated positions"]
+                vec![
+                    "type names in casts, generic arguments written inside bodies, positions with no written type, and members of structs built by type functions",
+                ]
             }
             "const" => vec!["every use: named constants are inlined by analysis"],
             "module" => {

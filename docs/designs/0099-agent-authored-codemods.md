@@ -45,9 +45,12 @@ unstable preview in `rue-mcp`, ahead of acceptance: `definition`,
 `references`, `find`, and the writing tools `rename`, `change-signature` and
 `rewrite`. Writing tools sit in Phase 4, so they landed early. Each one checks
 its edits in a private copy of the program and writes only if no new
-diagnostic appears. A rename or signature change is also refused when it would
-change what an existing name refers to; this is the rename-equivalence gate in
-its single-step form. The facts these tools use come from
+diagnostic appears. A rename or signature change is also refused when a use
+the compiler resolved would resolve to a different declaration afterwards, and
+when the new name could capture a same-named token the compiler recorded no
+meaning for (a named constant's use, a body no root reaches). This is the
+rename-equivalence gate in its single-step form, over resolved uses only:
+tokens the compiler does not resolve are reported, not proved. The facts these tools use come from
 `rue_compiler::unstable::resolved_uses`. That is a whole-program projection of
 the analysed bodies, built on request, rather than the per-key query form P3
 describes. Whether to replace it with that form is still open. None of this is
