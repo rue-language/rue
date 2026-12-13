@@ -307,18 +307,24 @@ impl OptimizationStats {
 /// What reaching the bound means depends on the site.
 ///
 /// - **ControlFlow** (DCE, constopt, peephole, simplify) and **Forwarding**
-///   (constopt, simplify) are structurally bounded. Constopt carries constants
-///   through the branches, block parameters, dead writes, dead loops, and
-///   identities it exposes (see `constopt`'s module docs), so the passes after
-///   it only rewrite what it already decided: simplify folds the terminators
-///   whose edges constopt pruned and merges blocks whose parameters it
-///   resolved or aliased, peephole rewires identities constopt already folded
-///   through, and DCE removes what both left behind. One round does the work,
-///   at most one more sweeps up, and a final round changes nothing, whatever
-///   the program's size. The tests below and the `cfg_cleanup_convergence`
-///   CLI cases pin that on chains far longer than this bound, so reaching it
-///   at these sites means a pass that does not converge: an internal error
-///   naming the function.
+///   (constopt, simplify) are designed to settle in a few rounds whatever the
+///   program's size. Constopt carries constants and equalities through the
+///   branches, block parameters, dead writes, dead loops, and identities it
+///   exposes (see `constopt`'s module docs), so that the passes after it only
+///   rewrite what it already decided: simplify folds the terminators whose
+///   edges constopt pruned and merges blocks whose parameters it resolved or
+///   aliased, peephole rewires identities constopt already folded through,
+///   and DCE removes what both left behind. That holds only as far as
+///   constopt's facts are complete: any fact simplify, peephole, or DCE can
+///   expose that constopt does not derive itself would cost a round per link
+///   again (RUE-2545's review found one, an alias of an alias root). It is
+///   not proved; it is checked. constopt's unit tests assert that, after the
+///   rest of a round, a second run finds nothing to rewrite, and the tests
+///   below and the `cfg_cleanup_convergence` CLI cases pin round counts that
+///   do not grow on chains far longer than this bound. Reaching the bound at
+///   these sites therefore means a missing fact or a pass that does not
+///   converge: an internal error naming the function, rather than a silently
+///   under-optimized graph.
 /// - **Unrolling** also revisits forwarding and CSE, whose equalities
 ///   (`x * (0 + 3)` deduplicated against `x * 3`) constopt does not
 ///   anticipate, so a chain of those costs one round per link and a valid

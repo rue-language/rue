@@ -50,9 +50,13 @@
 //!   edge it cannot take dies, choosing exactly as
 //!   [`super::simplify::constant_successor`] does. A non-entry block whose
 //!   last live incoming edge dies is dead, and its outgoing edges die with it.
-//!   When the worklist drains after edges died, one walk from the entry over
-//!   live edges also retires dead cycles, which incoming-edge counts alone
-//!   cannot see.
+//!   Incoming-edge counts alone cannot see a dead cycle, whose back edge keeps
+//!   its header's count above zero. When the worklist drains after edges
+//!   died, a walk from the entry over live edges retires those; if a second
+//!   walk is ever needed, it also classifies back edges by dominance, and
+//!   from then on a block dies when its last live *forward* in-edge does, so
+//!   a chain of dead loops costs one walk, not one per loop (irreducible
+//!   graphs keep walking; see `DeadCycles`).
 //! - **Block parameters.** A parameter whose live incoming edges all carry
 //!   the same constant becomes that constant: its `BlockParam` is rewritten
 //!   in place into the `Const`, so every use sees it without a use rewrite,
@@ -64,13 +68,21 @@
 //!   [`super::peephole::identity_target`]) and a parameter with exactly one
 //!   live incoming edge are recorded as aliases of the value they always
 //!   equal, and the kernel's equal-operand annihilators (`x - x`, `x ^ x`)
-//!   consult those aliases. Nothing is rewritten for an alias: peephole and
-//!   simplify still own rewiring identities and merging blocks.
+//!   consult those aliases. Aliases form classes (a union-find); when two
+//!   classes merge, the users of every value whose class grew are
+//!   re-attempted, since each of them may now be foldable. Nothing is
+//!   rewritten for an alias: peephole and simplify still own rewiring
+//!   identities and merging blocks.
 //!
 //! Every fact here only ever grows — edges and blocks die, values become
 //! constant or aliased, slot write counts fall — so the driver reaches its
 //! fixpoint in one run, with each edge, block, slot, and value changing state
-//! at most once. The single-live-edge alias is sound because the block's only
+//! at most once (a value's alias class can grow more than once, but merging
+//! smaller into larger moves each value O(log n) times). Tests check the
+//! claim directly: after the rest of a cleanup round, a second run must find
+//! nothing to rewrite.
+//!
+//! The single-live-edge alias is sound because the block's only
 //! executed predecessor dominates it on executed paths: the argument's
 //! definition dominates that predecessor, so the argument cannot be
 //! recomputed between entering the block and any use the block dominates
@@ -94,10 +106,11 @@ use super::use_index::CfgUseIndex;
 /// Work counters for one run.
 ///
 /// These exist so tests can prove the driver does bounded work (RUE-794):
-/// `fold_attempts` is structurally O(values + def-use edges) — one seed
-/// attempt per value plus one re-attempt per operand→user edge whose operand
-/// became constant or aliased — where the old rescan loop performed
-/// O(values × rounds) attempts.
+/// `fold_attempts` is structurally O(values + def-use edges × log values) —
+/// one seed attempt per value, one re-attempt per operand→user edge whose
+/// operand became constant, and one per edge whose operand's alias class was
+/// merged into a larger one (at most log2(values) times per operand) — where
+/// the old rescan loop performed O(values × rounds) attempts.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     /// Calls into the fold kernel.
@@ -114,7 +127,8 @@ pub struct Stats {
     pub edges_pruned: u64,
     /// Blocks proven never executed.
     pub blocks_proven_dead: u64,
-    /// Reachability walks over the live edges, which retire dead cycles.
+    /// Reachability walks over the live edges, which retire dead cycles. At
+    /// most two when the live graph is reducible (see `DeadCycles`).
     pub reachability_walks: u64,
 }
 
@@ -328,6 +342,34 @@ impl Watchers {
     }
 }
 
+/// How dead cycles are found: blocks that keep live incoming edges only
+/// from each other once every way in from the entry has died.
+enum DeadCycles {
+    /// No reachability walk has run yet.
+    NotWalked,
+    /// One walk ran. Most runs need at most that one, so the forward-edge
+    /// counts below are built only when a second walk is needed — which
+    /// happens only when a walk retired a dead cycle, and so can repeat once
+    /// per cycle in a chain of dead loops.
+    WalkedOnce,
+    /// The live graph was reducible when last walked, so every retreating
+    /// edge is a back edge whose target dominates its source, and the
+    /// forward (non-back) edges form a DAG. A block whose live forward
+    /// in-edges have all died is then dead: any path from the entry first
+    /// reaches it along a forward edge, since a back edge into it leaves a
+    /// block it dominates. Conversely, a dead block with a live in-edge must
+    /// receive it from another dead block, and the first such block in the
+    /// DAG's order has only back edges left. Pruning only removes paths, so
+    /// dominance, and with it this classification, survives every later
+    /// pruning; no further walk is needed.
+    Forward {
+        back_edge: Vec<bool>,
+        live_forward_in: Vec<u32>,
+    },
+    /// The live graph was irreducible: every retirement walks.
+    Irreducible,
+}
+
 struct Driver {
     stats: Stats,
     entry: BlockId,
@@ -352,6 +394,7 @@ struct Driver {
     in_edges: Vec<u32>,
     live_in: Vec<u32>,
     edges_pruned_since_walk: bool,
+    cycles: DeadCycles,
     resolved_param_blocks: Vec<BlockId>,
 
     // Consequences of pruning, settled together.
@@ -524,6 +567,7 @@ impl Driver {
             live_in,
             watchers,
             edges_pruned_since_walk: false,
+            cycles: DeadCycles::NotWalked,
             resolved_param_blocks: Vec::new(),
             newly_dead: Vec::new(),
             touched_blocks: Vec::new(),
@@ -749,8 +793,8 @@ impl Driver {
         self.settle(cfg);
     }
 
-    fn kill_edge(&mut self, edge: u32) {
-        let edge = &mut self.edges[edge as usize];
+    fn kill_edge(&mut self, edge_index: u32) {
+        let edge = &mut self.edges[edge_index as usize];
         if !edge.live {
             return;
         }
@@ -760,7 +804,17 @@ impl Driver {
         self.edges_pruned_since_walk = true;
         let index = target.as_u32() as usize;
         self.live_in[index] -= 1;
-        if self.live_in[index] == 0 && target != self.entry && self.block_live[index] {
+        let mut no_way_in = self.live_in[index] == 0;
+        if let DeadCycles::Forward {
+            back_edge,
+            live_forward_in,
+        } = &mut self.cycles
+            && !back_edge[edge_index as usize]
+        {
+            live_forward_in[index] -= 1;
+            no_way_in |= live_forward_in[index] == 0;
+        }
+        if no_way_in && target != self.entry && self.block_live[index] {
             self.kill_block(target);
         } else {
             self.touched_blocks.push(target);
@@ -802,25 +856,27 @@ impl Driver {
     /// Kill every live block the entry cannot reach over live edges: a dead
     /// cycle keeps its own incoming count above zero. Returns whether any
     /// block died.
+    ///
+    /// Once the forward-edge counts exist ([`DeadCycles::Forward`]),
+    /// `kill_edge` retires dead cycles as their last way in dies, and this
+    /// does nothing; building them is one walk plus a dominator computation,
+    /// so a chain of dead loops costs linear work rather than one full walk
+    /// per loop.
     fn retire_unreachable(&mut self, cfg: &mut Cfg) -> bool {
         self.edges_pruned_since_walk = false;
-        self.stats.reachability_walks += 1;
-        let block_count = self.block_live.len();
-        let mut reached = vec![false; block_count];
-        let mut stack = vec![self.entry];
-        reached[self.entry.as_u32() as usize] = true;
-        while let Some(block) = stack.pop() {
-            let index = block.as_u32() as usize;
-            for edge in
-                &self.edges[self.out_offsets[index] as usize..self.out_offsets[index + 1] as usize]
-            {
-                let target = edge.target.as_u32() as usize;
-                if edge.live && !reached[target] {
-                    reached[target] = true;
-                    stack.push(edge.target);
-                }
+        let reached = match self.cycles {
+            DeadCycles::Forward { .. } => return false,
+            DeadCycles::NotWalked => {
+                self.cycles = DeadCycles::WalkedOnce;
+                self.walk_live_edges().1
             }
-        }
+            DeadCycles::Irreducible => self.walk_live_edges().1,
+            DeadCycles::WalkedOnce => {
+                let (rpo, reached) = self.walk_live_edges();
+                self.cycles = self.classify_back_edges(&rpo, &reached);
+                reached
+            }
+        };
         let mut any = false;
         for (index, reached) in reached.into_iter().enumerate() {
             if self.block_live[index] && !reached {
@@ -832,6 +888,150 @@ impl Driver {
             self.settle(cfg);
         }
         any
+    }
+
+    /// Depth-first walk from the entry over live edges. Returns the reached
+    /// blocks in reverse postorder and the reached set.
+    fn walk_live_edges(&mut self) -> (Vec<BlockId>, Vec<bool>) {
+        self.stats.reachability_walks += 1;
+        let block_count = self.block_live.len();
+        let mut reached = vec![false; block_count];
+        let mut postorder = Vec::new();
+        // (block, next out-edge to visit)
+        let mut stack = vec![(self.entry, self.out_offsets[self.entry.as_u32() as usize])];
+        reached[self.entry.as_u32() as usize] = true;
+        while let Some((block, next)) = stack.last_mut() {
+            let end = self.out_offsets[block.as_u32() as usize + 1];
+            if *next == end {
+                postorder.push(*block);
+                stack.pop();
+                continue;
+            }
+            let edge = &self.edges[*next as usize];
+            *next += 1;
+            let target = edge.target.as_u32() as usize;
+            if edge.live && !reached[target] {
+                reached[target] = true;
+                stack.push((edge.target, self.out_offsets[target]));
+            }
+        }
+        postorder.reverse();
+        (postorder, reached)
+    }
+
+    /// Classify the live edges among reached blocks as forward or back
+    /// ([`DeadCycles::Forward`]), or report the graph irreducible.
+    fn classify_back_edges(&self, rpo: &[BlockId], reached: &[bool]) -> DeadCycles {
+        const UNSEEN: u32 = u32::MAX;
+        let block_count = self.block_live.len();
+        let mut order = vec![UNSEEN; block_count];
+        for (position, block) in rpo.iter().enumerate() {
+            order[block.as_u32() as usize] = position as u32;
+        }
+        // Live predecessors of each reached block, as a counting sort.
+        let mut pred_offsets = vec![0u32; block_count + 1];
+        let live_reached = |edge: &Edge, source: usize| edge.live && reached[source];
+        for source in 0..block_count {
+            for edge in &self.edges[self.out_offsets[source] as usize..self.out_offsets[source + 1] as usize]
+            {
+                if live_reached(edge, source) {
+                    pred_offsets[edge.target.as_u32() as usize + 1] += 1;
+                }
+            }
+        }
+        for index in 0..block_count {
+            pred_offsets[index + 1] += pred_offsets[index];
+        }
+        let mut fill = pred_offsets.clone();
+        let mut preds = vec![0u32; pred_offsets[block_count] as usize];
+        for source in 0..block_count {
+            for edge in &self.edges[self.out_offsets[source] as usize..self.out_offsets[source + 1] as usize]
+            {
+                if live_reached(edge, source) {
+                    let at = &mut fill[edge.target.as_u32() as usize];
+                    preds[*at as usize] = source as u32;
+                    *at += 1;
+                }
+            }
+        }
+
+        // Cooper, Harvey and Kennedy's iterative dominators, over reverse
+        // postorder positions.
+        let mut idom = vec![UNSEEN; rpo.len()];
+        idom[0] = 0;
+        let intersect = |idom: &[u32], mut a: u32, mut b: u32| {
+            while a != b {
+                while a > b {
+                    a = idom[a as usize];
+                }
+                while b > a {
+                    b = idom[b as usize];
+                }
+            }
+            a
+        };
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (position, block) in rpo.iter().enumerate().skip(1) {
+                let index = block.as_u32() as usize;
+                let mut new_idom = UNSEEN;
+                for &pred in &preds[pred_offsets[index] as usize..pred_offsets[index + 1] as usize] {
+                    let pred = order[pred as usize];
+                    if idom[pred as usize] == UNSEEN {
+                        continue;
+                    }
+                    new_idom = if new_idom == UNSEEN {
+                        pred
+                    } else {
+                        intersect(&idom, pred, new_idom)
+                    };
+                }
+                if idom[position] != new_idom {
+                    idom[position] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+        // `target` dominates `source` iff it is on source's idom chain.
+        // Positions fall strictly along the chain, so the walk stops at the
+        // first ancestor no later than `target`.
+        let dominates = |target: u32, mut source: u32| {
+            while source > target {
+                source = idom[source as usize];
+            }
+            source == target
+        };
+
+        let mut back_edge = vec![false; self.edges.len()];
+        let mut live_forward_in = vec![0u32; block_count];
+        for source in 0..block_count {
+            for edge_index in self.out_offsets[source]..self.out_offsets[source + 1] {
+                let edge = &self.edges[edge_index as usize];
+                if !edge.live {
+                    continue;
+                }
+                let target = edge.target.as_u32() as usize;
+                if reached[source] {
+                    let (from, to) = (order[source], order[target]);
+                    if to <= from {
+                        if !dominates(to, from) {
+                            return DeadCycles::Irreducible;
+                        }
+                        back_edge[edge_index as usize] = true;
+                        continue;
+                    }
+                }
+                // Edges out of unreached blocks count as forward: the walk
+                // that built this kills their sources, and kill_edge then
+                // takes them off the count.
+                live_forward_in[target] += 1;
+            }
+        }
+        DeadCycles::Forward {
+            back_edge,
+            live_forward_in,
+        }
     }
 
     /// Remove every resolved parameter from its block, and its argument from
@@ -1880,5 +2080,195 @@ mod tests {
         let stats = run(&mut cfg).unwrap();
         assert_eq!(stats.blocks_proven_dead, 2);
         assert!(matches!(cfg.get_inst(load).data, CfgInstData::Const(0)));
+    }
+
+    #[test]
+    fn test_late_alias_of_an_alias_root_folds_its_class_users() {
+        // p = y + d is recorded as an alias of the join parameter y while y
+        // is still a two-edge parameter. Only later does the branch fold,
+        // leaving y one live edge, from x. That makes p equal x too, so
+        // p - x must be re-attempted although it does not use y: an alias
+        // merge re-queues the users of every value whose class grew, not
+        // just those of the two values the new fact names. Before, only y's
+        // users were retried, and each such link cost a cleanup round.
+        let mut cfg = Cfg::new(Type::I64, 0, 2, "late_alias".to_string(), vec![false, false]);
+        let entry = cfg.new_block();
+        cfg.entry = entry;
+        let x = push_in(&mut cfg, entry, CfgInstData::Param { index: 0 }, Type::I64);
+        let z = push_in(&mut cfg, entry, CfgInstData::Param { index: 1 }, Type::I64);
+        let d = push_in(&mut cfg, entry, CfgInstData::Sub(x, x), Type::I64);
+        let join = cfg.new_block();
+        let y = cfg.add_block_param(join, Type::I64);
+        // The join's values are numbered before the condition's, so the seed
+        // pass records p's alias (and drains its event) before the condition
+        // folds: nothing re-attempts p - x afterwards but the merge itself.
+        let p = push_in(&mut cfg, join, CfgInstData::Add(y, d), Type::I64);
+        let diff = push_in(&mut cfg, join, CfgInstData::Sub(p, x), Type::I64);
+        cfg.set_terminator(join, Terminator::Return { value: Some(diff) });
+        let one = push_in(&mut cfg, entry, CfgInstData::Const(1), Type::I64);
+        let sum = push_in(&mut cfg, entry, CfgInstData::Add(d, one), Type::I64);
+        let cond = push_in(&mut cfg, entry, CfgInstData::Eq(sum, one), Type::BOOL);
+        branch(&mut cfg, entry, cond, (join, vec![x]), (join, vec![z]));
+
+        let stats = run(&mut cfg).unwrap();
+        // p joins y's class, then that class joins x's.
+        assert_eq!(stats.aliases_recorded, 2);
+        assert!(matches!(cfg.get_inst(diff).data, CfgInstData::Const(0)));
+        assert_verifies(cfg);
+    }
+
+    /// `len` links of `let y = if d == 0 { if d + 1 == 1 { x } else { z } }
+    /// else { z }; let d = y - x;`. The outer join's parameter is aliased to
+    /// the inner join's before the inner join's own branch folds and aliases
+    /// it to x, so each link's `y - x` folds only through an alias of an
+    /// alias root.
+    fn build_nested_join_chain(len: usize) -> (Cfg, CfgValue) {
+        let mut cfg = Cfg::new(Type::I64, 0, 2, "nested".to_string(), vec![false, false]);
+        let entry = cfg.new_block();
+        cfg.entry = entry;
+        let x = push_in(&mut cfg, entry, CfgInstData::Param { index: 0 }, Type::I64);
+        let z = push_in(&mut cfg, entry, CfgInstData::Param { index: 1 }, Type::I64);
+        let mut d = push_in(&mut cfg, entry, CfgInstData::Sub(x, x), Type::I64);
+        let mut head = entry;
+        for _ in 0..len {
+            let zero = push_in(&mut cfg, head, CfgInstData::Const(0), Type::I64);
+            let one = push_in(&mut cfg, head, CfgInstData::Const(1), Type::I64);
+            let outer_cond = push_in(&mut cfg, head, CfgInstData::Eq(d, zero), Type::BOOL);
+            let inner = cfg.new_block();
+            let outer_else = cfg.new_block();
+            let inner_join = cfg.new_block();
+            let inner_y = cfg.add_block_param(inner_join, Type::I64);
+            let outer_join = cfg.new_block();
+            let outer_y = cfg.add_block_param(outer_join, Type::I64);
+            branch(
+                &mut cfg,
+                head,
+                outer_cond,
+                (inner, vec![]),
+                (outer_else, vec![]),
+            );
+            let sum = push_in(&mut cfg, inner, CfgInstData::Add(d, one), Type::I64);
+            let inner_cond = push_in(&mut cfg, inner, CfgInstData::Eq(sum, one), Type::BOOL);
+            branch(
+                &mut cfg,
+                inner,
+                inner_cond,
+                (inner_join, vec![x]),
+                (inner_join, vec![z]),
+            );
+            goto(&mut cfg, inner_join, outer_join, vec![inner_y]);
+            goto(&mut cfg, outer_else, outer_join, vec![z]);
+            d = push_in(&mut cfg, outer_join, CfgInstData::Sub(outer_y, x), Type::I64);
+            head = outer_join;
+        }
+        cfg.set_terminator(head, Terminator::Return { value: Some(d) });
+        (cfg, d)
+    }
+
+    #[test]
+    fn test_nested_join_alias_chain_folds_in_one_run() {
+        for len in [100, 400] {
+            let (mut cfg, last) = build_nested_join_chain(len);
+            let stats = run(&mut cfg).unwrap();
+            let values = cfg.value_count() as u64;
+            assert!(matches!(cfg.get_inst(last).data, CfgInstData::Const(0)));
+            assert_eq!(stats.aliases_recorded, 2 * len as u64);
+            assert!(
+                stats.fold_attempts <= 3 * values,
+                "chain len {len}: {} fold attempts for {values} values",
+                stats.fold_attempts
+            );
+            assert_verifies(cfg);
+        }
+    }
+
+    /// `len` dead loops in a chain: loop i is guarded by a branch on whether
+    /// slot i - 1 is nonzero, and stores 1 to slot i; every slot starts at
+    /// zero. Each guard folds only once the loop before it is retired, and a
+    /// loop's back edge keeps its header's incoming count above zero.
+    fn build_dead_loop_chain(len: usize) -> (Cfg, BlockId, CfgValue) {
+        let mut cfg = Cfg::new(Type::I64, len as u32 + 1, 1, "loops".to_string(), vec![false]);
+        let entry = cfg.new_block();
+        cfg.entry = entry;
+        let x = push_in(&mut cfg, entry, CfgInstData::Param { index: 0 }, Type::I64);
+        let zero = push_in(&mut cfg, entry, CfgInstData::Const(0), Type::I64);
+        for slot in 0..=len as u32 {
+            push_in(
+                &mut cfg,
+                entry,
+                CfgInstData::Alloc { slot, init: zero },
+                Type::UNIT,
+            );
+        }
+        let mut head = entry;
+        for slot in 1..=len as u32 {
+            let previous = push_in(&mut cfg, head, CfgInstData::Load { slot: slot - 1 }, Type::I64);
+            let local_zero = push_in(&mut cfg, head, CfgInstData::Const(0), Type::I64);
+            let guard = push_in(&mut cfg, head, CfgInstData::Ne(previous, local_zero), Type::BOOL);
+            let header = cfg.new_block();
+            let body = cfg.new_block();
+            let next = cfg.new_block();
+            branch(&mut cfg, head, guard, (header, vec![]), (next, vec![]));
+            let more = push_in(&mut cfg, header, CfgInstData::Gt(x, local_zero), Type::BOOL);
+            branch(&mut cfg, header, more, (body, vec![]), (next, vec![]));
+            let one = push_in(&mut cfg, body, CfgInstData::Const(1), Type::I64);
+            push_in(
+                &mut cfg,
+                body,
+                CfgInstData::Store { slot, value: one },
+                Type::UNIT,
+            );
+            goto(&mut cfg, body, header, vec![]);
+            head = next;
+        }
+        let last = push_in(&mut cfg, head, CfgInstData::Load { slot: len as u32 }, Type::I64);
+        cfg.set_terminator(head, Terminator::Return { value: Some(last) });
+        (cfg, head, last)
+    }
+
+    #[test]
+    fn test_dead_loop_chain_retires_in_bounded_walks() {
+        // Each dead loop used to need its own full reachability walk, so a
+        // chain of them was quadratic (N1 of the RUE-2545 review). After the
+        // first walk retires a cycle, the forward-edge counts take over and
+        // later loops die as their guard edge does.
+        for len in [50, 400] {
+            let (mut cfg, _, last) = build_dead_loop_chain(len);
+            let stats = run(&mut cfg).unwrap();
+            assert!(matches!(cfg.get_inst(last).data, CfgInstData::Const(0)));
+            assert_eq!(stats.blocks_proven_dead, 2 * len as u64);
+            assert_eq!(stats.reachability_walks, 2, "chain len {len}");
+            assert_verifies(cfg);
+        }
+    }
+
+    #[test]
+    fn test_irreducible_graph_keeps_walking() {
+        // Two dead loops, so the second walk classifies edges, then a branch
+        // on the last slot into a two-block cycle a <-> b that the head
+        // enters at both blocks. The walk reaches b first (then-edge) and
+        // a from b, so a -> b retreats; but b does not dominate a (the head
+        // enters a directly), so that edge is no back edge. Counting it as
+        // one would retire b when the folded branch kills head -> b, although
+        // a still reaches it. The driver must fall back to walking.
+        let (mut cfg, head, last) = build_dead_loop_chain(2);
+        let x = cfg.get_block(cfg.entry).insts[0];
+        let zero = push_in(&mut cfg, head, CfgInstData::Const(0), Type::I64);
+        let to_b = push_in(&mut cfg, head, CfgInstData::Ne(last, zero), Type::BOOL);
+        let [a, b, exit] = [(); 3].map(|_| cfg.new_block());
+        cfg.get_block_mut(head).terminator = Terminator::Unreachable;
+        branch(&mut cfg, head, to_b, (b, vec![]), (a, vec![]));
+        let a_to_b = push_in(&mut cfg, a, CfgInstData::Lt(x, zero), Type::BOOL);
+        branch(&mut cfg, a, a_to_b, (b, vec![]), (exit, vec![]));
+        let b_to_a = push_in(&mut cfg, b, CfgInstData::Lt(zero, x), Type::BOOL);
+        branch(&mut cfg, b, b_to_a, (a, vec![]), (exit, vec![]));
+        cfg.set_terminator(exit, Terminator::Return { value: Some(x) });
+
+        let stats = run(&mut cfg).unwrap();
+        assert!(matches!(cfg.get_inst(to_b).data, CfgInstData::BoolConst(false)));
+        // Only the two loops' headers and bodies die; b stays live.
+        assert_eq!(stats.blocks_proven_dead, 4);
+        assert!(stats.reachability_walks >= 3);
+        assert_verifies(cfg);
     }
 }
