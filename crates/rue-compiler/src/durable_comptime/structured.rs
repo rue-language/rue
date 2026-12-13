@@ -2069,17 +2069,35 @@ pub(super) mod structured_type_adapter_tests {
             ))
         ));
 
+        // The request's kind must agree with the signature's classification.
         let kind_pending = pending(&mut session, &mut provider);
         let mut kind_admission = structured_admission(&kind_pending);
-        let mut kind_shell = kind_admission.shell_parameters[0].clone();
-        kind_shell.is_type_parameter = false;
-        kind_admission.shell_parameters = Arc::from([kind_shell]);
+        let mut kind_parameter = kind_admission.parameters[0].clone();
+        kind_parameter.ty = DurableType::I32;
+        kind_admission.parameters = Arc::from([kind_parameter]);
         assert!(matches!(
             session.validate_structured_type_call(kind_pending, kind_admission),
             Err(DurableComptimeForeignCallError::StructuredFrame(
                 DurableComptimeStructuredFrameAdmissionError::InvalidContract
             ))
         ));
+
+        // An interface-bounded parameter (`comptime T: Show`) is a type
+        // parameter by the signature even though the syntactic shell flag
+        // only recognises `comptime T: type` (RUE-2620).
+        let bounded_pending = pending(&mut session, &mut provider);
+        let mut bounded_admission = structured_admission(&bounded_pending);
+        let mut bounded_parameter = bounded_admission.parameters[0].clone();
+        bounded_parameter.bounds = Arc::from([bounded_admission.identity.key.clone()]);
+        bounded_admission.parameters = Arc::from([bounded_parameter]);
+        let mut bounded_shell = bounded_admission.shell_parameters[0].clone();
+        bounded_shell.is_type_parameter = false;
+        bounded_admission.shell_parameters = Arc::from([bounded_shell]);
+        assert!(
+            session
+                .validate_structured_type_call(bounded_pending, bounded_admission)
+                .is_ok()
+        );
 
         let mut order_pending = pending(&mut session, &mut provider);
         order_pending.request.parameters = Arc::from([

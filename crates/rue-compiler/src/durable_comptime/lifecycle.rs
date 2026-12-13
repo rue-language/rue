@@ -708,9 +708,14 @@ impl DurableComptimeSession {
             .zip(admission.parameters.iter())
             .zip(admission.shell_parameters.iter())
         {
+            // Whether a parameter takes a type argument is the signature's
+            // classification (`comptime T: type` or an interface bound, spec
+            // 6.8:14), not the declaration shell's syntactic `type`
+            // annotation check, which cannot see that `Show` names an
+            // interface (RUE-2620).
             if head.name != parameter.name
                 || head.name != shell.name
-                || head.is_type != shell.is_type_parameter
+                || head.is_type != parameter.is_type_parameter()
                 || head.is_comptime != parameter.is_comptime
                 || parameter.mode != crate::durable_semantics::DurableParameterMode::Value
                 || shell.mode != crate::declaration_candidate::DeclarationParameterMode::Value
@@ -808,7 +813,9 @@ impl DurableComptimeSession {
             &admission.generic_bound_requirements,
             &request.type_arguments,
             &request.head_key,
-            &admission.candidate,
+            // The bound is reported at this call, in the declaration that
+            // spells it, exactly as an ordinary comptime call reports it.
+            &edge.parent_declaration,
             request.call_span.start,
             request.call_span.end,
         );
