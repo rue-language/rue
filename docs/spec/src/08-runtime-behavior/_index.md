@@ -41,7 +41,7 @@ scope, and no user code after the trap executes. Rue provides no language
 construct that observes, catches, unwinds, recovers, or resumes a panic. This
 rule applies to `@panic`, failed `@assert`/`@assert_eq`/`@assert_ne`, integer
 overflow, bounds violations, division or remainder by zero, and every other
-runtime trap defined by this chapter. Recoverable failures are represented as
+runtime trap listed in 8.0:1. Recoverable failures are represented as
 typed values such as `Result`, `Option`, or an application enum and propagated
 with `?` (ADR-0038); a host that must survive a panic isolates the work in a
 separate process (ADR-0083).

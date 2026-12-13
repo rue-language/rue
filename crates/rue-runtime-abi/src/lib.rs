@@ -18,7 +18,7 @@ use core::fmt;
 #[macro_export]
 macro_rules! runtime_abi_version {
     ($callback:ident) => {
-        $callback!(7, __rue_runtime_abi_v7);
+        $callback!(8, __rue_runtime_abi_v8);
     };
 }
 
@@ -1559,7 +1559,7 @@ const fn ends_with_decimal_version(symbol: &str, version: u32) -> bool {
     // contract. This
     // explicit check makes an ABI bump update both metadata values rather than
     // silently retaining a stale symbol.
-    version == 7 && string_eq(symbol, "__rue_runtime_abi_v7")
+    version == 8 && string_eq(symbol, "__rue_runtime_abi_v8")
 }
 
 /// Validate all table ordering, uniqueness, classification, and layout invariants.
@@ -2264,7 +2264,7 @@ mod tests {
 
     #[test]
     fn abi_version_metadata_is_a_one_byte_data_export() {
-        assert_eq!(RUNTIME_ABI_VERSION, 7);
+        assert_eq!(RUNTIME_ABI_VERSION, 8);
         assert_eq!(
             RUNTIME_ABI_VERSION_SYMBOL,
             format!("__rue_runtime_abi_v{RUNTIME_ABI_VERSION}")
