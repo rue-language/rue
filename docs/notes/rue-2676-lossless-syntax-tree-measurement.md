@@ -29,9 +29,24 @@ build time and about 2.4 MiB of peak. That figure excludes what its
 consumers must pay: a tool needs tokens and nodes, so it re-lexes (3.9 ms for
 all of Lattice) and re-parses on demand, and that cost was not measured.
 
-Every structure-building mode still raises peak memory reproducibly. That
-needs a maintainer ruling under ADR-0071 section 4 whatever the time
-verdict. The parser instrumentation also costs +0.1 to +0.2 ms of grammar
+On Lattice at one worker, every structure-building mode raises peak memory
+reproducibly. That needs a maintainer ruling under ADR-0071 section 4,
+whatever the time verdict.
+
+At automatic workers, which is ADR-0071's target, the picture differs. I ran
+the committed binary with the real flag in rotated order (16 samples per
+mode); the changes against `off` were:
+
+| Mode | Peak change vs `off` |
+| --- | ---: |
+| tree | +10.20 MiB |
+| side-table | +7.06 MiB |
+| tree-compact | +2.38 MiB |
+| side-table-compact | +1.62 MiB |
+| trivia-only | −0.20 MiB, no measurable rise |
+
+That `off` sits +5.02 MiB above trunk in the same runs, and that offset is
+not explained (see "What remains unresolved"). The parser instrumentation also costs +0.1 to +0.2 ms of grammar
 time with the feature off (at 0.1 ms resolution, roughly 4 to 6%).
 Whether that is acceptable, or must compile out, is a second question for
 the maintainers.
@@ -136,8 +151,9 @@ them below is a local proportion, not a gate reading.
 - trunk: `e99413a99ec14745f91d9dac317dffb1da29851a`, crates tree
   `bea7b218d9f6b01d2a21544fd048c79cf55013d9`.
 - branch: `cad66e7651bb34e4c0a0b2cc5b1ec60f75595ba7`, crates tree
-  `6603f6695d1a82bf411897bfab63906a5423262f`. Later commits on the branch
-  change only `docs/`.
+  `6603f6695d1a82bf411897bfab63906a5423262f`. Every measured binary was
+  built from this commit. Later commits change tests, one guard's signature
+  (a refactor), and `--help` text; none of these touches the compile path.
 
 All binaries were built with `--target-platforms //platforms:release`
 (ThinLTO). The JSON lists their SHA-256.
@@ -299,7 +315,7 @@ instrumentation must compile out, is a question for the maintainers.
 The build spans separate the modes cleanly. They are summed per workload,
 and every MAD is 0.1 ms or less.
 
-| Workload | side-table | tree | side-compact | tree-compact | trivia-only |
+| Workload | side-table | tree | side-table-compact | tree-compact | trivia-only |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Ruelex | 1.1 | 1.7 | 1.0 | 1.5 | 1.0 |
 | Mosaic | 1.5 | 2.3 | 1.4 | 2.1 | 1.3 |
@@ -327,7 +343,7 @@ the compact side table on Ruelex).
 
 Parse band, ms:
 
-| Workload | Tokens | trunk band | tree | side-table | tree-compact | side-compact | trivia-only |
+| Workload | Tokens | trunk band | tree | side-table | tree-compact | side-table-compact | trivia-only |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Ruelex | 69,254 | 24.27 | +1.87 | +1.18 | +1.64 | +1.10 | +1.15 |
 | Mosaic | 97,879 | 40.77 | +2.73 | +1.59 | +2.45 | +1.42 | +1.44 |
@@ -337,7 +353,7 @@ Parse band, ms:
 
 Peak RSS, MiB:
 
-| Workload | tree | side-table | tree-compact | side-compact | trivia-only |
+| Workload | tree | side-table | tree-compact | side-table-compact | trivia-only |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Ruelex | +4.60 | +3.30 | +1.48 | +0.72 | +0.66 |
 | Mosaic | +6.10 | +5.52 | +2.22 | +1.91 | +0.87 |
@@ -373,7 +389,7 @@ At automatic workers (10 here), Lattice's paired parse-band deltas are:
 | --- | --- |
 | tree | +4.76 ms |
 | tree-compact | +3.73 ms |
-| side-compact | +2.94 ms |
+| side-table-compact | +2.94 ms |
 | side-table | +2.87 ms |
 | trivia-only | +2.40 ms |
 
@@ -407,8 +423,8 @@ each round. Variants:
 Each cell is the median peak RSS in MiB, with the count of samples above 458
 MiB in brackets. Every sample produced the same output executable. The
 one-worker work digests were identical within each variant. At two or more
-workers every sample's digest differs, because those counters depend on
-scheduling, as the runner documents.
+workers nearly every sample's digest differs (env-off: 95 distinct of 96),
+because those counters depend on scheduling, as the runner documents.
 
 The high band is a property of that one environment-patched build, not of
 `off` mode:
@@ -418,6 +434,10 @@ The high band is a property of that one environment-patched build, not of
 - The older environment-patched build entered it about as often as trunk:
   12 of 96 samples, against trunk's 14.
 
+How often a build enters the high band varies by build: never for the
+committed binary, about 13% of samples for trunk and the older build, and
+every sample for the affected build.
+
 Multi-worker peak RSS on this machine is therefore build-dependent:
 
 - one build can sit about 25 MiB higher in every sample;
@@ -425,9 +445,44 @@ Multi-worker peak RSS on this machine is therefore build-dependent:
   around trunk.
 
 So multi-worker Lattice peak deltas against trunk from the four-round run
-are not attributable to the source. The within-binary deltas in that run
-(each mode against `off`) compare samples that all sit in the same band. On
-the smaller programs, the four-round run's automatic-worker tree deltas
+are not attributable to the source.
+
+The four-round run's multi-worker mode deltas all come from the affected
+build. At automatic workers, paired against `off`, they were:
+
+| Mode | Median change vs `off` (range over rounds) |
+| --- | --- |
+| tree | +7.31 MiB |
+| side-table | +5.67 MiB |
+| side-table-compact | +2.91 MiB |
+| tree-compact | +0.26 MiB (−2.1 … +4.3) |
+| trivia-only | −1.53 MiB (−2.6 … +1.9) |
+
+Whether those comparisons are valid when every sample sits in the high band
+was not tested, so they should not be relied on. On Mosaic, automatic-worker
+trivia-only is −0.02 MiB.
+
+A cleaner automatic-worker reading comes from the committed binary run with
+the real `--lossless-syntax` flag through `/usr/bin/time -l` instead of the
+runner. That run used no `--jobs`, so automatic workers; 16 rounds; variant
+order rotated each round; load 1.9 to 4.9; every output byte-identical.
+
+| Variant | Median max RSS (range) | Change vs `off` | Change vs trunk |
+| --- | --- | --- | --- |
+| trunk | 446.4 (443–475) MiB | −5.02 | — |
+| off | 451.4 (447–454) MiB | — | +5.02 |
+| side-table | 458.5 (455–462) MiB | +7.06 | +12.08 |
+| tree | 461.6 (457–465) MiB | +10.20 | +15.21 |
+| side-table-compact | 453.0 (449–456) MiB | +1.62 | +6.63 |
+| tree-compact | 453.8 (450–457) MiB | +2.38 | +7.39 |
+| trivia-only | 451.2 (449–454) MiB | −0.20 | +4.82 |
+
+This is a single build, measured outside the ADR-0071 runner. The +5.02 MiB
+`off` − trunk offset matches the committed binary's offset in the rotation
+experiment (+4.8 MiB at automatic workers). It lies within the spread
+between builds observed above, and is not explained.
+
+On the smaller programs, the four-round run's automatic-worker tree deltas
 against `off` are +5.03 to +9.37 MiB.
 
 ### Retained-charge accounting
@@ -508,8 +563,9 @@ retained-byte budget. That was not measured.
 
 ## Findings for the maintainers
 
-- **Instrumentation with the feature off.** Grammar time rises by 3.6 to
-  6.3% with the instrumentation compiled in and nothing built. Is that
+- **Instrumentation with the feature off.** Grammar time rises by +0.1 to
+  +0.2 ms (roughly 4 to 6%) with the instrumentation compiled in and nothing
+  built. Is that
   acceptable, or must the instrumentation compile out?
 - **`{ x, }` as a block body.** Trunk accepts `{ x, }` as the body of a bare
   `if`, `while` or `for` head, as in `if S { x, }`, because the reclaim rule
@@ -530,6 +586,13 @@ retained-byte budget. That was not measured.
 - **Corpus completeness.** The round-trip corpus is a hand-maintained list
   of filegroups. The test enforces floors, not completeness; this run
   covered all 1,962 repository files.
+- **Automatic-worker peak memory in the ADR-0071 regime.** For the modes,
+  the only runner reading at two or more workers on Lattice comes from the
+  affected build. The single-build `time -l` reading above is the only clean
+  one. Neither is a regime reading.
+- **The committed binary's `off` offset.** Its peak at automatic workers is
+  4.8 to 5.0 MiB above trunk's. Whether that is the source or build
+  variation was not isolated.
 - **Build-dependent peak memory.** One build of identical source sat about
   25 MiB higher at two or more workers in every sample, and builds also
   differ by a few MiB at one worker. Why was not isolated. Small multi-worker
