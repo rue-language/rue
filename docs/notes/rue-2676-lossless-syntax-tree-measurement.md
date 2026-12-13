@@ -1,14 +1,40 @@
 # RUE-2676 parser-built lossless syntax tree measurement
 
-This note records what a parser-built lossless syntax tree costs on the
-compile path. It was measured before ADR-0099 is accepted so that the ADR's
-open question 1 can be decided on numbers. That question asks whether the
-tree fits inside the ADR-0071 gate, whether the side-table fallback does, or
-whether an explicit exception is needed. The prototype is on branch
-`RUE-2676`. It is a measurement artifact and is not meant to merge until
-ADR-0099 is accepted and the gate question is ruled on. Every number below
-is from the run described under Method. The extracted samples are in
+This note measures what a parser-built lossless syntax tree costs on the
+compile path. It was written before ADR-0099 is accepted so that the ADR's
+open question 1 can be decided on numbers: does the tree fit inside the
+ADR-0071 gate, does a fallback fit, or is an explicit exception needed?
+
+The prototype is on branch `RUE-2676`. It is a measurement artifact and must
+not merge until ADR-0099 is accepted and the gate question is ruled on.
+Every number below comes from the run described under Method. Each sample,
+tagged with the binary and mode that produced it, is in
 [`rue-2676-lossless-syntax-tree-measurement.json`](rue-2676-lossless-syntax-tree-measurement.json).
+
+## Conclusion
+
+On this machine a full parser-built tree adds about 4 ms to Lattice's
+source-and-parse band at one worker. That is +5.1% of the band, but +85% of
+parser time and +48% of lex-and-parse time. Peak memory rises by about 12
+MiB (+2.6%). The structure is retained state, not churn: deterministic
+compiler work and output executables are unchanged.
+
+Half of the memory is layout. A compact tree costs about the same time and
+cuts the peak rise to about 5 MiB. Dropping the nodes saves about a third of
+the structure-build time.
+
+A trivia-only table is the narrowest form of ADR-0099's fallback: it keeps
+neither tokens nor nodes. It is the cheapest structure measured, at 2.0 ms of
+build time and about 2.4 MiB of peak.
+
+Every structure-building mode still raises peak memory reproducibly. That
+needs a maintainer ruling under ADR-0071 section 4 whatever the time
+verdict. The parser instrumentation also costs 0.1 to 0.2 ms of grammar time
+with the feature off (3.6 to 6.3% of grammar time across the workloads).
+Whether that is acceptable, or must compile out, is a second question for
+the maintainers.
+
+None of this is the CI reference regime.
 
 ## What was built
 
@@ -20,268 +46,346 @@ The parser records one node per grammar production that builds an AST node:
 - error nodes for item and statement recovery.
 
 Each record is a half-open range of token indices, kept in completion order.
-After the grammar runs, the records are folded into an arena with one stack
-pass: the children of a record are the topmost stack entries that start
-inside it. The arena holds:
+After the grammar runs, one stack pass folds the records into an arena.
 
-- nodes;
-- a flat child list of packed node and token references;
-- every token;
-- classified trivia pieces: whitespace, line comments, a byte-order mark,
-  and text the recovering lexer could not classify.
+The fold fails closed. If two sibling records overlap, or the file has too
+many tokens to index beside the packed node/token tag bit, nothing is
+retained and the parser's completion event counts a
+`syntax_build_failures`. Every Lattice compile recorded zero in every mode,
+and the round-trip test fails on any source whose structure was dropped.
 
-Trivia belongs to the token that follows it. Text after the last token
-belongs to the zero-width end-of-file token. The token layer is the lexer's
-lossless partition (`LexedSource::fragments`, RUE-2124). It is generalised to
-`rue_lexer::lossless_fragments`, which validates the spans it is given, so
-that it also runs over the recovering lexer's tokens. A character the lexer
-drops lands in a trivia piece, so files with lexer diagnostics are lossless
-too.
+The token layer is the lexer's lossless partition (RUE-2124), generalised to
+`rue_lexer::lossless_fragments`, which validates the spans it is given.
+Trivia belongs to the token that follows it.
 
-The session chooses what to build, through `CompilerSessionConfig::with_lossless_syntax`
-and the unstable `--lossless-syntax` flag:
+The mode is fixed for a session. It is chosen by
+`rue_compiler::unstable::with_lossless_syntax` or the unstable
+`--lossless-syntax` flag. The flag rejects unknown values and is refused
+together with `--daemon`, whose service has no such setting.
 
-| Mode | Structure |
+| Mode | Retained beside the AST |
 | --- | --- |
-| `off` (default) | Nothing; the parser records nothing |
-| `side-table` | The RUE-2681 fallback: the token and trivia table only, no parser records, no nodes |
-| `tree` | The full tree |
-| `side-table-compact`, `tree-compact` | The same two structures in a compact layout |
+| `off` (default) | nothing; the parser records nothing |
+| `side-table` | every token with its trivia (wide layout) |
+| `tree` | the full tree (wide layout) |
+| `side-table-compact`, `tree-compact` | the same two in the compact layout |
+| `trivia-only` | only trivia, keyed by the index of the token it precedes; no tokens, no nodes. A consumer re-lexes the shared source for tokens. |
 
-The mode is fixed for the session, so every memoized parse agrees with it;
-the parse kernel reads no environment variable. The parser's completion
-event records the mode.
+The layouts:
 
-The two layouts differ as follows:
-
-- **Wide.** A private copy of the source. Each token entry is 32 bytes and
-  carries the lexer's full 16-byte `TokenKind`, both ends, and its trivia
-  range.
-- **Compact.** Shares the snapshot's source buffer. Each token stores only
-  its start, its first trivia piece and a one-byte kind tag, and each end is
+- **Wide:** a private copy of the source. Each token entry is 32 bytes and
+  holds the lexer's 16-byte `TokenKind`, both ends and its trivia range.
+- **Compact:** shares the snapshot's source. Each token stores only its
+  start, its first trivia piece and a one-byte kind tag. Every end is
   derived from the next start.
 
+The `side-table` modes retain every token, and the wide one also copies the
+source. They are therefore an upper bound on ADR-0099's fallback ("trivia in
+a side table keyed by token, with the full tree materialized on demand").
+`trivia-only` is that fallback's narrowest form.
+
 The structure is retained in `Ast::syntax` and charged in the parsed
-module's retained-charge accounting. Nothing downstream reads it, and AST
-equality ignores it.
+module's retained-charge accounting. Nothing downstream reads it.
 
 ## Round trip
 
-`//crates/rue-parser:syntax-round-trip-test` runs
-`syntax_round_trip_of_every_corpus_source`. The test checks that the wide
-tree, the side table and both compact structures each write back to the
-original bytes. The corpus is declared as Buck inputs, so an edit to any of
-it re-runs the test: per-package filegroups for every directory holding
-`.rue` files, plus the spec, UI and CLI case directories. The test parses the
-case TOML files itself and takes every `source`, `main` and `aux_files`
-string.
+`//crates/rue-parser:syntax-round-trip-test` reads its corpus as Buck
+inputs: per-package filegroups of every directory holding `.rue` files, plus
+the spec, UI and CLI case directories, whose TOML it parses for every
+`source`, `main` and `aux_files` string. It checks that all five structures
+write back byte for byte.
 
 | Population | Sources | Clean | Lexer diagnostics | Parser diagnostics | No AST |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Repository `.rue` files | 1,962 | 1,962 | 0 | 0 | 0 |
 | Sources embedded in case files | 9,303 | 8,789 | 149 | 358 | 7 |
 
-The test fails on any repository source without a tree, on any unreadable
-directory, and when fewer than 1,900 files or 9,000 case sources are found.
-The only case sources allowed to have no tree are those the parser's nesting
-pre-scan rejects before the grammar runs (`NestingLimitExceeded`). There are
-7, and they have no AST to retain a tree in.
+The test fails if:
 
-The repository files hold 2,237,540 tokens, 1,310,465 nodes and 1,139,185
-trivia pieces in 9,424,624 bytes.
+- any repository source has no structure;
+- any directory cannot be read;
+- the corpus shrinks below 1,962 files or 9,303 case sources;
+- more than the current 7 case sources have no AST. Those 7 are rejected by
+  the nesting pre-scan before the grammar runs.
 
 ## Method
 
 Everything ran on one machine on 2026-12-13: an Apple M1 Max (10 cores, 32
-GiB) on macOS 27.0.1, target `aarch64-macos`. **This is not the ADR-0071
-reference regime**, which is x86-64 Linux on GitHub-hosted `ubuntu-24.04`
-and is collected only by CI. The ADR's 250 ms target and its 25 ms lex+parse
-planning budget belong to that regime. Any share of them quoted below is a
-local proportion, not a gate reading.
+GiB), macOS 27.0.1, target `aarch64-macos`.
 
-Every compiler was built with `--target-platforms //platforms:release`
-(ThinLTO):
+**This is not the ADR-0071 reference regime.** That regime is x86-64 Linux
+on GitHub-hosted `ubuntu-24.04`, and only CI collects it. The 250 ms target
+and the 25 ms lex-and-parse planning budget belong to it, so any share of
+them below is a local proportion, not a gate reading.
 
-- **trunk:** trunk at `e99413a99`.
-- **branch:** this branch on top of that trunk.
-- **branch-env:** the branch with one uncommitted, measurement-only line
-  that reads the `--lossless-syntax` default from `RUE_MEASURE_LOSSLESS_SYNTAX`.
-  The ADR-0071 scaling runner admits no extra compiler arguments, so this is
-  the only way to drive the five modes through it.
+**Sources.**
 
-Each mode below is the branch binary run in that mode. **off** is the
-same-binary control: it pays for the parser instrumentation and builds
-nothing.
+- trunk: `e99413a99ec14745f91d9dac317dffb1da29851a`, crates tree
+  `bea7b218d9f6b01d2a21544fd048c79cf55013d9`.
+- branch: `cad66e7651bb34e4c0a0b2cc5b1ec60f75595ba7`, crates tree
+  `6603f6695d1a82bf411897bfab63906a5423262f`. Later commits on the branch
+  change only `docs/`.
 
-Four instruments were used:
+All binaries were built with `--target-platforms //platforms:release`
+(ThinLTO). The JSON lists their SHA-256.
+
+| Binary | Built from | Used by |
+| --- | --- | --- |
+| `rue-trunk` | trunk `//crates/rue:rue` | the trunk row of every instrument except allocations |
+| `rue-branch` | branch `//crates/rue:rue`, mode chosen with `--lossless-syntax` | instructions, footprint, fingerprints, spans, retained bytes |
+| `rue-benchmark-trunk`, `rue-benchmark-branch` | `//crates/rue:rue-benchmark` (`--cfg=rue_benchmark_allocations`), with `--lossless-syntax` on the branch | allocation counts and work-counter digests |
+| `rue-branch-env` | the branch plus the uncommitted patch below; mode from `RUE_MEASURE_LOSSLESS_SYNTAX` | the scaling runner only, which admits no compiler arguments |
+
+The `rue-branch-env` patch, verbatim:
+
+```diff
+-    let mut lossless_syntax = rue_compiler::unstable::LosslessSyntaxMode::Off;
++    let mut lossless_syntax = std::env::var("RUE_MEASURE_LOSSLESS_SYNTAX").map_or(rue_compiler::unstable::LosslessSyntaxMode::Off, |value| value.parse().expect("valid measurement mode"));
+```
+
+**Instruments.**
 
 1. **ADR-0071 scaling runner.** `rue-bench scaling` with
-   `performance/scaling.toml`, changing only `target`. That is the whole
-   `fresh_source_to_native_v1` boundary at `-O3` for Ruelex, Mosaic, Gazette,
-   Harbor and Lattice at every worker row. It ran in two rounds, each running
-   every variant in turn, with 3 samples each, so each cell is the median ±
-   MAD of 6 fresh processes. "Parse" is the compiler's
-   `source_discovery_and_parsing` band, which also includes source loading
-   and import discovery.
-2. **Retired instructions and peak footprint.** `/usr/bin/time -l` on
-   `rue --jobs 1 -O3`, 3 interleaved runs per cell. The SHA-256 of every
-   output executable was recorded.
-3. **Span times.** `--time-passes`, 5 runs per cell. These separate the
-   lexer, the grammar, and the structure build (`Parser_syntax_build`).
-4. **Allocations.** The `rue-benchmark` build (`--cfg=rue_benchmark_allocations`)
-   with `--benchmark-json --jobs 1 -O3`, 2 runs per cell. It counts calls and
-   requested bytes over the compile root.
+   `performance/scaling.toml`, changing only `target`. That covers the whole
+   `fresh_source_to_native_v1` boundary at `-O3` for five workloads at every
+   worker row. It ran in four rounds; each round runs every variant in turn,
+   3 samples each. Deltas are taken within a round against `off` (the same
+   binary with nothing built) and then summarised as the median of the four
+   round deltas, with their range.
+2. **Retired instructions, peak footprint and output SHA-256.**
+   `/usr/bin/time -l rue --jobs 1 -O3`, 3 interleaved runs per cell.
+3. **Span times.** `--time-passes`, 5 runs per cell.
+4. **Allocations and work.** Allocation calls and requested bytes over the
+   compile root, plus a SHA-256 of the full `compiler_work` object, from 2
+   runs per cell. Allocation figures below are the median of the two runs.
 
-**Load.** The machine was shared with other work:
+**Load** (one-minute average):
 
-- During the scaling runs, the one-minute load average was 9.3 at the first
-  trunk pass and between 2.0 and 5.0 for the rest.
-- During the instruction runs, it fell from 21.7 to 7.0.
-- During the span runs, it fell from 7.0 to 2.4.
+| Phase | Load |
+| --- | --- |
+| Instruction runs | fell from 13.9 to 4.6 |
+| Span runs | 1.7 to 4.6 |
+| Allocation runs | started at 1.9 |
+| Scaling rounds | 1.45 to 5.27 at the start of each pass (in the run log in the JSON) |
 
-Retired instructions are insensitive to load; their MAD was at most 2.5
-million. In the scaling data, whole-process medians still move by up to
-±26 ms between variants that do identical work: trunk's Lattice cell has a
-±26.5 ms MAD from its loaded first pass. The parse band (MAD at most 0.9 ms)
-and the one-worker peak RSS (MAD at most 1.7 MiB; one automatic-worker
-outlier is noted below) are readable.
+Retired instructions do not depend on load.
 
-**Correctness.** For every workload, the output executables have identical
-SHA-256 across all six variants and every run. The deterministic
-compiler-work counters in `--benchmark-json` are also identical across all
-six variants.
+The first version of this note claimed that "the slow trunk samples were
+the loaded first pass". That was wrong: in that run the slow trunk round was
+the second. It is superseded by the four-round run here. In this run, round
+4's trunk pass is 1.7 to 1.8 ms slower than its other rounds, so paired
+deltas against `off` are used throughout.
+
+**Correctness.**
+
+- **Executables:** byte-identical SHA-256 across all seven variants, in every
+  run of every instrument, for all five workloads. Instrument 2 hashed them
+  itself; the scaling runner recorded and verified `output_sha256` per
+  sample.
+- **Work counters:** the `compiler_work` digest is the same for all seven
+  variants and both runs of every workload in instrument 4, and for every
+  one-worker sample in the runner.
 
 ## Results
 
-### Lattice, one worker (the ADR-0071 primary row)
+### Lattice, one worker: source-and-parse band (ms)
 
-| Metric | trunk | off | side-table | tree | side-table-compact | tree-compact |
+| Variant | Round 1 | Round 2 | Round 3 | Round 4 | Pooled (12) ± MAD | Paired Δ vs `off`: median (range) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Parse band ms | 79.31 ± 0.80 | 79.15 (−0.16) | 81.67 (+2.36, +3.0%) | 83.06 (+3.75, +4.7%) | 81.65 (+2.34, +3.0%) | 82.41 (+3.10, +3.9%) |
-| Process ms | 1345.0 ± 26.5 | 1318.9 | 1318.4 | 1330.4 | 1334.7 | 1323.9 |
-| Peak RSS MiB (runner) | 453.86 ± 1.73 | −0.46 | +8.67 (+1.9%) | +11.53 (+2.5%) | +2.35 (+0.5%) | +4.41 (+1.0%) |
-| Peak footprint MiB (`time -l`) | 430.7 | +1.16 | +10.52 | +10.86 | +2.50 | +3.94 |
-| Retired instructions, millions | 13,384.9 | −12.8 (−0.10%) | +20.5 (+0.15%) | +38.3 (+0.29%) | +15.6 (+0.12%) | +36.9 (+0.28%) |
-| Allocation calls | 12,095,959 | −34 | +1,415 | +2,435 | +1,755 | +2,927 |
-| Requested bytes | 1,963.5 MB | +0.03 MB | +9.0 MB (+0.46%) | +13.5 MB (+0.69%) | +2.6 MB (+0.13%) | +5.7 MB (+0.29%) |
-| Retained structure MiB | 0 | 0 | 7.24 | 9.36 | 1.92 | 3.41 |
+| trunk | 78.47 | 78.59 | 78.48 | 80.27 | 78.54 ± 0.10 | −0.10 (−0.41 … +1.41) |
+| off | 78.88 | 78.65 | 78.61 | 78.85 | 78.77 ± 0.21 | — |
+| side-table | 80.94 | 81.33 | 81.10 | 81.23 | 81.17 ± 0.22 | +2.43 (+2.06 … +2.67) |
+| tree | 82.77 | 82.71 | 82.73 | 82.50 | 82.72 ± 0.24 | +3.98 (+3.64 … +4.12) |
+| side-table-compact | 82.25 | 82.19 | 81.04 | 80.95 | 81.62 ± 0.70 | +2.90 (+2.09 … +3.54) |
+| tree-compact | 82.57 | 82.15 | 83.14 | 82.38 | 82.48 ± 0.43 | +3.61 (+3.50 … +4.53) |
+| trivia-only | 81.30 | 82.38 | 82.21 | 80.83 | 81.53 ± 0.83 | +3.01 (+1.98 … +3.73) |
+
+The tree and the wide side table are stable across rounds (ranges of 0.27
+and 0.39 ms); the other three modes vary by up to 1.55 ms between rounds. The span data below is tighter
+(MAD at most 0.1 ms) and ranks the build costs differently from this band
+for those three modes. Use it for comparisons between modes.
+
+### Lattice, one worker: everything else
+
+| Variant | Structure build (span) | Whole parser (span) | Retired instructions Δ vs `off` / vs trunk | Allocation calls Δ vs trunk | Requested bytes Δ vs trunk | Peak RSS Δ vs `off` (runner, paired) | Peak footprint Δ vs `off` (`time -l`) | Retained |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| trunk | — | 4.8 ms | −12.7M / — | — | — | +0.32 (+0.05 … +0.84) MiB | −2.28 MiB | 0 |
+| off | — | 5.0 ms | — / +12.7M | +18 | −0.01 MB | — | — | 0 |
+| side-table | 2.4 ms | 7.5 ms | +29.5M / +16.8M (+0.13%) | +1,168 | +8.96 MB (+0.46%) | +9.90 (+8.45 … +10.34) MiB | +8.69 MiB | 7.24 MiB |
+| tree | 3.7 ms | 8.9 ms | +42.0M / +29.3M (+0.22%) | +2,425 | +13.52 MB (+0.69%) | +11.95 (+10.72 … +13.59) MiB | +11.14 MiB | 9.36 MiB |
+| side-table-compact | 2.2 ms | 7.3 ms | +31.3M / +18.6M (+0.14%) | +1,738 | +2.61 MB (+0.13%) | +2.85 (+2.23 … +4.16) MiB | +1.49 MiB | 1.92 MiB |
+| tree-compact | 3.4 ms | 8.6 ms | +45.5M / +32.8M (+0.25%) | +2,866 | +5.70 MB (+0.29%) | +5.42 (+2.70 … +7.70) MiB | +4.24 MiB | 3.41 MiB |
+| trivia-only | 2.0 ms | 7.1 ms | +27.3M / +14.6M (+0.11%) | +1,910 | +2.42 MB (+0.12%) | +2.41 (+1.64 … +3.02) MiB | +1.81 MiB | 1.09 MiB |
 
 Notes on the table:
 
-- **Process times:** the deltas are within the noise described under
-  Method. They show no regression; they are not readings.
-- **Retained structure:** the sum of `syntax_retained_bytes` over the 165
-  parsed files, by capacity. The compact figures exclude the shared source,
-  which the snapshot already owns.
-- **Allocation calls:** the two runs of each cell differ by at most 163
-  calls.
+- **Spans** are summed across the 165 files; every MAD is 0.1 ms or less.
+- **Instructions** are medians of 3 runs, MAD at most 2.4 million on Lattice.
+- **Allocations** are the median of 2 runs; runs within a cell differ by at
+  most 275 calls across all workloads.
+- **Retained** is the sum of `syntax_retained_bytes` over the 165 files, by
+  capacity. Compact modes exclude the shared source, which the snapshot
+  already owns.
+- **Peak footprint** comes from `time -l`. There, trunk sits 2.28 MiB below
+  `off`. In the runner's peak RSS, trunk sits 0.32 MiB above `off`. That
+  spread is the noise floor of the two memory instruments.
 
-At automatic workers (10 here), Lattice's parse band rises by:
+### What the band contains, and the cost both ways
 
-- 3.89 ms (+5.2%) with the tree;
-- 3.55 ms (+4.7%) with the compact tree;
-- 1.83 ms (+2.4%) with the side table;
-- 2.40 ms (+3.2%) with the compact side table.
+On Lattice, trunk's source-and-parse band (78.3 ms in `--time-passes`) is
+mostly import discovery: reading files (39.3 ms), planning (26.8 ms) and
+staging (16.5 ms); these spans nest. Lexing and parsing themselves are
+`Parse_file`: 8.8 ms, of which 3.9 ms is the lexer and 4.8 ms the parser.
 
-`off` is +0.52 ms. Peak RSS rises by +10.51 MiB (tree), +6.70 MiB (side
-table) and +3.27 MiB (compact side table). The compact tree's
-automatic-worker peak is +17.13 ± 12.84 MiB, which is an outlier: its
-one-worker and `time -l` figures are +4.41 and +3.94 MiB.
+The full tree moves that band by +3.98 ms paired (+5.1%). Measured against
+the parse itself it is much larger:
 
-### Where the parse time goes (Lattice, `--time-passes`, ms)
+- **Whole parser:** 4.8 → 8.9 ms (+85%).
+- **Lex and parse:** 8.8 → 13.0 ms (+48%).
 
-| Span | trunk | off | side-table | tree | side-table-compact | tree-compact |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Lexer | 3.9 | 3.9 | 3.9 | 3.9 | 3.9 | 3.9 |
-| Grammar | 3.5 | 3.8 | 3.9 | 3.9 | 3.7 | 3.8 |
-| Structure build | — | — | 2.4 | 3.7 | 2.2 | 3.4 |
-| Whole parser | 4.8 | 5.1 | 7.6 | 9.0 | 7.3 | 8.6 |
+The 25 ms planning budget is for lex and parse in the reference regime.
+Locally, lex and parse is 8.8 ms on trunk and 13.0 ms with the tree.
 
-These are summed across files, and every MAD is 0.1 ms or less. What they
-show:
+### Instrumentation with the feature off
 
-- **Instrumentation.** The parser instrumentation present in every mode
-  costs about 0.3 ms of grammar time, and no retired instructions: `off` runs
-  12.8 million fewer than trunk, a difference of code layout, not work. The
-  first measurement of this prototype showed `off` 4.5 ms above trunk in the
-  parse band. That was load noise: in the quieter run above, `off` is 0.16 ms
-  below trunk.
-- **Side table versus tree.** Building the table takes 2.4 ms. Folding the
-  records into nodes adds 1.3 ms on top. The side table therefore avoids
-  about a third of the tree's parse cost: 2.36 against 3.75 ms in the band,
-  and 2.4 against 3.7 ms in the build span. The first version of this note
-  said the fallback "buys little", from a run where the two looked equal. On
-  these numbers that was wrong.
-- **What the table costs.** It is a pass over every token and every gap byte
-  through `lossless_fragments`, including its span validation. The compact
-  layout saves about 0.2 to 0.3 ms of it, because it copies no text.
+`off` builds nothing, yet its grammar time is above trunk on every workload:
 
-### Scale curve (one worker)
+| Workload | Grammar, trunk → off (ms) |
+| --- | --- |
+| Ruelex | 1.6 → 1.7 |
+| Mosaic | 2.2 → 2.3 |
+| Gazette | 2.7 → 2.8 |
+| Harbor | 2.8 → 2.9 |
+| Lattice | 3.5 → 3.7 |
 
-| Workload | Tokens | Parse trunk ms | tree / side / tree-compact / side-compact Δ ms | Peak RSS tree / side / tree-compact / side-compact Δ MiB |
-| --- | ---: | ---: | --- | --- |
-| Ruelex | 69,254 | 24.42 | +1.87 / +1.28 / +1.60 / +0.95 | +4.83 / +3.74 / +1.84 / +1.23 |
-| Mosaic | 97,879 | 40.87 | +2.49 / +1.71 / +2.53 / +1.91 | +7.73 / +6.57 / +4.51 / +2.43 |
-| Gazette | 121,845 | 38.57 | +3.33 / +1.92 / +2.84 / +2.09 | +7.24 / +5.44 / +3.22 / +1.52 |
-| Harbor | 132,291 | 51.61 | +3.60 / +2.31 / +3.40 / +2.50 | +8.77 / +7.20 / +3.82 / +2.34 |
-| Lattice | 172,971 | 79.31 | +3.75 / +2.36 / +3.10 / +2.34 | +11.53 / +8.67 / +4.41 / +2.35 |
+That is +0.1 to +0.2 ms, or 3.6 to 6.3% of grammar time and 0 to 5% of
+parser time. Over the same runs, `off` retires 0.2 to 12.7 million *fewer*
+instructions than trunk. The cause of a slower grammar with fewer retired
+instructions was not isolated. In the band, `off` is within 0.4 ms of trunk
+in three of four rounds; the trunk − `off` row above has a median of
+−0.10 ms.
 
-`off` stays within −0.16 to +0.15 ms of trunk's parse band on every
-workload. Retired-instruction deltas for the tree range from +21.5 million
-(Mosaic, +0.38%) to +38.3 million (Lattice, +0.29%). Requested-byte deltas
-range from +0.61% (Harbor) to +1.58% (Ruelex) for the tree, and from +0.26%
-to +0.63% for the compact tree (Harbor +0.26%, Ruelex +0.63%).
+So `off` matches trunk for output and work, but not exactly for parser
+time. Whether ~5% of grammar time with the feature off is acceptable, or the
+instrumentation must compile out, is a question for the maintainers.
 
-### Memory
+### Side table, tree and the compact layout
 
-Peak memory rises reproducibly in every structure-building mode, and the
-rise is mostly retained state. The tables above give three readings of it:
-the runner's peak RSS, `time -l`'s peak footprint, and the retained bytes
-the structures report. On Lattice they range as follows:
+The build spans separate the modes cleanly. They are summed per workload,
+and every MAD is 0.1 ms or less.
 
-| Structure | Peak RSS rise (runner, one worker / automatic) | Peak footprint rise (`time -l`) | Retained |
-| --- | --- | ---: | ---: |
-| Tree | +11.53 / +10.51 MiB | +10.86 MiB | 9.36 MiB |
-| Side table | +8.67 / +6.70 MiB | +10.52 MiB | 7.24 MiB |
-| Compact tree | +4.41 MiB (automatic is an outlier) | +3.94 MiB | 3.41 MiB |
-| Compact side table | +2.35 / +3.27 MiB | +2.50 MiB | 1.92 MiB |
+| Workload | side-table | tree | side-compact | tree-compact | trivia-only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ruelex | 1.1 | 1.7 | 1.0 | 1.5 | 1.0 |
+| Mosaic | 1.5 | 2.3 | 1.4 | 2.1 | 1.3 |
+| Gazette | 1.8 | 2.9 | 1.7 | 2.6 | 1.6 |
+| Harbor | 1.9 | 3.0 | 1.7 | 2.7 | 1.6 |
+| Lattice | 2.4 | 3.7 | 2.2 | 3.4 | 2.0 |
 
-The peak readings sit above the retained figures by up to 3.3 MiB. The
-difference is transient build memory: the parser's record buffer and vector
-growth. It varies with the allocator's high-water mark, so a single
-"matches" claim is not supported. `off` moves peak RSS by −0.46 to +1.16
-MiB, which is the noise floor of these readings.
+On every workload the side table costs 62 to 65% of the tree's build time.
+Dropping the nodes therefore saves about a third of the build. The paired
+band deltas for the two wide modes agree:
 
-Most of the wide layout's memory is the layout itself: the compact layout
-cuts the tree's retained bytes from 56.7 to 20.7 per token on Lattice. Even
-so, every mode raises Lattice's peak by at least about 0.5% (one-worker RSS)
-or 2.35 MiB.
+| Workload | side-table | tree | Ratio |
+| --- | ---: | ---: | ---: |
+| Ruelex | +1.18 ms | +1.87 ms | 0.63 |
+| Mosaic | +1.59 ms | +2.73 ms | 0.58 |
+| Gazette | +1.92 ms | +3.12 ms | 0.62 |
+| Harbor | +2.02 ms | +3.23 ms | 0.63 |
+| Lattice | +2.43 ms | +3.98 ms | 0.61 |
+
+The compact layout saves another 0.1 to 0.3 ms of build, because it copies
+no text. Trivia-only is the cheapest build on every workload (tied with
+the compact side table on Ruelex).
+
+### Scale curve (one worker; paired Δ vs `off`, median of four rounds)
+
+Parse band, ms:
+
+| Workload | Tokens | trunk band | tree | side-table | tree-compact | side-compact | trivia-only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ruelex | 69,254 | 24.27 | +1.87 | +1.18 | +1.64 | +1.10 | +1.15 |
+| Mosaic | 97,879 | 40.77 | +2.73 | +1.59 | +2.45 | +1.42 | +1.44 |
+| Gazette | 121,845 | 38.43 | +3.12 | +1.92 | +2.83 | +1.82 | +1.59 |
+| Harbor | 132,291 | 51.64 | +3.23 | +2.02 | +2.77 | +1.78 | +1.56 |
+| Lattice | 172,971 | 78.54 | +3.98 | +2.43 | +3.61 | +2.90 | +3.01 |
+
+Peak RSS, MiB:
+
+| Workload | tree | side-table | tree-compact | side-compact | trivia-only |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ruelex | +4.60 | +3.30 | +1.48 | +0.72 | +0.66 |
+| Mosaic | +6.10 | +5.52 | +2.22 | +1.91 | +0.87 |
+| Gazette | +7.47 | +5.98 | +3.24 | +1.50 | +1.56 |
+| Harbor | +7.32 | +6.04 | +2.30 | +1.60 | +1.10 |
+| Lattice | +11.95 | +9.90 | +5.42 | +2.85 | +2.41 |
+
+Retired instructions for the tree, against trunk, rise by +16.5 million
+(Ruelex, +0.67%) to +36.0 million (Harbor, +0.32%):
+
+| Workload | Tree vs trunk |
+| --- | --- |
+| Ruelex | +16.5M (+0.67%) |
+| Mosaic | +23.3M (+0.41%) |
+| Gazette | +35.8M (+0.44%) |
+| Harbor | +36.0M (+0.32%) |
+| Lattice | +29.3M (+0.22%) |
+
+Requested bytes for the tree rise by +0.61% (Harbor) to +1.59% (Ruelex). For
+the compact tree they rise by +0.26% (Harbor) to +0.68% (Ruelex).
+
+### Whole-process time and automatic workers
+
+Paired whole-process deltas against `off` are below this machine's noise
+at both one and automatic workers. For Lattice at one worker, the four round
+deltas for the tree are +2.19 to +5.64 ms. For trivia-only, one round is
++32.91 ms, from a single slow pass. Trunk − `off` itself ranges from −0.33
+to +10.09 ms.
+
+At automatic workers (10 here), Lattice's paired parse-band deltas are:
+
+| Mode | Δ vs `off` |
+| --- | --- |
+| tree | +4.76 ms |
+| tree-compact | +3.73 ms |
+| side-compact | +2.94 ms |
+| side-table | +2.87 ms |
+| trivia-only | +2.40 ms |
+
+Lattice's peak RSS at two or more workers is bimodal: individual samples
+fall near 445 MiB or near 475 MiB, for trunk and branch alike, including
+trunk in the earlier run. Automatic-worker peak deltas on Lattice are
+therefore not readable at this precision. Use the one-worker figures. The
+smaller programs are not bimodal; their automatic-worker tree deltas are
++5.03 to +9.37 MiB (medians of the paired round deltas).
 
 ### Retained-charge accounting
 
-The structure is now charged with its parsed module. A unit test
-(`retained_syntax_is_charged_with_its_parsed_module`) pins the charge delta
-for every mode. The module reaches its one AST through two fields, and the
-existing policy charges aliases once per reachable field, so the structure
-is charged twice, exactly as the AST's own items are. The charge delta per
-parse is therefore twice the retained bytes plus a per-file constant: about
-18.7 MiB for Lattice with the tree and 6.8 MiB with the compact tree. In a
-fresh one-shot compile this charge never reaches a retention budget. The
-deterministic counters, retention enforcement and scan counts included, are
-identical with and without it. Under the daemon, where parsed modules stay
-resident, it would count against the retained-byte budget. That was not
-measured.
+The structure is charged with its parsed module. A unit test
+(`retained_syntax_is_charged_with_its_parsed_module`) pins the delta for
+every mode.
+
+The module reaches its one AST through two fields, and existing policy
+charges aliases once per reachable field. The structure is therefore charged
+twice, exactly as the AST's items are: about twice the retained bytes above
+plus a per-file constant. For Lattice that is 18.7 MiB with the tree, 6.8
+MiB with the compact tree and 2.2 MiB with trivia-only.
+
+In a one-shot compile this charge never reaches a retention budget; the
+identical work-counter digests include the retention counters. Under the
+daemon, where parsed modules stay resident, it would count against the
+retained-byte budget. That was not measured.
 
 ## ADR-0071 section 10 statement
 
 - **Input dimensions:**
   - source bytes, from trivia classification and, in the wide layout, the
-    text copy;
-  - token count, from the token table and child references;
+    copy;
+  - tokens, from the token table and child references;
   - recorded productions, from nodes.
 
-  On Lattice that is 0.95 MB, 172,971 tokens, 95,824 nodes and 89,035 trivia
-  pieces.
+  On Lattice that is 0.95 MB, 172,971 tokens, 95,824 nodes and 89,035
+  trivia pieces.
 - **Time:** linear. Each record is pushed and popped once in the fold, each
   gap byte is scanned once, and span validation is one pass over the tokens.
 - **Space per element:**
@@ -293,75 +397,61 @@ measured.
   | Trivia piece | 12 bytes | 5 bytes |
   | Source text | a 1-byte-per-byte copy | shared |
 
-  The side table drops the 4-byte child reference and has no nodes.
+  The side table drops the child reference and the nodes. Trivia-only
+  retains 8 bytes per gap and 5 per piece.
 - **Worst-case space shape:** a file made entirely of one-byte tokens with
-  no trivia between them.
+  no trivia.
 
   | Structure | Retained size |
   | --- | --- |
-  | Wide tree | about 37× the file (36 bytes per token plus the copied byte), up to about 53× if every token were also its own node |
+  | Wide tree | about 37× the file, up to about 53× if every token were also a node |
   | Compact tree | about 13× (up to about 22×) |
-  | Side table | about 33× (wide) or 9× (compact) |
+  | Side table | 33× (wide) or 9× (compact) |
+  | Trivia-only | close to zero, since there is no trivia |
 
-  The write-back walk is iterative, so its depth is not bounded by stack
-  size.
-- **Canonical owner:** the existing parse query
-  (`compiler.parse-module`, through `syntax::parse_file`). The structure
-  lives exactly as long as the parsed module. There is no new query and no
-  peer path, and nothing downstream reads it.
-- **Invalidation:** per file, the same as the parse. The mode is part of the
-  immutable session configuration. A staged discovery parse is reused only
-  under the same mode.
+  For trivia-only the adversary is the opposite shape: alternating one-byte
+  tokens and one-byte gaps cost about 13 bytes per two source bytes.
+- **Canonical owner:** the existing parse query (`compiler.parse-module`,
+  via `syntax::parse_file`). The structure lives as long as the parsed
+  module. There is no new query and no peer path.
+- **Invalidation:** per file, the same as the parse. The mode is immutable
+  session configuration, and a staged discovery parse is reused only under
+  the same mode.
 - **Whole-program scan or peer computation path:** neither.
 - **Adversarial shapes:**
-  - comment-heavy and whitespace-heavy files: one trivia piece per comment
-    and per whitespace run;
-  - long left-deep operator chains: one node per operator. The nesting
-    pre-scan bounds bracket depth, not chain length.
+  - comment-heavy and whitespace-heavy files;
+  - long left-deep operator chains: one node per operator. The write-back
+    walk is iterative.
 - **Counters:** each per-file parser completion event carries the mode,
-  `syntax_nodes`, `syntax_trivia` and `syntax_retained_bytes`. They are not
-  in the benchmark JSON schema; adding them there is a schema revision for
-  the ADR's acceptance.
-- **Expected effects:**
-  - Cold, Lattice, one worker: the parse band rises by 3.75 ms (tree), 3.10
-    ms (compact tree), 2.36 ms (side table) or 2.34 ms (compact side table).
-    Whole-process changes stay below this machine's noise.
-  - Warm edit: the edited file's share of that cost. It follows from
-    per-file ownership and was not measured.
-  - Memory, Lattice, one-worker peak RSS: +11.5 MiB (tree), +4.4 MiB
-    (compact tree), +8.7 MiB (side table) or +2.4 MiB (compact side table).
-  - Codegen: none. Output executables are byte-identical.
+  `syntax_nodes`, `syntax_trivia`, `syntax_retained_bytes` and
+  `syntax_build_failures`. They are not in the benchmark JSON schema.
+- **Expected effects:** cold, warm edit, memory and codegen, as in the
+  tables above. Warm-edit cost is the edited file's share, by per-file
+  ownership; it was not measured. Codegen: none.
 
 ## Findings for the maintainers
 
-- The reclaim rule that turns a struct-literal-shaped brace group after a
-  bare condition head into the body also fires on a single shorthand field
-  with a trailing comma. Trunk therefore accepts `if S { x, }`,
-  `while a < S { x, }` and `for i in m.f() { x, }` with `{ x, }` as the
-  block body. The prototype's first version panicked on these in debug
-  builds and mis-shaped them in release builds. It now handles them and has
-  tests. Whether `{ x, }` should be accepted as a block is a language
-  question this note does not decide.
-- The retained-charge alias policy charges the AST, and now the structure,
-  twice per module.
+- **Instrumentation with the feature off.** Grammar time rises by 3.6 to
+  6.3% with the instrumentation compiled in and nothing built. Is that
+  acceptable, or must the instrumentation compile out?
+- **`{ x, }` as a block body.** Trunk accepts `{ x, }` as the body of a bare
+  `if`, `while` or `for` head, as in `if S { x, }`, because the reclaim rule
+  also fires for a single shorthand field with a trailing comma. This
+  prototype does not change which programs parse.
+- **Alias charging.** The retained-charge alias policy charges the AST, and
+  now the structure, twice per module.
 
 ## What remains unresolved
 
-- **Reference regime.** No number here comes from it. A CI scaling run of
-  this branch with each mode is needed before any reading counts against the
-  gate. The runner would need either an admitted mode argument or a
-  build-time default.
-- **Uninstrumented side-table binary.** None was built. The same-binary
-  control puts the instrumentation at about 0.3 ms of grammar time and no
-  retired instructions, so a side table without parser instrumentation
-  would cost about 0.3 ms less than the side-table column.
-- **Daemon and warm edits.** Daemon residency and warm-edit cost were not
-  measured.
-- **Compact-layout API.** The compact layout is measured but has no borrowed
-  node or token API; only the wide tree's API exists.
+- **The reference regime.** None of these numbers comes from it. The runner
+  needs an admitted mode argument or a build-time default to measure modes
+  in CI.
+- **Daemon residency and warm edits.** Neither was measured. The driver
+  refuses `--lossless-syntax` with `--daemon`.
+- **Compact-layout API.** Only the wide tree has a borrowed node and token
+  API.
 - **Corpus completeness.** The round-trip corpus is a hand-maintained list
-  of filegroups. The test checks a floor of 1,900 files, not that every
-  repository `.rue` file is covered; this run did cover all 1,962.
-- **Raw data.** The raw runner run objects are kept locally (about 2.5 MB
-  each); the evidence file lists their SHA-256 digests and carries every
-  extracted sample.
+  of filegroups. The test enforces floors, not completeness; this run
+  covered all 1,962 repository files.
+- **Raw runner data.** The raw run objects (about 2.5 MB each) are kept
+  locally. The JSON lists their SHA-256 digests and every extracted sample.
