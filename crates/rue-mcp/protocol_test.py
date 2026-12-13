@@ -892,6 +892,16 @@ def argument_validation_tests(process, directory):
         "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "exclude": ["model.rue"],
     })
     assert result["count"] == 1 and only_path(result["matches"]).name == "bigmodel.rue", result
+    # An entry that selects nothing, or an empty one, is refused.
+    for request_id, key, entry, reason in [
+        ("paths-unmatched", "paths", "submodel.rue", "no-such-path"),
+        ("exclude-unmatched", "exclude", "nothing.rue", "no-such-path"),
+        ("paths-empty", "paths", "", "bad-arguments"),
+    ]:
+        result = program_call(process, request_id, "find", {
+            "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], key: [entry],
+        })
+        assert result["refused"] == reason, result
 
 
 def write_lifecycle_tests(directory):

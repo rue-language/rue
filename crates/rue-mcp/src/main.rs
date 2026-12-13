@@ -107,9 +107,11 @@ fn install_panic_hook(output: Output, requests: Requests) {
             let _ = output.write_all(b"\n");
             let _ = output.flush();
         }
+        // Never block here: the panicking thread may hold a request's
+        // state lock, its own included.
         if let Ok(active) = requests.try_lock() {
             for control in active.values() {
-                cancel_control(control);
+                try_cancel_control(control);
             }
         }
         default(info);
@@ -1581,6 +1583,16 @@ fn cancel_request(request: &Value, requests: &Requests) -> Result<(), &'static s
 fn cancel_control(control: &RequestControl) {
     let mut state = control.state.lock().expect("request state poisoned");
     if state.phase == RequestPhase::Open {
+        state.phase = RequestPhase::Cancelled;
+        terminate_running_child(&mut state);
+    }
+}
+
+/// [`cancel_control`] without waiting for a lock another holder owns.
+fn try_cancel_control(control: &RequestControl) {
+    if let Ok(mut state) = control.state.try_lock()
+        && state.phase == RequestPhase::Open
+    {
         state.phase = RequestPhase::Cancelled;
         terminate_running_child(&mut state);
     }
