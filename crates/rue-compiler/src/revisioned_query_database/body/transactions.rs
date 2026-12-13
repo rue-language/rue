@@ -2319,4 +2319,3 @@ fn relative_anchor_origin(
             && body_span.end <= source.body_end
     })
 }
-
