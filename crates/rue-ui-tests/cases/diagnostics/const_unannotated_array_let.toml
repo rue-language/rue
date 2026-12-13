@@ -1,0 +1,75 @@
+[section]
+id = "diagnostics.const-unannotated-array-let"
+name = "Unannotated array lets in declaration-time evaluation"
+description = """
+Declaration-time evaluation does not infer an unannotated `let`'s array type
+from its uses yet (RUE-2360), so such a binding does not reduce. Until it
+does, the diagnostic names the array literal and the annotation that makes it
+reduce today, instead of a bare "did not reduce to a value" (RUE-2352). The
+programs are valid: the `cli.const_array_literal_context` corpus holds their
+expected values as known bugs.
+"""
+
+[[case]]
+name = "unannotated_array_let_in_const_names_the_literal"
+source = """
+const C: i32 = { let a = [1]; 3 };
+fn main() -> i32 { C }
+"""
+compile_fail = true
+expected_error = """
+error: [E1200]: comptime evaluation failed: an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet
+ --> test.rue:1:26
+  |
+1 | const C: i32 = { let a = [1]; 3 };
+  |                          ^^^
+  |
+  = note: declaration-time evaluation does not yet infer an unannotated array's type from its uses
+  = help: give the `let` an array type annotation, such as `let a: [i32; 2] = [40, 2];`
+"""
+
+[[case]]
+name = "unannotated_array_repeat_let_in_const_names_the_literal"
+source = """
+const C: i32 = { let a = [0; 2]; 3 };
+fn main() -> i32 { C }
+"""
+compile_fail = true
+error_contains = [
+    "E1200",
+    "an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet",
+    "1 | const C: i32 = { let a = [0; 2]; 3 };\n  |                          ^^^^^^",
+]
+
+[[case]]
+name = "unannotated_array_let_in_comptime_call_names_the_literal"
+description = "The literal is reported in the comptime function the constant calls, where it is written."
+source = """
+fn f(comptime n: i32) -> i32 { let a = [n, 2]; a[0] + a[1] }
+const K: i32 = f(40);
+fn main() -> i32 { K }
+"""
+compile_fail = true
+error_contains = [
+    "E1200",
+    "an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet",
+    " --> test.rue:1:40",
+    "help: give the `let` an array type annotation",
+]
+
+[[case]]
+name = "annotated_array_let_in_const_reduces"
+description = "The annotation the help names makes the same binding reduce."
+source = """
+const K: i32 = { let a: [i32; 2] = [40, 2]; a[0] + a[1] };
+fn main() -> i32 { K }
+"""
+exit_code = 42
+
+[[case]]
+name = "unannotated_array_let_in_comptime_block_still_reduces"
+description = "Body comptime evaluation is unchanged: there the same binding reduces."
+source = """
+fn main() -> i32 { comptime { let a = [40, 2]; a[0] + a[1] } }
+"""
+exit_code = 42

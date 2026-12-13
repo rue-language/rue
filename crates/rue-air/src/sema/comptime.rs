@@ -4822,6 +4822,26 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         if let Some(enclosing) = enclosing {
             env.expected_result = enclosing;
         }
+        // An unannotated `let` of an array literal reaches the literal with
+        // the enclosing expected result as a hint only (RUE-2407). When that
+        // hint is not an array type the literal is runtime-dependent: its
+        // type would come from the binding's uses, which this evaluator does
+        // not infer (RUE-2360). The host names that limitation instead of
+        // a bare non-reduction (RUE-2352); the ordinary body host keeps the
+        // outcome runtime-dependent.
+        if annotation.is_none()
+            && matches!(value, ComptimeOutcome::RuntimeDependent)
+            && matches!(
+                self.program_rir().get(init).data,
+                InstData::ArrayInit { .. } | InstData::ArrayRepeat { .. }
+            )
+        {
+            let site = self.diagnostic_site(self.program_rir().get(init).span);
+            return retype_outcome(self.host.reject_comptime_expression(
+                ComptimeSemanticRejection::UnannotatedArrayLet,
+                &site,
+            ));
+        }
         let mut value = outcome_value!(value);
         if let Some(ty) = literal_type.as_ref() {
             let binding = self.diagnostic_site(span);

@@ -288,6 +288,12 @@ pub enum ComptimeSemanticRejection<V> {
     EmptyBlock,
     UnsupportedIntrinsic(String),
     UnsupportedExpression,
+    /// An array literal bound by a `let` with no type annotation did not
+    /// reduce: the enclosing expected result is only a hint for it, and
+    /// when that hint is not an array type the literal's type would come
+    /// from the binding's uses, which declaration-time evaluation does not
+    /// infer yet (RUE-2352, RUE-2360).
+    UnannotatedArrayLet,
 }
 
 /// Decode one compact RIR pattern into semantic facts.  Callers supply the

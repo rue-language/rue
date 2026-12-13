@@ -150,6 +150,10 @@ impl DurableComptimeHostFailure {
     }
 }
 
+/// The E1200 reason for an unannotated `let` of an array literal that
+/// declaration-time evaluation cannot type ([`ComptimeSemanticRejection::UnannotatedArrayLet`]).
+const UNANNOTATED_ARRAY_LET_REASON: &str = "an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet";
+
 impl DurableComptimeFailure {
     pub(crate) fn failure(failure: SemanticNucleusFailure) -> Self {
         Self::Failure(Box::new(failure))
@@ -298,6 +302,9 @@ impl DurableComptimeFailure {
             ComptimeSemanticRejection::UnsupportedExpression => {
                 Self::resolution("expression is not supported in declaration-time comptime")
             }
+            ComptimeSemanticRejection::UnannotatedArrayLet => {
+                Self::comptime_failure(UNANNOTATED_ARRAY_LET_REASON)
+            }
         }
     }
 
@@ -316,6 +323,25 @@ impl DurableComptimeFailure {
                 rue_error::ErrorKind::CannotNegate("bool".to_owned()),
                 None,
                 Some("unary `-` requires a signed integer or floating-point operand".to_owned()),
+            );
+        }
+        // An interim diagnostic until declaration-time evaluation infers an
+        // unannotated array's type from its uses (RUE-2360): it names the
+        // literal and the annotation that lets it reduce today (RUE-2352).
+        if let ComptimeSemanticRejection::UnannotatedArrayLet = rejection {
+            return Self::kind_at_site_with_metadata(
+                site,
+                rue_error::ErrorKind::ComptimeEvaluationFailed {
+                    reason: UNANNOTATED_ARRAY_LET_REASON.to_owned(),
+                },
+                Some(
+                    "give the `let` an array type annotation, such as `let a: [i32; 2] = [40, 2];`"
+                        .to_owned(),
+                ),
+                Some(
+                    "declaration-time evaluation does not yet infer an unannotated array's type from its uses"
+                        .to_owned(),
+                ),
             );
         }
         Self::comptime_rejection(rejection)
