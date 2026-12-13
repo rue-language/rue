@@ -2206,8 +2206,14 @@ rules that drive every reduction:
   ⟨ H ; φ ; K ; E[r] ⟩ → ↯κ
 ```
 
-<a id="core:6.2:3"></a>**[core:6.2:3]** (Search) also carries `Call`/`Return`/`break` steps that rewrite `φ`/`K`; those
-appear below with the activation record explicit. (Panic-Lift) is why a trap anywhere
+<a id="core:6.2:3"></a>**[core:6.2:3]** The `Call`/`Return`/`break` steps that rewrite `φ`/`K` appear below with
+the activation record explicit, and each states its own context: `(D-Call)`
+at `E[ g(a1,…,am) ]` (§6.9), `(D-Loop-Enter)` at `E[ loop { e } ]` (§6.10),
+and the unwinding rules at `E[return v]` / `E[break]` (`core:6.2:4`). A rule
+that states its own context is **not** lifted by (Search): its `E` is the
+whole context of the focus, so it never fires under a further one. Lifted, `(D-Call)` or `(D-Loop-Enter)` would run the body inside the
+outer context instead of recording that context in its `ret` or `loopβ`
+frame (RUE-2398). (Panic-Lift) is why a trap anywhere
 abandons the whole configuration: a panic is not a value and no context can
 consume it, so it propagates to the top and halts (`Interp::run`).
 

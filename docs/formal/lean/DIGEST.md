@@ -28142,8 +28142,8 @@ One frame of §6.1's control stack `K`, with §6.2's evaluation contexts `E`
 flattened onto it (the module docstring says how the two correspond). Every
 production of §6.2's `E` grammar the fragment has is a frame whose hole is the
 top of the stack; `endscope` is §6.7's administrative form; `loop` is
-§6.10's `loopβ(e, φ)`; `call` is §6.9's `ret(E, φ)`, with `E` the frames
-below it.
+§6.10's `loopβ(E, e, φ)` and `call` is §6.9's `ret(E, φ)`, each with `E` the
+frames below it.
 
 ```lean
 inductive RueCore.Kont : Type
@@ -28248,7 +28248,7 @@ RueCore.Kont.ret : Kont
 RueCore.Kont.endscope (ℓs : List Nat) : Kont
 ```
 
-**`Kont.loop`** — `loopβ(e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn starts in; `break` unwinds to here.
+**`Kont.loop`** — `loopβ(E, e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn starts in, its context `E` the frames below this one; `break` unwinds to here.
 
 ```lean
 RueCore.Kont.loop (e : Expr) (φ : Activation) : Kont
@@ -29266,7 +29266,7 @@ Defining equations, as Lean derived them from the body:
 
 What a frame of the control stack owes, ordered: a pending `endscope`
 marker's cells, and the drop scope of a suspended caller (`ret(E, φ)`) or
-of a loop boundary (`loopβ(e, φ)`) (helper).
+of a loop boundary (`loopβ(E, e, φ)`) (helper).
 
 ```lean
 def RueCore.Kont.Ordered (n : Nat) : Kont → Prop :=
@@ -29304,7 +29304,7 @@ Kont.toCall [] = none
 
 *def* · module `RueCore.Step`
 
-The nearest `loopβ(e, φ)` below the top, provided no `ret(E, φ)` comes
+The nearest `loopβ(E, e, φ)` below the top, provided no `ret(E, φ)` comes
 first: "a `break` in a callee would be ill-formed" (§6.10), so a `break` with
 no loop in its own activation record has no rule (helper).
 
@@ -29348,7 +29348,7 @@ def RueCore.Local (φ : Activation) (H H' : Store) : Prop :=
 The drop scope the pending `endscope` markers and loop boundaries of
 one activation record account for (§6.7, §6.10): reading the stack top-down, each
 `endscope ℓs` is the tail of what is left of the record, a loop boundary
-`loopβ(e, φs)` has exactly `φs`'s record left, and a caller's frame
+`loopβ(E, e, φs)` has exactly `φs`'s record left, and a caller's frame
 `ret(E, φs)` starts the same reading over for the caller's record `φs`
 (helper).
 
@@ -30060,7 +30060,7 @@ def RueCore.Config.Nested : Config → Prop :=
 **Every drop scope of a configuration is in registration order**, which
 is location order: the current frame's, and every one the control stack
 holds (§6.1's `σ`, §6.7's `endscope`, §6.9's `ret(E, φ)`, §6.10's
-`loopβ(e, φ)`).
+`loopβ(E, e, φ)`).
 
 ```lean
 def RueCore.Config.Ordered : Config → Prop :=

@@ -253,11 +253,11 @@ metatheory row and `Step.lean`'s module docstring give the same list:
 
 - §6.2's evaluation context `E` and §6.1's stack `K` are one list of frames,
   so the rule that searches into a context is two constructors, an evaluation-state one
-  entering the hole and a return-state one returning a value into it;
+  entering the hole and a return-state one returning a value into it, and the
+  context `E` that §6.9's `ret(E, φ)` and §6.10's `loopβ(E, e, φ)` record is
+  the frames below the `call` or `loop` frame;
 - `endscope` pops its cells off the activation record by count, because bindings are de
   Bruijn indices where §6.7 relies on α-renaming;
-- the loop boundary sits above its context's frames, which is how §6.10's
-  `loopβ(E, e, φ)` records its context `E`, as `ret(E, φ)` does (RUE-2398);
 - `push-scope` is one drop scope read by length, so (D-Loop-Iter) and
   (D-Break) drop the cells past the loop's record;
 - the use plan is recovered from the store rather than read off `μ`;

@@ -22,16 +22,18 @@ converse modulo fuel, is `eval_small_to_big` (`Equivalence.lean`).
 ## The configuration (§6.1)
 
 §6.1 writes `C ::= ⟨H ; φ ; K ; e⟩ | ↯κ | ✓n`, with the control stack
-`K ::= halt | ret(E, φ)·K | loopβ(e, φ)·K` and the evaluation context `E` of
+`K ::= halt | ret(E, φ)·K | loopβ(E, e, φ)·K` and the evaluation context `E` of
 §6.2 inside `e`. Here:
 
 * `H` and `φ` are the interpreter's own `Store` and `Activation`, so the semantic-equivalence
   proofs relate the two presentations without translating a store.
 * `K` and the `E` inside `e` are **one list of frames** (`Kont`): each frame
   is one production of §6.2's `E` grammar with its hole on top, and the
-  paper's `ret(E, φ)` and `loopβ(e, φ)` are frames too. The paper's
+  paper's `ret(E, φ)` and `loopβ(E, e, φ)` are frames too. The paper's
   `⟨H ; φ ; K ; E[e]⟩` is `run H φ (frames(E) ++ K♭) (eval e)`, where `K♭`
-  writes `ret(E', φ')·K` as `call φ' :: frames(E') ++ K♭`. This is the usual
+  writes `ret(E', φ')·K` as `call φ' :: frames(E') ++ K♭` and
+  `loopβ(E', e', φ')·K` as `loop e' φ' :: frames(E') ++ K♭`: a frame's
+  recorded context is the frames below it. This is the usual
   refocusing of a context grammar into a stack machine; it needs no runtime
   term syntax, so `Expr` (`Syntax.lean`) is unchanged.
 * The focus (`Focus`) says what the top of the configuration is doing:
@@ -83,21 +85,15 @@ representation; none changes what a checked program does.
 
 * **One list of frames** for §6.2's `E` and §6.1's `K` (above), so (Search) is
   an evaluation-state and a return-state constructor per context production
-  rather than one
-  congruence rule, and (Panic-Lift) is the shape of every trap rule.
+  rather than one congruence rule, (Panic-Lift) is the shape of every trap
+  rule, and the context a `ret(E, φ)` or `loopβ(E, e, φ)` frame records is the
+  frames below it.
 * **`endscope` pops by count.** §6.7 never restores `ρ` after a binding dies,
   because elaboration α-renames binders and a dead name is never looked up.
   Bindings here are de Bruijn indices, so (D-EndScope) resumes in `⟨ρ; s minus
   ℓ̄⟩` by popping the marker's cells off the front of the environment and the
   end of the drop scope (`Activation.unwindScope`), which (D-Let) and (D-Match) put
   there.
-* **The loop boundary keeps its context** (a calculus finding, recorded in
-  RUE-2324's report). §6.10's `loopβ(e, φ)` records no context, so under
-  (Search) the rules as written would, at `E[loop { e }]`, hand the body's
-  first value to `E` and let `break` discard `E` with `E'`. (D-Call) states
-  its context explicitly (`ret(E, φ)`); the loop frame here sits above `E`'s
-  frames the same way, so the loop yields `()` to its context, as the
-  compiler and `eval` do.
 * **One drop scope per activation record.** §6.10's `push-scope(φ)` is `eval`'s single
   drop scope read by length, as in `Dynamics.lean`: (D-Loop-Iter) and
   (D-Break) run `run-scope-drops` on the cells past the loop frame's record.
@@ -178,8 +174,8 @@ deriving Repr
 flattened onto it (the module docstring says how the two correspond). Every
 production of §6.2's `E` grammar the fragment has is a frame whose hole is the
 top of the stack; `endscope` is §6.7's administrative form; `loop` is
-§6.10's `loopβ(e, φ)`; `call` is §6.9's `ret(E, φ)`, with `E` the frames
-below it. -/
+§6.10's `loopβ(E, e, φ)` and `call` is §6.9's `ret(E, φ)`, each with `E` the
+frames below it. -/
 inductive Kont where
   /-- `E ⊕ e` (§6.2): the left operand is being reduced. -/
   | binopL (op : BinOp) (e₂ : Expr)
@@ -215,8 +211,9 @@ inductive Kont where
   /-- `endscope(ℓ̄) in E` (§6.2, §6.7): the cells the body owes. Closing it
   pops them off the activation record by count (the module docstring says why a pop). -/
   | endscope (ℓs : List Nat)
-  /-- `loopβ(e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn
-  starts in; `break` unwinds to here. -/
+  /-- `loopβ(E, e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn
+  starts in, its context `E` the frames below this one; `break` unwinds to
+  here. -/
   | loop (e : Expr) (φ : Activation)
   /-- `ret(E, φ)` (§6.1, §6.9): a caller suspended in activation record `φ`, its context
   `E` the frames below this one. -/
@@ -277,7 +274,7 @@ def Kont.toCall : List Kont → Option (Activation × List Kont)
   | .call φ :: K => some (φ, K)
   | _ :: K => Kont.toCall K
 
-/-- The nearest `loopβ(e, φ)` below the top, provided no `ret(E, φ)` comes
+/-- The nearest `loopβ(E, e, φ)` below the top, provided no `ret(E, φ)` comes
 first: "a `break` in a callee would be ill-formed" (§6.10), so a `break` with
 no loop in its own activation record has no rule (helper). -/
 def Kont.toLoop : List Kont → Option (Activation × List Kont)
