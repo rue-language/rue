@@ -405,7 +405,6 @@ impl TokenKind {
         })
     }
 
-    /// Get a human-readable name for this token kind.
     /// A one-byte tag naming this kind without its payload, in declaration
     /// order. A compact syntax structure stores it instead of the whole
     /// kind; the payload is recoverable from the token's spelling.
@@ -511,6 +510,7 @@ impl TokenKind {
         }
     }
 
+    /// Get a human-readable name for this token kind.
     pub fn name(&self) -> &'static str {
         match self {
             TokenKind::Fn => "'fn'",
@@ -738,6 +738,116 @@ impl std::fmt::Display for TokenKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tag` must name every kind uniquely: a compact syntax structure
+    /// stores it in place of the kind.
+    #[test]
+    fn token_kind_tags_are_unique_and_dense() {
+        let kinds = [
+            TokenKind::Fn,
+            TokenKind::Let,
+            TokenKind::Mut,
+            TokenKind::Inout,
+            TokenKind::Borrow,
+            TokenKind::If,
+            TokenKind::Else,
+            TokenKind::Match,
+            TokenKind::While,
+            TokenKind::Loop,
+            TokenKind::For,
+            TokenKind::In,
+            TokenKind::Break,
+            TokenKind::Continue,
+            TokenKind::Return,
+            TokenKind::Yield,
+            TokenKind::True,
+            TokenKind::False,
+            TokenKind::Struct,
+            TokenKind::Enum,
+            TokenKind::Impl,
+            TokenKind::Interface,
+            TokenKind::Drop,
+            TokenKind::Linear,
+            TokenKind::SelfValue,
+            TokenKind::SelfType,
+            TokenKind::Comptime,
+            TokenKind::Pub,
+            TokenKind::Const,
+            TokenKind::Checked,
+            TokenKind::Unchecked,
+            TokenKind::Ptr,
+            TokenKind::Extern,
+            TokenKind::I8,
+            TokenKind::I16,
+            TokenKind::I32,
+            TokenKind::I64,
+            TokenKind::U8,
+            TokenKind::U16,
+            TokenKind::U32,
+            TokenKind::U64,
+            TokenKind::Bool,
+            TokenKind::F32,
+            TokenKind::F64,
+            TokenKind::Type,
+            TokenKind::Underscore,
+            TokenKind::Int(0),
+            TokenKind::Float(Spur::try_from_usize(0).unwrap()),
+            TokenKind::String(Spur::try_from_usize(0).unwrap()),
+            TokenKind::Ident(Spur::try_from_usize(0).unwrap()),
+            TokenKind::Plus,
+            TokenKind::Minus,
+            TokenKind::Star,
+            TokenKind::Slash,
+            TokenKind::Percent,
+            TokenKind::Eq,
+            TokenKind::EqEq,
+            TokenKind::Bang,
+            TokenKind::BangEq,
+            TokenKind::Lt,
+            TokenKind::Gt,
+            TokenKind::LtEq,
+            TokenKind::GtEq,
+            TokenKind::AmpAmp,
+            TokenKind::PipePipe,
+            TokenKind::Amp,
+            TokenKind::Pipe,
+            TokenKind::Caret,
+            TokenKind::Tilde,
+            TokenKind::LtLt,
+            TokenKind::GtGt,
+            TokenKind::PlusEq,
+            TokenKind::MinusEq,
+            TokenKind::StarEq,
+            TokenKind::SlashEq,
+            TokenKind::PercentEq,
+            TokenKind::AmpEq,
+            TokenKind::PipeEq,
+            TokenKind::CaretEq,
+            TokenKind::LtLtEq,
+            TokenKind::GtGtEq,
+            TokenKind::LParen,
+            TokenKind::RParen,
+            TokenKind::LBrace,
+            TokenKind::RBrace,
+            TokenKind::LBracket,
+            TokenKind::RBracket,
+            TokenKind::Arrow,
+            TokenKind::FatArrow,
+            TokenKind::ColonColon,
+            TokenKind::Colon,
+            TokenKind::Semi,
+            TokenKind::Comma,
+            TokenKind::Dot,
+            TokenKind::At,
+            TokenKind::Question,
+            TokenKind::Eof,
+        ];
+        let mut tags: Vec<u8> = kinds.iter().map(TokenKind::tag).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), kinds.len());
+        assert_eq!(tags.last().copied(), Some(kinds.len() as u8 - 1));
+    }
 
     #[test]
     fn float_type_names_are_keywords() {

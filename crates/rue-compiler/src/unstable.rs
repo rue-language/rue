@@ -28,6 +28,16 @@ pub use crate::warm_fresh_parity::ParityObservation;
 /// measurement prototype, RUE-2676).
 pub use rue_parser::syntax::SyntaxMode as LosslessSyntaxMode;
 
+/// `configuration` with every parse in its session building the lossless
+/// syntax structure `mode` names (ADR-0099 measurement prototype). Unstable:
+/// it lives here rather than on the stable [`crate::CompilerSessionConfig`].
+pub fn with_lossless_syntax(
+    configuration: crate::CompilerSessionConfig,
+    mode: LosslessSyntaxMode,
+) -> crate::CompilerSessionConfig {
+    configuration.with_lossless_syntax(mode)
+}
+
 /// Decode one manifest binding reference into its typed origin and escaped
 /// payload. Trusted IDs are minted only by accepted source assembly in the
 /// host; this helper never constructs a trusted `ModuleId`.
