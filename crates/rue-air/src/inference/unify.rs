@@ -182,7 +182,7 @@ pub struct Unifier {
     /// and an inference failure here would hide it (RUE-2581). Propagated
     /// along variable chains like the literal marker, so a class root carries
     /// it.
-    error_joined_int_literal_vars: AHashSet<TypeVarId>,
+    error_joined_literal_vars: AHashSet<TypeVarId>,
     /// Joins of an integer-literal class with a float-literal class made by
     /// the constraint being solved, not yet attributed to its span.
     pending_literal_joins: Vec<(TypeVarId, VarSide)>,
@@ -214,7 +214,7 @@ impl Unifier {
             float_literal_vars: AHashSet::new(),
             string_literal_vars: AHashSet::new(),
             string_literal_types: AHashSet::new(),
-            error_joined_int_literal_vars: AHashSet::new(),
+            error_joined_literal_vars: AHashSet::new(),
             pending_literal_joins: Vec::new(),
             literal_joins: Vec::new(),
             recover_failures: true,
@@ -232,7 +232,7 @@ impl Unifier {
             float_literal_vars: AHashSet::new(),
             string_literal_vars: AHashSet::new(),
             string_literal_types: AHashSet::new(),
-            error_joined_int_literal_vars: AHashSet::new(),
+            error_joined_literal_vars: AHashSet::new(),
             pending_literal_joins: Vec::new(),
             literal_joins: Vec::new(),
             recover_failures: true,
@@ -575,6 +575,19 @@ impl Unifier {
         joins
     }
 
+    /// Reject a literal class at a slot that cannot hold it, with `mismatch`
+    /// the diagnostic to report. A class that met an erroneous sibling is
+    /// left free instead: the sibling's own error is the root cause, and
+    /// naming the literal (or the `<error>` type it would otherwise bind to)
+    /// would hide it (RUE-2581, RUE-2669). The integer, float and string
+    /// literal arms of [`Unifier::bind`] reject through here.
+    fn reject_literal(&self, var: TypeVarId, mismatch: UnifyResult) -> UnifyResult {
+        if self.error_joined_literal_vars.contains(&var) {
+            return UnifyResult::Ok;
+        }
+        mismatch
+    }
+
     /// Bind a type variable to a type.
     ///
     /// Performs the occurs check to prevent infinite types. `side` says which
@@ -582,18 +595,6 @@ impl Unifier {
     /// a literal variable that cannot take `ty` reports the mismatch in the
     /// constraint's direction rather than always naming the literal as
     /// expected.
-    /// Reject an integer-literal class at a slot that cannot hold an integer
-    /// (`found` is the slot's type). A class that met an erroneous sibling is
-    /// left free instead: the sibling's own error is the root cause, and
-    /// naming the literal would hide it (RUE-2581, RUE-2669). Every bind arm
-    /// that refuses an integer literal goes through here.
-    fn reject_int_literal(&self, var: TypeVarId, found: InferType, side: VarSide) -> UnifyResult {
-        if self.error_joined_int_literal_vars.contains(&var) {
-            return UnifyResult::Ok;
-        }
-        Self::int_literal_mismatch(found, side)
-    }
-
     fn bind(&mut self, var: TypeVarId, ty: &InferType, side: VarSide) -> UnifyResult {
         // If binding to itself, it's a no-op
         if let InferType::Var(id) = ty {
@@ -625,8 +626,8 @@ impl Unifier {
                 // for an integer literal, so propagate the marker.
                 InferType::Var(other) => {
                     self.int_literal_vars.insert(*other);
-                    if self.error_joined_int_literal_vars.contains(&var) {
-                        self.error_joined_int_literal_vars.insert(*other);
+                    if self.error_joined_literal_vars.contains(&var) {
+                        self.error_joined_literal_vars.insert(*other);
                     }
                 }
                 InferType::Concrete(t) => {
@@ -644,18 +645,22 @@ impl Unifier {
                         // all (RUE-231). Remember the join, so a non-integer
                         // slot does not report the literal in place of that
                         // real error either (RUE-2581).
-                        self.error_joined_int_literal_vars.insert(var);
+                        self.error_joined_literal_vars.insert(var);
                         return UnifyResult::Ok;
                     }
                     if !t.is_integer() && !t.is_never() {
-                        return self.reject_int_literal(var, ty.clone(), side);
+                        return self
+                            .reject_literal(var, Self::int_literal_mismatch(ty.clone(), side));
                     }
                 }
                 // An integer literal is never an array. Binding the literal's
                 // variable to one would type the literal itself as the array
                 // and surface later as a bogus out-of-range literal (E0800).
                 InferType::Array { .. } => {
-                    return self.reject_int_literal(var, self.render_for_error(ty), side);
+                    return self.reject_literal(
+                        var,
+                        Self::int_literal_mismatch(self.render_for_error(ty), side),
+                    );
                 }
                 // IntLiteral keeps the variable a literal.
                 InferType::IntLiteral => {}
@@ -666,14 +671,25 @@ impl Unifier {
             match ty {
                 InferType::Var(other) => {
                     self.float_literal_vars.insert(*other);
+                    if self.error_joined_literal_vars.contains(&var) {
+                        self.error_joined_literal_vars.insert(*other);
+                    }
+                }
+                InferType::Concrete(t) if t.is_error() => {
+                    // As for an integer literal: leave the class free and
+                    // remember the join, so a slot that cannot hold a float
+                    // does not report the literal (or `<error>`) in place of
+                    // the sibling's real error (RUE-2669).
+                    self.error_joined_literal_vars.insert(var);
+                    return UnifyResult::Ok;
                 }
                 InferType::Concrete(t)
-                    if t.is_float()
-                        || *t == Type::COMPTIME_FLOAT
-                        || t.is_error()
-                        || t.is_never() => {}
+                    if t.is_float() || *t == Type::COMPTIME_FLOAT || t.is_never() => {}
                 InferType::Concrete(_) | InferType::IntLiteral | InferType::Array { .. } => {
-                    return Self::float_literal_mismatch(self.render_for_error(ty), side);
+                    return self.reject_literal(
+                        var,
+                        Self::float_literal_mismatch(self.render_for_error(ty), side),
+                    );
                 }
             }
         } else if let InferType::Var(other) = ty
@@ -689,9 +705,13 @@ impl Unifier {
                         return Self::string_literal_mismatch(InferType::IntLiteral, side);
                     }
                     self.string_literal_vars.insert(*other);
+                    if self.error_joined_literal_vars.contains(&var) {
+                        self.error_joined_literal_vars.insert(*other);
+                    }
                 }
                 InferType::Concrete(t) => {
                     if t.is_error() {
+                        self.error_joined_literal_vars.insert(var);
                         return UnifyResult::Ok;
                     }
                     // `!` is not exempt: a string literal is a completing
@@ -711,14 +731,23 @@ impl Unifier {
                     // type (`true`, `1`). Whether such an arm should coerce
                     // (3.4:4) is open (RUE-2561).
                     if !self.string_literal_types.contains(t) {
-                        return Self::string_literal_mismatch(InferType::Concrete(*t), side);
+                        return self.reject_literal(
+                            var,
+                            Self::string_literal_mismatch(InferType::Concrete(*t), side),
+                        );
                     }
                 }
                 InferType::IntLiteral => {
-                    return Self::string_literal_mismatch(InferType::IntLiteral, side);
+                    return self.reject_literal(
+                        var,
+                        Self::string_literal_mismatch(InferType::IntLiteral, side),
+                    );
                 }
                 InferType::Array { .. } => {
-                    return Self::string_literal_mismatch(self.render_for_error(ty), side);
+                    return self.reject_literal(
+                        var,
+                        Self::string_literal_mismatch(self.render_for_error(ty), side),
+                    );
                 }
             }
         } else if let InferType::Var(other) = ty
@@ -808,7 +837,7 @@ impl Unifier {
                 if self.int_literal_vars.contains(&root)
                     && !self.float_literal_vars.contains(&root)
                     && !self.string_literal_vars.contains(&root)
-                    && !self.error_joined_int_literal_vars.contains(&root) => {}
+                    && !self.error_joined_literal_vars.contains(&root) => {}
             _ => return UnifyResult::Ok,
         }
         Self::int_literal_mismatch(slot.clone(), VarSide::Found)

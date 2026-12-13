@@ -387,6 +387,98 @@ fn main() -> i32 {
 compile_fail = true
 error_contains = ["E0206", "expected [i32; 2], found {integer}"]
 
+# The array arm is also reached through an element or a field type, and a
+# float or string literal class that met an erroneous sibling is left free
+# the same way (RUE-2669).
+[[case]]
+name = "undefined_call_sibling_of_literal_in_nested_array_element"
+source = """
+fn main() -> i32 {
+    let a: [[i32; 2]; 2] = [[1, 2], if true { 5 } else { nope() }];
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_call_sibling_of_literal_in_repeat_element"
+source = """
+fn main() -> i32 {
+    let a: [[i32; 2]; 3] = [if true { 5 } else { nope() }; 3];
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_call_sibling_of_literal_at_array_field"
+source = """
+struct S { a: [i32; 2] }
+fn main() -> i32 {
+    let s = S { a: if true { 5 } else { nope() } };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_call_sibling_of_float_literal_at_bool_local"
+source = """
+fn main() -> i32 {
+    let a: bool = if true { 1.5 } else { nope() };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_call_sibling_of_float_literal_at_float_array_local"
+source = """
+fn main() -> i32 {
+    let a: [f64; 2] = if true { 1.5 } else { nope() };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_call_sibling_of_string_literal_at_bool_local"
+source = """
+fn main() -> i32 {
+    let a: bool = if true { "x" } else { nope() };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_call_sibling_of_string_literal_at_array_local"
+source = """
+fn main() -> i32 {
+    let a: [i32; 2] = if true { "x" } else { nope() };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "float_literal_at_bool_local_still_names_the_literal"
+source = """
+fn main() -> i32 {
+    let a: bool = 1.5;
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "bool"]
+
 [[case]]
 name = "integer_local_typed_later_at_str_argument"
 description = "A literal local that another use types keeps that type's name."
