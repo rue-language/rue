@@ -99,6 +99,7 @@ impl CompilerSession {
         closure: &crate::body_query::BodyClosureOutput,
         failing: &crate::body_query::BodyQueryKey,
         trusted_files: &ahash::AHashSet<rue_span::FileId>,
+        modules: &ahash::AHashMap<rue_span::FileId, &crate::parsed_modules::ParsedModule>,
         cancellation: &rue_query::CancellationToken,
     ) -> Result<Option<rue_span::Span>, SemanticRequestControl> {
         /// Hops out of the gated body the walk takes. The eighth is the last
@@ -135,16 +136,19 @@ impl CompilerSession {
                         continue;
                     };
                     // Instruction anchors are relative to the body an export was
-                    // taken from. An ordinary or specialized body starts at its
+                    // taken from. An ordinary or specialized body's anchors are
+                    // measured from its semantic anchor origin inside the
                     // locator's body span; an anonymous member's body is a
                     // fragment inside the producer the locator describes, so its
-                    // own anchor is the extra offset.
-                    let (semantic, anchor_base) = match body.as_ref() {
-                        crate::body_query::CanonicalBody::Ordinary { body, .. } => (body, 0),
+                    // own anchor is the extra offset from the body start.
+                    let (semantic, anonymous_offset) = match body.as_ref() {
+                        crate::body_query::CanonicalBody::Ordinary { body, .. } => (body, None),
                         crate::body_query::CanonicalBody::Anonymous {
                             body, body_anchor, ..
-                        } => (body, body_anchor.start),
-                        crate::body_query::CanonicalBody::Specialization { body, .. } => (body, 0),
+                        } => (body, Some(body_anchor.start)),
+                        crate::body_query::CanonicalBody::Specialization { body, .. } => {
+                            (body, None)
+                        }
                     };
                     let Some(anchor) = earliest_call_anchor(semantic, callee) else {
                         continue;
@@ -164,7 +168,13 @@ impl CompilerSession {
                     let Some(locator) = locator.as_ref() else {
                         continue;
                     };
-                    let start = locator.body_start + anchor_base;
+                    let start = match anonymous_offset {
+                        Some(offset) => locator.body_start + offset,
+                        None => crate::body_query::semantic_anchor_origin(
+                            locator,
+                            modules.get(&locator.file_id).copied(),
+                        ),
+                    };
                     let span = rue_span::Span::with_file(
                         locator.file_id,
                         start + anchor.start,
@@ -429,6 +439,10 @@ impl CompilerSession {
             .filter(|module| module.module_id().is_trusted_standard_library())
             .map(|module| module.file_id())
             .collect::<ahash::AHashSet<_>>();
+        let modules_by_file = program
+            .modules_iter()
+            .map(|module| (module.file_id(), module.as_ref()))
+            .collect::<ahash::AHashMap<_, _>>();
         for closure_body in closure.bodies.iter() {
             let rue_query::QueryOutcome::Success(bundle) = closure_body.bundle.outcome() else {
                 unreachable!("BodyAnalysisBundle publishes typed values")
@@ -467,6 +481,7 @@ impl CompilerSession {
                             closure,
                             &closure_body.key,
                             &trusted_files,
+                            &modules_by_file,
                             &cancellation,
                         )?;
                         anchor_element_gate_diagnostics(body_errors, demand)

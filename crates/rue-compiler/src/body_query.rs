@@ -25,6 +25,51 @@ pub(crate) struct BodySourceLocator {
     pub(crate) body_end: u32,
 }
 
+/// Where an ordinary or specialized body's semantic instruction anchors are
+/// measured from, as an absolute offset in the locator's file.
+///
+/// Sema exports anchors relative to the span of the body's RIR instruction,
+/// while [`BodySourceLocator::body_start`] is the parser's body block. The
+/// two agree except when AstGen lowers a block that has no statements to its
+/// tail expression alone (`gen_block_contents`): for `{ if c { a } else { b } }`
+/// the anchors start at `if`, not at the brace. This applies that rule over
+/// the module's syntax tree, so a consumer that rebases anchors onto source
+/// lands on the instruction's real text.
+pub(crate) fn semantic_anchor_origin(
+    locator: &BodySourceLocator,
+    module: Option<&crate::parsed_modules::ParsedModule>,
+) -> u32 {
+    use rue_parser::syntax::{SyntaxElement, SyntaxKind};
+    let (start, end) = (locator.body_start, locator.body_end);
+    let Some(tree) = module.and_then(|module| module.ast().syntax.tree()) else {
+        return start;
+    };
+    let Some(block) = tree.covering_node(start..end) else {
+        return start;
+    };
+    if block.kind() != SyntaxKind::Block || block.text_range() != (start..end) {
+        return start;
+    }
+    let mut children = block.children().filter_map(|child| match child {
+        SyntaxElement::Node(node) => Some(node),
+        SyntaxElement::Token(_) => None,
+    });
+    match (children.next(), children.next()) {
+        (Some(tail), None)
+            if !matches!(
+                tail.kind(),
+                SyntaxKind::Let
+                    | SyntaxKind::Assign
+                    | SyntaxKind::ExprStatement
+                    | SyntaxKind::ErrorStatement
+            ) =>
+        {
+            tail.text_range().start
+        }
+        _ => start,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BodyRelativeRange {
     pub(crate) start: u32,
