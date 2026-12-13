@@ -1,0 +1,103 @@
+import Payload
+import Release
+import Literals
+
+/-! A second executable. Start after count's prologue has copied Chunk
+to the frame. The input tag lives at RBP-24, its payload at RBP-16.
+The output place, control stack and map counter are separate. The normal
+projection assumes successful unmaps and writes. All relative targets
+within the relocated runtime remain unchanged relative to one another. -/
+namespace InstalledChunk
+open Kernel Kernel.X86 Kernel.Buffer Kernel.Shift
+set_option maxRecDepth 8192
+set_option maxHeartbeats 2500000
+
+def tagTest (pc tag next : Nat) : Bytes :=
+  [0x48,0xb8] ++ Layout.le 8 tag ++ [0x48,0x39,7] ++ Score.rel [0x0f,0x85] (pc+13) next
+
+def finish (offset : Nat) : Bytes :=
+  Score.load 7 8 ++ Score.addr 6 offset ++ [0x48,0xa5,0xc9,0xc3]
+
+def dropPC := 0x1393
+
+-- Generated destructor for an unconsumed Chunk, separate from count.
+def cleanup : Bytes :=
+  tagTest 0x1021 0 0x103d ++ [0x48,0x83,0xc7,8] ++
+    Score.rel [0xe9] 0x1038 dropPC ++ [0xc3]
+
+-- The zero tag is tested second. Save the length before freeing the
+-- buffer. Both arms copy one word through the result pointer and return.
+def body : Bytes :=
+  Score.addr 7 24 ++ tagTest 0x1070 1 0x10ab ++
+  [0x48,0xb8] ++ Layout.le 8 0 ++ Score.save 0 32 ++ finish 32 ++
+  Score.rel [0xe9] 0x10a6 0x1102 ++ tagTest 0x10ab 0 0x1100 ++
+  Score.load 0 16 ++ Score.save 0 40 ++ Score.load 0 40 ++
+  [0x48,0x8b,0] ++ Score.save 0 48 ++ Score.addr 7 40 ++
+  Score.rel [0xe8] 0x10e4 dropPC ++ finish 48 ++
+  Score.rel [0xe9] 0x10fb 0x1102 ++ [0x0f,0x0b,0x0f,0x0b]
+
+def installed := fileBytes% "body.bin"
+def callback := fileBytes% "callback.bin"
+def storage := fileBytes% "storage.bin"
+def unmap := fileBytes% "unmap.bin"
+def label := fileBytes% "label.bin"
+
+def accepts : Bool :=
+  decide (installed = body ∧ callback = cleanup ∧ storage = Release.code ∧
+    unmap = Pages.code ∧ label = [100,114,111,112,32])
+
+theorem pinned : accepts = true := by rfl'
+
+-- Interpret the two checked blocks. Dropping a whole Chunk tail-jumps
+-- into drop_buffer on Data. Matching transfers the slot to the arm
+-- and invokes drop_buffer on its binder only after reading the length.
+def cleanupArg (m : Memory) (slot : Nat) : Option (Option Nat) := do
+  guard accepts
+  if (← load m slot) = 0 then return some (slot+8)
+  return none
+
+def run (m : Memory) (slot maps : Nat) : Option (Nat × Memory × Nat × List Nat) := do
+  guard accepts
+  let tag ← load m slot
+  if tag = 1 then return (0,m,maps,[])
+  if tag ≠ 0 then none else
+    let p ← load m (slot+8)
+    let result ← load m p
+    if (← load m (p+24)) != 0 then none else
+      let e ← Release.storage m p
+      guard (decide (maps < modulus))
+      let .freed n k := Pages.execute (fun _ => true) m maps e.requests | none
+      return (result,n,k,Release.log [e])
+
+open RueMachine RuePayload
+
+theorem missing (m : Memory) (slot maps : Nat) (s : RueMachine.State) (depth : Nat)
+    (tag : load m slot = some 1) :
+    cleanupArg m slot = some none ∧ run m slot maps = some (0,m,maps,[]) ∧
+    RueMachine.eval program (depth+2) count.body
+      {s with locals := [("v0",⟨.variant 1 true none,false⟩)], fuel := s.fuel+3} =
+      .ok (some (.atom 0)) {s with locals := [("v1",⟨.atom 0,false⟩)]} := by
+  exact ⟨by simp [cleanupArg,guard,pinned,tag],by simp [run,guard,pinned,tag],count_missing s depth⟩
+
+theorem data {m : Memory} {slot maps : Nat} {d ids} (s : RueMachine.State) (depth : Nat)
+    (xs : Array Nat) (tag : load m slot = some 0) (arg : load m (slot+8) = some d.ptr)
+    (v : Valid m d) (info : Release.Header m ids d 0) (len : d.len = xs.size)
+    (active : s.heap[ids d.ptr]? = some true) (enough : (Release.ranges d).length ≤ maps)
+    (fits : maps < modulus) :
+    let id := ids d.ptr
+    let bytes := Value.buffer id (xs.map Value.atom)
+    cleanupArg m slot = some (some (slot+8)) ∧
+    run m slot maps = some (xs.size,Pages.erase m (Release.ranges d),
+      maps-(Release.ranges d).length,[id]) ∧
+    RueMachine.eval program (depth+2) count.body
+      {s with locals := [("v0",⟨.variant 0 true (some bytes),false⟩)], fuel := s.fuel+4} =
+      .ok (some (.atom xs.size)) {freed s id with locals := [("v3",⟨.atom xs.size,false⟩)]} := by
+  refine ⟨by simp [cleanupArg,guard,pinned,tag],?_,count_data s _ depth xs active⟩
+  have release := Pages.execute_ok (m:=m) (os:=fun _ => true) (Release.good v info) enough (by simp)
+  have user : ids d.ptr ≠ 18446744073709551615 := info.user
+  simp [run,guard,pinned,tag,arg,v.len,len,info.drop,Release.storage_ok v info,Release.event,
+    fits,release,Release.log,List.filter_cons,user]
+
+#print axioms data
+#print axioms missing
+end InstalledChunk

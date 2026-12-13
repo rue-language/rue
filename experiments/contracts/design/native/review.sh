@@ -30,7 +30,18 @@ cmp examples/rank.bin "$work/rank.bin"
 sh proof/replay.sh --midi examples/rank.ruex "$work/rank.bin" "$work/audition"
 sh tests/memory.sh "$work/audition" "$PWD/proof/.lake/build/bin/rue-memory"
 (cd ../formal && lake build)
-sh proof/compare.sh
+sh tests/variants.sh "$work"
+# In count's first comparison, change Missing (1) to Data (0). Leave
+# the typed plan intact. The verifier reads the changed file as data.
+cp "$work/payload" "$work/wrong-tag"
+printf '\000' | dd of="$work/wrong-tag" bs=1 seek=4210 conv=notrunc status=none
+if sh proof/chunk.sh "$work/wrong-tag" > "$work/failure" 2>&1; then
+    echo 'replay accepted wrong enum discriminant' >&2
+    exit 1
+fi
+grep -Fq 'accepts' "$work/failure"
+grep -Fq 'is not definitionally equal' "$work/failure"
+echo 'PASS kernel rejected a changed discriminant in the installed match'
 cd ../..
 python3 -m unittest design.test_enums
 python3 -m design.native.audit "$work/ruec" --with-c

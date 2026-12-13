@@ -15,6 +15,7 @@ compiler="$out/ruec"
     "$compiler" build payload.ruex -o "$out/payload"
 )
 sh native/proof/compare.sh
+sh native/proof/chunk.sh "$out/payload"
 "$out/payload" > "$out/payload.txt" 2> "$out/payload.trace"
 test ! -s "$out/payload.txt"
 printf 'drop 0\ncreated 1\nresult 1\n' | cmp - "$out/payload.trace"
