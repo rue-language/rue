@@ -119,7 +119,9 @@ impl Catalog {
                 continue;
             };
             let Some(tree) = info.tree() else { continue };
-            let Some((node, name_start, name_end)) = declaration_name(tree, start, end) else {
+            let Some((node, name_start, name_end)) =
+                declaration_name(tree, start, end.min(tree.text().len() as u32))
+            else {
                 continue;
             };
             let name = &tree.text()[name_start as usize..name_end as usize];
@@ -591,9 +593,29 @@ fn classify(before: SyntaxNode<'_>, after: SyntaxNode<'_>) -> &'static str {
     if old == new {
         return "layout-only";
     }
-    if before.kind() != after.kind()
-        || !matches!(before.kind(), SyntaxKind::Function | SyntaxKind::Method)
-    {
+    if before.kind() != after.kind() {
+        return "signature";
+    }
+    if matches!(before.kind(), SyntaxKind::Struct | SyntaxKind::Enum) {
+        // Only the methods changed: the type's own shape is the same.
+        fn own<'t>(node: SyntaxNode<'t>) -> Vec<&'t str> {
+            let methods = child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::Method)
+                .map(|method| method.text_range())
+                .collect::<Vec<_>>();
+            token_texts(node.tokens().filter(|token| {
+                !methods.iter().any(|range| {
+                    range.start <= token.text_range().start && token.text_range().end <= range.end
+                })
+            }))
+        }
+        return if own(before) == own(after) {
+            "body"
+        } else {
+            "signature"
+        };
+    }
+    if !matches!(before.kind(), SyntaxKind::Function | SyntaxKind::Method) {
         return "signature";
     }
     let (old_header, new_header) = (
@@ -1048,7 +1070,11 @@ fn plan_insert(
                 "\n\n{}",
                 reindent(source.trim(), &indent, true, uses_tabs(text))
             );
-            let (new_text, consumed) = guard_tail(text, at, new_text, &indent);
+            let (mut new_text, consumed) = guard_tail(text, at, new_text, &indent);
+            if at == text.len() && !text.is_empty() {
+                // Inserting after the very last byte: the file ends in a newline.
+                new_text.push('\n');
+            }
             plan.edits.push(Planned {
                 file: anchor.file,
                 edit: TextEdit {
@@ -1416,6 +1442,63 @@ fn diff_items(
     out
 }
 
+/// Two deletes that are neighbours both claim the blank line between them.
+/// Merge deletes whose ranges meet into one, and when the merged range leaves
+/// no following blank line, take the blank line before it as a single delete
+/// would.
+fn merge_deletes(plan: &mut Plan, analysis: &Analysis) {
+    let mut merged: Vec<(Planned, bool)> = Vec::new();
+    let (mut deletes, others): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.edits)
+        .into_iter()
+        .partition(|planned| planned.edit.text.is_empty() && planned.edit.start < planned.edit.end);
+    deletes.sort_by_key(|planned| (planned.file, planned.edit.start));
+    for delete in deletes {
+        match merged.last_mut() {
+            Some((last, joined))
+                if last.file == delete.file && delete.edit.start < last.edit.end =>
+            {
+                last.edit.end = last.edit.end.max(delete.edit.end);
+                *joined = true;
+            }
+            _ => merged.push((delete, false)),
+        }
+    }
+    for (delete, joined) in &mut merged {
+        if !*joined {
+            continue;
+        }
+        let Some(info) = analysis.file(delete.file) else {
+            continue;
+        };
+        let text = info.text();
+        let (start, end) = (delete.edit.start as usize, delete.edit.end as usize);
+        let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+        // Did the range already take a blank line after its last declaration?
+        let whole = &text[..end];
+        let trimmed = whole
+            .strip_suffix("\r\n")
+            .or_else(|| whole.strip_suffix(['\n', '\r']))
+            .unwrap_or(whole);
+        let last_line = &trimmed[line_start(trimmed, trimmed.len() as u32)..];
+        let took_blank = end > start && last_line.trim().is_empty();
+        let at_line_start = start == bom || break_len(text, start.saturating_sub(1)) > 0;
+        if !took_blank && at_line_start && start > bom {
+            let newline = if text[..start].ends_with("\r\n") {
+                start - 2
+            } else {
+                start - 1
+            };
+            let previous = line_start(text, newline as u32).max(bom);
+            if previous <= newline && text[previous..newline].trim().is_empty() {
+                delete.edit.start = previous as u32;
+            }
+        }
+    }
+    plan.edits = others;
+    plan.edits
+        .extend(merged.into_iter().map(|(delete, _)| delete));
+}
+
 /// Merge appended declarations into one tail edit per file. A delete that
 /// reaches the end of the content is absorbed into it, so appending after
 /// deleting the last declaration neither overlaps nor leaves blank lines.
@@ -1552,6 +1635,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )?,
             }
         }
+        merge_deletes(&mut plan, analysis);
         check_overlaps(&plan)?;
         check_deletes(&catalog, analysis, &plan, unverified)?;
         resolve_appends(&mut plan, analysis);
@@ -1563,6 +1647,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
         // touched file before and after, so a token lost or merged anywhere
         // (a neighbour swallowed by a comment, say) cannot pass as layout.
         let mut changes = plan.changes;
+        let mut touched = plan.touched;
         let mut tokens_equal = true;
         let mut file_changes = Vec::new();
         for (file, mut list) in by_file {
@@ -1593,6 +1678,20 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
                                 || catalog.new_handle(&info.logical, owner.as_deref(), &name),
                                 |decl| catalog.handle(decl),
                             );
+                        // Every function or method the file diff says was written
+                        // is a function the check should have reached, including
+                        // methods inside a replaced or inserted type.
+                        if matches!(kind, SyntaxKind::Function | SyntaxKind::Method)
+                            && change != "removed"
+                            && !touched.iter().any(|(_, _, _, known)| *known == handle)
+                        {
+                            touched.push((
+                                Arc::from(info.logical.as_str()),
+                                owner.clone(),
+                                name.clone(),
+                                handle.clone(),
+                            ));
+                        }
                         match changes.iter_mut().find(|(known, _)| *known == handle) {
                             Some(known) if known.1 == "layout-only" => known.1 = change,
                             Some(_) => {}
@@ -1618,7 +1717,6 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             .iter()
             .map(|(handle, change)| json!({"handle": handle, "change": change}))
             .collect::<Vec<_>>();
-        let touched = plan.touched;
         let unchecked = |after: &Analysis| -> Vec<String> {
             touched
                 .iter()

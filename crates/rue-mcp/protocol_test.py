@@ -2692,6 +2692,46 @@ def edit_robustness_tests():
     assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["spare"], result
     assert text == spare
 
+    # Methods inside a replaced or inserted type are checked like any function.
+    typed = "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { self.n }\n}\n\nfn main() -> i32 {\n    let s = S { n: 0 };\n    s.n\n}\n"
+    result, text = edit_case(process, {"main.rue": typed}, [
+        {"op": "replace", "handle": "S", "source": "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
+    assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["S::a"], result
+    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} == {("S", "body"), ("S::a", "body")}
+    assert text == typed
+    result, text = edit_case(process, {"main.rue": "fn main() -> i32 {\n    0\n}\n"}, [
+        {"op": "insert", "after": "main", "source": "struct T {\n    n: i32,\n\n    fn bad(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
+    assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["T::bad"], result
+
+    # A test named like a function does not make the function ambiguous.
+    with_test = "fn main() -> i32 {\n    0\n}\n\nfn h() -> i32 { 1 }\n\ntest \"h\" {\n    @assert(h() == 1);\n}\n"
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text(with_test, encoding="utf-8")
+        shown, _ = program_call(process, "show", {"root": str(root), "handles": ["h"]})
+        assert shown["declarations"][0]["handle"] == "h", shown
+        found, _ = program_call(process, "references", {"root": str(root), "name": "h"})
+        assert "refused" not in found, found
+
+    # Deleting neighbouring declarations together: no overlap, no stray blank lines.
+    ends = "fn main() -> i32 {\n    0\n}\n\nfn a() -> i32 { 1 }\n\nfn b() -> i32 { 2 }\n"
+    result, text = edit_case(process, {"main.rue": ends}, [
+        {"op": "delete", "handle": "a"}, {"op": "delete", "handle": "b"}], **commit)
+    assert result["committed"] is True and text == "fn main() -> i32 {\n    0\n}\n", repr(text)
+    middle = ends + "\nfn c() -> i32 { 3 }\n"
+    result, text = edit_case(process, {"main.rue": middle}, [
+        {"op": "delete", "handle": "a"}, {"op": "delete", "handle": "b"}], **commit)
+    assert text == "fn main() -> i32 {\n    0\n}\n\nfn c() -> i32 { 3 }\n", repr(text)
+    members = "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { 1 }\n\n    fn b(borrow self) -> i32 { 2 }\n}\n\nfn main() -> i32 {\n    let s = S { n: 1 };\n    s.n\n}\n"
+    result, text = edit_case(process, {"main.rue": members}, [
+        {"op": "delete", "handle": "S::a"}, {"op": "delete", "handle": "S::b"}], **commit)
+    assert result["committed"] is True and text.startswith("struct S {\n    n: i32,\n}\n"), repr(text)
+
+    # Inserting after a final declaration without a trailing newline adds one.
+    result, text = edit_case(process, {"main.rue": "fn main() -> i32 { 0 } // tail"}, [
+        {"op": "insert", "after": "main", "source": "fn z() -> i32 { 1 }"}], **commit)
+    assert text == "fn main() -> i32 { 0 } // tail\n\nfn z() -> i32 { 1 }\n", repr(text)
+
     # A field and a method with one name: `.` is the field, `::` the method.
     both = "struct Box {\n    len: i32,\n\n    fn len(borrow self) -> i32 { self.len }\n}\n\nfn main() -> i32 {\n    let b = Box { len: 3 };\n    b.len()\n}\n"
     with tempfile.TemporaryDirectory() as directory:
