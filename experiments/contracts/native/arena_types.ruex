@@ -1,0 +1,7 @@
+// The payload of each operation is defined in IR.md. An ID is a stable
+// index, including across a reallocation of the node buffer.
+struct Node {
+    op: u64, at: u64, x: u64, y: u64, z: u64, ty: u64,
+    lo: u64, hi: u64, aux: u64, extra: u64, other: u64, prev: u64
+}
+struct DecimalValue { ok: u64, value: u64 }

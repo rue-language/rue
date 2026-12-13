@@ -1,0 +1,201 @@
+// Match the seed's interface format. The verifier reads these summaries
+// before passing any unchecked words through the native export boundary.
+fn json_spelling!(borrow out:Console, borrow source:[u64], i:u64, end:u64)->u64 {
+    if i >= end { return 0; }
+    out.write!(source[i]);
+    json_spelling!(borrow out, borrow source, i + 1, end)
+}
+
+fn json_name!(borrow out:Console, borrow source:[u64], t:Token)->u64 {
+    out.write!("\"");
+    let bytes = json_spelling!(borrow out, borrow source, t.start, t.end);
+    out.write!("\"");
+    0
+}
+
+fn json_range!(borrow out:Console, n:Node)->u64 {
+    out.write!("[");
+    let low = asm_num!(borrow out, n.lo);
+    out.write!(",");
+    let high = asm_num!(borrow out, n.hi);
+    out.write!("]");
+    0
+}
+
+fn json_field!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], f:Node)->u64 {
+    out.write!("[");
+    let name = json_name!(borrow out, borrow source, tokens[f.at]);
+    out.write!(",");
+    let low = asm_num!(borrow out, f.lo);
+    out.write!(",");
+    let high = asm_num!(borrow out, f.hi);
+    out.write!("]");
+    0
+}
+
+fn json_variant!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                 borrow db:[Node], v:Node)->u64 {
+    out.write!("{\"name\":");
+    let name = json_name!(borrow out, borrow source, tokens[v.at]);
+    let data = if v.ty == 10000001 { 0 } else {
+        out.write!(",\"payload\":");
+        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, v.ty);
+        if v.ty == 0 {
+            out.write!(",\"bounds\":");
+            json_range!(borrow out, v)
+        } else { 0 }
+    };
+    out.write!("}");
+    0
+}
+
+fn json_list!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], r:Node, i:u64)->u64 {
+    if i >= r.y { return 0; }
+    let sep = if i > 0 { out.write!(","); 0 } else { 0 };
+    let item = db[r.x + i];
+    let entry = if r.op == 1 {
+        json_field!(borrow out, borrow source, borrow tokens, item)
+    } else {
+        if r.op == 2 { json_variant!(borrow out, borrow source, borrow tokens, borrow db, item) }
+        else { json_type!(borrow out, borrow source, borrow tokens, borrow db, item.ty) }
+    };
+    json_list!(borrow out, borrow source, borrow tokens, borrow db, r, i + 1)
+}
+
+fn json_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], ty:u64)->u64 {
+    if ty == 0 { out.write!("\"u64\""); 0 } else { json_named_type!(borrow out, borrow source, borrow tokens, borrow db, ty) }
+}
+
+fn json_named_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                    borrow db:[Node], ty:u64)->u64 {
+    if ty == 10000000 { out.write!("{\"parameter\":0}"); 0 } else {
+        json_concrete_type!(borrow out, borrow source, borrow tokens, borrow db, ty)
+    }
+}
+
+fn json_concrete_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                       borrow db:[Node], ty:u64)->u64 {
+    if ty >= 100000000 {
+        let prefix = if ty >= 200000000 { out.write!("{\"inout_buffer\":"); 0 }
+                     else { out.write!("{\"borrowed_slice\":"); 0 };
+        let value = json_type!(borrow out, borrow source, borrow tokens, borrow db, ty % 100000000);
+        out.write!("}");
+        0
+    } else {
+        let r = db[ty];
+        out.write!("{\"name\":");
+        let name = json_name!(borrow out, borrow source, tokens[r.at]);
+        let prefix = if r.op == 1 { out.write!(",\"fields\":["); 0 }
+                     else { out.write!(",\"variants\":["); 0 };
+        let members = json_list!(borrow out, borrow source, borrow tokens, borrow db, r, 0);
+        out.write!("]}");
+        0
+    }
+}
+
+fn json_ranges!(borrow out:Console, borrow db:[Node], f:Node, i:u64)->u64 {
+    if i >= f.y { return 0; }
+    let sep = if i > 0 { out.write!(","); 0 } else { 0 };
+    let bounds = json_range!(borrow out, db[f.x + i]);
+    json_ranges!(borrow out, borrow db, f, i + 1)
+}
+
+fn json_effects!(borrow out:Console, f:Node)->u64 {
+    let console = if f.extra != 0 { out.write!(",\"capabilities\":[\"Console\"]"); f.aux % 2 } else { 0 };
+    let mutation = f.aux / 8;
+    if console + mutation == 0 { return 0; }
+    out.write!(",\"effects\":[");
+    let write = if console == 1 { out.write!("\"Console.write\""); 0 } else { 0 };
+    let sep = if console + mutation == 2 { out.write!(","); 0 } else { 0 };
+    let access = if mutation == 1 { out.write!("\"Buffer.mutate\""); 0 } else { 0 };
+    out.write!("]");
+    0
+}
+
+fn json_function!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                  borrow defs:[Declaration], borrow db:[Node], f:Node)->u64 {
+    if f.op != 3 { return 0; }
+    out.write!("{\"function\":");
+    let name = json_name!(borrow out, borrow source, tokens[f.at]);
+    out.write!(",\"no_panic\":");
+    let safe = if f.aux % 4 >= 2 { out.write!("true"); 0 } else { out.write!("false"); 0 };
+    let annotated = if has_spec(borrow source, borrow tokens, borrow defs, f.at, db[0].x, defs.len()) == 1 {
+        out.write!(",\"has_spec\":true"); 0
+    } else { 0 };
+    let effects = json_effects!(borrow out, f);
+    let bound = if f.prev == 0 { 0 } else {
+        out.write!(",\"result_le_length_of\":");
+        asm_num!(borrow out, f.prev - f.x)
+    };
+    let scalar = if f.ty == 0 { pure_words(borrow db, f.x, f.y) } else { 0 };
+    let types = if scalar == 1 { 0 } else {
+        out.write!(",\"types\":{\"params\":[");
+        let params = json_list!(borrow out, borrow source, borrow tokens, borrow db, f, 0);
+        out.write!("],\"result\":");
+        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, f.ty);
+        out.write!("}");
+        0
+    };
+    out.write!(",\"requires\":[");
+    let args = json_ranges!(borrow out, borrow db, f, 0);
+    out.write!("],\"ensures\":");
+    let result = json_range!(borrow out, f);
+    out.write!("}\n");
+    0
+}
+
+fn json_functions!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                   borrow defs:[Declaration], borrow db:[Node], i:u64)->u64 {
+    if i > db[0].x { return 0; }
+    let row = json_function!(borrow out, borrow source, borrow tokens, borrow defs, borrow db, db[i]);
+    json_functions!(borrow out, borrow source, borrow tokens, borrow defs, borrow db, i + 1)
+}
+
+fn contracts!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow defs:[Declaration], borrow db:[Node])->u64 {
+    json_functions!(borrow out, borrow source, borrow tokens, borrow defs, borrow db, 1)
+}
+
+fn json_bytes!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], i:u64, end:u64)->u64 {
+    let value = decimal(borrow source, borrow tokens, i);
+    let byte = asm_num!(borrow out, value.value);
+    if i + 2 >= end { return 0; }
+    out.write!(",");
+    json_bytes!(borrow out, borrow source, borrow tokens, i + 2, end)
+}
+
+fn json_specs!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+               borrow defs:[Declaration], start:u64, i:u64)->u64 {
+    if i >= defs.len() { return 0; }
+    let sep = if i > start { out.write!(","); 0 } else { 0 };
+    let d = defs[i];
+    out.write!("{\"function\":");
+    let name = json_name!(borrow out, borrow source, tokens[d.name]);
+    out.write!(",\"start\":");
+    let offset = source_start(borrow source);
+    let open = asm_num!(borrow out, tokens[d.brace].end - offset);
+    out.write!(",\"end\":");
+    let close = asm_num!(borrow out, tokens[d.after - 1].start - offset);
+    let domain = if d.brace == d.name + 1 { 0 } else {
+        out.write!(",\"alphabet\":[");
+        let list = json_bytes!(borrow out, borrow source, borrow tokens, d.name + 3, d.brace - 3);
+        out.write!("],\"max_length\":");
+        let length = decimal(borrow source, borrow tokens, d.brace - 1);
+        asm_num!(borrow out, length.value)
+    };
+    out.write!("}");
+    json_specs!(borrow out, borrow source, borrow tokens, borrow defs, start, i + 1)
+}
+
+fn manifest!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+             borrow defs:[Declaration], count:u64)->u64 {
+    out.write!("{\"production_end\":");
+    let end = if count == defs.len() { source.len() } else { tokens[defs[count].first].start };
+    let production = asm_num!(borrow out, end - source_start(borrow source));
+    out.write!(",\"specs\":[");
+    let models = json_specs!(borrow out, borrow source, borrow tokens, borrow defs, count, count);
+    out.write!("]}\n");
+    0
+}

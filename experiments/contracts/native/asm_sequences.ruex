@@ -1,0 +1,174 @@
+// Fixed arrays and growable buffers share a descending slice layout.
+// A local buffer owns (base, length, end) in ascending address order.
+// An inout parameter is one pointer to the caller's descriptor.
+fn asm_descriptor!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let place = asm_place(borrow db, frame, slot);
+    let address = if place.above == 1 {
+        out.write!("movq ");
+        asm_address!(borrow out, place, 0)
+    } else {
+        out.write!("leaq ");
+        asm_address!(borrow out, place, 2)
+    };
+    out.write!(",%rcx\n");
+    0
+}
+
+fn asm_length!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let n = db[slot];
+    if n.ty >= 200000000 {
+        let base = asm_descriptor!(borrow out, borrow db, frame, slot);
+        out.write!("movq 8(%rcx),%rcx\n");
+        0
+    } else {
+        let operand = if n.op == 6 {
+            out.write!("movq ");
+            asm_address!(borrow out, asm_place(borrow db, frame, slot), 1)
+        } else {
+            out.write!("movq $");
+            asm_num!(borrow out, n.y)
+        };
+        out.write!(",%rcx\n");
+        0
+    }
+}
+
+fn asm_base!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let n = db[slot];
+    if n.ty >= 200000000 {
+        let base = asm_descriptor!(borrow out, borrow db, frame, slot);
+        out.write!("movq 16(%rcx),%rcx\nleaq -8(%rcx),%rdx\ntestq %rcx,%rcx\ncmovneq %rdx,%rcx\n");
+        0
+    } else {
+        let empty = if n.op == 6 { 0 } else { if n.y == 0 { 1 } else { 0 } };
+        if empty == 1 { out.write!("xorl %ecx,%ecx\n"); 0 } else {
+            let opcode = if n.op == 6 { out.write!("movq "); 0 } else { out.write!("leaq "); 0 };
+            let address = asm_address!(borrow out, asm_place(borrow db, frame, slot), 0);
+            out.write!(",%rcx\n");
+            0
+        }
+    }
+}
+
+fn asm_view!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let argument = if e.op == 26 {
+        asm_descriptor!(borrow out, borrow db, frame, e.x)
+    } else {
+        let base = if e.op == 25 {
+            let address = asm_base!(borrow out, borrow db, frame, e.x);
+            out.write!("pushq %rcx\n");
+            0
+        } else { 0 };
+        asm_length!(borrow out, borrow db, frame, e.x)
+    };
+    out.write!("pushq %rcx\n");
+    0
+}
+
+fn asm_element_width(borrow db:[Node], slot:u64)->u64 {
+    width(borrow db, db[slot].ty % 100000000)
+}
+
+fn asm_element_load!(borrow out:Console, i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    out.write!("pushq -");
+    let offset = asm_num!(borrow out, i * 8);
+    out.write!("(%rcx)\n");
+    asm_element_load!(borrow out, i + 1, end)
+}
+
+fn asm_element_store!(borrow out:Console, words:u64)->u64 {
+    if words == 0 { return 0; }
+    out.write!("popq -");
+    let offset = asm_num!(borrow out, (words - 1) * 8);
+    out.write!("(%rcx)\n");
+    asm_element_store!(borrow out, words - 1)
+}
+
+// The index in %rax has already passed the unsigned bounds check.
+fn asm_element!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    out.write!("imulq $");
+    let stride = asm_num!(borrow out, asm_element_width(borrow db, slot) * 8);
+    out.write!(",%rax\n");
+    let base = asm_base!(borrow out, borrow db, frame, slot);
+    out.write!("subq %rax,%rcx\n");
+    0
+}
+
+fn asm_index!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let index = asm_expr!(borrow out, borrow db, frame, e.y, 0);
+    let length = asm_length!(borrow out, borrow db, frame, e.x);
+    out.write!("popq %rax\ncmpq %rcx,%rax\njae .Lbounds\n");
+    asm_element!(borrow out, borrow db, frame, e.x)
+}
+
+fn asm_count!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64)->u64 {
+    let e = db[id];
+    // Keep count and index live across calls inside the predicate.
+    out.write!("pushq $0\npushq $0\n.Lcount_");
+    let begin = asm_label!(borrow out, frame, id);
+    out.write!(":\nmovq (%rsp),%rax\n");
+    let length = asm_length!(borrow out, borrow db, frame, e.x);
+    out.write!("cmpq %rcx,%rax\njae .Ldone_");
+    let stop = asm_label!(borrow out, frame, id);
+    out.write!("\n");
+    let address = asm_element!(borrow out, borrow db, frame, e.x);
+    let words = asm_element_load!(borrow out, 0, asm_element_width(borrow db, e.x));
+    let store = asm_bind!(borrow out, borrow db, frame, e.y);
+    let condition = asm_expr!(borrow out, borrow db, frame, e.z, 0);
+    out.write!("popq %rax\naddq %rax,8(%rsp)\nincq (%rsp)\njmp .Lcount_");
+    let repeat = asm_label!(borrow out, frame, id);
+    out.write!("\n.Ldone_");
+    let end = asm_label!(borrow out, frame, id);
+    out.write!(":\naddq $8,%rsp\n");
+    0
+}
+
+fn asm_sequence!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64)->u64 {
+    let e = db[id];
+    if e.op < 28 { return asm_view!(borrow out, borrow db, frame, e); }
+    if e.op == 29 { return asm_count!(borrow out, borrow db, frame, id); }
+    let address = asm_index!(borrow out, borrow db, frame, e);
+    asm_element_load!(borrow out, 0, asm_element_width(borrow db, e.x))
+}
+
+fn asm_buffer!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let owned = asm_descriptor!(borrow out, borrow db, frame, e.x);
+    out.write!("movq $0,(%rcx)\nmovq $0,8(%rcx)\nmovq $0,16(%rcx)\n");
+    // Suppress frame reuse until the owner's cleanup runs. The result
+    // stays on the stack through the drop, including on a return guard.
+    let body = asm_expr!(borrow out, borrow db, frame, e.z, 0);
+    let release = asm_descriptor!(borrow out, borrow db, frame, e.x);
+    out.write!("call .Lbuffer_drop\n");
+    0
+}
+
+fn asm_set!(borrow out:Console, stride:u64)->u64 {
+    out.write!("movq ");
+    let position = asm_num!(borrow out, stride);
+    out.write!("(%rsp),%rax\ncmpq 8(%rcx),%rax\njae .Lbounds\nimulq $");
+    let bytes = asm_num!(borrow out, stride);
+    out.write!(",%rax\nmovq 16(%rcx),%rcx\nsubq %rax,%rcx\nsubq $8,%rcx\n");
+    0
+}
+
+fn asm_mutate!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    // Evaluate the index first, then the complete value. Only afterwards
+    // resolve an address, so no pointer stays live across a growth.
+    let value = if e.op == 23 { e.y } else {
+        let pair = db[e.y];
+        let index = asm_expr!(borrow out, borrow db, frame, pair.x, 0);
+        pair.y
+    };
+    let operand = asm_expr!(borrow out, borrow db, frame, value, 0);
+    let words = asm_element_width(borrow db, e.x);
+    let base = asm_descriptor!(borrow out, borrow db, frame, e.x);
+    let address = if e.op == 23 {
+        out.write!("movq %rcx,%rdi\nmovq $");
+        let stride = asm_num!(borrow out, words * 8);
+        out.write!(",%rsi\ncall .Lbuffer_append\n");
+        0
+    } else { asm_set!(borrow out, words * 8) };
+    let store = asm_element_store!(borrow out, words);
+    if e.op == 24 { asm_release!(borrow out, 1) } else { 0 }
+}

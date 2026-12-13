@@ -1,0 +1,85 @@
+// Private calls may arrive with either stack alignment. Realign before
+// entering libc and use leave to recover the original stack pointer.
+fn asm_rt_align!(borrow out: Console) -> u64 no_panic {
+    out.write!("pushq %rbp\nmovq %rsp,%rbp\nandq $-16,%rsp\n");
+    0
+}
+
+// The descriptor holds allocation base, element count and one past the
+// allocation. Live elements grow down from the high end in whole strides.
+fn asm_rt_buffers!(borrow out: Console) -> u64 no_panic {
+    // Drop takes the descriptor in %rcx and preserves a result in %rax.
+    out.write!(".Lbuffer_drop:\nmovq (%rcx),%rdi\ntestq %rdi,%rdi\njz .Lbuffer_empty\npushq %rax\n");
+    let aligned_drop = asm_rt_align!(borrow out);
+    out.write!("call free@PLT\nleave\npopq %rax\n.Lbuffer_empty:\nret\n");
+
+    // Append takes the descriptor in %rdi and the byte stride in %rsi.
+    // Return the address of the new element's highest word in %rcx.
+    out.write!(".Lbuffer_append:\nmovq 8(%rdi),%rax\nimulq %rsi,%rax\n");
+    out.write!("movq 16(%rdi),%rcx\nsubq %rax,%rcx\ncmpq (%rdi),%rcx\nje .Lbuffer_grow\n");
+    out.write!(".Lbuffer_ready:\nincq 8(%rdi)\nsubq $8,%rcx\nret\n");
+
+    // Start with eight elements. Double only if the new byte size fits
+    // PTRDIFF_MAX. The old allocation stays valid until the copy finishes.
+    out.write!(".Lbuffer_grow:\n");
+    let grow = asm_rt_align!(borrow out);
+    out.write!("pushq %r12\npushq %r13\npushq %r14\npushq %r15\n");
+    out.write!("movq %rdi,%r12\nmovq %rax,%r13\nleaq (,%rsi,8),%r14\n");
+    out.write!("testq %r13,%r13\njz .Lbuffer_alloc\nmovq %r13,%r14\naddq %r14,%r14\njo .Lbuffer_oom\n");
+    out.write!(".Lbuffer_alloc:\nmovq %r14,%rdi\ncall malloc@PLT\ntestq %rax,%rax\njz .Lbuffer_oom\n");
+    out.write!("movq %rax,%r15\naddq %rax,%r14\ntestq %r13,%r13\njz .Lbuffer_commit\n");
+    out.write!("movq %r14,%rdi\nsubq %r13,%rdi\nmovq (%r12),%rsi\nmovq %r13,%rdx\ncall memcpy@PLT\n");
+    out.write!("movq (%r12),%rdi\ncall free@PLT\n");
+    out.write!(".Lbuffer_commit:\nmovq %r15,(%r12)\nmovq %r14,16(%r12)\n");
+    out.write!("movq %r12,%rdi\nmovq %r14,%rcx\nsubq %r13,%rcx\n");
+    out.write!("popq %r15\npopq %r14\npopq %r13\npopq %r12\nleave\njmp .Lbuffer_ready\n");
+
+    out.write!(".Lbuffer_oom:\nmovq stderr@GOTPCREL(%rip),%rsi\nmovq (%rsi),%rsi\n");
+    out.write!("leaq .Lbuffer_oom_msg(%rip),%rdi\ncall fputs@PLT\nmovl $1,%edi\ncall exit@PLT\nud2\n");
+    out.write!(".pushsection .rodata\n.Lbuffer_oom_msg:\n.asciz \"error: buffer allocation failed\\n\"\n.popsection\n");
+    0
+}
+
+// Decimal and single-byte output consume %rax. Text uses a pointer in
+// %rdi and a byte count in %rsi. All three use the same buffered stream.
+fn asm_rt_output!(borrow out: Console) -> u64 no_panic {
+    out.write!(".Lprint_u64:\n");
+    let decimal = asm_rt_align!(borrow out);
+    out.write!("movq %rax,%rsi\nleaq .Lformat(%rip),%rdi\nxorl %eax,%eax\ncall printf@PLT\n");
+    out.write!("movq stdout@GOTPCREL(%rip),%rdi\nmovq (%rdi),%rdi\ncall fflush@PLT\nleave\nret\n");
+    out.write!(".Lwrite_byte:\ncmpq $255,%rax\nja .Loverflow\n");
+    let byte = asm_rt_align!(borrow out);
+    out.write!("movl %eax,%edi\nmovq stdout@GOTPCREL(%rip),%rsi\nmovq (%rsi),%rsi\n");
+    out.write!("call fputc@PLT\nleave\nret\n");
+    out.write!(".Lwrite_text:\n");
+    let text = asm_rt_align!(borrow out);
+    out.write!("movq %rsi,%rdx\nmovl $1,%esi\nmovq stdout@GOTPCREL(%rip),%rcx\nmovq (%rcx),%rcx\n");
+    out.write!("call fwrite@PLT\nleave\nret\n");
+    0
+}
+
+// A panic bypasses all returns and destructors. Flush earlier output
+// before writing the diagnostic to stderr and calling Linux exit_group.
+fn asm_rt_panic!(borrow out: Console) -> u64 no_panic {
+    out.write!(".Loverflow:\nleaq .Loverflow_msg(%rip),%rsi\nmovl $.Loverflow_len,%edx\njmp .Lpanic\n");
+    out.write!(".Lzero:\nleaq .Lzero_msg(%rip),%rsi\nmovl $.Lzero_len,%edx\njmp .Lpanic\n");
+    out.write!(".Lbounds:\nleaq .Lbounds_msg(%rip),%rsi\nmovl $.Lbounds_len,%edx\n");
+    out.write!(".Lpanic:\nmovq %rsi,%r12\nmovq %rdx,%r13\nandq $-16,%rsp\n");
+    out.write!("movq stdout@GOTPCREL(%rip),%rdi\nmovq (%rdi),%rdi\ncall fflush@PLT\n");
+    out.write!("movq %r12,%rsi\nmovq %r13,%rdx\nmovl $1,%eax\nmovl $2,%edi\nsyscall\n");
+    out.write!("movl $231,%eax\nmovl $101,%edi\nsyscall\nud2\n");
+    0
+}
+
+fn asm_runtime!(borrow out: Console, buffers:u64) -> u64 no_panic {
+    out.write!(".text\n");
+    let allocation = if buffers == 0 { 0 } else { asm_rt_buffers!(borrow out) };
+    let output = asm_rt_output!(borrow out);
+    let panic = asm_rt_panic!(borrow out);
+    out.write!(".section .rodata\n.Lformat:\n.asciz \"%lu\\n\"\n");
+    out.write!(".Loverflow_msg:\n.ascii \"error: integer overflow\\n\"\n.set .Loverflow_len,.-.Loverflow_msg\n");
+    out.write!(".Lzero_msg:\n.ascii \"error: division by zero\\n\"\n.set .Lzero_len,.-.Lzero_msg\n");
+    out.write!(".Lbounds_msg:\n.ascii \"error: index out of bounds\\n\"\n.set .Lbounds_len,.-.Lbounds_msg\n");
+    out.write!(".section .note.GNU-stack,\"\",@progbits\n");
+    0
+}

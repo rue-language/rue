@@ -1,0 +1,93 @@
+// Caller arguments arrive left to right, with the last word at 16(%rbp).
+// All expression results are on the stack. Return scalars in %rax and
+// pop aggregates into the caller's reserved area just above the arguments.
+fn asm_function!(borrow out:Console, borrow db:[Node], symbol:u64, start:u64)->u64 {
+    let f = db[symbol / 18];
+    let shape = symbol % 18;
+    let args = asm_parameters(borrow db, f.x, f.x + f.y, shape, 0);
+    let frame = AsmFrame { symbol:symbol, shape:shape, start:start, args:args };
+    out.write!(".Lfn_");
+    let name = asm_num!(borrow out, symbol);
+    out.write!(":\npushq %rbp\nmovq %rsp,%rbp\n");
+    let space = asm_reserve!(borrow out, asm_locals(borrow db, start, f.z + 1, shape, 0));
+    let body = asm_expr!(borrow out, borrow db, frame, f.z, 1);
+    let aggregate = asm_shape(borrow db, f.ty, shape);
+    let result = if aggregate == 0 { out.write!("popq %rax\n"); 0 } else {
+        let place = AsmPlace { above:1, distance:args + aggregate + 1 };
+        asm_store!(borrow out, place, aggregate)
+    };
+    out.write!("leave\nret\n");
+    0
+}
+
+fn asm_functions!(borrow out:Console, borrow db:[Node], borrow starts:[u64],
+                  borrow plan:[AsmInstance], inout emitted:Buffer<u64>, i:u64)->u64 {
+    if i == plan.len() { return 0; }
+    let item = plan[i];
+    let symbol = asm_symbol(borrow db, item);
+    let unique = if db[item.id].other == 0 { 1 } else { asm_unique!(inout emitted, symbol) };
+    let body = if unique == 0 { 0 } else { asm_function!(borrow out, borrow db, symbol, starts[item.id]) };
+    asm_functions!(borrow out, borrow db, borrow starts, borrow plan, inout emitted, i + 1)
+}
+
+fn asm_entry!(borrow out:Console, borrow db:[Node])->u64 {
+    let id = db[0].y;
+    if db[id].y == 1 {
+        out.write!(".globl rue_stream\n.type rue_stream,@function\nrue_stream:\n");
+        out.write!("pushq %rdi\npushq %rsi\ncall .Lfn_");
+        let stream = asm_num!(borrow out, id * 18);
+        out.write!("\naddq $16,%rsp\nret\n.size rue_stream,.-rue_stream\n");
+        0
+    } else {
+        out.write!(".globl main\n.type main,@function\nmain:\ncall .Lfn_");
+        let main_id = asm_num!(borrow out, id * 18);
+        out.write!("\ncall .Lprint_u64\nxorl %eax,%eax\nret\n.size main,.-main\n");
+        0
+    }
+}
+
+fn asm_inputs!(borrow out:Console, i:u64, arity:u64)->u64 {
+    if i == arity { return 0; }
+    out.write!("pushq ");
+    let offset = asm_num!(borrow out, i * 8);
+    out.write!("(%rdi)\n");
+    asm_inputs!(borrow out, i + 1, arity)
+}
+
+// Verification supplies a validated scalar signature and an argument vector.
+fn asm_export!(borrow out:Console, target:u64, arity:u64)->u64 {
+    out.write!(".globl rue_apply\n.type rue_apply,@function\nrue_apply:\n");
+    let inputs = asm_inputs!(borrow out, 0, arity);
+    out.write!("call .Lfn_");
+    let name = asm_num!(borrow out, target * 18);
+    out.write!("\n");
+    let cleanup = asm_release!(borrow out, arity);
+    out.write!("ret\n.size rue_apply,.-rue_apply\n");
+    0
+}
+
+fn asm_limit!(borrow out:Console)->u64 {
+    out.write!("error 500 at byte 0\n");
+    1
+}
+
+fn export_assembly!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                    borrow db:[Node], target:u64)->u64 {
+    let mut starts:Buffer<u64> = [];
+    let mut plan:Buffer<AsmInstance> = [];
+    let mut emitted:Buffer<u64> = [];
+    if asm_plan!(borrow db, inout starts, inout plan) != 0 { return asm_limit!(borrow out); }
+    out.write!(".section .rodata\n");
+    let buffers = asm_data!(borrow out, borrow source, borrow tokens, borrow db, db[0].z, 0);
+    out.write!(".text\n");
+    let wrapper = if target == 0 { asm_entry!(borrow out, borrow db) } else {
+        asm_export!(borrow out, target, db[target].y)
+    };
+    let functions = asm_functions!(borrow out, borrow db, borrow starts, borrow plan, inout emitted, 0);
+    asm_runtime!(borrow out, buffers)
+}
+
+fn assembly!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node])->u64 {
+    if db[0].y == 0 { return 1; }
+    export_assembly!(borrow out, borrow source, borrow tokens, borrow db, 0)
+}

@@ -120,3 +120,21 @@ One agent used lookahead and one used a finite state machine. Both recorded a fi
 A mismatch establishes a disagreement. It cannot identify which side is right. Both reference changes were first rejected by the pinned digest and then run without a pin to obtain the witnesses.
 
 **The false green.** Remove LF from the alphabet and the extra-LF mutant agrees on all 3,906 remaining cases. Pinning the original `spec_set_sha256` makes this run inconclusive before it executes a case. Even with a pin, an omitted case in the original brief can survive both implementations. One successful pair of agents does not establish a general success rate.
+
+## Native compiler conformance
+
+Run `python3 evals/conformance.py --frontend /tmp/ruex`. The [runner](conformance.py) builds the full native compiler, runs the unit suite and records the unique byte snapshots submitted directly to the seed by the test process. It reruns both the seed and stage 3 on those files, including malformed sources. A crash, missing diagnostic, changed acceptance decision, different JSON contract, different specification boundary or different specialization inventory fails the run. The comparison normalizes local symbol numbering while preserving sharing of native bodies. Rejected inputs may receive different diagnostic wording or a different first error.
+
+For the initial full rebuild all 191 tests passed. The compilers agreed on 418 accepted and 391 rejected inputs. The corpus SHA-256 was `85bb79dee912b98008edec0a53260d56ca4a869ae6a4355f302937e8e7017ff6`. The count is a property of the captured suite, including generated examples. It excludes submissions made from subprocesses that start their own Python interpreter. The comparison does not execute arbitrary captured programs.
+
+[Bootstrap tests](../test_rebuild.py) exercise the native compiler with the seed removed from PATH, check source sensitivity, compare sample behavior with the independent interpreter, reject bad contracts, test panic exit status and run a 300,001-step enum buffer program. Run the following after `rebuild.py` for larger independent sweeps.
+
+```sh
+python3 evals/lookahead.py --frontend /tmp/rue-native/stage3
+python3 evals/scanner.py --frontend /tmp/rue-native/stage3
+python3 evals/buffers.py --frontend /tmp/rue-native/stage3
+python3 evals/failures.py --frontend /tmp/rue-native/stage3
+python3 evals/specs.py --frontend /tmp/rue-native/stage3
+```
+
+The self-built checker accepted 2,576 of 10,368 cursor programs. All 450,800 interpreter calls on accepted programs returned without a trap. The scanner matched 123,560 tokens on 1,087 inputs including 679 errors. The allocation checks, 20,118 division comparisons and six line-ending mutations also reproduced the earlier results. The compiler and seed share the intended language rules, which can themselves be wrong.

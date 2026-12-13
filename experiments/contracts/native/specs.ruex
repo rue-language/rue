@@ -1,0 +1,121 @@
+// 600..609 cover isolated specifications. No enumeration in the compiler.
+fn spec_seen(borrow values:[u64], n:u64, i:u64)->u64 {
+    if i >= values.len() { return 0; }
+    if values[i] == n { return 1; }
+    spec_seen(borrow values, n, i + 1)
+}
+
+fn spec_bytes!(borrow source:[u64], borrow tokens:[Token], inout values:Buffer<u64>, i:u64, end:u64)->u64 {
+    if i == end { return if values.len() == 0 { 0 } else { 1 }; }
+    let n = decimal(borrow source, borrow tokens, i);
+    if n.ok == 0 { return 0; }
+    if n.value > 255 { return 0; }
+    if spec_seen(borrow values, n.value, 0) == 1 { return 0; }
+    values.push!(n.value);
+    if i + 1 == end { return 1; }
+    if kind(borrow tokens, i + 1) != 44 { return 0; }
+    spec_bytes!(borrow source, borrow tokens, inout values, i + 2, end)
+}
+
+fn spec_domain(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], d:Declaration)->u64 {
+    if d.brace == d.name + 1 { return 1; }
+    if word(borrow source, borrow tokens, d.name + 1) != 1870030194 { return 0; }
+    if kind(borrow tokens, d.name + 2) != 91 { return 0; }
+    let after = partner(borrow pairs, d.name + 2);
+    if after + 2 != d.brace { return 0; }
+    if word(borrow source, borrow tokens, after) != 32765938003961704 { return 0; }
+    let length = decimal(borrow source, borrow tokens, after + 1);
+    if length.ok == 0 { return 0; }
+    let mut values:Buffer<u64> = [];
+    spec_bytes!(borrow source, borrow tokens, inout values, d.name + 3, after - 1)
+}
+
+fn spec_params(borrow db:[Node], borrow model:[Node], a:u64, b:u64, count:u64)->u64 {
+    if count == 0 { return 1; }
+    if db[a].lo > model[b].lo { return 0; }
+    if db[a].hi < model[b].hi { return 0; }
+    spec_params(borrow db, borrow model, a + 1, b + 1, count - 1)
+}
+
+fn spec_compatible(borrow db:[Node], borrow model:[Node], id:u64, refid:u64, d:Declaration)->u64 {
+    if id == 0 { return 0; }
+    if refid == 0 { return 0; }
+    let f = db[id];
+    let g = model[refid];
+    if f.op != 3 { return 0; }
+    if g.op != 3 { return 0; }
+    if f.aux % 4 < 2 { return 0; }
+    if g.aux % 4 < 2 { return 0; }
+    if f.y != g.y { return 0; }
+    if f.lo < g.lo { return 0; }
+    if f.hi > g.hi { return 0; }
+    if d.brace == d.name + 1 {
+        if pure_signature(borrow db, id) == 0 { 0 } else {
+            if pure_signature(borrow model, refid) == 0 { 0 } else {
+                spec_params(borrow db, borrow model, f.x, g.x, f.y)
+            }
+        }
+    } else {
+        spec_stream(borrow db, borrow model, id, refid)
+    }
+}
+
+fn spec_stream(borrow db:[Node], borrow model:[Node], id:u64, refid:u64)->u64 {
+    if db[0].y != id { return 0; }
+    if model[0].y != refid { return 0; }
+    let f = db[id];
+    let g = model[refid];
+    if f.y != 1 { return 0; }
+    if f.aux % 2 != g.aux % 2 { return 0; }
+    let console = if f.extra == 0 { 0 } else { 1 };
+    if console != (if g.extra == 0 { 0 } else { 1 }) { return 0; }
+    if g.prev == 0 { return 1; }
+    if f.prev == 0 { 0 } else { 1 }
+}
+
+// A new owner for each model keeps all name resolution independent.
+// The token buffer and positions still refer to the original file.
+fn spec_check!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], inout db:Buffer<Node>,
+               d:Declaration, target:u64)->u64 {
+    let mut inner:Buffer<Declaration> = [];
+    let mut model:Buffer<Node> = [];
+    match definitions!(borrow source, borrow tokens, borrow pairs, inout inner, d.brace + 1, d.after - 1) {
+        Indexing.Invalid(i) => { invalid!(inout db, i, 605) },
+        Indexing.Done => {
+            if module!(borrow source, borrow tokens, borrow pairs, borrow inner, inout model) == 0 {
+                invalid!(inout db, model[0].at, model[0].op)
+            } else {
+                let refid = lookup(borrow source, borrow tokens, borrow model, d.name);
+                let ok = spec_compatible(borrow db, borrow model, target, refid, d);
+                if model[0].x != inner.len() { invalid!(inout db, d.name, 606) } else {
+                    if ok == 0 { invalid!(inout db, d.name, 607) } else { 1 }
+                }
+            }
+        }
+    }
+}
+
+fn has_spec(borrow source:[u64], borrow tokens:[Token], borrow defs:[Declaration],
+            name:u64, i:u64, end:u64)->u64 {
+    if i >= end { return 0; }
+    if identical(borrow source, borrow tokens, defs[i].name, name) == 1 { return 1; }
+    has_spec(borrow source, borrow tokens, borrow defs, name, i + 1, end)
+}
+
+fn check_specs!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], borrow defs:[Declaration],
+                inout db:Buffer<Node>, i:u64)->u64 {
+    if i >= defs.len() { return 1; }
+    let d = defs[i];
+    if i >= db[0].x + 8 { return invalid!(inout db, d.first, 600); }
+    if word(borrow source, borrow tokens, d.first) != 1936745827 { return invalid!(inout db, d.first, 601); }
+    let target = lookup(borrow source, borrow tokens, borrow db, d.name);
+    if target == 0 { return invalid!(inout db, d.name, 602); }
+    if has_spec(borrow source, borrow tokens, borrow defs, d.name, db[0].x, i) == 1 {
+        return invalid!(inout db, d.name, 603);
+    }
+    if spec_domain(borrow source, borrow tokens, borrow pairs, d) == 0 {
+        return invalid!(inout db, d.name, 604);
+    }
+    if spec_check!(borrow source, borrow tokens, borrow pairs, inout db, d, target) == 0 { return 0; }
+    check_specs!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db, i + 1)
+}

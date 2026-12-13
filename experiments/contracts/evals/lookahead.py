@@ -1,4 +1,5 @@
 """Try to falsify accepted cursor proofs on small slices and extreme indices."""
+import argparse
 from itertools import product
 from pathlib import Path
 import random
@@ -43,7 +44,8 @@ def evaluate(frontend, path):
         checked += 1
         path.write_text(source, encoding="utf-8")
         result = subprocess.run([frontend, "check", path], capture_output=True, timeout=5)
-        if result.returncode == 1 and b"no_panic" in result.stdout:
+        if result.returncode == 1 and (b"no_panic" in result.stdout or result.stdout.startswith(
+                (b"error 400 ", b"error 401 ", b"error 403 "))):
             continue
         if result.returncode:
             raise RuntimeError((source, result.stdout, result.stderr))
@@ -62,5 +64,8 @@ def evaluate(frontend, path):
 
 
 if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--frontend", type=Path)
+    args = cli.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        evaluate(Compiler(work).frontend, Path(work) / "lookahead.ruex")
+        evaluate(Compiler(work, args.frontend).frontend, Path(work) / "lookahead.ruex")

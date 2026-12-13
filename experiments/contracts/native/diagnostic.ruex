@@ -1,0 +1,205 @@
+// Numeric codes remain stable when wording changes. Dispatch by pass
+// and keep each group inside the ordinary syntax budget.
+fn explain!(borrow out:Console, code:u64)->u64 {
+    if code / 20 == 0 { return diagnostic_0!(borrow out, code); }
+    if code / 20 == 5 { return diagnostic_100!(borrow out, code); }
+    if code / 20 == 6 { return diagnostic_120!(borrow out, code); }
+    if code / 20 == 7 { return diagnostic_140!(borrow out, code); }
+    if code / 20 == 10 { return diagnostic_200!(borrow out, code); }
+    if code / 20 == 11 { return diagnostic_220!(borrow out, code); }
+    if code / 20 == 12 { return diagnostic_240!(borrow out, code); }
+    if code / 20 == 15 { return diagnostic_300!(borrow out, code); }
+    if code / 20 == 16 { return diagnostic_320!(borrow out, code); }
+    if code / 20 == 19 { return diagnostic_380!(borrow out, code); }
+    if code / 20 == 20 { return diagnostic_400!(borrow out, code); }
+    if code / 20 == 30 { return diagnostic_600!(borrow out, code); }
+    out.write!("unrecognized diagnostic");
+    0
+}
+
+fn diagnostic_0!(borrow out:Console, code:u64)->u64 {
+    let e1 = if code == 1 { out.write!("invalid source byte"); 1 } else { 0 };
+    let e2 = if code == 2 { out.write!("invalid escape"); 1 } else { 0 };
+    let e3 = if code == 3 { out.write!("unterminated string"); 1 } else { 0 };
+    let e4 = if code == 4 { out.write!("unmatched delimiter"); 1 } else { 0 };
+    let e5 = if code == 5 { out.write!("invalid declaration"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_100!(borrow out:Console, code:u64)->u64 {
+    let e101 = if code == 101 { out.write!("expected a declaration name"); 1 } else { 0 };
+    let e102 = if code == 102 { out.write!("duplicate declaration"); 1 } else { 0 };
+    let e103 = if code == 103 { out.write!("expected at least one function"); 1 } else { 0 };
+    let e104 = if code == 104 { out.write!("put type declarations before functions"); 1 } else { 0 };
+    let e105 = if code == 105 { out.write!("executable requires main"); 1 } else { 0 };
+    let e106 = if code == 106 { out.write!("expected a pure scalar export"); 1 } else { 0 };
+    let e110 = if code == 110 { out.write!("type declared after a function"); 1 } else { 0 };
+    let e111 = if code == 111 { out.write!("reserved type name"); 1 } else { 0 };
+    let e112 = if code == 112 { out.write!("empty struct or enum"); 1 } else { 0 };
+    let e113 = if code == 113 { out.write!("more than 16 fields or variants"); 1 } else { 0 };
+    let e114 = if code == 114 { out.write!("invalid member name"); 1 } else { 0 };
+    let e115 = if code == 115 { out.write!("duplicate field or variant"); 1 } else { 0 };
+    let e116 = if code == 116 { out.write!("expected ': u64' on a field"); 1 } else { 0 };
+    let e117 = if code == 117 { out.write!("expected a comma between members"); 1 } else { 0 };
+    let e118 = if code == 118 { out.write!("invalid variant payload type"); 1 } else { 0 };
+    let e119 = if code == 119 { out.write!("expected ')' after payload"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_120!(borrow out:Console, code:u64)->u64 {
+    let e120 = if code == 120 { out.write!("expected comparison"); 1 } else { 0 };
+    let e121 = if code == 121 { out.write!("expected decimal u64 in range"); 1 } else { 0 };
+    let e122 = if code == 122 { out.write!("!= needs zero or u64 maximum"); 1 } else { 0 };
+    let e123 = if code == 123 { out.write!("empty contract interval"); 1 } else { 0 };
+    let e124 = if code == 124 { out.write!("invalid generic parameter"); 1 } else { 0 };
+    let e125 = if code == 125 { out.write!("unused generic parameter"); 1 } else { 0 };
+    let e126 = if code == 126 { out.write!("invalid parameter name"); 1 } else { 0 };
+    let e127 = if code == 127 { out.write!("duplicate parameter"); 1 } else { 0 };
+    let e128 = if code == 128 { out.write!("expected ':' after parameter"); 1 } else { 0 };
+    let e129 = if code == 129 { out.write!("expected comma after parameter"); 1 } else { 0 };
+    let e130 = if code == 130 { out.write!("invalid parameter type"); 1 } else { 0 };
+    let e131 = if code == 131 { out.write!("invalid function result type"); 1 } else { 0 };
+    let e132 = if code == 132 { out.write!("bang needs Console or inout"); 1 } else { 0 };
+    let e133 = if code == 133 { out.write!("inout needs bang"); 1 } else { 0 };
+    let e134 = if code == 134 { out.write!("invalid main parameter list"); 1 } else { 0 };
+    let e135 = if code == 135 { out.write!("main must return u64"); 1 } else { 0 };
+    let e136 = if code == 136 { out.write!("unexpected contract token"); 1 } else { 0 };
+    let e137 = if code == 137 { out.write!("requires after ensures"); 1 } else { 0 };
+    let e138 = if code == 138 { out.write!("requires needs a u64 parameter"); 1 } else { 0 };
+    let e139 = if code == 139 { out.write!("ensures needs a u64 result"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_140!(borrow out:Console, code:u64)->u64 {
+    let e140 = if code == 140 { out.write!("expected result after ensures"); 1 } else { 0 };
+    let e141 = if code == 141 { out.write!("expected a borrowed slice"); 1 } else { 0 };
+    let e142 = if code == 142 { out.write!("duplicate length guarantee"); 1 } else { 0 };
+    let e143 = if code == 143 { out.write!("expected .len() after slice"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_200!(borrow out:Console, code:u64)->u64 {
+    let e200 = if code == 200 { out.write!("unexpected token after body"); 1 } else { 0 };
+    let e201 = if code == 201 { out.write!("expression nesting limit"); 1 } else { 0 };
+    let e202 = if code == 202 { out.write!("more than 256 syntax nodes"); 1 } else { 0 };
+    let e203 = if code == 203 { out.write!("arithmetic chain limit"); 1 } else { 0 };
+    let e204 = if code == 204 { out.write!("expected expression"); 1 } else { 0 };
+    let e205 = if code == 205 { out.write!("decimal literal exceeds u64"); 1 } else { 0 };
+    let e206 = if code == 206 { out.write!("expected ')'"); 1 } else { 0 };
+    let e207 = if code == 207 { out.write!("expected identifier"); 1 } else { 0 };
+    let e208 = if code == 208 { out.write!("unknown local or parameter"); 1 } else { 0 };
+    let e209 = if code == 209 { out.write!("array or buffer used as value"); 1 } else { 0 };
+    let e210 = if code == 210 { out.write!("expected a collection"); 1 } else { 0 };
+    let e211 = if code == 211 { out.write!("expected ']'"); 1 } else { 0 };
+    let e212 = if code == 212 { out.write!("expected len or count_where"); 1 } else { 0 };
+    let e213 = if code == 213 { out.write!("expected '|'"); 1 } else { 0 };
+    let e214 = if code == 214 { out.write!("duplicate binding"); 1 } else { 0 };
+    let e215 = if code == 215 { out.write!("expected comparison"); 1 } else { 0 };
+    let e216 = if code == 216 { out.write!("expected '{'"); 1 } else { 0 };
+    let e217 = if code == 217 { out.write!("expected '}'"); 1 } else { 0 };
+    let e218 = if code == 218 { out.write!("return guard outside tail"); 1 } else { 0 };
+    let e219 = if code == 219 { out.write!("expected ';'"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_220!(borrow out:Console, code:u64)->u64 {
+    let e220 = if code == 220 { out.write!("expected else"); 1 } else { 0 };
+    let e221 = if code == 221 { out.write!("expected '('"); 1 } else { 0 };
+    let e222 = if code == 222 { out.write!("unknown function"); 1 } else { 0 };
+    let e223 = if code == 223 { out.write!("call bang disagrees with function"); 1 } else { 0 };
+    let e224 = if code == 224 { out.write!("invalid Console argument"); 1 } else { 0 };
+    let e225 = if code == 225 { out.write!("expected comma"); 1 } else { 0 };
+    let e226 = if code == 226 { out.write!("inout needs a mutable buffer"); 1 } else { 0 };
+    let e227 = if code == 227 { out.write!("expected ':' after field"); 1 } else { 0 };
+    let e228 = if code == 228 { out.write!("expected enum"); 1 } else { 0 };
+    let e229 = if code == 229 { out.write!("expected Type.Variant"); 1 } else { 0 };
+    let e230 = if code == 230 { out.write!("unknown variant"); 1 } else { 0 };
+    let e231 = if code == 231 { out.write!("unexpected payload"); 1 } else { 0 };
+    let e232 = if code == 232 { out.write!("expected payload or binding"); 1 } else { 0 };
+    let e233 = if code == 233 { out.write!("expected '=>'"); 1 } else { 0 };
+    let e234 = if code == 234 { out.write!("empty match"); 1 } else { 0 };
+    let e235 = if code == 235 { out.write!("inconsistent enum in match"); 1 } else { 0 };
+    let e236 = if code == 236 { out.write!("invalid Console receiver"); 1 } else { 0 };
+    let e237 = if code == 237 { out.write!("expected '!' on method"); 1 } else { 0 };
+    let e238 = if code == 238 { out.write!("mutation needs a buffer"); 1 } else { 0 };
+    let e239 = if code == 239 { out.write!("expected '='"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_240!(borrow out:Console, code:u64)->u64 {
+    let e240 = if code == 240 { out.write!("expected array declaration"); 1 } else { 0 };
+    let e241 = if code == 241 { out.write!("invalid collection element"); 1 } else { 0 };
+    let e242 = if code == 242 { out.write!("expected Buffer<T>"); 1 } else { 0 };
+    let e243 = if code == 243 { out.write!("expected empty buffer initializer"); 1 } else { 0 };
+    let e244 = if code == 244 { out.write!("expected '['"); 1 } else { 0 };
+    let e245 = if code == 245 { out.write!("expected ':' after mutable name"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_300!(borrow out:Console, code:u64)->u64 {
+    let e300 = if code == 300 { out.write!("expected u64"); 1 } else { 0 };
+    let e301 = if code == 301 { out.write!("unexpected function result type"); 1 } else { 0 };
+    let e302 = if code == 302 { out.write!("inconsistent branch results"); 1 } else { 0 };
+    let e303 = if code == 303 { out.write!("expected value (view escaped)"); 1 } else { 0 };
+    let e304 = if code == 304 { out.write!("expected collection"); 1 } else { 0 };
+    let e305 = if code == 305 { out.write!("mutation requires Buffer"); 1 } else { 0 };
+    let e306 = if code == 306 { out.write!("wrong element type"); 1 } else { 0 };
+    let e307 = if code == 307 { out.write!("invalid collection element type"); 1 } else { 0 };
+    let e310 = if code == 310 { out.write!("expected record"); 1 } else { 0 };
+    let e311 = if code == 311 { out.write!("wrong number of fields"); 1 } else { 0 };
+    let e312 = if code == 312 { out.write!("field out of order"); 1 } else { 0 };
+    let e313 = if code == 313 { out.write!("unknown field"); 1 } else { 0 };
+    let e314 = if code == 314 { out.write!("expected enum"); 1 } else { 0 };
+    let e315 = if code == 315 { out.write!("wrong variant payload"); 1 } else { 0 };
+    let e316 = if code == 316 { out.write!("wrong subject type"); 1 } else { 0 };
+    let e317 = if code == 317 { out.write!("invalid pattern"); 1 } else { 0 };
+    let e318 = if code == 318 { out.write!("duplicate arm"); 1 } else { 0 };
+    let e319 = if code == 319 { out.write!("missing match arm"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_320!(borrow out:Console, code:u64)->u64 {
+    let e320 = if code == 320 { out.write!("expected function"); 1 } else { 0 };
+    let e321 = if code == 321 { out.write!("wrong arity"); 1 } else { 0 };
+    let e322 = if code == 322 { out.write!("argument type mismatch"); 1 } else { 0 };
+    let e323 = if code == 323 { out.write!("cannot instantiate with a view"); 1 } else { 0 };
+    let e324 = if code == 324 { out.write!("inconsistent substitution"); 1 } else { 0 };
+    let e325 = if code == 325 { out.write!("call must match the function's bang"); 1 } else { 0 };
+    let e326 = if code == 326 { out.write!("Console argument mismatch"); 1 } else { 0 };
+    let e327 = if code == 327 { out.write!("Console output requires bang"); 1 } else { 0 };
+    let e330 = if code == 330 { out.write!("conflicting access to an inout argument"); 1 } else { 0 };
+    let e331 = if code == 331 { out.write!("mutation during shared access"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_380!(borrow out:Console, code:u64)->u64 {
+    let e399 = if code == 399 { out.write!("unexpected IR operation"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_400!(borrow out:Console, code:u64)->u64 {
+    let e400 = if code == 400 { out.write!("arithmetic may overflow"); 1 } else { 0 };
+    let e401 = if code == 401 { out.write!("subtraction may underflow"); 1 } else { 0 };
+    let e402 = if code == 402 { out.write!("divisor may be zero"); 1 } else { 0 };
+    let e403 = if code == 403 { out.write!("index may be out of bounds"); 1 } else { 0 };
+    let e404 = if code == 404 { out.write!("callee lacks a no_panic guarantee"); 1 } else { 0 };
+    let e405 = if code == 405 { out.write!("cannot establish precondition"); 1 } else { 0 };
+    let e406 = if code == 406 { out.write!("cannot establish result interval"); 1 } else { 0 };
+    let e407 = if code == 407 { out.write!("cannot establish field bound"); 1 } else { 0 };
+    let e408 = if code == 408 { out.write!("cannot establish variant payload bound"); 1 } else { 0 };
+    let e409 = if code == 409 { out.write!("cannot establish result length bound"); 1 } else { 0 };
+    let e410 = if code == 410 { out.write!("write! requires a byte"); 1 } else { 0 };
+    0
+}
+
+fn diagnostic_600!(borrow out:Console, code:u64)->u64 {
+    let e600 = if code == 600 { out.write!("at most eight specifications per file"); 1 } else { 0 };
+    let e601 = if code == 601 { out.write!("place specs after all functions"); 1 } else { 0 };
+    let e602 = if code == 602 { out.write!("unknown spec target"); 1 } else { 0 };
+    let e603 = if code == 603 { out.write!("duplicate spec target"); 1 } else { 0 };
+    let e604 = if code == 604 { out.write!("invalid byte alphabet or length"); 1 } else { 0 };
+    let e605 = if code == 605 { out.write!("invalid declaration in spec"); 1 } else { 0 };
+    let e606 = if code == 606 { out.write!("nested specs are unavailable"); 1 } else { 0 };
+    let e607 = if code == 607 { out.write!("incompatible spec signature or guarantees"); 1 } else { 0 };
+    0
+}

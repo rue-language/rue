@@ -1,0 +1,149 @@
+// Every expression leaves its words on the stack, first word at the
+// highest address. Arguments are fully staged before a possible tail jump.
+fn asm_arguments!(borrow out:Console, borrow db:[Node], frame:AsmFrame, arg:u64)->u64 {
+    if arg == 0 { return 0; }
+    let a = db[arg];
+    let value = asm_expr!(borrow out, borrow db, frame, a.x, 0);
+    asm_arguments!(borrow out, borrow db, frame, a.y)
+}
+
+fn asm_reusable(borrow db:[Node], arg:u64)->u64 {
+    if arg == 0 { return 1; }
+    let a = db[arg];
+    let e = db[a.x];
+    let view = if e.op == 25 { 1 } else { if e.op == 26 { 1 } else { 0 } };
+    let local = if view == 1 { db[e.x].op } else { 0 };
+    if local == 7 { return 0; }
+    asm_reusable(borrow db, a.y)
+}
+
+fn asm_jump!(borrow out:Console, borrow db:[Node], frame:AsmFrame, first:u64)->u64 {
+    let staged = asm_arguments!(borrow out, borrow db, frame, first);
+    let parameters = AsmPlace { above:1, distance:frame.args + 1 };
+    let copy = asm_store!(borrow out, parameters, frame.args);
+    out.write!("leave\njmp .Lfn_");
+    let target = asm_num!(borrow out, frame.symbol);
+    out.write!("\n");
+    0
+}
+
+fn asm_call!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    let target = asm_target(borrow db, e, frame.shape);
+    let reuse = if tail == 0 { 0 } else {
+        if target != frame.symbol { 0 } else { asm_reusable(borrow db, e.y) }
+    };
+    if reuse == 1 { return asm_jump!(borrow out, borrow db, frame, e.y); }
+    let f = db[e.x];
+    let result = asm_shape(borrow db, f.ty, target % 18);
+    let space = asm_reserve!(borrow out, result);
+    let values = asm_arguments!(borrow out, borrow db, frame, e.y);
+    out.write!("call .Lfn_");
+    let symbol = asm_num!(borrow out, target);
+    out.write!("\n");
+    let release = asm_release!(borrow out, asm_parameters(borrow db, f.x, f.x + f.y, target % 18, 0));
+    if result == 0 { out.write!("pushq %rax\n"); 0 } else { 0 }
+}
+
+fn asm_literal!(borrow out:Console, n:u64)->u64 {
+    if n <= 2147483647 {
+        out.write!("pushq $");
+        let small = asm_num!(borrow out, n);
+        out.write!("\n");
+        0
+    } else {
+        out.write!("movabsq $");
+        let large = asm_num!(borrow out, n);
+        out.write!(",%rax\npushq %rax\n");
+        0
+    }
+}
+
+fn asm_field!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let base = db[e.x];
+    let words = width(borrow db, base.ty);
+    // Common in the compiler itself: project one word without copying
+    // the entire Node value. Keep the original bounds check.
+    if base.op == 28 { return asm_indexed_field!(borrow out, borrow db, frame, base, e.y); }
+    if base.op == 11 {
+        out.write!("pushq ");
+        let direct = asm_address!(borrow out, asm_place(borrow db, frame, base.x), e.y);
+        out.write!("\n");
+        0
+    } else {
+        let value = asm_expr!(borrow out, borrow db, frame, e.x, 0);
+        out.write!("movq ");
+        let displacement = asm_num!(borrow out, 8 * (words - e.y - 1));
+        out.write!("(%rsp),%rax\n");
+        let release = asm_release!(borrow out, words);
+        out.write!("pushq %rax\n");
+        0
+    }
+}
+
+fn asm_indexed_field!(borrow out:Console, borrow db:[Node], frame:AsmFrame, base:Node, index:u64)->u64 {
+    let address = asm_index!(borrow out, borrow db, frame, base);
+    asm_element_load!(borrow out, index, index + 1)
+}
+
+fn asm_pad!(borrow out:Console, words:u64)->u64 {
+    if words == 0 { return 0; }
+    out.write!("pushq $0\n");
+    asm_pad!(borrow out, words - 1)
+}
+
+fn asm_tagged!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let tag = asm_literal!(borrow out, e.y);
+    let payload = if e.z == 0 { 0 } else {
+        let value = asm_expr!(borrow out, borrow db, frame, e.z, 0);
+        width(borrow db, db[e.z].ty)
+    };
+    asm_pad!(borrow out, width(borrow db, e.x) - payload - 1)
+}
+
+fn asm_value!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    if e.op == 10 { return asm_literal!(borrow out, e.x); }
+    if e.op == 11 {
+        return asm_load!(borrow out, asm_place(borrow db, frame, e.x), 0, asm_width(borrow db, e.ty, frame.shape));
+    }
+    if e.op == 12 { return asm_field!(borrow out, borrow db, frame, e); }
+    if e.op == 13 { return asm_arguments!(borrow out, borrow db, frame, e.y); }
+    if e.op == 14 { return asm_tagged!(borrow out, borrow db, frame, e); }
+    asm_call!(borrow out, borrow db, frame, e, tail)
+}
+
+fn asm_compare!(borrow out:Console, op:u64)->u64 {
+    if op <= 62 {
+        if op == 60 { out.write!("setb %al\n"); 0 } else { out.write!("seta %al\n"); 0 }
+    } else {
+        if op <= 261 {
+            if op == 260 { out.write!("sete %al\n"); 0 } else { out.write!("setne %al\n"); 0 }
+        } else {
+            if op == 262 { out.write!("setbe %al\n"); 0 } else { out.write!("setae %al\n"); 0 }
+        }
+    }
+}
+
+fn asm_arithmetic!(borrow out:Console, op:u64)->u64 {
+    if op == 43 { out.write!("addq %rcx,%rax\njc .Loverflow\n"); 0 } else {
+        if op == 45 { out.write!("subq %rcx,%rax\njc .Loverflow\n"); 0 } else {
+            if op == 42 { out.write!("mulq %rcx\njc .Loverflow\n"); 0 } else {
+                out.write!("testq %rcx,%rcx\njz .Lzero\nxorl %edx,%edx\ndivq %rcx\n");
+                if op == 37 { out.write!("movq %rdx,%rax\n"); 0 } else { 0 }
+            }
+        }
+    }
+}
+
+fn asm_binary!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let left = asm_expr!(borrow out, borrow db, frame, e.x, 0);
+    let right = asm_expr!(borrow out, borrow db, frame, e.y, 0);
+    out.write!("popq %rcx\npopq %rax\n");
+    let operation = if e.op < 60 { asm_arithmetic!(borrow out, e.op) } else {
+        out.write!("cmpq %rcx,%rax\n");
+        let cond = asm_compare!(borrow out, e.op);
+        out.write!("movzbl %al,%eax\n");
+        0
+    };
+    out.write!("pushq %rax\n");
+    0
+}

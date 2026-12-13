@@ -60,7 +60,9 @@ def main():
             raise RuntimeError("the entire division command must be no_panic")
         _, observations = evaluate(compiler, Path(work) / "divide.ruex",
                                    sample.read_bytes(), inputs)
-    for data, actual in zip(inputs, observations, strict=True):
+    if len(observations) != len(inputs):
+        raise RuntimeError("incomplete comparison")
+    for data, actual in zip(inputs, observations):
         expected = reference(data)
         if actual != expected:
             raise RuntimeError(f"{data!r}: expected {expected!r}, observed {actual!r}")

@@ -1,0 +1,10 @@
+// A symbol identifies a function and its concrete generic ABI. start is
+// the first body node. args counts parameter words on the caller's stack.
+struct AsmFrame { symbol:u64, shape:u64, start:u64, args:u64 }
+
+// Distance of the first word from %rbp in words. Parameters are above
+// the frame pointer. Locals are below it. Values grow down in both cases.
+struct AsmPlace { above:u64, distance:u64 }
+
+// Preserve nominal identities through planning and the inventory.
+struct AsmInstance { id:u64, ty:u64 }

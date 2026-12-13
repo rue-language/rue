@@ -13,6 +13,9 @@ fn outline!(borrow out: Console, borrow source: [u64], borrow tokens: [Token],
             borrow defs: [Declaration], i: u64) -> u64 no_panic {
     if i >= defs.len() { return 0; }
     let decl = defs[i];
+    if word(borrow source, borrow tokens, decl.first) == 1936745827 {
+        return outline!(borrow out, borrow source, borrow tokens, borrow defs, i + 1);
+    }
     if decl.name >= tokens.len() { return 1; }
     let name = tokens[decl.name];
     let prefix = if decl.params != 0 { out.write!("fn "); 0 } else {

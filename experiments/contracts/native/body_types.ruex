@@ -1,0 +1,7 @@
+// Scope is a persistent list of parameter/local slots in the arena.
+// first marks the start of this function's nodes for the syntax budget.
+struct ParseScope { top: u64, owner: u64, first: u64, depth: u64, tail: u64 }
+
+// next is the next unread token or zero after a diagnostic. Empty
+// argument lists have id zero and a nonzero next token.
+struct Parsed { next: u64, id: u64 }

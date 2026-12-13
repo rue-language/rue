@@ -1,0 +1,38 @@
+// List nominal instantiations in discovery order. The symbol column shows
+// which instantiations share one emitted body.
+fn asm_inventory_row!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                      borrow db:[Node], item:AsmInstance)->u64 {
+    let f = db[item.id];
+    let symbol = asm_symbol(borrow db, item);
+    let shape = symbol % 18;
+    out.write!("{\"function\":");
+    let name = json_name!(borrow out, borrow source, tokens[f.at]);
+    out.write!(",\"type_argument\":");
+    let arg = if f.other == 0 { out.write!("null"); 0 } else {
+        if item.ty == 0 { out.write!("\"u64\""); 0 } else {
+            json_name!(borrow out, borrow source, tokens[db[item.ty].at])
+        }
+    };
+    out.write!(",\"native_body\":");
+    let body = asm_num!(borrow out, symbol);
+    out.write!(",\"argument_words\":");
+    let words = asm_num!(borrow out, asm_parameters(borrow db, f.x, f.x + f.y, shape, 0));
+    out.write!(",\"result_words\":");
+    let result = asm_num!(borrow out, asm_width(borrow db, f.ty, shape));
+    out.write!("}\n");
+    0
+}
+
+fn asm_inventory!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                  borrow db:[Node], borrow plan:[AsmInstance], i:u64)->u64 {
+    if i >= plan.len() { return 0; }
+    let row = asm_inventory_row!(borrow out, borrow source, borrow tokens, borrow db, plan[i]);
+    asm_inventory!(borrow out, borrow source, borrow tokens, borrow db, borrow plan, i + 1)
+}
+
+fn instances!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node])->u64 {
+    let mut starts:Buffer<u64> = [];
+    let mut plan:Buffer<AsmInstance> = [];
+    if asm_plan!(borrow db, inout starts, inout plan) != 0 { return asm_limit!(borrow out); }
+    asm_inventory!(borrow out, borrow source, borrow tokens, borrow db, borrow plan, 0)
+}

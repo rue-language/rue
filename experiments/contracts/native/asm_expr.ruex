@@ -1,0 +1,83 @@
+fn asm_if!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    let condition = asm_expr!(borrow out, borrow db, frame, e.x, 0);
+    out.write!("popq %rax\ntestq %rax,%rax\njz .Lelse_");
+    let to_else = asm_label!(borrow out, frame, id);
+    out.write!("\n");
+    let yes = asm_expr!(borrow out, borrow db, frame, e.y, tail);
+    out.write!("jmp .Lend_");
+    let to_end = asm_label!(borrow out, frame, id);
+    out.write!("\n.Lelse_");
+    let otherwise = asm_label!(borrow out, frame, id);
+    out.write!(":\n");
+    let no = asm_expr!(borrow out, borrow db, frame, e.z, tail);
+    out.write!(".Lend_");
+    let end = asm_label!(borrow out, frame, id);
+    out.write!(":\n");
+    0
+}
+
+// Every selected arm consumes padding, payload and tag before evaluating
+// its body. Exhaustiveness makes the last arm unconditional.
+fn asm_unpack!(borrow out:Console, borrow db:[Node], frame:AsmFrame, words:u64, slot:u64)->u64 {
+    if slot == 0 { return asm_release!(borrow out, words); }
+    let padding = asm_release!(borrow out, words - width(borrow db, db[slot].ty) - 1);
+    let binding = asm_bind!(borrow out, borrow db, frame, slot);
+    asm_release!(borrow out, 1)
+}
+
+fn asm_arms!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, arm:u64, tail:u64)->u64 {
+    let a = db[arm];
+    let branch = if a.z == 0 { 0 } else {
+        out.write!("cmpq $");
+        let tag = asm_num!(borrow out, a.aux);
+        out.write!(",%rax\njne .Lskip_");
+        let skip = asm_label!(borrow out, frame, arm);
+        out.write!("\n");
+        0
+    };
+    let payload = asm_unpack!(borrow out, borrow db, frame, width(borrow db, db[id].z), a.x);
+    let body = asm_expr!(borrow out, borrow db, frame, a.y, tail);
+    if a.z == 0 { return 0; }
+    out.write!("jmp .Lend_");
+    let done = asm_label!(borrow out, frame, id);
+    out.write!("\n.Lskip_");
+    let next = asm_label!(borrow out, frame, arm);
+    out.write!(":\n");
+    asm_arms!(borrow out, borrow db, frame, id, a.z, tail)
+}
+
+fn asm_match!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    let subject = asm_expr!(borrow out, borrow db, frame, e.x, 0);
+    out.write!("movq ");
+    let offset = asm_num!(borrow out, 8 * (width(borrow db, e.z) - 1));
+    out.write!("(%rsp),%rax\n");
+    let arms = asm_arms!(borrow out, borrow db, frame, id, e.y, tail);
+    out.write!(".Lend_");
+    let end = asm_label!(borrow out, frame, id);
+    out.write!(":\n");
+    0
+}
+
+fn asm_statement!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    if e.op == 22 { return asm_buffer!(borrow out, borrow db, frame, e); }
+    let action = if e.op >= 23 { asm_mutate!(borrow out, borrow db, frame, e) } else {
+        let value = if e.op == 20 { asm_expr!(borrow out, borrow db, frame, e.y, 0) } else {
+            asm_arguments!(borrow out, borrow db, frame, e.y)
+        };
+        asm_bind!(borrow out, borrow db, frame, e.x)
+    };
+    asm_expr!(borrow out, borrow db, frame, e.z, tail)
+}
+
+fn asm_expr!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    if e.op <= 15 { return asm_value!(borrow out, borrow db, frame, e, tail); }
+    if e.op == 17 { return asm_if!(borrow out, borrow db, frame, id, tail); }
+    if e.op == 18 { return asm_match!(borrow out, borrow db, frame, id, tail); }
+    if e.op <= 24 { return asm_statement!(borrow out, borrow db, frame, e, tail); }
+    if e.op <= 29 { return asm_sequence!(borrow out, borrow db, frame, id); }
+    if e.op <= 32 { return asm_output!(borrow out, borrow db, frame, id, tail); }
+    asm_binary!(borrow out, borrow db, frame, e)
+}

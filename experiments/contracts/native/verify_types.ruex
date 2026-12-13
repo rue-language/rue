@@ -1,0 +1,7 @@
+struct ProofRange { lo:u64, hi:u64, error:u64, at:u64 }
+
+// Persistent path. Entries are either a place and its narrowed interval,
+// or a comparison known to hold on this branch. Zero is the empty path.
+struct ProofFact {
+    prev:u64, place:u64, lo:u64, hi:u64, lhs:u64, op:u64, rhs:u64, local:u64
+}

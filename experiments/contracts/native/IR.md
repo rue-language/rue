@@ -1,0 +1,82 @@
+# Native compiler representation
+
+[The build script](../rebuild.py) lists modules in source order. All types precede the first function. Each pass shares the same arena of fixed-width nodes, so a reference to a declaration, binding or expression fits in one index. Growing the arena preserves those indexes. Scope and refinement paths are persistent lists. Sibling branches can start from the same scope without copying a symbol table.
+
+All function bodies, including the compiler's own functions, share the usual 256-node and depth-64 limits.
+
+## Storage
+
+`source:[u64]` is UTF-8 bytes. `tokens:[Token]` and `pairs:[u64]` are zero indexed. `kind(borrow tokens, i)` returns zero beyond EOF. `word(borrow source, borrow tokens, i)` returns a big-endian ASCII keyword packed into u64 up to 8 bytes, 0 otherwise. `partner(borrow pairs, i)` returns the index AFTER a matched delimiter, 0 for unpaired tokens. `defs:[Declaration]` is the existing outline. The shared `db:Buffer<Node>` is indexed by node ID. Read via `borrow db:[Node]`. No separate pointer storage.
+
+`struct Node { op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64, aux:u64, extra:u64, other:u64, prev:u64 }`. Meaning depends on op. `at` is a token index for diagnostics, usually the spelling of the declaration, operation or binding. `lo,hi` are inclusive, default 0..18446744073709551615. Zero node ID is absent unless referring to the module header. Types are u64 = 0, nominal type = declaration ID, opaque generic parameter = 10000000, no payload = 10000001. Slice = 100000000 + element type, Buffer = 200000000 + element type. Console is erased. The [arena module](arena.ruex) supplies the following helpers.
+
+```rue
+fn node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64)->Node
+fn full_node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64, aux:u64, extra:u64, other:u64, prev:u64)->Node
+fn typed(n:Node, ty:u64)->Node
+fn linked(n:Node, x:u64, y:u64, z:u64)->Node
+fn append!(inout db:Buffer<Node>, n:Node)->u64   // returns id
+fn invalid!(inout db:Buffer<Node>, at:u64, code:u64)->u64 // sets first error in db[0], returns 0
+fn identical(borrow source:[u64], borrow tokens:[Token], a:u64, b:u64)->u64 // 1 for same spelling
+fn lookup(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], at:u64)->u64 // decl ID or 0
+fn member(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], ty:u64, at:u64)->u64 // field or variant ID or 0
+fn binding(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], scope:u64, at:u64)->u64 // slot ID or 0
+fn width(borrow db:[Node], ty:u64)->u64 // generic counts 1, no payload 0, slice 2, buffer param 1
+fn identifier(borrow source:[u64], borrow tokens:[Token], at:u64)->u64 // 1 for legal nonreserved name
+fn decimal(borrow source:[u64], borrow tokens:[Token], at:u64)->DecimalValue // .ok 1 or 0, .value
+```
+
+## Headers and bindings
+
+* `db[0]` stores the module. x counts production declarations, y is the main ID or 0 and z is the first body node ID. On failure op stores the first error code and at identifies its token. The [module pass](module.ruex) preallocates declaration entries 1 through x. Declaration i in defs has ID i+1. Spec blocks follow ordinary declarations and have independent arenas.
+* 8 stores the global name index after the declaration slots. Each node packs one bucket head in x and one collision link in y. Module aux indicates whether the index is ready. Name comparisons always verify the complete spelling. Member and parameter lists come after the index.
+* 1 struct or 2 enum. x first contiguous member, y count, z width in u64 words (enum tag plus widest payload), at name token. 5 member, at field or variant token, ty u64 / record / absent, lo..hi refinement.
+* 3 function, at name token, x first contiguous parameter node, y arity excluding Console, z body node ID initially 0. ty result type, lo..hi ensures. aux flags add 1 for bang, 2 for no_panic, 4 for generic, 8 for inout. extra Console name token or 0. other generic name token or 0. prev length guarantee parameter slot ID or 0.
+* 6 parameter, at name, ty, lo..hi requires, x previous parameter slot or 0 (not Console).
+* 7 local slot, at name, x previous slot in scope or 0, y array extent, aux flavor, ty concrete if known. For aux=0 simple let, z initializer ID (typed later). For aux=1 array or 2 buffer, ty slice or buffer, z 0. For aux=3 count_where, z owner slot ID. For aux=4 match payload, z variant member ID, ty and lo..hi from variant. Bindings only appear after their initializer and before uses in db. Sibling scopes reuse no IDs. Parser resolves names with `binding`, rejects duplicate bindings including Console, and records each slot's x. Last signature parameter slot is x+y-1 if y>0, otherwise 0.
+
+## Body nodes
+
+The parser processes one function at a time in declaration order. Children precede expressions, and arguments and arms appear in source order. ARG and ARM list links can point forward. The final node is the root and its ID goes in function.z. The type pass fills each expression's ty and resolves fields, generic call substitutions and local types.
+
+| op | meaning | x | y | z | additional |
+| --- | --- | --- | --- | --- | --- |
+| 10 | literal | value | | | |
+| 11 | variable | slot | | | |
+| 12 | field | base expr | zero-based field index set by typing | | at field name |
+| 13 | record | declaration ID | first ARG | | |
+| 14 | enum | declaration ID | zero-based tag | payload or 0 | |
+| 15 | call | function ID | first ARG | generic argument type filled by typing | aux bang 0/1, extra console token or 0 |
+| 16 | ARG | expr | next ARG | | at field name in record |
+| 17 | if including return guard | comparison | yes | no | |
+| 18 | match | subject | first ARM | enum ID | |
+| 19 | ARM | binding slot or 0 | body | next ARM | aux zero-based tag |
+| 20 | let | slot | initializer | continuation | |
+| 21 | array | slot | first ARG | continuation | |
+| 22 | empty buffer | slot | | continuation | |
+| 23 | push | slot | value | continuation | |
+| 24 | set | slot | pair node op 16, x index expr and y value expr | continuation | |
+| 25 | borrow | slot | | | |
+| 26 | inout | slot | | | |
+| 27 | len | slot | | | |
+| 28 | index | slot | index expr | | |
+| 29 | count_where | slot | element slot | comparison | |
+| 30 | print decimal | expr | continuation | | at console token |
+| 31 | write byte | expr | continuation | | at console token |
+| 32 | write literal | string token index | continuation | | at console token |
+| 37,42,43,45,47 | %,*,+,-,/ | lhs | rhs | | |
+| 60,62,260,261,262,263 | <,>,==,!=,<=,>= | lhs | rhs | | |
+
+## Pass entry points
+
+Each checking pass returns 1 for success and 0 after recording the first error via `invalid!(inout db, at, code)`. [Diagnostic messages](diagnostic.ruex) group errors by pass. Codes 100–199 cover declarations, 200–299 parsing, 300–399 types and effects, 400–499 contracts, 500 specialization limits and 600–699 specifications.
+
+```rue
+fn signature!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], inout db:Buffer<Node>, d:Declaration, id:u64)->u64
+fn body!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], inout db:Buffer<Node>, d:Declaration, id:u64)->u64
+fn resolve!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>, id:u64, start:u64)->u64
+fn verify!(inout db:Buffer<Node>, id:u64, start:u64)->u64
+fn assembly!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node])->u64
+```
+
+`start` is the first node of the current function body. The module pass parses a body, resolves its types and checks its contracts before moving to the next one. A call may refer to a later signature without a body. Assembly runs once on the whole checked program, returning process status 0 on success and using GNU assembler AT&T syntax on x86-64 Linux. A stream program exports `rue_stream` for stream.c. An ordinary program exports `main` printing its decimal result including newline.

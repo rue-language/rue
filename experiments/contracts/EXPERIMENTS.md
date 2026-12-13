@@ -143,3 +143,41 @@ The 15,322-byte outline tool checked in 13.72 ± 1.81 ms and built through x64 l
 | Line filter | 1.23 ± 0.11 | 2.33 ± 0.24 | 62.36 ± 2.21 | 71.12 ± 5.82 |
 
 A single explicit verification took 1.66 s for 86,400 clock inputs and 2.09 s for 9,331 filter inputs. The ordinary scalar workload took 85.32 ± 2.29 ms to check 1,000 functions and 140.12 ± 4.37 ms through x64 linking. The small build differences include linker noise. These experiments support separating verification from the edit and build path. They leave the release-quality 250 ms Lattice goal open.
+
+## A native compiler that checks and rebuilds itself
+
+The full [native compiler](native/README.md) is now 191,385 bytes of experimental Rue in 352 functions. Its own parser, type and access checking, contract verification, specialization and x86-64 printer run in the self-built executable. It can compile programs with structs, enums, generic calls, arrays, scoped buffers, streams and embedded specifications. It verifies its own declared promises. Only 31 of its functions currently declare `no_panic`. Compiler bugs in the rest can still trap.
+
+Run `python3 rebuild.py --frontend /tmp/ruex --out /tmp/rue-native`. The initial seed emitted 1,384,175 bytes of assembly. Each subsequent compiler emitted 765,914 bytes for the same source. Stages 2 and 3 produced byte-identical binaries. Another build starting at stage 3 reproduced that binary. The compiler also produced the same assembly with an empty PATH. Modifying the diagnostic for a possible zero divisor in the source changed the next generation's response to a division test.
+
+| Artifact | SHA-256 on the measurement host |
+| --- | --- |
+| Combined experimental source | `d8d06d1a31ca4222895c2651493da9fb88a0bf9afe00fa108af2e49bc5186684` |
+| Assembly produced by stages 1, 2 and 3 | `dcb3e8161bd7c8d9115d3a060af8be25d4c9f3200d37d5fb0c846a0edd3541ad` |
+| Stage 2 and stage 3 binaries | `5621f021a96cce5e785c94979a606daf84e02e0a7fddc400ec862e4b7120cf53` |
+
+The [conformance run](evals/README.md#native-compiler-conformance) found agreement with the seed on 809 programs. It also exercises the independent interpreter and engine-specific stress tests. A separate probe during development found that the new checker rejected `x + x` after `x <= MAX - x`. Equal operands were routed through a special rule for subtraction and division which missed the addition guard. This now has a regression test. The scanner, parser and compilers can still share mistakes, especially in the interpretation of the language rules.
+
+### Build timing and the C decision
+
+Run `python3 bench.py --frontend /tmp/ruex --native` and `python3 bench.py --frontend /tmp/rue-native/stage3`. Measurements are ms ± MAD over eleven fresh processes after warmup. Both runs below used the same final source on x86-64 Linux. They include process startup. The assembly row includes reading the compiler and emitting text through pipes. The cached link row includes translation, assembly and linking against an already built argument adapter. The following row also compiles that C adapter from scratch. No behavioral sweeps are part of a build.
+
+| Operation | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Seed checks the full compiler | 149.32 ± 20.78 | 140.22 ± 19.88 |
+| Seed through assembly | 157.27 ± 10.76 | 190.39 ± 5.17 |
+| Stage 3 checks the full compiler | 36.97 ± 8.57 | 41.84 ± 4.74 |
+| Stage 3 through assembly | 56.06 ± 3.96 | 73.87 ± 21.74 |
+| Stage 3 through linking with cached adapter | 214.38 ± 16.25 | 228.80 ± 35.08 |
+| Stage 3 including adapter rebuild | 312.55 ± 55.15 | 326.99 ± 30.06 |
+| Smaller compiler through generated C and cc | 323.79 ± 29.87 | 290.54 ± 36.50 |
+| Same smaller source through native with cached stream adapter | 94.15 ± 7.57 | 82.65 ± 16.78 |
+| Same smaller source through native with stream adapter rebuild | 136.53 ± 26.12 | 103.49 ± 12.10 |
+| Stage 3 checks 1,000 scalar functions | 21.71 ± 7.32 | 23.05 ± 5.45 |
+| Stage 3 builds 1,000 scalar functions with main | 95.03 ± 19.22 | 125.68 ± 15.66 |
+
+An earlier 177,333-byte version before the diagnostic text landed measured 99.29 ± 2.74 ms for the cached build. Host variability was large enough that the difference cannot be attributed to diagnostics alone. The smaller program is the unchanged 19,363-byte C-emitting bootstrap compiler. Both routes build a compiler that reproduces its generated C. The C route compiles with `-O1`, and the direct backend emits simple stack code. The quality of generated programs remains an open comparison.
+
+**Decision.** Use direct assembly for the experimental self-build. Keep the earlier C generator as a cross-check for the subset it understands. Its toolchain cost is materially higher on the same source and it cannot compile the richer language. The adapter, test harnesses and system toolchain remain trusted. These runs establish neither production readiness nor the 250 ms release-quality Lattice target. They measure a different, much smaller input and an unoptimized backend.
+
+**Next experiment.** Profile the cost of assembly and linking separately from language checking. Compare direct object emission on the same compiler and a larger application. Add a frozen third-party corpus of valid and invalid programs, and broaden the compiler's own panic guarantees before trusting it on unattended builds.

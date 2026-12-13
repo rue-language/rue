@@ -2,9 +2,9 @@
 
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
 
-The **full experimental frontend** is written in Rue and built with the existing Rust compiler. Its direct x64 backend uses the system assembler and linker via `cc`. Its host backend emits ordinary Rue for the original compiler. Both run the same static checks.
+The **[native compiler](native/README.md)** is written in experimental Rue. It checks its own contracts, emits x86-64 assembly and rebuilds itself byte for byte on Linux. It supports the experimental language in this guide. The original Rue language has a larger and different feature set.
 
-The smaller **[bootstrap compiler](bootstrap/README.md)** is written in the experimental language and rebuilds itself through C11. It exercises the language on a compiler workload. Static contracts, records and generics remain features of the full frontend.
+The **seed frontend** is written in the repository's existing Rue language and built with the Rust compiler. Its two backends emit native assembly or ordinary Rue. The separate [C bootstrap](bootstrap/README.md) implements a smaller language and remains available as an independent comparison.
 
 ## Try it
 
@@ -55,7 +55,7 @@ Value parameters have the form `name: u64` or `name: TypeName`. The optional fir
 
 `check` and `contracts` accept libraries. Executable emission requires a `main` returning u64. The ordinary entry accepts an optional borrowed Console and prints the result. A [stream entry](#binary-input-and-output) can also borrow stdin and return an exit status. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
-**Scope of the claims.** The checker covers modeled arithmetic and indexing traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. The checked frontend still depends on the Rust compiler. The reproducible self-host build covers a smaller language without contract syntax.
+**Scope of the claims.** The checker covers modeled arithmetic and indexing traps and transitive calls. Result intervals describe normal returns. There is no guarantee of termination, stack space, successful I/O or a correct compiler. Correct programs such as `x - (x / 2)` for arbitrary `x` can fail checking due to lost correlation. Building the seed from scratch depends on the Rust compiler. A native stage 3 executable can rebuild the full experimental compiler without that seed.
 
 ## A checked data model
 
@@ -354,7 +354,20 @@ The [native harness](stream_sweep.c) calls each program's `rue_stream` entry rep
 
 ## Rebuild the compiler
 
-The [bootstrap compiler](bootstrap/README.md) reads its own source and emits C11. A rebuild checks the generated C and executable bytes across generations. See the guide for the language subset, architecture and trust boundary.
+Start with the seed from the quick start. The [native rebuild](rebuild.py) assembles and links three generations, compares their contract summaries and requires identical stage 2 and 3 assembly and executables. The second rebuild below uses only the newly built compiler for language processing.
+
+```sh
+python3 rebuild.py --frontend /tmp/ruex --out /tmp/rue-native
+python3 rebuild.py --frontend /tmp/rue-native/stage3 --out /tmp/rue-again
+python3 ruex.py --frontend /tmp/rue-native/stage3 verify samples/lines.ruex
+python3 ruex.py --frontend /tmp/rue-native/stage3 run samples/seconds.ruex --backend x64
+```
+
+The last command prints 59. See [native/README.md](native/README.md) for the standalone compiler interface and trust boundary. Use `--backend x64` with a self-built frontend. Host lowering via `emit` remains a seed-only feature.
+
+### Earlier C experiment
+
+The [small bootstrap compiler](bootstrap/README.md) reads its own source and emits C11. A rebuild checks the generated C and executable bytes across generations. See the guide for the language subset, architecture and trust boundary.
 
 ```sh
 python3 selfhost.py --frontend /tmp/ruex --out /tmp/rue-boot --cross-check-host
@@ -377,6 +390,8 @@ python3 evals/scanner.py
 python3 bench.py --buffers
 python3 bench.py
 python3 bench.py --selfhost
+python3 bench.py --native
+python3 evals/conformance.py --frontend /tmp/ruex
 ```
 
 Tests include 245 interval arithmetic cases against unbounded integers, generated control flow, overflow and zero-divisor traps, scope and contract regressions, execution against a separate interpreter, and mutations of the billing rule. See the [experiment log](EXPERIMENTS.md) for decisions, measurements and open questions.

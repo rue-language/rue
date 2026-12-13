@@ -1,0 +1,90 @@
+// A function has at most 18 native layouts. A scalar uses shape 0 and
+// each aggregate uses its width including any enum tag (1..17). Generic
+// definitions cannot inspect their type argument, so equal layouts share
+// code even when the source types differ.
+fn asm_target(borrow db:[Node], call:Node, shape:u64)->u64 {
+    call.x * 18 + asm_shape(borrow db, call.z, shape)
+}
+
+fn asm_symbol(borrow db:[Node], item:AsmInstance)->u64 {
+    item.id * 18 + asm_shape(borrow db, item.ty, 0)
+}
+
+// The generic budget bounds each set at 4096 entries, plus at most one
+// body being scanned. Allocate lazily and probe a prime-sized table using
+// a nonzero stride. Compare the full key, even when both hashes collide.
+fn asm_initialize!(inout seen:Buffer<u64>)->u64 {
+    if seen.len() == 8191 { return 0; }
+    seen.push!(0);
+    asm_initialize!(inout seen)
+}
+
+fn asm_insert!(inout seen:Buffer<u64>, key:u64, pos:u64, stride:u64)->u64 {
+    let value = seen[pos];
+    if value == key { return 0; }
+    if value != 0 { return asm_insert!(inout seen, key, (pos + stride) % 8191, stride); }
+    seen.set!(pos, key);
+    1
+}
+
+fn asm_unique!(inout seen:Buffer<u64>, key:u64)->u64 {
+    let init = if seen.len() == 0 { asm_initialize!(inout seen) } else { 0 };
+    asm_insert!(inout seen, key, key % 8191, 1 + key % 8190)
+}
+
+// Index each contiguous body and seed the worklist with ordinary functions.
+fn asm_roots!(borrow db:[Node], inout starts:Buffer<u64>, inout plan:Buffer<AsmInstance>,
+              id:u64, start:u64)->u64 {
+    if id > db[0].x { return 0; }
+    let f = db[id];
+    starts.push!(start);
+    let next = if f.op != 3 { start } else {
+        let added = if f.other == 0 { plan.push!(AsmInstance { id:id, ty:0 }); 1 } else { 0 };
+        f.z + 1
+    };
+    asm_roots!(borrow db, inout starts, inout plan, id + 1, next)
+}
+
+fn asm_queue!(borrow db:[Node], inout seen:Buffer<u64>, inout plan:Buffer<AsmInstance>,
+              call:Node, substitution:u64)->u64 {
+    if db[call.x].other == 0 { return 0; }
+    let ty = if call.z == 10000000 { substitution } else { call.z };
+    // Every concrete type is either zero or a declaration ID.
+    let key = call.x * (db[0].x + 1) + ty;
+    if asm_unique!(inout seen, key) == 0 { return 0; }
+    plan.push!(AsmInstance { id:call.x, ty:ty });
+    1
+}
+
+// Count syntax nodes like the seed, excluding local slot metadata.
+fn asm_discover!(borrow db:[Node], inout seen:Buffer<u64>, inout plan:Buffer<AsmInstance>,
+                 i:u64, end:u64, ty:u64, cost:u64)->u64 {
+    if i >= end { return cost; }
+    let e = db[i];
+    let added = if e.op == 15 { asm_queue!(borrow db, inout seen, inout plan, e, ty) } else { 0 };
+    let next = if e.op == 7 { cost } else { cost + 1 };
+    asm_discover!(borrow db, inout seen, inout plan, i + 1, end, ty, next)
+}
+
+// Mark before following calls so recursive generic definitions terminate.
+// Charge the expansion budget on nominal instances before layout sharing.
+fn asm_expand!(borrow db:[Node], borrow starts:[u64], inout seen:Buffer<u64>,
+               inout plan:Buffer<AsmInstance>, roots:u64, cursor:u64, nodes:u64)->u64 {
+    if plan.len() - roots > 4096 { return 1; }
+    if nodes > 262144 { return 1; }
+    if cursor == plan.len() { return 0; }
+    let item = plan[cursor];
+    let begin = starts[item.id];
+    let end = db[item.id].z + 1;
+    let size = asm_discover!(borrow db, inout seen, inout plan, begin, end, item.ty, 0);
+    let cost = if cursor < roots { 0 } else { size };
+    asm_expand!(borrow db, borrow starts, inout seen, inout plan, roots, cursor + 1, nodes + cost)
+}
+
+fn asm_plan!(borrow db:[Node], inout starts:Buffer<u64>, inout plan:Buffer<AsmInstance>)->u64 {
+    let mut seen:Buffer<u64> = [];
+    starts.push!(0);
+    let indexed = asm_roots!(borrow db, inout starts, inout plan, 1, db[0].z);
+    let roots = plan.len();
+    asm_expand!(borrow db, borrow starts, inout seen, inout plan, roots, 0, 0)
+}

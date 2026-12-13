@@ -1,0 +1,104 @@
+// The printer never incorporates source identifiers in the assembly.
+fn asm_num!(borrow out:Console, n:u64)->u64 {
+    let digits = if n >= 10 { asm_num!(borrow out, n / 10) } else { 0 };
+    out.write!(48 + n % 10);
+    0
+}
+
+fn asm_label!(borrow out:Console, frame:AsmFrame, id:u64)->u64 {
+    let symbol = asm_num!(borrow out, frame.symbol);
+    out.write!("_");
+    asm_num!(borrow out, id)
+}
+
+fn asm_release!(borrow out:Console, words:u64)->u64 {
+    if words == 0 { return 0; }
+    out.write!("addq $");
+    let size = asm_num!(borrow out, words * 8);
+    out.write!(",%rsp\n");
+    0
+}
+
+fn asm_reserve!(borrow out:Console, words:u64)->u64 {
+    if words == 0 { return 0; }
+    out.write!("subq $");
+    let size = asm_num!(borrow out, words * 8);
+    out.write!(",%rsp\n");
+    0
+}
+
+// Generic code sees an opaque value. Shape zero means the scalar ABI.
+// Even a one-word aggregate uses a caller-provided result area.
+fn asm_shape(borrow db:[Node], ty:u64, shape:u64)->u64 {
+    if ty == 10000000 { return shape; }
+    if ty == 0 { return 0; }
+    width(borrow db, ty)
+}
+
+fn asm_width(borrow db:[Node], ty:u64, shape:u64)->u64 {
+    if ty != 10000000 { return width(borrow db, ty); }
+    if shape == 0 { 1 } else { shape }
+}
+
+fn asm_parameters(borrow db:[Node], first:u64, end:u64, shape:u64, words:u64)->u64 {
+    if first >= end { return words; }
+    let size = asm_width(borrow db, db[first].ty, shape);
+    asm_parameters(borrow db, first + 1, end, shape, words + size)
+}
+
+fn asm_slot_words(borrow db:[Node], slot:Node, shape:u64)->u64 {
+    if slot.aux == 1 { return slot.y * width(borrow db, slot.ty - 100000000); }
+    if slot.aux == 2 { return 3; }
+    asm_width(borrow db, slot.ty, shape)
+}
+
+// A body's slots are in declaration order interspersed with expressions.
+// Body size is bounded, so a prefix scan needs no extra layout table.
+fn asm_locals(borrow db:[Node], first:u64, end:u64, shape:u64, words:u64)->u64 {
+    if first >= end { return words; }
+    let n = db[first];
+    let size = if n.op == 7 { asm_slot_words(borrow db, n, shape) } else { 0 };
+    asm_locals(borrow db, first + 1, end, shape, words + size)
+}
+
+fn asm_place(borrow db:[Node], frame:AsmFrame, slot:u64)->AsmPlace {
+    if db[slot].op == 6 {
+        let f = db[frame.symbol / 18];
+        let suffix = asm_parameters(borrow db, slot, f.x + f.y, frame.shape, 0);
+        AsmPlace { above:1, distance:suffix + 1 }
+    } else {
+        let prefix = asm_locals(borrow db, frame.start, slot, frame.shape, 0);
+        AsmPlace { above:0, distance:prefix + 1 }
+    }
+}
+
+fn asm_address!(borrow out:Console, place:AsmPlace, index:u64)->u64 {
+    let distance = if place.above == 1 { place.distance - index } else {
+        out.write!("-");
+        place.distance + index
+    };
+    let number = asm_num!(borrow out, distance * 8);
+    out.write!("(%rbp)");
+    0
+}
+
+fn asm_load!(borrow out:Console, place:AsmPlace, i:u64, width_words:u64)->u64 {
+    if i == width_words { return 0; }
+    out.write!("pushq ");
+    let word_at = asm_address!(borrow out, place, i);
+    out.write!("\n");
+    asm_load!(borrow out, place, i + 1, width_words)
+}
+
+fn asm_store!(borrow out:Console, place:AsmPlace, words:u64)->u64 {
+    if words == 0 { return 0; }
+    out.write!("popq ");
+    let word_at = asm_address!(borrow out, place, words - 1);
+    out.write!("\n");
+    asm_store!(borrow out, place, words - 1)
+}
+
+fn asm_bind!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let place = asm_place(borrow db, frame, slot);
+    asm_store!(borrow out, place, asm_slot_words(borrow db, db[slot], frame.shape))
+}

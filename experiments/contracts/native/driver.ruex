@@ -1,0 +1,112 @@
+// A raw byte stream compiles to GNU assembly. The file adapter may also
+// supply a non-byte mode word and the length and bytes of an export name.
+// No file or command processing participates in parsing or type checking.
+fn request_mode(borrow source:[u64])->u64 {
+    if source.len() == 0 { return 0; }
+    if source[0] < 256 { return 0; }
+    source[0] - 256
+}
+
+fn source_start(borrow source:[u64])->u64 {
+    if source.len() == 0 { return 0; }
+    if source[0] < 256 { return 0; }
+    source[1] + 2
+}
+
+fn diagnostic!(borrow out:Console, borrow source:[u64], pos:u64, code:u64)->u64 {
+    out.write!("error ");
+    let digits = asm_num!(borrow out, code);
+    out.write!(" at byte ");
+    let offset = asm_num!(borrow out, pos - source_start(borrow source));
+    out.write!(", ");
+    let message = explain!(borrow out, code);
+    out.write!("\n");
+    1
+}
+
+fn report!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], at:u64, code:u64)->u64 {
+    let pos = if at >= tokens.len() { source.len() } else { tokens[at].start };
+    diagnostic!(borrow out, borrow source, pos, code)
+}
+
+fn find_export(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], id:u64)->u64 {
+    if id > db[0].x { return 0; }
+    let name = tokens[db[id].at];
+    if name.end - name.start == source[1] {
+        if arena_equal(borrow source, name.start, 2, name.end) == 1 { id }
+        else { find_export(borrow source, borrow tokens, borrow db, id + 1) }
+    } else { find_export(borrow source, borrow tokens, borrow db, id + 1) }
+}
+
+fn pure_words(borrow db:[Node], start:u64, count:u64)->u64 {
+    if count == 0 { return 1; }
+    if db[start].ty != 0 { return 0; }
+    pure_words(borrow db, start + 1, count - 1)
+}
+
+fn pure_signature(borrow db:[Node], id:u64)->u64 {
+    let f = db[id];
+    if f.op != 3 { return 0; }
+    if f.extra != 0 { return 0; }
+    if f.ty != 0 { return 0; }
+    pure_words(borrow db, f.x, f.y)
+}
+
+fn emit_program!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                 borrow defs:[Declaration], borrow db:[Node])->u64 {
+    let mode = request_mode(borrow source);
+    if mode == 1 { return 0; }
+    if mode == 2 { return contracts!(borrow out, borrow source, borrow tokens, borrow defs, borrow db); }
+    if mode == 3 { return manifest!(borrow out, borrow source, borrow tokens, borrow defs, db[0].x); }
+    if mode == 5 { return instances!(borrow out, borrow source, borrow tokens, borrow db); }
+    if mode == 4 {
+        let id = find_export(borrow source, borrow tokens, borrow db, 1);
+        if pure_signature(borrow db, id) == 0 {
+            report!(borrow out, borrow source, borrow tokens, 0, 106)
+        } else {
+            export_assembly!(borrow out, borrow source, borrow tokens, borrow db, id)
+        }
+    } else {
+        if db[0].y == 0 { report!(borrow out, borrow source, borrow tokens, 0, 105) } else {
+            assembly!(borrow out, borrow source, borrow tokens, borrow db)
+        }
+    }
+}
+
+fn compile!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+            borrow pairs:[u64], borrow defs:[Declaration])->u64 {
+    let mut db:Buffer<Node> = [];
+    if module!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db) == 0 {
+        return report!(borrow out, borrow source, borrow tokens, db[0].at, db[0].op);
+    }
+    let count = db[0].x;
+    if check_specs!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db, count) == 0 {
+        return report!(borrow out, borrow source, borrow tokens, db[0].at, db[0].op);
+    }
+    emit_program!(borrow out, borrow source, borrow tokens, borrow defs, borrow db)
+}
+
+fn main!(borrow out:Console, borrow source:[u64])->u64 {
+    let mut tokens: Buffer<Token> = [];
+    let mut pairs: Buffer<u64> = [];
+    let mut defs: Buffer<Declaration> = [];
+    let start = source_start(borrow source);
+    match lex_tokenize_from!(borrow source, inout tokens, start) {
+        Lex.InvalidByte(at) => { diagnostic!(borrow out, borrow source, at, 1) },
+        Lex.InvalidEscape(at) => { diagnostic!(borrow out, borrow source, at, 2) },
+        Lex.Unterminated(at) => { diagnostic!(borrow out, borrow source, at, 3) },
+        Lex.Done => {
+            match link_delimiters!(borrow tokens, inout pairs) {
+                Pairing.Unmatched(i) => { report!(borrow out, borrow source, borrow tokens, i, 4) },
+                Pairing.Done => {
+                    match declarations!(borrow source, borrow tokens, borrow pairs, inout defs, 0) {
+                        Indexing.Invalid(i) => { report!(borrow out, borrow source, borrow tokens, i, 5) },
+                        Indexing.Done => {
+                            compile!(borrow out, borrow source, borrow tokens, borrow pairs, borrow defs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

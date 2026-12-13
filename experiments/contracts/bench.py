@@ -170,12 +170,64 @@ def spec_cost(compiler, work):
         print(f"One explicit verification, {report['cases']} inputs in {elapsed:.2f} s")
 
 
+def native_cost(compiler, work):
+    """Compare a checked native self-build and both paths on the older core."""
+    import rebuild
+    import selfhost
+    from ruex import HERE
+
+    out = work / "native"
+    full = rebuild.build(compiler, out)
+    stage = out / "stage3"
+    current = Compiler(work, stage)
+    path = out / "compiler.ruex"
+    source = path.read_bytes()
+    binary = work / "measured"
+    obj = out / "adapter.o"
+
+    def compile_native(program, adapter):
+        asm = rebuild.translate(stage, program)
+        rebuild.link(asm, adapter, binary)
+
+    print("Native bootstrap, median ± MAD in ms, 11 fresh runs after a warmup")
+    print(f"{len(source)} bytes, {full['functions']} functions, {full['assembly_bytes']} assembly bytes")
+    print("Seed check                  ", measure(lambda: compiler.request("check", path)))
+    print("Seed through assembly       ", measure(lambda: compiler.request("asm", path)))
+    print("Stage 3 check               ", measure(lambda: current.request("check", path)))
+    print("Stage 3 through assembly    ", measure(lambda: rebuild.translate(stage, source)))
+    print("Stage 3 through linking     ", measure(lambda: compile_native(source, obj)))
+    if binary.read_bytes() != stage.read_bytes():
+        raise RuntimeError("measured self-build differs from stage 3")
+
+    def fresh():
+        rebuild.adapter(obj)
+        compile_native(source, obj)
+
+    print("Including rebuilding adapter", measure(fresh))
+    core = work / "core"
+    selfhost.bootstrap(current, core)
+    small = (core / "compiler.ruex").read_bytes()
+    generated = (core / "stage3.c").read_bytes()
+    print(f"Same {len(small)}-byte bootstrap subset on two paths")
+    print("C path through linking      ",
+          measure(lambda: selfhost.compile_source(core / "stage3", small, binary)))
+    if binary.read_bytes() != (core / "stage3").read_bytes():
+        raise RuntimeError("measured C self-build changed")
+    stream = work / "stream.o"
+    subprocess.run(["cc", "-c", "-O2", HERE / "stream.c", "-o", stream], check=True)
+    print("Native through linking      ", measure(lambda: compile_native(small, stream)))
+    if rebuild.translate(binary, small) != generated:
+        raise RuntimeError("native-built core produced different C")
+    print("Native with stream.c rebuild", measure(lambda: current.build(core / "compiler.ruex", binary, "x64")))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--buffers", action="store_true", help="compare streaming and retained tokens")
     mode.add_argument("--specs", action="store_true", help="measure compiling and running embedded specs")
+    mode.add_argument("--native", action="store_true", help="time native self-hosting against the C path")
     mode.add_argument("--selfhost", action="store_true", help="time the compiler rebuilding itself")
     mode.add_argument("--generics", action="store_true",
                         help="measure generic instantiation with x64 cc and GNU size")
@@ -187,6 +239,8 @@ def main():
             return buffer_cost(compiler, Path(temp))
         if args.specs:
             return spec_cost(compiler, Path(temp))
+        if args.native:
+            return native_cost(compiler, Path(temp))
         if args.selfhost:
             return selfhost_cost(compiler, Path(temp))
         if args.generics:

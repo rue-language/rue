@@ -1,0 +1,353 @@
+// Transfer functions for one typed body. The persistent path in facts
+// holds only branch assumptions and immutable scalar aliases. Siblings
+// start at the same head even though the buffer grows monotonically.
+// 400 overflow, 401 underflow, 402 zero divisor, 403 bounds, 404 panic
+// effect, 405 precondition, 406 postcondition, 407 field, 408 payload,
+// 409 relative length guarantee, 410 byte output outside its range.
+
+// Zero is never a binding. Reserve sixteen additional keys per binding
+// for the fields of a stable projection.
+fn proof_place(borrow db:[Node], id:u64)->u64 {
+    let e = db[id];
+    if e.op == 11 { return e.x * 17; }
+    if e.op != 12 { return 0; }
+    let base = db[e.x];
+    if base.op == 11 { base.x * 17 + e.y + 1 } else { 0 }
+}
+
+fn proof_same(borrow db:[Node], a:u64, b:u64)->u64 {
+    let x = db[a];
+    let y = db[b];
+    if x.op == 27 {
+        return if y.op != 27 { 0 } else {
+            if x.x != y.x { 0 } else { if db[x.x].ty < 200000000 { 1 } else { 0 } }
+        };
+    }
+    let place = proof_place(borrow db, a);
+    if place == 0 { return 0; }
+    if place == proof_place(borrow db, b) { 1 } else { 0 }
+}
+
+fn proof_fact(borrow facts:[ProofFact], head:u64, place:u64, fallback:ProofRange)->ProofRange {
+    if head == 0 { return fallback; }
+    if place == 0 { return fallback; }
+    let f = facts[head];
+    if f.place == place { return proof_span(f.lo, f.hi); }
+    proof_fact(borrow facts, f.prev, place, fallback)
+}
+
+fn proof_assume!(inout facts:Buffer<ProofFact>, head:u64, place:u64, r:ProofRange, local:u64)->u64 {
+    if place == 0 { return head; }
+    let id = facts.len();
+    facts.push!(ProofFact { prev:head, place:place, lo:r.lo, hi:r.hi, lhs:0, op:0, rhs:0, local:local });
+    id
+}
+
+fn proof_length(borrow db:[Node], borrow facts:[ProofFact], head:u64, slot:u64)->ProofRange {
+    let s = db[slot];
+    if s.ty >= 200000000 { return proof_fact(borrow facts, head, slot * 17, proof_full()); }
+    if s.op == 7 { proof_exact(s.y) } else { proof_full() }
+}
+
+fn proof_min_len(borrow db:[Node], borrow facts:[ProofFact], head:u64, slot:u64)->u64 {
+    let n = proof_length(borrow db, borrow facts, head, slot);
+    n.lo
+}
+
+fn proof_read(borrow db:[Node], borrow facts:[ProofFact], head:u64, id:u64)->ProofRange {
+    let e = db[id];
+    if e.ty != 0 { return proof_full(); }
+    let def = if e.op == 11 { db[e.x] } else { db[db[db[e.x].ty].x + e.y] };
+    proof_fact(borrow facts, head, proof_place(borrow db, id), proof_decl(def))
+}
+
+// Re-evaluate only pure interval expressions. A call or branch remains
+// bounded by its earlier result. Never replay actual effects.
+fn proof_recompute(borrow db:[Node], borrow facts:[ProofFact], head:u64, id:u64)->ProofRange {
+    let e = db[id];
+    if e.op == 10 { return proof_exact(e.x); }
+    if e.op == 11 { return proof_read(borrow db, borrow facts, head, id); }
+    if e.op == 12 { return proof_read(borrow db, borrow facts, head, id); }
+    if e.op < 37 { return proof_full(); }
+    if e.op > 47 { return proof_full(); }
+    let left = proof_recompute(borrow db, borrow facts, head, e.x);
+    let right = proof_recompute(borrow db, borrow facts, head, e.y);
+    let value = proof_arith(left, e.op, right, e.at);
+    if value.error == 0 { value } else { proof_full() }
+}
+
+fn proof_replay!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, cursor:u64)->u64 {
+    if cursor == 0 { return head; }
+    let f = facts[cursor];
+    let prev = proof_replay!(borrow db, inout facts, head, f.prev);
+    if f.local == 0 { return prev; }
+    let original = proof_fact(borrow facts, prev, f.place, proof_full());
+    let new = proof_recompute(borrow db, borrow facts, prev, f.local);
+    proof_assume!(inout facts, prev, f.place, proof_restrict(original, 260, new), 0)
+}
+
+fn proof_impossible(borrow db:[Node], cond:Node, op:u64)->u64 {
+    if proof_same(borrow db, cond.x, cond.y) == 0 { return 0; }
+    if op == 60 { return 1; }
+    if op == 62 { return 1; }
+    if op == 261 { 1 } else { 0 }
+}
+
+fn proof_branch!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, strict:u64,
+                 cond:Node, op:u64, a:ProofRange, b:ProofRange, body:u64)->ProofRange {
+    let left = proof_restrict(a, op, b);
+    let right = proof_restrict(b, proof_reverse(op), a);
+    if proof_empty(left) == 1 { return proof_none(); }
+    if proof_empty(right) == 1 { return proof_none(); }
+    if proof_impossible(borrow db, cond, op) == 1 { return proof_none(); }
+    let h = proof_assume!(inout facts, head, proof_place(borrow db, cond.x), left, 0);
+    let k = proof_assume!(inout facts, h, proof_place(borrow db, cond.y), right, 0);
+    let path = facts.len();
+    facts.push!(ProofFact { prev:k, place:0, lo:0, hi:0, lhs:cond.x, op:op, rhs:cond.y, local:0 });
+    let narrowed = proof_replay!(borrow db, inout facts, path, head);
+    proof_visit!(borrow db, inout facts, narrowed, body, strict)
+}
+
+fn proof_if!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    let cond = db[e.x];
+    let a = proof_visit!(borrow db, inout facts, head, cond.x, strict);
+    if a.error != 0 { return a; }
+    let b = proof_visit!(borrow db, inout facts, head, cond.y, strict);
+    if b.error != 0 { return b; }
+    let yes = proof_branch!(borrow db, inout facts, head, strict, cond, cond.op, a, b, e.y);
+    if yes.error != 0 { return yes; }
+    let no = proof_branch!(borrow db, inout facts, head, strict, cond, proof_negate(cond.op), a, b, e.z);
+    proof_join(yes, no)
+}
+
+fn proof_operation!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    let a = proof_visit!(borrow db, inout facts, head, e.x, strict);
+    if a.error != 0 { return a; }
+    let b = proof_visit!(borrow db, inout facts, head, e.y, strict);
+    if b.error != 0 { return b; }
+    if e.op >= 60 { return proof_span(0, 1); }
+    // Addition still needs the path guard even for equal operands.
+    let repeated = if e.op == 43 { 0 } else { proof_same(borrow db, e.x, e.y) };
+    if repeated == 1 {
+        return proof_identical(e, a, b, strict);
+    }
+    let r = proof_arith(a, e.op, b, e.at);
+    if r.error == 0 { return r; }
+    if proof_guarded(borrow db, borrow facts, head, e) == 1 {
+        return if e.op == 45 {
+            if a.hi < b.lo { proof_none() } else { proof_span(0, a.hi - b.lo) }
+        } else {
+            if a.lo > 18446744073709551615 - b.lo { proof_none() }
+            else { proof_span(a.lo + b.lo, 18446744073709551615) }
+        };
+    }
+    if strict == 1 { r } else { proof_full() }
+}
+
+fn proof_identical(e:Node, a:ProofRange, b:ProofRange, strict:u64)->ProofRange {
+    if e.op == 45 { return proof_exact(0); }
+    if e.op == 47 { return proof_div_self(e.at, b, 1, strict); }
+    if e.op == 37 { return proof_div_self(e.at, b, 0, strict); }
+    let result = proof_arith(a, e.op, b, e.at);
+    if strict == 1 { return result; }
+    if result.error == 0 { result } else { proof_full() }
+}
+
+fn proof_div_self(at:u64, b:ProofRange, n:u64, strict:u64)->ProofRange {
+    if b.lo > 0 { return proof_exact(n); }
+    if strict == 1 { proof_error(at, 402) } else { proof_full() }
+}
+
+// Validate argument or initializer lists and collect possible generic results.
+fn proof_args!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, strict:u64,
+               list:u64, param:u64, code:u64, possible:ProofRange)->ProofRange {
+    if list == 0 { return possible; }
+    let arg = db[list];
+    let value = proof_visit!(borrow db, inout facts, head, arg.x, strict);
+    if value.error != 0 { return value; }
+    if code == 0 {
+        return proof_args!(borrow db, inout facts, head, strict, arg.y, 0, 0, possible);
+    }
+    let formal = db[param];
+    if proof_within(value, proof_decl(formal)) == 0 { return proof_error(arg.at, code); }
+    let next = if formal.ty == 10000000 { proof_join(possible, value) } else { possible };
+    proof_args!(borrow db, inout facts, head, strict, arg.y, param + 1, code, next)
+}
+
+fn proof_argument(borrow db:[Node], list:u64, n:u64)->u64 {
+    if n == 0 { return db[list].x; }
+    proof_argument(borrow db, db[list].y, n - 1)
+}
+
+fn proof_call!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    let f = db[e.x];
+    let values = proof_args!(borrow db, inout facts, head, strict, e.y, f.x, 405, proof_none());
+    if values.error != 0 { return values; }
+    if f.aux % 4 < strict * 2 { return proof_error(e.at, 404); }
+    if f.ty == 10000000 { return values; }
+    if f.prev == 0 { return proof_decl(f); }
+    let arg = proof_argument(borrow db, e.y, f.prev - f.x);
+    let length = proof_length(borrow db, borrow facts, head, db[arg].x);
+    proof_span(f.lo, proof_min(f.hi, length.hi))
+}
+
+fn proof_arms!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, strict:u64,
+               list:u64, result:ProofRange)->ProofRange {
+    if list == 0 { return result; }
+    let a = db[list];
+    let r = proof_visit!(borrow db, inout facts, head, a.y, strict);
+    if r.error != 0 { return r; }
+    proof_arms!(borrow db, inout facts, head, strict, a.z, proof_join(result, r))
+}
+
+fn proof_value!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, id:u64, strict:u64)->ProofRange {
+    let e = db[id];
+    if e.op == 10 { return proof_exact(e.x); }
+    if e.op == 11 { return proof_read(borrow db, borrow facts, head, id); }
+    if e.op == 13 {
+        let args = proof_args!(borrow db, inout facts, head, strict, e.y, db[e.x].x, 407, proof_full());
+        args
+    } else {
+        proof_aggregate!(borrow db, inout facts, head, id, strict)
+    }
+}
+
+fn proof_aggregate!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, id:u64, strict:u64)->ProofRange {
+    let e = db[id];
+    if e.op == 14 {
+        return proof_payload!(borrow db, inout facts, head, e, strict);
+    }
+    let base = proof_visit!(borrow db, inout facts, head, e.x, strict);
+    if base.error != 0 { return base; }
+    if e.op == 12 { return proof_read(borrow db, borrow facts, head, id); }
+    proof_arms!(borrow db, inout facts, head, strict, e.y, proof_none())
+}
+
+fn proof_payload!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    if e.z == 0 { return proof_full(); }
+    let payload = proof_visit!(borrow db, inout facts, head, e.z, strict);
+    if payload.error != 0 { return payload; }
+    let variant = db[db[e.x].x + e.y];
+    if proof_within(payload, proof_decl(variant)) == 0 { proof_error(e.at, 408) } else { proof_full() }
+}
+
+fn proof_check_index!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64,
+                slot:u64, id:u64, strict:u64)->ProofRange {
+    let index = proof_visit!(borrow db, inout facts, head, id, strict);
+    if index.error != 0 { return index; }
+    if strict == 0 { return proof_full(); }
+    if proof_index(borrow db, borrow facts, head, slot, id, index) == 1 {
+        proof_full()
+    } else { proof_error(db[id].at, 403) }
+}
+
+fn proof_mutate!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    let check = if e.op == 24 {
+        proof_check_index!(borrow db, inout facts, head, e.x, db[e.y].x, strict)
+    } else { proof_full() };
+    if check.error != 0 { return check; }
+    let id = if e.op == 23 { e.y } else { db[e.y].y };
+    let value = proof_visit!(borrow db, inout facts, head, id, strict);
+    if value.error != 0 { return value; }
+    if e.op == 24 { return proof_visit!(borrow db, inout facts, head, e.z, strict); }
+    let old = proof_min_len(borrow db, borrow facts, head, e.x);
+    let lo = if old == 18446744073709551615 { old } else { old + 1 };
+    let path = proof_assume!(inout facts, head, e.x * 17, proof_span(lo, 18446744073709551615), 0);
+    proof_visit!(borrow db, inout facts, path, e.z, strict)
+}
+
+fn proof_collection!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    if e.op <= 26 { return proof_full(); }
+    if e.op == 28 { return proof_check_index!(borrow db, inout facts, head, e.x, e.y, strict); }
+    let length = proof_length(borrow db, borrow facts, head, e.x);
+    if e.op == 27 { return length; }
+    if length.hi == 0 { return proof_exact(0); }
+    let cond = proof_visit!(borrow db, inout facts, head, e.z, strict);
+    if cond.error != 0 { return cond; }
+    proof_span(0, length.hi)
+}
+
+fn proof_local!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    if e.op == 22 { return proof_visit!(borrow db, inout facts, head, e.z, strict); }
+    let value = if e.op == 21 {
+        proof_args!(borrow db, inout facts, head, strict, e.y, 0, 0, proof_full())
+    } else { proof_visit!(borrow db, inout facts, head, e.y, strict) };
+    if value.error != 0 { return value; }
+    let path = if db[e.x].ty == 0 { proof_assume!(inout facts, head, e.x * 17, value, e.y) } else { head };
+    proof_visit!(borrow db, inout facts, path, e.z, strict)
+}
+
+fn proof_output!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange {
+    let value = if e.op == 32 { proof_exact(0) } else { proof_visit!(borrow db, inout facts, head, e.x, strict) };
+    if value.error != 0 { return value; }
+    let byte = if e.op == 31 { strict } else { 0 };
+    if byte * value.hi > 255 { return proof_error(e.at, 410); }
+    proof_visit!(borrow db, inout facts, head, e.y, strict)
+}
+
+fn proof_visit!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, id:u64, strict:u64)->ProofRange {
+    let e = db[id];
+    if e.op == 15 { return proof_call!(borrow db, inout facts, head, e, strict); }
+    if e.op == 17 { return proof_if!(borrow db, inout facts, head, e, strict); }
+    if e.op <= 18 { return proof_value!(borrow db, inout facts, head, id, strict); }
+    if e.op <= 22 { return proof_local!(borrow db, inout facts, head, e, strict); }
+    if e.op <= 24 { return proof_mutate!(borrow db, inout facts, head, e, strict); }
+    if e.op <= 29 { return proof_collection!(borrow db, inout facts, head, e, strict); }
+    if e.op <= 32 { return proof_output!(borrow db, inout facts, head, e, strict); }
+    proof_operation!(borrow db, inout facts, head, e, strict)
+}
+
+// Relative length guarantees are a separate structural property, checked
+// even in dead arms. Postorder memoization avoids exponential alias replay.
+fn proof_match_length(borrow db:[Node], borrow ok:[u64], start:u64, arm:u64)->u64 {
+    if arm == 0 { return 1; }
+    if ok[db[arm].y - start] == 0 { return 0; }
+    proof_match_length(borrow db, borrow ok, start, db[arm].z)
+}
+
+fn proof_short_call(borrow db:[Node], e:Node, slot:u64)->u64 {
+    let f = db[e.x];
+    if f.hi == 0 { return 1; }
+    if f.prev == 0 { return 0; }
+    let arg = db[proof_argument(borrow db, e.y, f.prev - f.x)];
+    if arg.x == slot { 1 } else { 0 }
+}
+
+fn proof_short(borrow db:[Node], borrow ok:[u64], start:u64, slot:u64, e:Node)->u64 {
+    if e.op == 10 { return if e.x == 0 { 1 } else { 0 }; }
+    if e.op == 11 { return if e.x < start { 0 } else { ok[e.x - start] }; }
+    if e.op == 7 { return if e.aux == 0 { ok[e.z - start] } else { 0 }; }
+    if e.op == 27 { return if e.x == slot { 1 } else { 0 }; }
+    if e.op == 29 { return if e.x == slot { 1 } else { 0 }; }
+    if e.op == 15 { return proof_short_call(borrow db, e, slot); }
+    if e.op == 17 { return ok[e.y - start] * ok[e.z - start]; }
+    if e.op == 18 { return proof_match_length(borrow db, borrow ok, start, e.y); }
+    if e.op < 20 { return 0; }
+    if e.op <= 24 { return ok[e.z - start]; }
+    if e.op < 30 { return 0; }
+    if e.op <= 32 { ok[e.y - start] } else { 0 }
+}
+
+fn proof_lengths!(borrow db:[Node], inout ok:Buffer<u64>, start:u64, f:Node, i:u64)->u64 {
+    let known = proof_short(borrow db, borrow ok, start, f.prev, db[i]);
+    if i == f.z { return known; }
+    ok.push!(known);
+    proof_lengths!(borrow db, inout ok, start, f, i + 1)
+}
+
+fn proof_body(borrow db:[Node], f:Node, start:u64)->ProofRange {
+    let mut facts:Buffer<ProofFact> = [];
+    facts.push!(ProofFact { prev:0, place:0, lo:0, hi:0, lhs:0, op:0, rhs:0, local:0 });
+    let actual = proof_visit!(borrow db, inout facts, 0, f.z, f.aux / 2 % 2);
+    if actual.error != 0 { return actual; }
+    if proof_within(actual, proof_decl(f)) == 0 { return proof_error(f.at, 406); }
+    if f.prev == 0 { return actual; }
+    if actual.hi == 0 { return actual; }
+    let mut ok:Buffer<u64> = [];
+    if proof_lengths!(borrow db, inout ok, start, f, start) == 0 { proof_error(f.at, 409) } else { actual }
+}
+
+fn verify!(inout db:Buffer<Node>, id:u64, start:u64)->u64 {
+    let result = proof_body(borrow db, db[id], start);
+    if result.error == 0 { 1 } else { invalid!(inout db, result.at, result.error) }
+}

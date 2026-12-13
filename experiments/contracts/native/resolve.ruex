@@ -1,0 +1,388 @@
+// A single postorder pass types every expression, including unreachable
+// branches. A local slot follows its initializer and precedes all its uses.
+// The separate access walk follows scopes, including all siblings of a call.
+//
+// Diagnostics at token indices in the original input:
+// 300 expected u64, 301 function result, 302 inconsistent branch results,
+// 303 expected value (view escaped), 304 expected collection, 305 mutation
+// requires Buffer, 306 wrong element type, 307 invalid concrete element.
+// 310 expected record, 311 wrong number of fields, 312 field out of order,
+// 313 unknown field, 314 expected enum, 315 wrong variant payload,
+// 316 wrong subject type, 317 invalid pattern, 318 duplicate arm, 319 missing arm.
+// 320 expected function, 321 wrong arity, 322 argument type, 323 cannot
+// instantiate with a view, 324 inconsistent substitution, 325 incorrect bang,
+// 326 Console argument mismatch, 327 Console output requires bang.
+// 330 conflict with inout argument, 331 mutation during shared access.
+// 399 unexpected IR operation.
+
+fn resolve_type!(inout db:Buffer<Node>, i:u64, ty:u64)->u64 {
+    let e = db[i];
+    if e.ty == ty { return 1; }
+    db.set!(i, typed(e, ty));
+    1
+}
+
+fn resolve_slot!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    let ty = db[e.z].ty;
+    if e.aux == 0 {
+        return if ty >= 100000000 { invalid!(inout db, e.at, 303) } else { resolve_type!(inout db, i, ty) };
+    }
+    if e.aux == 3 {
+        return if ty < 100000000 { invalid!(inout db, e.at, 304) } else {
+            resolve_type!(inout db, i, ty % 100000000)
+        };
+    }
+    if e.aux == 4 { return 1; }
+    if e.ty / 100000000 != e.aux { return invalid!(inout db, e.at, 304); }
+    if e.ty % 100000000 >= 10000000 { return invalid!(inout db, e.at, 307); }
+    1
+}
+
+fn resolve_field!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                  i:u64, e:Node)->u64 {
+    let ty = db[e.x].ty;
+    if ty == 0 { return invalid!(inout db, e.at, 310); }
+    if ty > db[0].x { return invalid!(inout db, e.at, 310); }
+    let r = db[ty];
+    if r.op != 1 { return invalid!(inout db, e.at, 310); }
+    let field = member(borrow source, borrow tokens, borrow db, ty, e.at);
+    if field == 0 { return invalid!(inout db, e.at, 313); }
+    db.set!(i, linked(e, e.x, field - r.x, 0));
+    1
+}
+
+fn resolve_fields!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                   r:Node, at:u64, arg:u64, n:u64)->u64 {
+    if arg == 0 { return if n == r.y { 1 } else { invalid!(inout db, at, 311) }; }
+    let a = db[arg];
+    if n >= r.y { return invalid!(inout db, a.at, 311); }
+    if identical(borrow source, borrow tokens, a.at, db[r.x + n].at) == 0 {
+        return invalid!(inout db, a.at, 312);
+    }
+    if db[a.x].ty != 0 { return invalid!(inout db, a.at, 300); }
+    resolve_fields!(borrow source, borrow tokens, inout db, r, at, a.y, n + 1)
+}
+
+fn resolve_variant!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    let sum = db[e.x];
+    if sum.op != 2 { return invalid!(inout db, e.at, 314); }
+    if e.y >= sum.y { return invalid!(inout db, e.at, 314); }
+    let actual = if e.z == 0 { 10000001 } else { db[e.z].ty };
+    if db[sum.x + e.y].ty != actual { return invalid!(inout db, e.at, 315); }
+    resolve_type!(inout db, i, e.x)
+}
+
+// There are at most sixteen tags. Distinct in-range tags plus the exact
+// number of arms imply coverage, with no ordering restriction on arms.
+fn resolve_seen(borrow db:[Node], arm:u64, tag:u64)->u64 {
+    if arm == 0 { return 0; }
+    if db[arm].aux == tag { return 1; }
+    resolve_seen(borrow db, db[arm].z, tag)
+}
+
+fn resolve_pattern(borrow db:[Node], a:Node, variant:u64)->u64 {
+    let ty = db[variant].ty;
+    if ty == 10000001 { return if a.x == 0 { 1 } else { 0 }; }
+    if a.x == 0 { return 0; }
+    let slot = db[a.x];
+    if slot.aux != 4 { return 0; }
+    if slot.z != variant { return 0; }
+    if slot.ty != ty { 0 } else { 1 }
+}
+
+fn resolve_arms!(inout db:Buffer<Node>, sum:Node, at:u64, ty:u64, arm:u64, count:u64)->u64 {
+    if arm == 0 { return if count == sum.y { 1 } else { invalid!(inout db, at, 319) }; }
+    let a = db[arm];
+    if a.aux >= sum.y { return invalid!(inout db, a.at, 317); }
+    if resolve_pattern(borrow db, a, sum.x + a.aux) == 0 { return invalid!(inout db, a.at, 317); }
+    if resolve_seen(borrow db, a.z, a.aux) == 1 { return invalid!(inout db, a.at, 318); }
+    if db[a.y].ty != ty { return invalid!(inout db, a.at, 302); }
+    resolve_arms!(inout db, sum, at, ty, a.z, count + 1)
+}
+
+fn resolve_match!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    let sum = db[e.z];
+    if sum.op != 2 { return invalid!(inout db, e.at, 314); }
+    if db[e.x].ty != e.z { return invalid!(inout db, e.at, 316); }
+    if e.y == 0 { return invalid!(inout db, e.at, 319); }
+    let ty = db[db[e.y].y].ty;
+    if resolve_arms!(inout db, sum, e.at, ty, e.y, 0) == 0 { return 0; }
+    resolve_type!(inout db, i, ty)
+}
+
+// The sentinel 10000001 is not a value type. A substitution of zero
+// means u64, while 10000000 forwards the caller's opaque type.
+fn resolve_arguments!(inout db:Buffer<Node>, f:Node, at:u64, arg:u64, n:u64, sub:u64)->u64 {
+    if arg == 0 {
+        return if n != f.y { invalid!(inout db, at, 321) } else {
+            if sub == 10000001 { 0 } else { sub }
+        };
+    }
+    let a = db[arg];
+    if n >= f.y { return invalid!(inout db, at, 321); }
+    let wanted = db[f.x + n].ty;
+    let actual = db[a.x].ty;
+    if wanted != 10000000 {
+        return if wanted != actual { invalid!(inout db, a.at, 322) } else {
+            resolve_arguments!(inout db, f, at, a.y, n + 1, sub)
+        };
+    }
+    if actual >= 100000000 { return invalid!(inout db, a.at, 323); }
+    if sub == 10000001 { return resolve_arguments!(inout db, f, at, a.y, n + 1, actual); }
+    if sub != actual { return invalid!(inout db, a.at, 324); }
+    resolve_arguments!(inout db, f, at, a.y, n + 1, actual)
+}
+
+fn resolve_effect!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                   caller:Node, e:Node, target:Node)->u64 {
+    if target.op != 3 { return invalid!(inout db, e.at, 320); }
+    if target.aux % 2 != e.aux { return invalid!(inout db, e.at, 325); }
+    if target.extra == 0 { return if e.extra == 0 { 1 } else { invalid!(inout db, e.at, 326) }; }
+    if e.extra == 0 { return invalid!(inout db, e.at, 326); }
+    if caller.extra == 0 { return invalid!(inout db, e.at, 326); }
+    if identical(borrow source, borrow tokens, caller.extra, e.extra) == 0 {
+        return invalid!(inout db, e.at, 326);
+    }
+    if e.aux > caller.aux % 2 { return invalid!(inout db, e.at, 327); }
+    1
+}
+
+fn resolve_call!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                 caller:Node, i:u64, e:Node)->u64 {
+    let target = db[e.x];
+    if resolve_effect!(borrow source, borrow tokens, inout db, caller, e, target) == 0 { return 0; }
+    let sub = resolve_arguments!(inout db, target, e.at, e.y, 0, 10000001);
+    if db[0].op != 0 { return 0; }
+    let ty = if target.ty == 10000000 { sub } else { target.ty };
+    db.set!(i, typed(linked(e, e.x, e.y, sub), ty));
+    1
+}
+
+fn resolve_record!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                   i:u64, e:Node)->u64 {
+    let r = db[e.x];
+    if r.op != 1 { return invalid!(inout db, e.at, 310); }
+    if resolve_fields!(borrow source, borrow tokens, inout db, r, e.at, e.y, 0) == 0 { return 0; }
+    resolve_type!(inout db, i, e.x)
+}
+
+fn resolve_items!(inout db:Buffer<Node>, arg:u64, ty:u64)->u64 {
+    if arg == 0 { return 1; }
+    let a = db[arg];
+    if db[a.x].ty != ty { return invalid!(inout db, a.at, 306); }
+    resolve_items!(inout db, a.y, ty)
+}
+
+fn resolve_mutation!(inout db:Buffer<Node>, e:Node, ty:u64)->u64 {
+    if ty < 200000000 { return invalid!(inout db, e.at, 305); }
+    let n = db[e.y];
+    let actual = if e.op == 24 { db[n.y].ty } else { n.ty };
+    if actual != ty % 100000000 { return invalid!(inout db, e.at, 306); }
+    if e.op == 23 { return 1; }
+    if db[n.x].ty != 0 { return invalid!(inout db, e.at, 300); }
+    1
+}
+
+fn resolve_statement!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    let slot = db[e.x];
+    let ok = if e.op == 21 {
+        resolve_items!(inout db, e.y, slot.ty % 100000000)
+    } else {
+        if e.op >= 23 { resolve_mutation!(inout db, e, slot.ty) } else { 1 }
+    };
+    if ok == 0 { return 0; }
+    let ty = db[e.z].ty;
+    resolve_type!(inout db, i, ty)
+}
+
+fn resolve_collection!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    let ty = db[e.x].ty;
+    if ty < 100000000 { return invalid!(inout db, e.at, 304); }
+    let element = ty % 100000000;
+    if e.op == 25 { return resolve_type!(inout db, i, 100000000 + element); }
+    if e.op == 26 {
+        return if ty < 200000000 { invalid!(inout db, e.at, 305) } else { resolve_type!(inout db, i, ty) };
+    }
+    if e.op == 27 { return 1; }
+    if e.op == 28 {
+        return if db[e.y].ty != 0 { invalid!(inout db, e.at, 300) } else { resolve_type!(inout db, i, element) };
+    }
+    if db[e.y].ty != element { return invalid!(inout db, e.at, 306); }
+    if db[e.z].ty != 0 { return invalid!(inout db, e.at, 300); }
+    1
+}
+
+fn resolve_output!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                   caller:Node, i:u64, e:Node)->u64 {
+    if caller.extra == 0 { return invalid!(inout db, e.at, 326); }
+    if identical(borrow source, borrow tokens, caller.extra, e.at) == 0 {
+        return invalid!(inout db, e.at, 326);
+    }
+    if caller.aux % 2 == 0 { return invalid!(inout db, e.at, 327); }
+    let ty = db[e.y].ty;
+    if e.op == 32 { return resolve_type!(inout db, i, ty); }
+    if db[e.x].ty != 0 { return invalid!(inout db, e.at, 300); }
+    resolve_type!(inout db, i, ty)
+}
+
+fn resolve_if!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    if db[e.x].ty != 0 { return invalid!(inout db, e.at, 300); }
+    let ty = db[e.y].ty;
+    if db[e.z].ty != ty { return invalid!(inout db, e.at, 302); }
+    resolve_type!(inout db, i, ty)
+}
+
+fn resolve_expression!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                       caller:Node, i:u64, e:Node)->u64 {
+    if e.op == 7 { return resolve_slot!(inout db, i, e); }
+    if e.op == 10 { return 1; }
+    if e.op == 11 {
+        return if db[e.x].ty >= 100000000 { invalid!(inout db, e.at, 303) } else {
+            let ty = db[e.x].ty;
+            resolve_type!(inout db, i, ty)
+        };
+    }
+    if e.op == 12 { return resolve_field!(borrow source, borrow tokens, inout db, i, e); }
+    if e.op == 13 { return resolve_record!(borrow source, borrow tokens, inout db, i, e); }
+    if e.op == 14 { return resolve_variant!(inout db, i, e); }
+    if e.op == 15 { return resolve_call!(borrow source, borrow tokens, inout db, caller, i, e); }
+    if e.op == 16 { return 1; }
+    if e.op == 17 { return resolve_if!(inout db, i, e); }
+    if e.op == 18 { return resolve_match!(inout db, i, e); }
+    if e.op == 19 { return 1; }
+    if e.op < 20 { return invalid!(inout db, e.at, 399); }
+    if e.op <= 24 { return resolve_statement!(inout db, i, e); }
+    if e.op <= 29 { return resolve_collection!(inout db, i, e); }
+    if e.op <= 32 { return resolve_output!(borrow source, borrow tokens, inout db, caller, i, e); }
+    // The remaining arithmetic and comparison operators require two u64s.
+    if db[e.x].ty != 0 { return invalid!(inout db, e.at, 300); }
+    if db[e.y].ty != 0 { return invalid!(inout db, e.at, 300); }
+    1
+}
+
+fn resolve_body!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                 caller:Node, i:u64)->u64 {
+    if i > caller.z { return 1; }
+    let e = db[i];
+    if resolve_expression!(borrow source, borrow tokens, inout db, caller, i, e) == 0 { return 0; }
+    resolve_body!(borrow source, borrow tokens, inout db, caller, i + 1)
+}
+
+// The active prefix of loans represents enclosing scopes, in slot order
+// of acquisition. Returning to the caller's prefix releases the new loans
+// without mutating the symbol table. An entry is 2 * slot + exclusive.
+fn resolve_conflict(borrow loans:[u64], size:u64, slot:u64, write:u64)->u64 {
+    if size == 0 { return 0; }
+    let prior = loans[size - 1];
+    if prior / 2 == slot {
+        return if prior % 2 == 1 { 330 } else { if write == 1 { 331 } else { 0 } };
+    }
+    resolve_conflict(borrow loans, size - 1, slot, write)
+}
+
+fn resolve_lock!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, e:Node)->u64 {
+    if db[e.x].ty < 200000000 { return size; }
+    let exclusive = if e.op == 26 { 1 } else { 0 };
+    // Both push! and set! require permission to mutate. While evaluating
+    // their operands, reads are legal and nested mutations are forbidden.
+    let write = if e.op <= 24 { 1 } else { exclusive };
+    let code = resolve_conflict(borrow loans, size, e.x, write);
+    if code != 0 { return invalid!(inout db, e.at, code); }
+    let key = 2 * e.x + exclusive;
+    if size == loans.len() { loans.push!(key); size + 1 } else { loans.set!(size, key); size + 1 }
+}
+
+// Reserve every direct borrow/inout before traversing any sibling, so a
+// mutation in an earlier argument cannot invalidate a later argument.
+fn resolve_reserve!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, arg:u64)->u64 {
+    if arg == 0 { return size; }
+    let a = db[arg];
+    let e = db[a.x];
+    let next = if e.op == 25 { resolve_lock!(inout db, inout loans, size, e) } else {
+        if e.op == 26 { resolve_lock!(inout db, inout loans, size, e) } else { size }
+    };
+    if db[0].op != 0 { return 0; }
+    resolve_reserve!(inout db, inout loans, next, a.y)
+}
+
+fn resolve_list!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, item:u64)->u64 {
+    if item == 0 { return 1; }
+    let a = db[item];
+    let child = if a.op == 19 { a.y } else { a.x };
+    let next = if a.op == 19 { a.z } else { a.y };
+    if resolve_scope!(inout db, inout loans, size, child) == 0 { return 0; }
+    resolve_list!(inout db, inout loans, size, next)
+}
+
+fn resolve_access!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, e:Node)->u64 {
+    let inner = resolve_lock!(inout db, inout loans, size, e);
+    if db[0].op != 0 { return 0; }
+    if e.op == 27 { return 1; }
+    if e.op == 28 { return resolve_scope!(inout db, inout loans, inner, e.y); }
+    if e.op == 29 { return resolve_scope!(inout db, inout loans, inner, e.z); }
+    // For set! the pair is index then replacement value. Release before
+    // the continuation, which is free to mutate the same buffer again.
+    let pair = db[e.y];
+    let first = if e.op == 24 { pair.x } else { e.y };
+    let second = if e.op == 24 { pair.y } else { 0 };
+    if resolve_scope!(inout db, inout loans, inner, first) == 0 { return 0; }
+    if resolve_scope!(inout db, inout loans, inner, second) == 0 { return 0; }
+    resolve_scope!(inout db, inout loans, size, e.z)
+}
+
+fn resolve_scope!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, id:u64)->u64 {
+    if id == 0 { return 1; }
+    let e = db[id];
+    if e.op <= 11 { return 1; }
+    if e.op == 12 { return resolve_scope!(inout db, inout loans, size, e.x); }
+    if e.op == 13 { return resolve_list!(inout db, inout loans, size, e.y); }
+    if e.op == 14 { return resolve_scope!(inout db, inout loans, size, e.z); }
+    if e.op == 15 { return resolve_siblings!(inout db, inout loans, size, e.y); }
+    if e.op == 18 {
+        return if resolve_scope!(inout db, inout loans, size, e.x) == 0 { 0 } else {
+            resolve_list!(inout db, inout loans, size, e.y)
+        };
+    }
+    if e.op == 20 {
+        return if resolve_scope!(inout db, inout loans, size, e.y) == 0 { 0 } else {
+            resolve_scope!(inout db, inout loans, size, e.z)
+        };
+    }
+    if e.op == 21 {
+        return if resolve_list!(inout db, inout loans, size, e.y) == 0 { 0 } else {
+            resolve_scope!(inout db, inout loans, size, e.z)
+        };
+    }
+    if e.op == 22 { return resolve_scope!(inout db, inout loans, size, e.z); }
+    if e.op == 25 { return 1; }
+    if e.op == 26 { return 1; }
+    if e.op == 32 { return resolve_scope!(inout db, inout loans, size, e.y); }
+    if e.op >= 23 {
+        return if e.op <= 29 { resolve_access!(inout db, inout loans, size, e) } else {
+            resolve_pair!(inout db, inout loans, size, e)
+        };
+    }
+    // if and return guards check both alternatives regardless of liveness.
+    if resolve_pair!(inout db, inout loans, size, e) == 0 { return 0; }
+    resolve_scope!(inout db, inout loans, size, e.z)
+}
+
+fn resolve_pair!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, e:Node)->u64 {
+    if resolve_scope!(inout db, inout loans, size, e.x) == 0 { return 0; }
+    resolve_scope!(inout db, inout loans, size, e.y)
+}
+
+fn resolve_siblings!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, first:u64)->u64 {
+    let inner = resolve_reserve!(inout db, inout loans, size, first);
+    if db[0].op != 0 { return 0; }
+    resolve_list!(inout db, inout loans, inner, first)
+}
+
+fn resolve!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>, id:u64, start:u64)->u64 {
+    let f = db[id];
+    if f.op != 3 { return 1; }
+    if resolve_body!(borrow source, borrow tokens, inout db, f, start) == 0 { return 0; }
+    if db[f.z].ty != f.ty { return invalid!(inout db, f.at, 301); }
+    let mut loans:Buffer<u64> = [];
+    resolve_scope!(inout db, inout loans, 0, f.z)
+}

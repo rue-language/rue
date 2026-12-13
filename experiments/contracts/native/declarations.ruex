@@ -61,22 +61,30 @@ fn function_brace(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u
     signature_end(borrow source, borrow tokens, arrow + 2)
 }
 
-fn declarations!(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u64],
-                 inout defs: Buffer<Declaration>, i: u64) -> Indexing no_panic {
-    if i >= tokens.len() { return Indexing.Done; }
+fn definitions!(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u64],
+                inout defs: Buffer<Declaration>, i: u64, end: u64) -> Indexing no_panic {
+    if i == end { return Indexing.Done; }
+    if i >= tokens.len() { return Indexing.Invalid(i); }
     if tokens.len() - i < 3 { return Indexing.Invalid(i); }
     if tokens[i + 1].kind != 256 { return Indexing.Invalid(i + 1); }
     let id = word(borrow source, borrow tokens, i);
     let params = if id == 26222 { parameters(borrow tokens, i + 2) } else { 0 };
     let type_decl = if id == 1701737837 { 1 } else { if id == 126943973696372 { 1 } else { 0 } };
-    let brace = if type_decl == 1 { i + 2 } else {
+    let brace = if id == 1936745827 { signature_end(borrow source, borrow tokens, i + 2) } else {
+        if type_decl == 1 { i + 2 } else {
         function_brace(borrow source, borrow tokens, borrow pairs, params)
+        }
     };
     if brace == 0 { return Indexing.Invalid(i); }
     if kind(borrow tokens, brace) != 123 { return Indexing.Invalid(i); }
     let after = partner(borrow pairs, brace);
     if after <= brace { return Indexing.Invalid(i); }
-    if after > tokens.len() { return Indexing.Invalid(i); }
+    if after > end { return Indexing.Invalid(i); }
     defs.push!(Declaration { first: i, name: i + 1, params: params, brace: brace, after: after });
-    declarations!(borrow source, borrow tokens, borrow pairs, inout defs, after)
+    definitions!(borrow source, borrow tokens, borrow pairs, inout defs, after, end)
+}
+
+fn declarations!(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u64],
+                 inout defs: Buffer<Declaration>, i: u64) -> Indexing no_panic {
+    definitions!(borrow source, borrow tokens, borrow pairs, inout defs, i, tokens.len())
 }
