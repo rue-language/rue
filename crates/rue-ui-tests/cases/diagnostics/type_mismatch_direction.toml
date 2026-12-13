@@ -294,6 +294,53 @@ fn main() -> i32 {
 compile_fail = true
 error_contains = ["E0206", "expected str, found {integer}"]
 
+# A literal whose `if` sibling is erroneous is not the root cause: the
+# sibling's own error is reported, at a `str` slot as at a `bool` slot
+# (RUE-2581).
+[[case]]
+name = "undefined_sibling_of_literal_at_str_local"
+source = """
+fn main() -> i32 {
+    let s: str = if true { 5 } else { undefined_thing };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0201", "undefined_thing"]
+
+[[case]]
+name = "undefined_first_arm_before_literal_at_str_local"
+source = """
+fn main() -> i32 {
+    let s: str = if true { undefined_thing } else { 5 };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0201", "undefined_thing"]
+
+[[case]]
+name = "undefined_call_sibling_of_literal_at_str_argument"
+source = """
+fn f(s: str) -> i32 { 0 }
+fn main() -> i32 {
+    f(if true { 5 } else { nope() })
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_sibling_of_literal_at_bool_local"
+source = """
+fn main() -> i32 {
+    let b: bool = if true { 5 } else { undefined_thing };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0201", "undefined_thing"]
+
 [[case]]
 name = "integer_local_typed_later_at_str_argument"
 description = "A literal local that another use types keeps that type's name."

@@ -175,6 +175,14 @@ pub struct Unifier {
     string_literal_vars: AHashSet<TypeVarId>,
     /// Concrete string types that may contextualize a literal.
     string_literal_types: AHashSet<Type>,
+    /// Integer-literal variables whose class met `Type::ERROR`, the type of
+    /// an erroneous sibling (an undefined name in another `if` arm). The
+    /// literal is left free there (RUE-231), and a later non-integer slot
+    /// does not reject it either: the sibling's own error is the root cause,
+    /// and an inference failure here would hide it (RUE-2581). Propagated
+    /// along variable chains like the literal marker, so a class root carries
+    /// it.
+    error_joined_int_literal_vars: AHashSet<TypeVarId>,
     /// Joins of an integer-literal class with a float-literal class made by
     /// the constraint being solved, not yet attributed to its span.
     pending_literal_joins: Vec<(TypeVarId, VarSide)>,
@@ -206,6 +214,7 @@ impl Unifier {
             float_literal_vars: AHashSet::new(),
             string_literal_vars: AHashSet::new(),
             string_literal_types: AHashSet::new(),
+            error_joined_int_literal_vars: AHashSet::new(),
             pending_literal_joins: Vec::new(),
             literal_joins: Vec::new(),
             recover_failures: true,
@@ -223,6 +232,7 @@ impl Unifier {
             float_literal_vars: AHashSet::new(),
             string_literal_vars: AHashSet::new(),
             string_literal_types: AHashSet::new(),
+            error_joined_int_literal_vars: AHashSet::new(),
             pending_literal_joins: Vec::new(),
             literal_joins: Vec::new(),
             recover_failures: true,
@@ -603,6 +613,9 @@ impl Unifier {
                 // for an integer literal, so propagate the marker.
                 InferType::Var(other) => {
                     self.int_literal_vars.insert(*other);
+                    if self.error_joined_int_literal_vars.contains(&var) {
+                        self.error_joined_int_literal_vars.insert(*other);
+                    }
                 }
                 InferType::Concrete(t) => {
                     if t.is_error() {
@@ -616,10 +629,19 @@ impl Unifier {
                         // Leave the literal free so it defaults to i32; the
                         // real error is reported at its own site, and a
                         // comptime-pruned untaken branch is never analyzed at
-                        // all (RUE-231).
+                        // all (RUE-231). Remember the join, so a non-integer
+                        // slot does not report the literal in place of that
+                        // real error either (RUE-2581).
+                        self.error_joined_int_literal_vars.insert(var);
                         return UnifyResult::Ok;
                     }
                     if !t.is_integer() && !t.is_never() {
+                        // A literal whose class met an erroneous sibling
+                        // stays free for the same reason: the sibling's own
+                        // error is the one to report (RUE-2581).
+                        if self.error_joined_int_literal_vars.contains(&var) {
+                            return UnifyResult::Ok;
+                        }
                         return Self::int_literal_mismatch(ty.clone(), side);
                     }
                 }
@@ -768,29 +790,20 @@ impl Unifier {
     /// Check a value flowing into a `str` slot
     /// ([`Constraint::ViewSlot`]): only an integer literal is rejected, named
     /// `{integer}` with the slot as the expectation. A class that also holds
-    /// a float or string literal is left alone; its join has its own
-    /// diagnostic.
+    /// a float or string literal is left alone, since its join has its own
+    /// diagnostic, and so is one that met an erroneous sibling, whose own
+    /// error is the root cause. The literal markers propagate to a class's
+    /// root on every variable binding ([`Unifier::bind`]), so the root's
+    /// markers decide the class in constant time.
     pub fn check_view_slot(&self, value: &InferType, slot: &InferType) -> UnifyResult {
-        let root = match self.substitution.apply(value) {
-            InferType::IntLiteral => None,
-            InferType::Var(root) => Some(root),
+        match self.substitution.apply(value) {
+            InferType::IntLiteral => {}
+            InferType::Var(root)
+                if self.int_literal_vars.contains(&root)
+                    && !self.float_literal_vars.contains(&root)
+                    && !self.string_literal_vars.contains(&root)
+                    && !self.error_joined_int_literal_vars.contains(&root) => {}
             _ => return UnifyResult::Ok,
-        };
-        if let Some(root) = root {
-            let in_class = |vars: &AHashSet<TypeVarId>| {
-                vars.iter().any(|&var| {
-                    matches!(
-                        self.substitution.apply(&InferType::Var(var)),
-                        InferType::Var(rep) if rep == root
-                    )
-                })
-            };
-            if !in_class(&self.int_literal_vars)
-                || in_class(&self.float_literal_vars)
-                || in_class(&self.string_literal_vars)
-            {
-                return UnifyResult::Ok;
-            }
         }
         Self::int_literal_mismatch(slot.clone(), VarSide::Found)
     }
@@ -1402,6 +1415,85 @@ mod tests {
                 found: InferType::Concrete(Type::BOOL)
             }
         );
+    }
+
+    #[test]
+    fn view_slot_rejects_only_a_class_still_an_untyped_integer_literal() {
+        // The slot type only renders as the expectation; `str` itself needs a
+        // type pool, so any concrete type stands in for it.
+        let slot = InferType::Concrete(Type::BOOL);
+        let lit = TypeVarId::new(0);
+        let result = TypeVarId::new(1);
+        let other = TypeVarId::new(2);
+        let rejected = UnifyResult::TypeMismatch {
+            expected: slot.clone(),
+            found: InferType::IntLiteral,
+        };
+
+        // A literal joined through an `if` result variable: the class root
+        // carries the marker, so the result is still a literal.
+        let mut unifier = Unifier::new();
+        unifier.mark_int_literal_vars(&[lit]);
+        assert!(
+            unifier
+                .unify(&InferType::Var(lit), &InferType::Var(result))
+                .is_ok()
+        );
+        assert_eq!(
+            unifier.check_view_slot(&InferType::Var(result), &slot),
+            rejected
+        );
+        assert_eq!(
+            unifier.check_view_slot(&InferType::Var(lit), &slot),
+            rejected
+        );
+        // A plain variable is not a literal.
+        assert!(
+            unifier
+                .check_view_slot(&InferType::Var(other), &slot)
+                .is_ok()
+        );
+
+        // A literal another use typed keeps that type: not rejected here.
+        let mut unifier = Unifier::new();
+        unifier.mark_int_literal_vars(&[lit]);
+        assert!(
+            unifier
+                .unify(&InferType::Var(lit), &InferType::Concrete(Type::I64))
+                .is_ok()
+        );
+        assert!(unifier.check_view_slot(&InferType::Var(lit), &slot).is_ok());
+
+        // A literal whose class met an erroneous sibling stays free and is
+        // not rejected, before or after the join chains on (RUE-2581).
+        let mut unifier = Unifier::new();
+        unifier.mark_int_literal_vars(&[lit]);
+        assert!(
+            unifier
+                .unify(&InferType::Var(lit), &InferType::Concrete(Type::ERROR))
+                .is_ok()
+        );
+        assert!(unifier.check_view_slot(&InferType::Var(lit), &slot).is_ok());
+        assert!(
+            unifier
+                .unify(&InferType::Var(lit), &InferType::Var(result))
+                .is_ok()
+        );
+        assert!(
+            unifier
+                .check_view_slot(&InferType::Var(result), &slot)
+                .is_ok()
+        );
+        // The same class at a non-integer contextual slot is not rejected
+        // either: the sibling's own error is the one to report.
+        assert!(unifier.unify(&InferType::Var(result), &slot).is_ok());
+
+        // A class joined with a float literal has its own join diagnostic.
+        let mut unifier = Unifier::new();
+        unifier.mark_int_literal_vars(&[lit]);
+        unifier.mark_float_literal_vars(&[other]);
+        let _ = unifier.unify(&InferType::Var(lit), &InferType::Var(other));
+        assert!(unifier.check_view_slot(&InferType::Var(lit), &slot).is_ok());
     }
 
     #[test]
