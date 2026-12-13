@@ -3,7 +3,7 @@
 //! representation. The plan selects which bindings have cleanup actions.
 
 use super::code::{Code, Label};
-use crate::ir::Program;
+use crate::ir::{Data, Enum, Program, Record};
 use std::collections::BTreeMap;
 
 pub(super) const FRAME_LIMIT: i32 = 4 * 1024 * 1024;
@@ -86,38 +86,68 @@ impl Layout {
             layout.named.insert(ty.clone(), Shape::WORD);
         }
         // Declarations are in dependency order. Emit one callback per owning
-        // record, even if other records contain it several times.
-        for rec in &p.types {
-            let mut fields = Fields::default();
-            let mut cleanup = Vec::new();
-            let mut width = 0;
-            for (name, ty) in &rec.fields {
-                let field = layout.shape(ty)?;
-                fields.offsets.insert(name.clone(), width);
-                fields.order.push(width);
-                if let Some(callback) = field.drop {
-                    cleanup.push((width, callback));
-                }
-                width += field.width;
-                if width > FRAME_LIMIT {
-                    return Err(format!("record {} exceeds 4 MiB", rec.name));
-                }
+        // type, even if later aggregates contain it several times.
+        for ty in &p.types {
+            match ty {
+                Data::Record(rec) => layout.record(rec, code)?,
+                Data::Enum(e) => layout.enumeration(e, code)?,
             }
-            let drop = if cleanup.is_empty() {
-                None
-            } else {
-                Some(record_drop(code, &cleanup))
-            };
-            layout.named.insert(
-                rec.name.clone(),
-                Shape {
-                    width: width.max(8),
-                    drop,
-                },
-            );
-            layout.fields.insert(rec.name.clone(), fields);
         }
         Ok(layout)
+    }
+
+    fn record(&mut self, rec: &Record, code: &mut Code) -> Result<(), String> {
+        let mut fields = Fields::default();
+        let mut cleanup = Vec::new();
+        let mut width = 0;
+        for (name, ty) in &rec.fields {
+            let field = self.shape(ty)?;
+            fields.offsets.insert(name.clone(), width);
+            fields.order.push(width);
+            if let Some(callback) = field.drop {
+                cleanup.push((width, callback));
+            }
+            width += field.width;
+            if width > FRAME_LIMIT {
+                return Err(format!("record {} exceeds 4 MiB", rec.name));
+            }
+        }
+        let drop = if cleanup.is_empty() {
+            None
+        } else {
+            Some(record_drop(code, &cleanup))
+        };
+        self.named.insert(
+            rec.name.clone(),
+            Shape {
+                width: width.max(8),
+                drop,
+            },
+        );
+        self.fields.insert(rec.name.clone(), fields);
+        Ok(())
+    }
+
+    // One word for a zero-based tag followed by storage large enough for
+    // the largest payload. Unit variants need no payload bytes.
+    fn enumeration(&mut self, e: &Enum, code: &mut Code) -> Result<(), String> {
+        let mut width = 8;
+        let mut cleanup = Vec::new();
+        for (tag, (_, payload)) in e.variants.iter().enumerate() {
+            if let Some(ty) = payload {
+                let field = self.shape(ty)?;
+                width = width.max(8 + field.width);
+                if let Some(callback) = field.drop {
+                    cleanup.push((tag, callback));
+                }
+            }
+        }
+        if width > FRAME_LIMIT {
+            return Err(format!("enum {} exceeds 4 MiB", e.name));
+        }
+        let drop = (!cleanup.is_empty()).then(|| enum_drop(code, &cleanup));
+        self.named.insert(e.name.clone(), Shape { width, drop });
+        Ok(())
     }
 }
 
@@ -133,5 +163,21 @@ fn record_drop(code: &mut Code, cleanup: &[(i32, Label)]) -> Label {
         code.call(callback);
     }
     code.raw(&[0x5b, 0xc3]); // pop rbx; ret
+    entry
+}
+
+// Only the active payload owns anything. Tail calls preserve the original
+// return address and SysV stack alignment, including for nested enums.
+fn enum_drop(code: &mut Code, cleanup: &[(usize, Label)]) -> Label {
+    let entry = code.label();
+    code.bind(entry);
+    for &(tag, callback) in cleanup {
+        let next = code.label();
+        code.skip_unless_tag(tag, next);
+        code.raw(&[0x48, 0x83, 0xc7, 8]); // add rdi, 8
+        code.rel(&[0xe9], callback); // jmp
+        code.bind(next);
+    }
+    code.raw(&[0xc3]); // ret for a variant with no owners
     entry
 }

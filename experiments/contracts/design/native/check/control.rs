@@ -3,6 +3,9 @@
 use super::{
     buffer, element, BTreeSet, Block, Checked, Expr, Kind, Local, Lower, Op, Stmt, Value, E, S,
 };
+use crate::ast::Pattern;
+use crate::ir::Arm;
+use std::collections::BTreeMap;
 use std::mem;
 
 impl Lower<'_> {
@@ -57,7 +60,10 @@ impl Lower<'_> {
             let rhs = self.consume(e, ty)?;
             let t = ty.unwrap_or(&rhs.ty);
             if self.world.owned(t) {
-                if matches!(e.kind, E::Call(..) | E::Pack(..) | E::Remove(..)) {
+                if matches!(
+                    e.kind,
+                    E::Call(..) | E::Pack(..) | E::Variant(..) | E::Remove(..)
+                ) {
                     // A fresh result can be bound directly to the syntax name.
                     self.flow.live.insert(rhs.id);
                     rhs
@@ -154,6 +160,61 @@ impl Lower<'_> {
         Ok(false)
     }
 
+    fn cases(&mut self, e: &Expr, patterns: &[Pattern], first: Option<Local>) -> Checked<bool> {
+        let x = self.consume(e, None)?;
+        let decl = self.world.enumeration(self.module, &x.ty, &e.at)?;
+        let mut variants: BTreeMap<_, _> = decl
+            .variants
+            .iter()
+            .enumerate()
+            .map(|(tag, (name, ty))| (name, (tag, ty)))
+            .collect();
+        let mut arms = Vec::new();
+        let mut after = None;
+        for p in patterns {
+            require!(p.ty == x.ty, p.at, "expected a pattern for {}", x.ty);
+            let name = &p.variant;
+            let (tag, payload) = variants
+                .remove(name)
+                .ok_or_else(|| format!("{}: duplicate or unknown arm {}::{name}", p.at, p.ty))?;
+            let mut binder = None;
+            let (body, live) = self.child(&p.body, first, |cx| match (payload, &p.binder) {
+                (Some(ty), Some(variable)) => {
+                    let v = cx.local(ty, None);
+                    binder = Some(v.id);
+                    cx.bind(variable, v, &p.at)
+                }
+                (None, None) => Ok(()),
+                (Some(_), _) => Err(format!("{}: bind the payload of {}::{name}", p.at, p.ty)),
+                (None, _) => Err(format!("{}: {}::{name} has no payload", p.at, p.ty)),
+            })?;
+            arms.push(Arm { tag, binder, body });
+            // Returning paths have already released their own outer owners.
+            // Only paths reaching the continuation must agree.
+            if let Some(live) = live {
+                if let Some(prior) = &after {
+                    require!(prior == &live, p.at, "inconsistent ownership after match");
+                } else {
+                    after = Some(live);
+                }
+            }
+        }
+        if let Some(name) = variants.keys().next() {
+            return Err(format!(
+                "{}: non-exhaustive match, missing {}::{name}",
+                e.at, x.ty
+            ));
+        }
+        self.code.push(Op::Case(x.id, arms));
+        match after {
+            None => Ok(true),
+            Some(live) => {
+                self.flow.live = live;
+                Ok(false)
+            }
+        }
+    }
+
     fn counted(
         &mut self,
         name: &str,
@@ -241,6 +302,9 @@ impl Lower<'_> {
         for (i, stmt) in body.iter().enumerate() {
             let at = &stmt.at;
             require!(!returned, at, "statement after return");
+            // A final branch exits this block on every path. Drop its locals
+            // inside each arm, before comparing surviving owners.
+            let region = first.filter(|_| i + 1 == body.len());
             match &stmt.kind {
                 S::Let(n, m, t, e) => self.init(n, *m, t.as_deref(), e, at)?,
                 S::Assign(n, e) => {
@@ -255,12 +319,8 @@ impl Lower<'_> {
                     self.code.push(Op::Set(dst.id, src.id));
                 }
                 S::Effect(name, method, args) => self.effect(name, method, args, at)?,
-                S::If(cond, yes, no) => {
-                    // A final branch exits this block on both paths. Drop its
-                    // locals inside each arm, before comparing surviving owners.
-                    let region = if i + 1 == body.len() { first } else { None };
-                    returned = self.branch(cond, yes, no, region)?;
-                }
+                S::Match(e, patterns) => returned = self.cases(e, patterns, region)?,
+                S::If(cond, yes, no) => returned = self.branch(cond, yes, no, region)?,
                 S::For(n, x, y, stmts) => {
                     let lo = self.number(x)?;
                     let hi = self.number(y)?;

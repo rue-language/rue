@@ -101,6 +101,14 @@ impl Code {
         self.raw(&n.to_le_bytes());
     }
 
+    /// Compare a discriminant stored at the front of the value at RDI.
+    /// On a mismatch preserve that pointer for the next test.
+    pub fn skip_unless_tag(&mut self, tag: usize, next: Label) {
+        self.number(tag as u64);
+        self.raw(&[0x48, 0x39, 0x07]); // cmp [rdi], rax
+        self.rel(&[0x0f, 0x85], next); // jne
+    }
+
     // RDI is the destination, RSI the source. Runtime and generated functions
     // preserve the SysV direction flag convention (DF clear).
     pub fn copy_words(&mut self, size: i32) {

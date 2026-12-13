@@ -10,6 +10,8 @@ pub enum Op {
     Copy(Local, Local),
     Move(Local, Local),
     Pack(Local, Vec<Local>),
+    Variant(Local, usize, Option<Local>),
+    Case(Local, Vec<Arm>),
     Get(Local, Local, String),
     Len(Local, Local),
     At(Local, Local, Local),
@@ -27,6 +29,13 @@ pub enum Op {
     Ret(Local),
 }
 #[derive(Clone, Debug)]
+pub struct Arm {
+    // Declaration index, independent of the order of arms in the match.
+    pub tag: usize,
+    pub binder: Option<Local>,
+    pub body: Block,
+}
+#[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
     pub params: Vec<(String, Local, Ty)>, // "borrow" or "value", id, type
@@ -40,9 +49,19 @@ pub struct Record {
     pub fields: Vec<(String, Ty)>,
     pub invariants: Vec<(String, String, String)>,
 }
+#[derive(Clone, Debug)]
+pub struct Enum {
+    pub name: String,
+    pub variants: Vec<(String, Option<Ty>)>,
+}
+#[derive(Clone, Debug)]
+pub enum Data {
+    Record(Record),
+    Enum(Enum),
+}
 #[derive(Clone, Debug, Default)]
 pub struct Program {
-    pub types: Vec<Record>,
+    pub types: Vec<Data>, // records and enums in dependency order
     pub ranges: Vec<(String, u64, u64)>,
     pub functions: Vec<Function>, // entry is "main"
 }

@@ -2,7 +2,7 @@
 //! declarations enforces definition order (including the provider chosen at a
 //! service site). Each function has an independent set of live whole owners.
 use crate::ast::{Decl, Expr, FnDecl, Kind, Module, Stmt, E, S};
-use crate::ir::{Block, Function, Local, Op, Program, Record, Ty};
+use crate::ir::{Block, Data, Enum, Function, Local, Op, Program, Record, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Checked<T> = Result<T, String>;
@@ -75,6 +75,13 @@ impl<'a> World<'a> {
         Ok(record)
     }
 
+    fn enumeration(&self, module: &Module, ty: &str, at: &str) -> Checked<&'a Enum> {
+        match &self.lookup(module, ty, at)?.kind {
+            Kind::Enum(e) => Ok(e),
+            _ => Err(format!("{at}: expected an enum, found {ty}")),
+        }
+    }
+
     fn provider(&self, cap: &str, at: &str) -> Checked<&'a FnDecl> {
         if let Some((_, decl)) = self
             .providers
@@ -124,7 +131,10 @@ impl<'a> World<'a> {
         let decl = self.lookup(module, ty, at)?;
         let valid = match mode {
             "using" => matches!(decl.kind, Kind::Capability(..)),
-            _ => matches!(decl.kind, Kind::Range(..) | Kind::Struct(..)),
+            _ => matches!(
+                decl.kind,
+                Kind::Range(..) | Kind::Struct(..) | Kind::Enum(_)
+            ),
         };
         require!(valid, at, "invalid {mode} type {ty}");
         require!(
@@ -227,6 +237,7 @@ pub fn lower_with_policy(
             let name = match &d.kind {
                 Kind::Range(n, ..) | Kind::Capability(n, ..) => n,
                 Kind::Struct(r, _) => &r.name,
+                Kind::Enum(e) => &e.name,
                 Kind::Fn(f) => &f.name,
             };
             require!(
@@ -265,7 +276,30 @@ pub fn lower_with_policy(
                             "invariants compare two unsigned fields"
                         );
                     }
-                    program.types.push(r.clone());
+                    program.types.push(Data::Record(r.clone()));
+                }
+                Kind::Enum(e) => {
+                    require!(
+                        !e.variants.is_empty(),
+                        at,
+                        "enum {name} must have a variant"
+                    );
+                    require!(
+                        distinct(e.variants.iter().map(|(n, _)| n)),
+                        at,
+                        "duplicate variant in {name}"
+                    );
+                    // Ownership is a static property of the whole enum, including
+                    // its empty variants. The runtime only drops active payloads.
+                    for (_, ty) in &e.variants {
+                        if let Some(ty) = ty {
+                            world.validate_type(m, ty, "value", d.public, at)?;
+                            if world.owned(ty) {
+                                world.owners.insert(name);
+                            }
+                        }
+                    }
+                    program.types.push(Data::Enum(e.clone()));
                 }
                 Kind::Fn(f) => {
                     world.header(m, f, d)?;

@@ -159,3 +159,128 @@ fn calling_a_query_capability_checks_the_provider_even_when_the_code_is_dead() {
         .unwrap_err()
         .contains("provider may panic"));
 }
+
+#[test]
+fn match_uses_declaration_tags_and_scopes_the_active_payload() {
+    let source = r#"
+        enum Reply { Ok(Buffer<u64>), Bad, Retry(u64), }
+        fn read(reply:Reply) -> u64 no_panic {
+            match move reply {
+                Reply::Retry(t) => { return t; }
+                Reply::Ok(xs) => { return xs.len(); }
+                Reply::Bad => { return 0; }
+            }
+        }
+        pub fn main() -> u64 { return read(Reply::Bad); }
+    "#;
+    let p = compile(source).unwrap();
+    let [Op::Case(0, arms)] = &p.functions[0].body[..] else {
+        panic!()
+    };
+    assert_eq!(
+        arms.iter().map(|a| (a.tag, a.binder)).collect::<Vec<_>>(),
+        [(2, Some(1)), (0, Some(2)), (1, None)]
+    );
+    assert!(matches!(
+        &arms[1].body[..],
+        [Op::Len(3, 2), Op::Drop(2), Op::Ret(3)]
+    ));
+    assert!(matches!(&arms[2].body[..], [Op::Lit(_, 0), Op::Ret(_)]));
+    for (old, new, reason) in [
+        ("match move", "match", "requires move"),
+        ("read(reply", "read(borrow reply", "cannot move a loan"),
+        ("Reply::Bad => { return 0; }", "", "missing Reply::Bad"),
+        (
+            "Reply::Bad =>",
+            "Reply::Bad => {} Reply::Bad =>",
+            "duplicate",
+        ),
+        ("Reply::Bad =>", "Other::Bad =>", "expected a pattern"),
+        ("Reply::Bad =>", "Reply::Bad(x) =>", "has no payload"),
+        ("Reply::Ok(xs)", "Reply::Ok", "bind the payload"),
+        ("read(Reply::Bad)", "read(Reply::Bad(1))", "has no payload"),
+        ("read(Reply::Bad)", "read(Reply::Ok)", "requires a Buffer"),
+        ("read(Reply::Bad)", "read(Reply::Retry(false))", "unsigned"),
+        (
+            "read(Reply::Bad)",
+            "read(Reply::Unknown)",
+            "unknown variant",
+        ),
+        ("return 0;", "return xs.len();", "unknown binding"),
+        ("return t;", "t=9; return t;", "mutable scalar"),
+    ] {
+        rejects(&source.replace(old, new), reason);
+    }
+}
+
+#[test]
+fn enum_ownership_is_static_even_for_an_empty_variant() {
+    let source = r#"
+        enum Option { Empty, Some(Buffer<u64>) }
+        pub fn main()->u64 {
+            let first=Option::Empty;
+            let other=move first;
+            match move other { Option::Some(xs)=>{} Option::Empty=>{} }
+            return 0;
+        }
+    "#;
+    compile(source).unwrap();
+    rejects(&source.replace("move other", "move first"), "moved owner");
+    let plain = source.replace("Buffer<u64>", "u64");
+    rejects(&plain, "only owners");
+    compile(&plain.replace("move ", "")).unwrap();
+    let implicit = parse(
+        "test",
+        &format!("module M; {}", source.replace("move ", "")),
+    )
+    .unwrap();
+    lower_with_policy(&[implicit], &BTreeMap::new(), false).unwrap();
+    for (decl, reason) in [
+        ("enum E {}", "must have a variant"),
+        ("enum E { A(u64), A }", "duplicate variant"),
+        ("enum E { A([u64]) }", "only be borrowed"),
+        ("enum E { A(Buffer<E>) }", "define before use"),
+        ("enum E { A } pub enum Q { X(E) }", "private"),
+    ] {
+        rejects(
+            &format!("{decl} pub fn main()->u64 {{ return 0; }}"),
+            reason,
+        );
+    }
+}
+
+#[test]
+fn match_checks_joins_loop_back_edges_and_payload_refinements() {
+    let source = r#"
+        type Byte = u64 where 0 <= self <= 255;
+        enum Data { Blob(Buffer<u64>), Number(Byte) }
+        pub fn main()->u64 no_panic {
+            let mut saved:Buffer<Buffer<u64>> = [];
+            let mut n=0;
+            for i in 0..3 {
+                let mut local:Buffer<u64> = [];
+                match Data::Number(254) {
+                    Data::Blob(xs)=>{ saved.push!(move xs); }
+                    Data::Number(k)=>{ n=k+1; saved.push!(move local); }
+                }
+                // end of iteration
+            }
+            return n;
+        }
+    "#;
+    compile(source).unwrap();
+    rejects(&source.replace("254", "256"), "cannot establish");
+    rejects(&source.replace("k+1", "k-1"), "may panic");
+    rejects(
+        &source.replace("// end of iteration", "let z=0;"),
+        "after match",
+    );
+    // Consuming an outer binding on both paths satisfies the join, but not
+    // the stronger requirement to retain loop inputs for the next iteration.
+    rejects(
+        &source
+            .replace("saved.push!(move xs);", "let a=move saved;")
+            .replace("saved.push!(move local);", "let b=move saved;"),
+        "loop would consume",
+    );
+}

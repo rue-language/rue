@@ -40,7 +40,7 @@ impl Lower<'_> {
             );
             if self.world.explicit {
                 match &e.kind {
-                    E::Move(_) | E::Call(..) | E::Pack(..) | E::Remove(..) => {}
+                    E::Move(_) | E::Call(..) | E::Pack(..) | E::Variant(..) | E::Remove(..) => {}
                     E::Name(name) => {
                         return Err(format!("{at}: ownership transfer requires move {name}"))
                     }
@@ -76,6 +76,31 @@ impl Lower<'_> {
             );
         }
         Ok(self.temp(name, |d| Op::Pack(d, values.iter().map(|v| v.id).collect())))
+    }
+
+    fn variant(
+        &mut self,
+        name: &str,
+        variant: &str,
+        arg: Option<&Expr>,
+        at: &str,
+    ) -> Checked<Value> {
+        let declaration = self.world.enumeration(self.module, name, at)?;
+        let (tag, (_, payload)) = declaration
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, (v, _))| v == variant)
+            .ok_or_else(|| format!("{at}: unknown variant {name}::{variant}"))?;
+        let src = match (payload, arg) {
+            (Some(ty), Some(e)) => Some(self.consume(e, Some(ty))?.id),
+            (None, None) => None,
+            (Some(ty), _) => {
+                return Err(format!("{at}: {name}::{variant} requires a {ty} payload"))
+            }
+            (None, _) => return Err(format!("{at}: {name}::{variant} has no payload")),
+        };
+        Ok(self.temp(name, |d| Op::Variant(d, tag, src)))
     }
 
     fn call(
@@ -233,6 +258,7 @@ impl Lower<'_> {
                 Ok(v)
             }
             E::Pack(ty, items) => self.construct(ty, items, at),
+            E::Variant(ty, name, payload) => self.variant(ty, name, payload.as_deref(), at),
             E::Call(name, bang, args) => self.call(name, *bang, args, at),
             E::Service(receiver, method, arg) => self.service(receiver, method, arg, at),
             E::Field(base, name) => self.field(base, name, at),

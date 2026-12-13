@@ -1,5 +1,5 @@
 //! Emit the review format directly. Never parse an externally supplied plan.
-use crate::ir::{Block, Local, Op, Program};
+use crate::ir::{Block, Data, Local, Op, Program};
 use std::fmt::Write;
 
 pub fn quote(text: &str) -> String {
@@ -25,6 +25,11 @@ fn array(items: impl Iterator<Item = String>) -> String {
 fn local(v: &Local) -> String {
     format!("\"v{v}\"")
 }
+
+fn optional(id: &Option<Local>) -> String {
+    id.as_ref().map(local).unwrap_or_else(|| "null".to_string())
+}
+
 fn block(body: &Block) -> String {
     use Op::*;
     array(body.iter().map(|op| {
@@ -34,6 +39,16 @@ fn block(body: &Block) -> String {
             Copy(d, x) => ("copy", vec![local(d), local(x)]),
             Move(d, x) => ("move", vec![local(d), local(x)]),
             Pack(d, xs) => ("pack", vec![local(d), array(xs.iter().map(local))]),
+            Variant(d, tag, x) => ("variant", vec![local(d), tag.to_string(), optional(x)]),
+            Case(x, arms) => (
+                "case",
+                vec![
+                    local(x),
+                    array(arms.iter().map(|a| {
+                        format!("[{},{},{}]", a.tag, optional(&a.binder), block(&a.body))
+                    })),
+                ],
+            ),
             Get(d, x, k) => ("get", vec![local(d), local(x), quote(k)]),
             Len(d, x) => ("len", vec![local(d), local(x)]),
             At(d, x, i) => ("at", vec![local(d), local(x), local(i)]),
@@ -58,23 +73,35 @@ fn block(body: &Block) -> String {
 }
 
 pub fn plan(program: &Program) -> String {
-    let records = array(program.types.iter().map(|r| {
-        let fields = array(
-            r.fields
-                .iter()
-                .map(|(k, t)| format!("[{},{}]", quote(k), quote(t))),
-        );
-        let invariants = array(
-            r.invariants
-                .iter()
-                .map(|(x, op, y)| format!("[{},{},{}]", quote(x), quote(op), quote(y))),
-        );
-        format!(
-            r#"{{"name":{},"fields":{},"invariants":{}}}"#,
-            quote(&r.name),
-            fields,
-            invariants
-        )
+    let types = array(program.types.iter().map(|ty| match ty {
+        Data::Enum(e) => {
+            let variants = array(e.variants.iter().map(|(name, ty)| {
+                let payload = ty
+                    .as_deref()
+                    .map(quote)
+                    .unwrap_or_else(|| "null".to_string());
+                format!("[{},{payload}]", quote(name))
+            }));
+            format!(r#"{{"name":{},"variants":{}}}"#, quote(&e.name), variants)
+        }
+        Data::Record(r) => {
+            let fields = array(
+                r.fields
+                    .iter()
+                    .map(|(k, t)| format!("[{},{}]", quote(k), quote(t))),
+            );
+            let invariants = array(
+                r.invariants
+                    .iter()
+                    .map(|(x, op, y)| format!("[{},{},{}]", quote(x), quote(op), quote(y))),
+            );
+            format!(
+                r#"{{"name":{},"fields":{},"invariants":{}}}"#,
+                quote(&r.name),
+                fields,
+                invariants
+            )
+        }
     }));
     let ranges = array(
         program
@@ -104,5 +131,5 @@ pub fn plan(program: &Program) -> String {
             block(&f.body)
         )
     }));
-    format!(r#"{{"types":{records},"ranges":{ranges},"functions":{functions},"entry":"main"}}"#)
+    format!(r#"{{"types":{types},"ranges":{ranges},"functions":{functions},"entry":"main"}}"#)
 }

@@ -1,7 +1,8 @@
 //! Linux x86-64 backend for the checked ownership plan.
 //!
 //! Each binding lives in a frame slot. Scalars and buffer descriptor pointers
-//! occupy one word. Records are inline, laid out in declaration order. Rue
+//! occupy one word. Records are inline, laid out in declaration order.
+//! Enums are inline too, with a tag followed by the active payload. Rue
 //! functions take (RDI = result slot, RSI = array of argument slot pointers).
 //! Each parameter is copied into its own frame on entry. A transfer needs no
 //! flag or allocation at runtime: subsequent uses and cleanup belong to the
@@ -264,6 +265,43 @@ impl Frame<'_> {
                         code.copy(dst + off, src.offset, src.width);
                     }
                 }
+                Op::Variant(d, tag, payload) => {
+                    let dst = self.slot(d)?;
+                    code.number(tag as u64);
+                    code.store(dst.offset, Rax);
+                    let mut used = 8;
+                    if let Some(arg) = payload {
+                        let src = self.slot(arg)?;
+                        code.copy(dst.offset + used, src.offset, src.width);
+                        used += src.width;
+                    }
+                    // Whole-value copies can escape the frame. Never include
+                    // leftover data from another call or a previous iteration.
+                    if dst.width > used {
+                        code.addr(Rdi, dst.offset + used);
+                        code.raw(&[0x31, 0xc0, 0xb9]); // xor eax,eax; mov ecx,words
+                        code.disp((dst.width - used) / 8);
+                        code.raw(&[0xf3, 0x48, 0xab]); // rep stosq
+                    }
+                }
+                Op::Case(x, ref arms) => {
+                    let done = code.label();
+                    let src = self.offset(x)?;
+                    code.addr(Rdi, src);
+                    for arm in arms {
+                        let next = code.label();
+                        code.skip_unless_tag(arm.tag, next);
+                        if let Some(id) = arm.binder {
+                            let dst = self.slot(id)?;
+                            code.copy(dst.offset, src + 8, dst.width);
+                        }
+                        self.block(code, &arm.body)?;
+                        code.rel(&[0xe9], done);
+                        code.bind(next);
+                    }
+                    code.raw(&[0x0f, 0x0b]); // exhaustive, no valid tag can fall through
+                    code.bind(done);
+                }
                 Op::Get(d, x, ref field) => {
                     let dst = self.slot(d)?;
                     let src = self.offset(x)? + self.layout.field(&self.f.locals[x], field)?;
@@ -375,14 +413,14 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::Record;
+    use crate::ir::{Data, Enum, Record};
 
-    fn pair(name: &str, left: &str, right: &str) -> Record {
-        Record {
+    fn pair(name: &str, left: &str, right: &str) -> Data {
+        Data::Record(Record {
             name: name.into(),
             fields: vec![("x".into(), left.into()), ("y".into(), right.into())],
             invariants: vec![],
-        }
+        })
     }
 
     #[test]
@@ -398,6 +436,43 @@ mod tests {
         assert!(layout.shape("Event").unwrap().drop.is_none());
         assert!(layout.shape("Mix").unwrap().drop.is_some());
         assert!(layout.shape("[Mix]").unwrap().drop.is_none());
+    }
+
+    #[test]
+    fn enum_slots_reserve_one_tag_and_only_the_largest_payload() {
+        let mut p = Program::default();
+        let choice = |name: &str, variants: &[(&str, Option<&str>)]| {
+            Data::Enum(Enum {
+                name: name.into(),
+                variants: variants
+                    .iter()
+                    .map(|&(tag, t)| (tag.into(), t.map(String::from)))
+                    .collect(),
+            })
+        };
+        p.types
+            .push(choice("Side", &[("Left", None), ("Right", None)]));
+        p.types.push(pair("Track", "Side", "Buffer<u64>"));
+        p.types.push(choice(
+            "Result",
+            &[
+                ("Ok", Some("Track")),
+                ("Error", Some("u64")),
+                ("Empty", None),
+            ],
+        ));
+        p.types.push(choice(
+            "Option",
+            &[("Some", Some("Result")), ("None", None)],
+        ));
+        p.types.push(pair("Packet", "Option", "Side"));
+        let layout = Layout::build(&p, &mut Code::default()).unwrap();
+        assert_eq!(layout.shape("Side").unwrap().width, 8);
+        assert!(layout.shape("Side").unwrap().drop.is_none());
+        assert_eq!(layout.shape("Result").unwrap().width, 24);
+        assert!(layout.shape("Result").unwrap().drop.is_some());
+        assert_eq!(layout.field("Packet", "y").unwrap(), 32);
+        assert!(layout.element("Buffer<Packet>").unwrap().drop.is_some());
     }
 
     #[test]

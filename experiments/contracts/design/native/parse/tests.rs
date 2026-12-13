@@ -182,6 +182,8 @@ fn recursion_and_iterative_tree_growth_are_bounded() {
         format!("return {}x;", "f(".repeat(many)),
         format!("if x{} {{}}", " && x".repeat(many)),
         "if x { ".repeat(many),
+        "match x { E::Tag => { ".repeat(many),
+        format!("return {}x;", "E::Tag(".repeat(many)),
         format!("let x:{}u64=0;", "Buffer<".repeat(many)),
     ] {
         let err = function(&prefix).unwrap_err();
@@ -202,4 +204,59 @@ fn full_kernel_decision_depth_allows_guarded_subtraction() {
     assert!(function(&spine(65))
         .unwrap_err()
         .contains("nesting exceeds"));
+}
+
+#[test]
+fn enum_payloads_are_single_and_patterns_are_qualified() {
+    let f = function(
+        "
+        let x = Packet :: Data(Chunk { n: 3 });
+        match x { Packet::Quiet => {} Packet::Data(y) => { return y.n; }, }
+    ",
+    )
+    .unwrap();
+    let S::Let(
+        _,
+        _,
+        _,
+        Expr {
+            kind: E::Variant(ty, tag, Some(payload)),
+            ..
+        },
+    ) = &f.body[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!((ty.as_str(), tag.as_str()), ("Packet", "Data"));
+    assert!(matches!(&payload.kind,E::Pack(name,_) if name=="Chunk"));
+    let S::Match(
+        Expr {
+            kind: E::Name(x), ..
+        },
+        arms,
+    ) = &f.body[1].kind
+    else {
+        panic!()
+    };
+    assert_eq!(x, "x");
+    assert_eq!(arms[0].binder, None);
+    assert_eq!(arms[1].binder.as_deref(), Some("y"));
+    for bad in [
+        "match x { Quiet => {} }",
+        "match x { Packet::Quiet() => {} }",
+        "match x { Packet::Data(_) => {} }",
+        "match x { Packet::Data(a,b) => {} }",
+        "match x { Packet::Quiet => return 0; }",
+        "return Packet::Quiet();",
+        "return Packet : : Quiet;",
+        "return Packet::Data(3,4);",
+    ] {
+        assert!(function(bad).is_err(), "accepted {bad}");
+    }
+    for bad in ["enum A {B()}", "enum A {B(u64,u64)}", "opaque enum A {B}"] {
+        assert!(
+            parse("test", &format!("module M; {bad}")).is_err(),
+            "accepted {bad}"
+        );
+    }
 }

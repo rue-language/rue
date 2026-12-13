@@ -1,5 +1,5 @@
 //! Surface tree. Locations are diagnostic strings (file:line:column).
-use crate::ir::{Record, Ty};
+use crate::ir::{Enum, Record, Ty};
 #[derive(Clone, Debug)]
 pub struct Module {
     pub name: String,
@@ -15,6 +15,7 @@ pub struct Decl {
 #[derive(Clone, Debug)]
 pub enum Kind {
     Range(String, u64, u64),
+    Enum(Enum),
     Struct(Record, bool),             // opaque
     Capability(String, String, bool), // name, method, output
     Fn(FnDecl),
@@ -29,6 +30,14 @@ pub struct FnDecl {
     pub body: Vec<Stmt>,
 }
 #[derive(Clone, Debug)]
+pub struct Pattern {
+    pub at: String,
+    pub ty: Ty,
+    pub variant: String,
+    pub binder: Option<String>,
+    pub body: Vec<Stmt>,
+}
+#[derive(Clone, Debug)]
 pub struct Stmt {
     pub at: String,
     pub kind: S,
@@ -39,6 +48,7 @@ pub enum S {
     Assign(String, Expr),
     Effect(String, String, Vec<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
+    Match(Expr, Vec<Pattern>),
     For(String, Expr, Expr, Vec<Stmt>),
     Each(String, String, Expr, Vec<Stmt>), // name, mode, source, body
     Return(Expr),
@@ -55,6 +65,7 @@ pub enum E {
     Empty,
     Move(String),
     Pack(String, Vec<(String, Expr)>),
+    Variant(Ty, String, Option<Box<Expr>>),
     Call(String, bool, Vec<(String, Expr)>), // mode, expr / Name for using
     Service(Box<Expr>, String, Box<Expr>),
     Field(Box<Expr>, String),

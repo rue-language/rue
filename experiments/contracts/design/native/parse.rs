@@ -1,8 +1,8 @@
 //! Recursive descent over the ownership dialect, with a precedence parser for
 //! expressions. Tokens borrow the source. Only the lookahead and AST survive a
 //! token boundary, so a long input does not require a second copy as tokens.
-use crate::ast::{Decl, Expr, FnDecl, Kind, Module, Stmt, E, S};
-use crate::ir::{Record, Ty};
+use crate::ast::{Decl, Expr, FnDecl, Kind, Module, Pattern, Stmt, E, S};
+use crate::ir::{Enum, Record, Ty};
 
 type Parsed<T> = Result<T, String>;
 // Reserve three more nodes for the deepest leaf of a 64-decision
@@ -54,6 +54,7 @@ impl<'a> Lexer<'a> {
             [b'-', b'>', ..]
             | [b'=' | b'!' | b'<' | b'>', b'=', ..]
             | [b'=', b'>', ..]
+            | [b':', b':', ..]
             | [b'&', b'&', ..]
             | [b'|', b'|', ..]
             | [b'.', b'.', ..] => 2,
@@ -241,6 +242,17 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
+    // A variant has either no payload (bare name) or exactly one value.
+    // Its declaration, constructor and pattern all use the same convention.
+    fn parenthesized<T>(&mut self, item: impl FnOnce(&mut Self) -> Parsed<T>) -> Parsed<Option<T>> {
+        if !self.eat("(") {
+            return Ok(None);
+        }
+        let value = item(self)?;
+        self.need(")")?;
+        Ok(Some(value))
+    }
+
     fn ty(&mut self, level: usize) -> Parsed<Ty> {
         self.depth(level)?;
         if self.eat("[") {
@@ -346,6 +358,20 @@ impl<'a> Parser<'a> {
                 },
                 opaque,
             )
+        } else if self.eat("enum") {
+            let name = self.name()?;
+            self.need("{")?;
+            let mut variants = Vec::new();
+            while self.tok.text != "}" {
+                let variant = self.name()?;
+                let payload = self.parenthesized(|p| p.ty(0))?;
+                variants.push((variant, payload));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.need("}")?;
+            Kind::Enum(Enum { name, variants })
         } else if self.eat("capability") {
             let name = self.name()?;
             self.need("{")?;
@@ -408,6 +434,28 @@ impl<'a> Parser<'a> {
         let at = self.at();
         let kind = if self.eat("if") {
             self.conditional(level)?
+        } else if self.eat("match") {
+            let value = self.value(level)?;
+            self.need("{")?;
+            let mut arms = Vec::new();
+            while !self.eat("}") {
+                let at = self.at();
+                let ty = self.name()?;
+                self.need("::")?;
+                let variant = self.name()?;
+                let binder = self.parenthesized(Self::name)?;
+                self.need("=>")?;
+                let body = self.block(level)?;
+                arms.push(Pattern {
+                    at,
+                    ty,
+                    variant,
+                    binder,
+                    body,
+                });
+                self.eat(",");
+            }
+            S::Match(value, arms)
         } else if self.eat("for") {
             let name = self.name()?;
             self.need("in")?;
@@ -504,7 +552,11 @@ impl<'a> Parser<'a> {
             // A brace can also open an if or for body. A record initializer
             // always starts with a named field followed by a colon.
             let mut ahead = self.lexer;
-            if self.tok.text == "{" && {
+            if self.eat("::") {
+                let variant = self.name()?;
+                let payload = self.parenthesized(|p| p.expr(1, level, height).map(Box::new))?;
+                E::Variant(name, variant, payload)
+            } else if self.tok.text == "{" && {
                 ahead.next();
                 ahead.next().text == ":"
             } {
