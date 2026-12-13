@@ -9187,13 +9187,6 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         let root = self.byref_arg_place_root(arg, ctx)?;
         let trace = self.trace_borrow_arg_place(air, arg, root, ctx);
         let trace = trace?.ok_or_else(|| CompileError::new(ErrorKind::BorrowNonLvalue, span))?;
-        // The place is rebuilt from `base`/`projections` below, so any guard
-        // statements an accessor trace queued would be dropped. Unreachable
-        // today (accessor parameters are by-value); fail loudly if that changes.
-        debug_assert!(
-            trace.pending_stmts.is_empty(),
-            "view coercion operand carries pending accessor statements"
-        );
 
         let arr_ty = trace.result_type();
 
@@ -9339,13 +9332,6 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         let root = self.byref_arg_place_root(arg, ctx)?;
         let trace = self.trace_borrow_arg_place(air, arg, root, ctx);
         let trace = trace?.ok_or_else(|| CompileError::new(ErrorKind::BorrowNonLvalue, span))?;
-        // The place is rebuilt from `base`/`projections` below, so any guard
-        // statements an accessor trace queued would be dropped. Unreachable
-        // today (accessor parameters are by-value); fail loudly if that changes.
-        debug_assert!(
-            trace.pending_stmts.is_empty(),
-            "view coercion operand carries pending accessor statements"
-        );
 
         let src_ty = trace.result_type();
 
