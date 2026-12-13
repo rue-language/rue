@@ -569,12 +569,32 @@ fn field_names(node: SyntaxNode<'_>) -> Vec<(u32, u32)> {
     names
 }
 
+/// The place an assignment starting at `start` writes: its first child.
+fn assignment_place(tree: &SyntaxTree, start: u32, end: u32) -> Option<SyntaxNode<'_>> {
+    let mut node = tree.covering_node(start..end)?;
+    loop {
+        if node.kind() == SyntaxKind::Assign && node.text_range().start == start {
+            return child_nodes(node).next();
+        }
+        node = node.parent()?;
+    }
+}
+
 fn narrow(
     tree: &SyntaxTree,
     start: u32,
     end: u32,
     role: ResolvedUseRole,
 ) -> Option<(u32, u32, bool)> {
+    // A field write is reported with the whole assignment's range, which
+    // need not be a node of its own (the statement owns the `;`).
+    if let ResolvedUseRole::FieldWrite { position } = role
+        && let Some(place) = assignment_place(tree, start, end)
+    {
+        return field_names(place)
+            .get(position as usize)
+            .map(|r| (r.0, r.1, false));
+    }
     let node = node_at(tree, start, end)?;
     match role {
         ResolvedUseRole::Call | ResolvedUseRole::FunctionReference => {
@@ -1509,52 +1529,43 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
                     .iter()
                     .any(|(start, end)| *start <= range.start && range.end <= *end);
                 let parent = token.parent().kind();
+                // Tokens the compiler resolved (to this target or another)
+                // were handled above. An analysed body can still hold names
+                // analysis never resolved: branches a comptime condition
+                // pruned, `comptime` blocks, array lengths and type
+                // positions. Those are unverified, never assumed unrelated.
                 let reason = match &target {
-                    // Inside an analysed body the compiler resolved every
-                    // call, place and literal; a same-named token there that
-                    // is not one of this target's sites is something else,
-                    // unless it sits where analysis records nothing.
-                    ResolvedUseTarget::Definition(id)
-                        if matches!(id.kind, "function" | "method" | "associated-function") =>
-                    {
-                        if in_analysed {
-                            continue;
-                        } else {
-                            "unanalysed"
-                        }
-                    }
-                    ResolvedUseTarget::Field { .. } => {
+                    ResolvedUseTarget::Field { .. }
                         if in_analysed
-                            && !matches!(
+                            && matches!(
                                 parent,
                                 SyntaxKind::StructPattern | SyntaxKind::StructPatternField
-                            )
-                        {
-                            continue;
-                        }
-                        if in_analysed { "pattern" } else { "unanalysed" }
+                            ) =>
+                    {
+                        "pattern"
                     }
-                    ResolvedUseTarget::Variant { .. } => {
+                    ResolvedUseTarget::Variant { .. }
                         if in_analysed
-                            && !matches!(
+                            && matches!(
                                 parent,
                                 SyntaxKind::Pattern
                                     | SyntaxKind::PatternElement
                                     | SyntaxKind::MatchArm
-                            )
-                        {
-                            continue;
-                        }
-                        if in_analysed { "pattern" } else { "unanalysed" }
+                            ) =>
+                    {
+                        "pattern"
                     }
-                    ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. } => continue,
-                    ResolvedUseTarget::Definition(_) => {
+                    ResolvedUseTarget::Definition(id)
+                        if !matches!(id.kind, "function" | "method" | "associated-function") =>
+                    {
                         if in_analysed {
                             "not-recorded"
                         } else {
                             "unanalysed-or-signature"
                         }
                     }
+                    _ if in_analysed => "unresolved",
+                    _ => "unanalysed",
                 };
                 unverified.push((info.file, range.start, range.end, reason));
             }
