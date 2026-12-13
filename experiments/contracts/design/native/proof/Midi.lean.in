@@ -41,6 +41,15 @@ theorem known_lookup : Buffer.decodeAt Score.atPC lookupBytes = some Buffer.acce
 theorem known_take : takeBytes = Buffer.takeCode := by rfl'
 theorem known_pick : pickBytes = Buffer.pickCode := by rfl'
 
+def dropBytes := fileBytes% "drop.bin"
+def trackBytes := fileBytes% "track.bin"
+def unmapBytes := fileBytes% "unmap.bin"
+def prefixBytes := fileBytes% "prefix.bin"
+theorem known_drop : dropBytes = Buffer.Release.code := by rfl'
+theorem known_track : trackBytes = Buffer.Release.trackCode := by rfl'
+theorem known_unmap : unmapBytes = Buffer.Pages.code := by rfl'
+theorem known_prefix : prefixBytes = [100,114,111,112,32] := by rfl
+
 /-- The same concrete snapshot supplies every checked range. -/
 structure Reviewed (image : Bytes) : Prop where
   body : (image.drop 4096).take code.length = code
@@ -50,6 +59,10 @@ structure Reviewed (image : Bytes) : Prop where
   lookup : (image.drop Score.atPC).take 22 = lookupBytes
   take : (image.drop Buffer.takePC).take 51 = takeBytes
   pick : (image.drop Buffer.pickPC).take 26 = pickBytes
+  destroy : (image.drop Buffer.Release.pc).take 122 = dropBytes
+  callback : (image.drop Buffer.Release.trackPC).take 18 = trackBytes
+  unmap : (image.drop Buffer.Pages.pc).take 32 = unmapBytes
+  label : (image.drop 0x3fdc).take 5 = prefixBytes
 
 variable {image : Bytes}
 
@@ -65,6 +78,10 @@ theorem Reviewed.buffers (p : Reviewed image) : Buffer.checks image = true := by
   simp [Buffer.checks,Buffer.lookup,p.lookup,known_lookup,p.take,known_take,p.pick,known_pick]
 
 open Buffer Shift
+
+theorem Reviewed.release (p : Reviewed image) : Release.checks image = true := by
+  simp [Release.checks,Pages.checks,p.destroy,p.callback,p.unmap,p.label,
+    known_drop,known_track,known_unmap,known_prefix]
 
 theorem checked_score (p : Reviewed image) {m d xs} (b : Borrowed m d xs)
     (f : Call.Frame) (ptr : (f 112).val = d.ptr) (scratch : Score.Slots) (s : State)
@@ -100,6 +117,43 @@ theorem checked_transfer (p : Reviewed image) {m rbp d xs i}
     f scratch s limit
   exact ⟨n,g,ran,moved,survived,proof⟩
 
+open Release
+
+theorem checked_destroy (p : Reviewed image) {m ids d xs count}
+    (ready : Ready m ids d xs) (enough : (requests d xs).length ≤ count)
+    (fits : count < modulus) :
+    let rs := requests d xs
+    ∃ n es, destroy image m d.ptr xs.length count = some (n,count-rs.length,es) ∧
+      es = events ids d xs ∧ log es = ((d.ptr :: xs.map owner).map ids).reverse ∧
+      Pages.Cleared m n rs ∧
+      rs.Pairwise (fun r q => ∀ a, Pages.covers r a → ¬Pages.covers q a) := by
+  exact ⟨_,_,destroy_ok p.release ready enough fits,rfl,log_order ready,
+    Pages.erase_ok m _,unique_pages ready⟩
+
+theorem checked_lifetime (p : Reviewed image) {m ids rbp d xs i count}
+    (stack : 272 ≤ rbp ∧ rbp < modulus) (ready : Ready m ids d xs)
+    (ptr : load m (rbp-24) = some d.ptr) (pos : load m (rbp-192) = some i)
+    (h : i < xs.length) (vacant : Vacant m d xs (rbp-272))
+    (space : StackSpace d xs (rbp-272)) (limit : xs[i].attacks.length ≤ 8192)
+    (enough : (requests d.shorter (xs.eraseIdx i)).length ≤ count) (fits : count < modulus)
+    (f : Call.Frame) (scratch : Score.Slots) (s : State) :
+    let rest := xs.eraseIdx i
+    let rs := requests d.shorter rest
+    ∃ n retired es g, pick image m rbp = some (.done n) ∧
+      Transferred m n d xs i (rbp-272) h ∧
+      destroy image n d.ptr rest.length count = some (retired,count-rs.length,es) ∧
+      log es = ((d.ptr :: rest.map owner).map ids).reverse ∧
+      Pages.Cleared n retired rs ∧
+      Survivor retired d rest (rbp-272) xs[i] ∧
+      rescore image retired (rbp-272) f scratch s = some (Call.midiPC + 40,g) ∧
+      (g 184).val = Examples.wins xs[i].attacks.length (Score.total xs[i].attacks)
+        (f 48).val (f 64).val ∧
+      leaf retired (rbp-272) = some (event ids xs[i].notes) :=
+  transfer_and_drop p.buffers p.release p.score p.rank stack ready ptr pos h vacant
+    space limit enough fits f scratch s
+
+#print axioms checked_destroy
+#print axioms checked_lifetime
 #print axioms checked_score
 #print axioms checked_miss
 #print axioms checked_transfer
