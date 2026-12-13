@@ -2,6 +2,8 @@
 
 Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
 
+**For the six-function example**, start with [the missing leap day](applications/calendar/README.md). Open [calendar.html](applications/calendar/calendar.html) locally, select **Year 4000 bug**, then try March 1. The two dates expose two different callers of the same faulty helper. The commands below check both this calendar and the smaller clock.
+
 **The first thing to review is the claim.** Picture a 24-hour clock with no dates, time zones or leap seconds. Given any second since midnight, advance exactly one minute, retaining the seconds. The input and output must each lie between 0 and 86,399 inclusive. A valid call must finish without a panic. If that isn't the intended behavior, even a flawless proof of it gives you the wrong program.
 
 ## 1. See a mistake that passes the type checker
@@ -27,6 +29,8 @@ python3 review.py
 
 Expect the five examples to return `59 42 1439 28 1`. The script checks the [clock implementation and its independent Rue specification](samples/seconds.ruex) on every input. Its third calculation splits time into minutes and seconds, advances the minute modulo 1,440, then puts the pieces back together. It also checks that the one-second mutation fails at midnight. This is a test of the source through a Python interpreter. You can read the whole calculation in `quick()`.
 
+The same command also compares [the calendar](applications/calendar/ordinal.ruex) with Python’s `datetime` at nine boundary inputs. It then changes the leap rule and shows that February 29 of year 4000 incorrectly returns zero instead of 1,460,664.
+
 ## 3. Replay the proof without building Rue
 
 Use [Lean](https://lean-lang.org/install/) with Lake and the toolchain in [lean-toolchain](formal/lean-toolchain). With `elan` installed, the first run can download Lean 4.33.1. On Linux or macOS, run the following command.
@@ -45,6 +49,12 @@ Three short passages are worth reading.
 
 The proof starts at the extracted scalar expression. A reviewer still trusts the extraction, the local checker and the chosen mathematical specification. To review someone else's change, keep your own checked-out copy of the verifier and Lean project. Supply the source and claim you intend to review. The [consumer](formal/CARRY.md) regenerates the proof and assembly locally. It never runs code supplied in a package.
 
+### Follow a call through the calendar proof
+
+1. Read `ordinal` in [Calendar.lean](formal/link/RueLink/Calendar.lean). It sums lengths of years and months. Compare it with the constant-time [Rue source](applications/calendar/ordinal.ruex).
+2. Find `all_dates` in the [certificate](applications/calendar/proof/Proof.lean). It covers every triple of 64-bit words, including impossible dates. The six calls are preserved in the emitted code. The verifier also rejects redirecting `before_year` to `leap`, even though both take one year.
+3. Find `reuse` in that certificate. [The replay](formal/link/experiment.py) applies the theorem to new bytes for `leap`. It also proves a concrete counterexample for the buggy version. Expect both the successful replacement and the counterexample in the output of `--lean`.
+
 ## 4. Rebuild from the repository
 
 This step needs the full checkout, x86-64 Linux, `cc` and the repository's [Rue setup](README.md#try-it). It also runs the earlier steps.
@@ -53,8 +63,10 @@ This step needs the full checkout, x86-64 Linux, `cc` and the repository's [Rue 
 python3 review.py --full
 ```
 
-Set `RUE` to the absolute path of your built original Rue compiler, or let the repository select it. To reuse a seed, add `--seed /path/to/ruex`. The rebuild must produce identical compiler binaries across the last two generations. The examples must agree across both native backends and the seed. Finally the compiler must reproduce every file of the clock package from source. The verified word code and its separate x86-64 translation must both pass exhaustive clock comparison.
+Set `RUE` to the absolute path of your built original Rue compiler, or let the repository select it. To reuse a seed, add `--seed /path/to/ruex`. The rebuild must produce identical compiler binaries across the last two generations. The examples must agree across both native backends and the seed. The compiler must reproduce every file of the clock and calendar packages from source. The verified word code and its separate x86-64 translation must both pass exhaustive clock comparison.
 
-**Where confidence stops.** The Lean proofs cover a pure, call-free scalar subset. The whole parser, type checker, native renderer, assembler and ABI remain outside that proof. No amount of clock testing proves them correct in general. The [extended audit](formal/CARRY.md#reproduce-the-experiments) checks additional functions, first faults, the proof's axiom dependencies and deliberately tampered packages.
+[The calendar sweep](applications/calendar/sweep.py) compares four native paths against Python on 3,720,790 inputs. It covers all valid dates plus invalid and high-word boundary cases. Expect a failure if any path is skipped or disagrees.
+
+**Where confidence stops.** The Lean proofs cover pure scalar expressions and [acyclic calls](formal/link/README.md#what-to-trust) in the extracted subset. The whole parser, type checker, native renderer, assembler and ABI remain outside that proof. No amount of clock testing proves them correct in general. The [extended audit](formal/CARRY.md#reproduce-the-experiments) checks additional functions, first faults, the proof's axiom dependencies and deliberately tampered packages.
 
 The normal compiler retains its runtime checks. Proof-carrying compilation is a separate, opt-in experiment.

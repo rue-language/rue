@@ -221,6 +221,14 @@ For scalar comparisons the target has only `u64` inputs and result, with no cons
 | Can a caller rely on the signature? | [Contract checks](native/verify.ruex) and [guard tests](test_contracts.py) | The checker can miss a proof or have a bug. The clock’s range still permits every second in the day. |
 | Can a function use that resource? | [Type and access checks](native/resolve.ruex), [console tests](test_effects.py) and [borrow tests](test_buffers.py) | Authority to write does not guarantee successful I/O. |
 | Does the program agree with the reference? | [Finite verification](README.md#executable-specifications-in-source) and [mutation tests](test_specs.py) | The reference or chosen domain can be wrong. Inspect the domain, especially the stream alphabet. |
-| Does a mathematical law hold for all allowed inputs? | [Lean proofs and replay](formal/README.md) for the extracted, pure, call-free scalar subset | The parser, native code generation, full type system and resource behavior remain outside the proof. |
+| Does a mathematical law hold for all allowed inputs? | [Lean proofs and replay](formal/README.md) for extracted pure scalar expressions and [acyclic calls](formal/link/README.md) | The parser, native code generation, full type system and resource behavior remain outside the proof. |
 
 To review the clock, start with [its source](samples/seconds.ruex), [mathematical law](formal/RueGold/Laws.lean) and [compiled bytecode proof](formal/examples/clock-plan/Proof.lean). Decide first whether the formula and domain capture the behavior you want. That decision is the part a successful verification run cannot make for you.
+
+## How verified calls compose
+
+Ordinary Rue permits recursion. The optional [linking experiment](formal/link/README.md) starts with a smaller domain. Select a pure `no_panic` function with `u64` inputs and result. Include every function it names, recursively, even in unreachable branches. Each one must belong to the same subset. Forward calls work, cycles fail, and each shared helper appears only once.
+
+A call evaluates its arguments from left to right in the caller's scope. The caller must establish every callee precondition on that path. A callee starts with fresh parameters, and the caller can use its declared result range. A safety proof works for any callee implementation satisfying that signature. An exact behavioral proof also requires a mathematical meaning for each helper.
+
+In [the calendar](applications/calendar/ordinal.ruex), `leap(year)` promises a word at most one. A function that always returns zero would satisfy that promise. The [calendar rule](formal/link/RueLink/Calendar.lean) tells both callers which years must receive a one. Try [changing one helper](applications/calendar/README.md) to see what evidence survives.

@@ -1,6 +1,8 @@
 # Experimental Rue compiler
 
-**Start here.** Read [the language reference](LANGUAGE.md) for five complete programs and a compact grammar. Follow [the guided review](REVIEW.md) to check the claims yourself. From this directory `python3 review.py` runs the examples and a clock mutation test with only Python. Open [clock.html](clock.html) locally to try the error interactively. Add `--lean` to the Python command to replay the [proof-carrying clock program](formal/CARRY.md) without building a Rue compiler.
+**Start here.** Read [the language reference](LANGUAGE.md) for five complete programs and a compact grammar. Follow [the guided review](REVIEW.md) to check the claims yourself. From this directory `python3 review.py` runs the examples and mutation tests with only Python. Add `--lean` to replay the proofs without building Rue.
+
+**Try [the missing leap day](applications/calendar/README.md).** Open [calendar.html](applications/calendar/calendar.html) locally and swap one helper shared by two callers. A wrong version passes the safety proof and 2,021 sample tests. Lean proves a specific wrong answer. A correct rewrite reuses five other functions’ proofs. [Verified calls](formal/link/README.md) connect the checked program to all 921 bytes of emitted word code across six functions.
 
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
 

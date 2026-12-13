@@ -74,3 +74,5 @@ The whole-filter reference covers single-column tables only. [evaluate.py](evalu
 The default run checks 2,597 inputs, including 2,048 UTF-8 probes, 256 seeded tables and a malformed version of each table. With `--stress`, six more inputs cover 50,000 rows, a 1 MiB field, 16,384 columns, a late duplicate key, exactly 64 MiB of output and one byte over. The last two checks need temporary disk space for 64 MiB. Both native backends matched all 2,603 cases. These finite checks leave other input combinations unproved.
 
 For a separate timing comparison, run `python3 applications/benchmark.py --frontend "$frontend"`. It uses the same cached stream adapter on both paths and checks output on every run. See the [measurements](../EXPERIMENTS.md#application-check).
+
+For an application with a mathematical proof across function calls, see [the Gregorian calendar](calendar/README.md).

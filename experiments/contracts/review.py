@@ -1,5 +1,7 @@
 """Review experimental Rue. The default requires only Python 3.9+."""
 import argparse
+from datetime import date
+import json
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +14,9 @@ from oracle import Program
 ROOT = Path(__file__).resolve().parent
 CLOCK = ROOT / "samples/seconds.ruex"
 PACKAGE = ROOT / "formal/examples/clock-plan"
+CALENDAR = ROOT / "applications/calendar"
+ORDINAL = CALENDAR / "ordinal.ruex"
+LINKED = CALENDAR / "proof"
 
 
 def require(condition, detail):
@@ -53,9 +58,26 @@ def quick():
     require(bad == 59 and reference.run("advance", 0) == 60, "mutation did not expose a wrong result")
     print("PASS  Intentional error caught at midnight. Expected 60, got 59, still within range.", flush=True)
 
+    source = ORDINAL.read_text(encoding="utf-8")
+    original = Program(source)
+    for args in [(1, 1, 1), (1900, 2, 29), (2000, 2, 29), (4000, 2, 29), (4000, 3, 1),
+                 (2025, 4, 31), (9999, 12, 31), (10000, 1, 1), (2**64-1, 1, 1)]:
+        try:
+            expected = date(*args).toordinal()
+        except (ValueError, OverflowError):
+            expected = 0
+        actual = original.run("ordinal", *args)
+        require(expected == actual, f"date {args} expected {expected}, got {actual}")
+    mutant = Program(source.replace("if year % 400 == 0",
+                                    "if year == 4000 { return 0; } if year % 400 == 0"))
+    wrong = mutant.run("ordinal", 4000, 2, 29)
+    want = date(4000, 2, 29).toordinal()
+    require(wrong == 0 and want > 0, "year 4000 mutation missed")
+    print(f"PASS  Calendar boundaries matched datetime. A bug in leap made 4000-02-29 return {wrong}"
+          f" instead of {want:,}.", flush=True)
 
-def proof(work):
-    sys.path.insert(0, str(ROOT / "formal"))
+
+def proof(work, build_object):
     import carry
     carry.build_lean()
     good = carry.verify(CLOCK, "advance", PACKAGE, law="advance")
@@ -75,9 +97,38 @@ def proof(work):
         raise RuntimeError("accepted corrupted word code")
     print("PASS  Lean rejected the one-byte change from 60 to 59 in a temporary copy.", flush=True)
 
+    import compose
+    compose.build_lean()
+    checked = compose.compose(ORDINAL, "ordinal", LINKED, law="calendar",
+                              output=work/"ordinal.o" if build_object else None)
+    print(f"PASS  Lean checked {checked['functions']} calendar functions, {checked['call_sites']} calls"
+          f" and {checked['code_bytes']} bytes for every triple of u64 inputs.", flush=True)
+    # Both targets accept a single year and return a word. The typed
+    # caller must still invoke the definition named in the source.
+    redirected = work / "redirected"
+    shutil.copytree(LINKED, redirected)
+    code = bytearray(carry.checked_bytes(redirected, "0.hex"))
+    call = code.index(b"\x05" + (1).to_bytes(8, "little") * 2)
+    code[call+1] = 5
+    (redirected / "0.hex").write_text(code.hex() + "\n")
+    try:
+        compose.compose(ORDINAL, "ordinal", redirected, law="calendar")
+    except carry.Mismatch as error:
+        require("unreachable unit" in str(error), f"unexpected rejection: {error}")
+    else:
+        raise RuntimeError("accepted a redirected call")
+    print("PASS  Rejected a call redirected from before_year to leap.", flush=True)
+    from experiment import callee_experiment
+    result = callee_experiment(work)
+    print(f"PASS  The faulty helper passed safety and {result['missed_by_samples']:,} sampled inputs."
+          " Lean proved the 4000-02-29 counterexample.")
+    print("PASS  The equivalent rewrite of leap reused the five other functions’ proofs.", flush=True)
+
 
 def full(work, seed):
     import carry
+    import compose
+    from experiment import sample_units, variant
     import rebuild
     from ruex import Compiler
     bootstrap = Compiler(work, seed)
@@ -101,6 +152,21 @@ def full(work, seed):
     carry.match_package(fresh, {p.name: p.read_bytes() for p in PACKAGE.iterdir()})
     print(f"PASS  Reproduced every file in the clock package. Compared {built['tested']:,} inputs",
           f"across {len(built['engines'])} execution paths.")
+    fresh = work / "calendar"
+    built = compose.compose(ORDINAL, "ordinal", fresh, law="calendar", frontend=frontend,
+                            seed=bootstrap.frontend)
+    carry.match_package(fresh, {p.name: p.read_bytes() for p in LINKED.iterdir()})
+    for key in ("rewrite", "bug"):
+        variant(work, sample_units(), key, native)
+    print(f"PASS  Reproduced the calendar package and checked {built['tested']:,} sample inputs.",
+          flush=True)
+    run = subprocess.run([sys.executable, CALENDAR / "sweep.py", "--frontend", frontend,
+                          "--seed", bootstrap.frontend, "--object", work / "ordinal.o"],
+                         stdout=subprocess.PIPE, timeout=240)
+    result = json.loads(run.stdout)
+    require(not run.returncode and result["status"] == "equal" and not result["skipped"], result)
+    print(f"PASS  Four native paths matched datetime on {result['cases']:,} inputs,"
+          f" including all {result['valid_dates']:,} valid dates.")
     print("The proof covers the word code. The x86-64 translation has execution tests.")
 
 
@@ -121,9 +187,15 @@ def main():
         raise RuntimeError("install Lean 4.33.1 with Lake or elan for proof replay")
     with tempfile.TemporaryDirectory(prefix="rue-review-") as temp:
         work = Path(temp)
-        proof(work)
-        if args.full:
-            full(work, args.seed)
+        sys.path.insert(0, str(ROOT / "formal"))
+        sys.path.insert(0, str(ROOT / "formal/link"))
+        from bridge import Mismatch
+        try:
+            proof(work, args.full)
+            if args.full:
+                full(work, args.seed)
+        except Mismatch as error:
+            raise SystemExit(f"DIFFERENT  {error}") from error
 
 
 if __name__ == "__main__":
