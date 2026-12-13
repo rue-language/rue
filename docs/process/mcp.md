@@ -336,9 +336,11 @@ atomically.
 - `delete {handle}`: removes the declaration, its leading comments and one
   adjacent blank line. Refused with `still-referenced`, listing up to 20 sites
   as the enclosing declaration's handle and `file:line`, while the compiler
-  records uses from text the transaction neither deletes nor rewrites. Uses it
-  does not record (constants, some type positions) surface as new diagnostics
-  in the check instead.
+  records uses from text the transaction neither deletes nor rewrites. As with
+  `rename`, same-named tokens the compiler does not resolve (constants, some
+  type positions, bodies no root reaches, programs with errors) refuse with
+  `unverified-sites` unless `unverified: "skip"` ignores them or `"include"`
+  counts them as uses.
 
 Snippets are parsed with the real parser before anything is applied, and
 overlapping ops are refused (`overlap`). Snippets are re-indented onto the
@@ -349,7 +351,20 @@ only when every touched declaration has the same token stream (ignoring
 comments and whitespace) before and after, and `may-change` otherwise.
 `changes` has one `{handle, change}` per declaration: `added`, `removed`,
 `signature` (header tokens changed), `body` (only body tokens changed) or
-`layout-only`. A refused commit carries the same receipt in `detail`.
+`layout-only`. `behaviour` is judged on every touched file: its declarations'
+tokens are compared before and after, so a token lost or merged anywhere (a
+neighbour swallowed by a trailing comment, say) is never `unchanged`, and
+unreported neighbours that changed appear in `changes`. Any refused result of a
+check carries the same receipt in `detail`.
+
+The compiler type-checks only functions a root reaches (`main`, exports,
+tests), so an inserted or edited function nothing calls would pass unchecked.
+`edit` lists those in `unchecked` and refuses `commit` while any remain, unless
+`allowUnchecked: true`. Inserted text keeps the file's line ending and tab
+indentation, and a snippet ending in a `//` comment is put on its own line.
+Module arguments match whole path components. `Type.name` selects a field and
+`Type::name` a method, so a field and a method may share a name; variants take
+either form.
 
 These tools add no work to compilation: the projection runs only when a tool
 asks for it.
