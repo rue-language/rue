@@ -83,10 +83,10 @@ def check_pins(source, spec, expect_source, expect_spec):
         raise Mismatch("Lean project differs from the requested SHA-256")
 
 
-def checked_bytes(folder):
-    path = folder / "code.hex"
+def checked_bytes(folder, name="code.hex"):
+    path = folder / name
     if not path.is_file() or path.is_symlink():
-        raise Mismatch("missing or linked code.hex")
+        raise Mismatch(f"missing or linked {name}")
     with path.open("rb") as f:
         raw = f.read(2 * MAX_PLAN_BYTES + 2)
     if not 3 <= len(raw) <= 2 * MAX_PLAN_BYTES + 1:

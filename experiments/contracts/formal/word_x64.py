@@ -13,6 +13,16 @@ FALSE_JUMP = {32: "jne", 33: "je", 34: "jae", 35: "ja", 36: "jbe", 37: "jb"}
 
 
 class _Body:
+    prefix = ""
+
+    def frame(self, arity):
+        # Slot zero starts at the top of the parameter snapshot.
+        return arity, tuple(range(arity, 0, -1))
+
+    def call(self, pos, available):
+        # The scalar format cannot call another body.
+        raise ValueError(f"invalid opcode 5 at plan byte {pos}")
+
     def __init__(self, plan, arity):
         if type(plan) is not bytes or not 1 <= len(plan) <= MAX_PLAN_BYTES:
             raise ValueError(f"expected 1 to {MAX_PLAN_BYTES} plan bytes")
@@ -20,8 +30,8 @@ class _Body:
         self.cursor = 0
         self.lines = []
         self.sites = []
-        # Slot zero starts at the top of the parameter snapshot.
-        self.block(arity, tuple(range(arity, 0, -1)), 0)
+        self.cost = 0
+        self.block(*self.frame(arity), 0)
         if self.cursor != len(plan):
             raise ValueError(f"trailing data at plan byte {self.cursor}")
 
@@ -48,6 +58,7 @@ class _Body:
         while True:
             pos = self.cursor
             op = self.read(1)
+            self.cost += 1
             available = height - (slots[0] if len(slots) > inherited else base)
             if op == 0:
                 if height != base + 1 or len(slots) != inherited:
@@ -75,6 +86,8 @@ class _Body:
                 emit([f"# plan {pos}: leave", "popq %rax", "movq %rax, (%rsp)"])
                 slots = slots[1:]
                 height -= 1
+            elif op == 5:
+                height += 1 - self.call(pos, available)
             elif op in ARITHMETIC or op in FALSE_JUMP:
                 if available < 2:
                     raise ValueError(f"missing operand at plan byte {pos}")
@@ -93,11 +106,12 @@ class _Body:
                         emit(["xorl %edx, %edx", "divq %rcx"])
                     emit(["pushq %rdx" if op == 20 else "pushq %rax"])
                 else:
-                    emit(["cmpq %rcx, %rax", f"{FALSE_JUMP[op]} .Lno_{pos}"])
+                    label = f"{self.prefix}{pos}"
+                    emit(["cmpq %rcx, %rax", f"{FALSE_JUMP[op]} .Lno_{label}"])
                     self.block(height, slots, nesting + 1)
-                    emit([f"jmp .Lend_{pos}", f".Lno_{pos}:"])
+                    emit([f"jmp .Lend_{label}", f".Lno_{label}:"])
                     self.block(height, slots, nesting + 1)
-                    emit([f".Lend_{pos}:"])
+                    emit([f".Lend_{label}:"])
                 height += 1
             else:
                 raise ValueError(f"invalid opcode {op} at plan byte {pos}")
@@ -126,8 +140,11 @@ def assembly(plan: bytes, ranges: list) -> str:
     a writable result. Result/input aliasing is allowed.
     """
     _check_ranges(ranges)
+    return _wrapper(ranges, _Body(plan, len(ranges)).lines)
+
+
+def _wrapper(ranges, body, helpers=()):
     arity = len(ranges)
-    body = _Body(plan, arity)
     lines = [".text", ".globl rue_checked", ".type rue_checked, @function", "rue_checked:",
              f"cmpq ${arity}, %rsi", "jne .Lreject", "testq %rdx, %rdx", "jz .Lreject"]
     if arity:
@@ -141,7 +158,7 @@ def assembly(plan: bytes, ranges: list) -> str:
         if hi < MAX:
             lines.extend([f"movabsq ${hi}, %rcx", "cmpq %rcx, %rax", "ja .Ldomain"])
         lines.append(f"movq %rax, {8*i}(%rsp)")
-    lines.extend(["movq %rdx, %r8", ".Lbody:", *body.lines,
+    lines.extend(["movq %rdx, %r8", ".Lbody:", *body,
                   ".Lreturn:", "popq %rax", "movq %rax, (%r8)", "xorl %eax, %eax"])
     if arity:
         lines.append(f"addq ${8*arity}, %rsp")
@@ -149,5 +166,5 @@ def assembly(plan: bytes, ranges: list) -> str:
     if any(lo or hi < MAX for lo, hi in ranges):
         lines.extend([".Ldomain:", f"addq ${8*arity}, %rsp"])
     lines.extend([".Lreject:", "movl $1, %eax", "ret", ".size rue_checked, .-rue_checked",
-                  '.section .note.GNU-stack,"",@progbits', ""])
+                  *helpers, '.section .note.GNU-stack,"",@progbits', ""])
     return "\n".join(lines)

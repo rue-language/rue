@@ -1,0 +1,1 @@
+{"function":"before_month","no_panic":true,"requires":[[1,9999],[1,12]],"ensures":[0,335],"body":["if","<=",["var",1],["lit",2],["bin","*",["bin","-",["var",1],["lit",1]],["lit",31]],["bin","+",["bin","+",["call",3,[["bin","-",["var",1],["lit",3]]]],["lit",59]],["call",5,[["var",0]]]]]}

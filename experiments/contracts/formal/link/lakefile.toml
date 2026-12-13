@@ -1,0 +1,13 @@
+name = "rue-link"
+defaultTargets = ["RueLink", "rue-link"]
+
+[[require]]
+name = "rue-gold"
+path = ".."
+
+[[lean_lib]]
+name = "RueLink"
+
+[[lean_exe]]
+name = "rue-link"
+root = "Main"

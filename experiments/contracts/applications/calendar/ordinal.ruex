@@ -1,0 +1,58 @@
+// Day 1 is January 1, year 1 in the proleptic Gregorian calendar.
+// An invalid year, month or day returns 0. All three inputs are words.
+fn ordinal(year:u64, month:u64, day:u64) -> u64 no_panic ensures result <= 3652200 {
+    if year == 0 { return 0; }
+    if year > 9999 { return 0; }
+    if month == 0 { return 0; }
+    if month > 12 { return 0; }
+    if day == 0 { return 0; }
+    if day > 31 { return 0; }
+    if day > days_in_month(year, month) { return 0; }
+    before_year(year) + before_month(year, month) + day
+}
+
+fn before_year(year:u64) -> u64 no_panic
+    requires year >= 1 requires year <= 9999 ensures result <= 3651800
+{
+    if year == 1 { return 0; }
+    let n = year - 1;
+    365 * n + n / 4 + n / 400 - n / 100
+}
+
+fn before_month(year:u64, month:u64) -> u64 no_panic
+    requires year >= 1 requires year <= 9999
+    requires month >= 1 requires month <= 12 ensures result <= 335
+{
+    if month <= 2 { return (month - 1) * 31; }
+    since_march(month - 3) + 59 + leap(year)
+}
+
+// Months from March to December follow two identical five-month runs.
+fn since_march(offset:u64) -> u64 no_panic
+    requires offset <= 9 ensures result <= 275
+{
+    (153 * offset + 2) / 5
+}
+
+fn days_in_month(year:u64, month:u64) -> u64 no_panic
+    requires year >= 1 requires year <= 9999
+    requires month >= 1 requires month <= 12
+    ensures result >= 28 ensures result <= 31
+{
+    if month == 2 { return 28 + leap(year); }
+    if month == 4 { return 30; }
+    if month == 6 { return 30; }
+    if month == 9 { return 30; }
+    if month == 11 { return 30; }
+    31
+}
+
+fn leap(year:u64) -> u64 no_panic
+    requires year >= 1 requires year <= 9999 ensures result <= 1
+{
+    if year % 400 == 0 { return 1; }
+    if year % 100 == 0 { return 0; }
+    if year % 4 == 0 { 1 } else { 0 }
+}
+
+fn main() -> u64 no_panic { ordinal(2000, 2, 29) }

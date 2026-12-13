@@ -1,0 +1,210 @@
+{
+  "ensures": [
+    0,
+    3652200
+  ],
+  "entry": "ordinal",
+  "files": {
+    "0.hex": "900369e0c7fd7c8151ac2c889663fb2056858700dde933f5b8afa552f5adc3b3",
+    "0.json": "a24d209728849796d518be181ff91f155c24f23e7fb39e343871c2d7eb01c65c",
+    "1.hex": "15057540659b277b9dee3d47579dd5d89e0a5632a60c8f3ea0a1879356c7803e",
+    "1.json": "95342728b453123251893488571a5e6572e2dd6f95758a56b8e81a33cb64cfd3",
+    "2.hex": "22a19992eb92fd0d9efdf91982e74c751a1e53e3a51c59f0bc7587521edd0bca",
+    "2.json": "facc0e65b18bd24736ef61d345d36657c1f5e86cef6f56aebe9ad65f570c78a8",
+    "3.hex": "67917c88ddb2dc8d44d0740e63463b94f82f0f994f7d0724785cb81b5d846d60",
+    "3.json": "8b23cdbcc1449d417d9d339e8eb1e9495383a99797f60120a51ec219b0e53f17",
+    "4.hex": "f4bea244b763e14bbc3122c6b08ba2a9517feaec93d6d53cc5b378c67d67a812",
+    "4.json": "7f3a9f0bbdeaa9c1adb87e92fe4ddaa2b0606b7f50793fb8d6fa7237ed530e1e",
+    "5.hex": "c98a4b6147b3ade0846c5d84bfca33e3229f4b5f9df5f2001ab86501fe5a8924",
+    "5.json": "a8c4df2bcea8676a30ed3410a3a023a5ab2afce01c583d0b7b3025301e880046",
+    "Proof.lean": "f719b1f20d7e9b6b4f6e890f7861b483ba9fcd0f953f86548c02ad8ef338b0e9",
+    "native.s": "c22a475b8918c521a72d64be7bf99cbec152a17558ef9d771369e8c19da3c1af"
+  },
+  "law": "calendar",
+  "requires": [
+    [
+      0,
+      18446744073709551615
+    ],
+    [
+      0,
+      18446744073709551615
+    ],
+    [
+      0,
+      18446744073709551615
+    ]
+  ],
+  "root": 0,
+  "schema": "rue.link.v1",
+  "source_sha256": "1a9d131026feae32075cff01f3e38aab117dfbcaec14049e8b6d75509793ee39",
+  "spec_sha256": "26155d086bfaa3e2917dadd6fa400cdbbb324bcdc94e71b9c00f948ee3bb8c37",
+  "units": [
+    {
+      "function": "leap",
+      "id": 5,
+      "plan_bytes": 130,
+      "sites": [
+        {
+          "offset": 18,
+          "op": "%"
+        },
+        {
+          "offset": 57,
+          "op": "%"
+        },
+        {
+          "offset": 96,
+          "op": "%"
+        }
+      ]
+    },
+    {
+      "function": "days_in_month",
+      "id": 4,
+      "plan_bytes": 187,
+      "sites": [
+        {
+          "arity": 1,
+          "offset": 37,
+          "op": "call",
+          "target": 5
+        },
+        {
+          "offset": 54,
+          "op": "+"
+        }
+      ]
+    },
+    {
+      "function": "before_year",
+      "id": 1,
+      "plan_bytes": 131,
+      "sites": [
+        {
+          "offset": 47,
+          "op": "-"
+        },
+        {
+          "offset": 67,
+          "op": "*"
+        },
+        {
+          "offset": 86,
+          "op": "/"
+        },
+        {
+          "offset": 87,
+          "op": "+"
+        },
+        {
+          "offset": 106,
+          "op": "/"
+        },
+        {
+          "offset": 107,
+          "op": "+"
+        },
+        {
+          "offset": 126,
+          "op": "/"
+        },
+        {
+          "offset": 127,
+          "op": "-"
+        }
+      ]
+    },
+    {
+      "function": "since_march",
+      "id": 3,
+      "plan_bytes": 40,
+      "sites": [
+        {
+          "offset": 18,
+          "op": "*"
+        },
+        {
+          "offset": 28,
+          "op": "+"
+        },
+        {
+          "offset": 38,
+          "op": "/"
+        }
+      ]
+    },
+    {
+      "function": "before_month",
+      "id": 2,
+      "plan_bytes": 124,
+      "sites": [
+        {
+          "offset": 37,
+          "op": "-"
+        },
+        {
+          "offset": 47,
+          "op": "*"
+        },
+        {
+          "offset": 67,
+          "op": "-"
+        },
+        {
+          "arity": 1,
+          "offset": 68,
+          "op": "call",
+          "target": 3
+        },
+        {
+          "offset": 94,
+          "op": "+"
+        },
+        {
+          "arity": 1,
+          "offset": 104,
+          "op": "call",
+          "target": 5
+        },
+        {
+          "offset": 121,
+          "op": "+"
+        }
+      ]
+    },
+    {
+      "function": "ordinal",
+      "id": 0,
+      "plan_bytes": 309,
+      "sites": [
+        {
+          "arity": 2,
+          "offset": 201,
+          "op": "call",
+          "target": 4
+        },
+        {
+          "arity": 1,
+          "offset": 238,
+          "op": "call",
+          "target": 1
+        },
+        {
+          "arity": 2,
+          "offset": 273,
+          "op": "call",
+          "target": 2
+        },
+        {
+          "offset": 290,
+          "op": "+"
+        },
+        {
+          "offset": 300,
+          "op": "+"
+        }
+      ]
+    }
+  ]
+}

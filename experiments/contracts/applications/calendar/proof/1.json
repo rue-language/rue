@@ -1,0 +1,1 @@
+{"function":"before_year","no_panic":true,"requires":[[1,9999]],"ensures":[0,3651800],"body":["if","==",["var",0],["lit",1],["lit",0],["let",["bin","-",["var",0],["lit",1]],["bin","-",["bin","+",["bin","+",["bin","*",["lit",365],["var",0]],["bin","/",["var",0],["lit",4]]],["bin","/",["var",0],["lit",400]]],["bin","/",["var",0],["lit",100]]]]]}

@@ -51,34 +51,39 @@ def bounds(predicates):
     return [lo, hi]
 
 
-def encode(term, scope):
+def encode(term, scope, symbols=None):
     tag, *args = term
     if tag == "number":
         return ["lit", args[0]]
     if tag == "name":
         return ["var", scope.index(args[0])]
+    if tag == "call" and symbols is not None:
+        name, actuals, bang, console = args
+        if bang or console or name not in symbols:
+            raise SourceError("unknown or effectful call")
+        return ["call", symbols[name], [encode(t, scope, symbols) for t in actuals]]
     if tag in ARITHMETIC:
-        return ["bin", tag, *(encode(t, scope) for t in args)]
+        return ["bin", tag, *(encode(t, scope, symbols) for t in args)]
     if tag == "block":
         bindings = []
         statements, result = args
         for kind, name, value in statements:
             if kind != "let":
                 raise SourceError("effect outside the scalar core")
-            bindings.append(encode(value, scope))
+            bindings.append(encode(value, scope, symbols))
             scope = [name, *scope]
-        result = encode(result, scope)
+        result = encode(result, scope, symbols)
         for value in reversed(bindings):
             result = ["let", value, result]
         return result
     if tag == "if":
         (cmp, a, b), yes, no = args
         if cmp in RELATION:
-            return ["if", cmp, *(encode(t, scope) for t in (a, b, yes, no))]
+            return ["if", cmp, *(encode(t, scope, symbols) for t in (a, b, yes, no))]
     raise SourceError(f"outside the scalar core: {tag}")
 
 
-def independent(program, name):
+def independent(program, name, symbols=None):
     fn = program.functions[name]
     if fn.bang or fn.console or fn.type_parameter or fn.result_type != "u64" or any(
             t != "u64" for t in fn.params.values()):
@@ -86,7 +91,7 @@ def independent(program, name):
     return {"function": name, "no_panic": fn.no_panic,
             "requires": [bounds((op, n) for arg, op, n in fn.requires if arg == p)
                          for p in fn.params],
-            "ensures": bounds(fn.ensures), "body": encode(fn.body, list(fn.params))}
+            "ensures": bounds(fn.ensures), "body": encode(fn.body, list(fn.params), symbols)}
 
 
 def wire(core):
@@ -154,6 +159,11 @@ def render(term):
     tag, *args = term
     if tag in ("lit", "var"):
         return f"(.{tag} {numeral(args[0])})"
+    if tag == "call":
+        tail = ".nil"
+        for arg in reversed(args[1]):
+            tail = f"(.cons {render(arg)} {tail})"
+        return f"(.call {numeral(args[0])} {tail})"
     if tag == "let":
         return f"(.letE {render(args[0])} {render(args[1])})"
     if tag == "bin":
@@ -247,14 +257,14 @@ def certificate(core, law=None, reference=None, plan=None):
     return "\n".join([*lines, "end Replay", ""])
 
 
-def replay(work, proof):
+def replay(work, proof, *, project=HERE):
     path = work / "Replay.lean"
     path.write_text(proof, encoding="utf-8")
     # Give Lake and its Lean child a single deadline. No GNU timeout
     # dependency for reviewers on macOS.
     command = ["lake", "env", "lean", "-M", "1536", "-s", "65536",
                "-DwarningAsError=true", path.resolve()]
-    with subprocess.Popen(command, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    with subprocess.Popen(command, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           start_new_session=True) as run:
         try:
             log, _ = run.communicate(timeout=45)

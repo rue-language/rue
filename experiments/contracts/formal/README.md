@@ -2,6 +2,8 @@
 
 For a guided first run, see [how to review Rue](../REVIEW.md). The [proof-carrying compiler](CARRY.md) now proves the behavior of the exact unchecked word bytes as well as the scalar expression. You can verify a [complete example](examples/clock-plan/claim.json) without a Rue compiler.
 
+For programs with calls, see the [linked specification](link/README.md) and the [Gregorian calendar](../applications/calendar/README.md). That project extends the scalar model with acyclic calls, a proof for installing each function and behavioral laws that compose. The remainder of this guide describes the original single-function project.
+
 Start with [the clock](../samples/seconds.ruex). One function subtracts 86,340 near midnight and adds 60 otherwise. Its isolated Rue `spec` uses a remainder. The specification in [Laws.lean](RueGold/Laws.lean) asks a third question in mathematical naturals.
 
 ```lean

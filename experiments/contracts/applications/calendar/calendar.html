@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rue · The missing leap day</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#112f2e;--muted:#46625c;--line:#cedbd2;--green:#006953;--paper:#faf9f3;--warn:#a13013;--mono:ui-monospace,monospace}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1000px;width:92%;margin:24px auto 65px}
+header,.row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header{border-bottom:1px solid #95aaa2;padding:0 0 10px}
+header b{font:bold italic 36px Georgia,serif;letter-spacing:-2px}
+small,label,.label{display:block;font:600 12px/1.4 var(--mono);letter-spacing:1px;text-transform:uppercase}
+h1,h2{font:normal clamp(38px,6vw,64px)/1.07 Georgia,serif;letter-spacing:-.038em;margin:28px 0 10px}
+h2{font-size:30px;margin:0 0 12px}
+p{margin:6px 0 16px;max-width:76ch}
+.panel{margin:24px 0;display:grid;grid-template-columns:1.25fr 1fr;background:white;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.panel section{padding:26px 28px;min-width:0}
+.fields{display:grid;grid-template-columns:1.32fr 1fr 1fr;gap:12px}
+input,button{border-radius:5px;border:1px solid #96b1a8;color:var(--ink);background:white}
+input{width:100%;font:22px/1.4 var(--mono);margin-top:6px;padding:6px 10px}
+input:focus,button:focus-visible{outline:3px solid #71b8a0;outline-offset:2px}
+button{padding:8px 12px;cursor:pointer;font:bold 14px/1.4 system-ui,sans-serif}
+button:hover{background:#ebf5ef}
+button[aria-pressed=true]{background:var(--green);color:white;border-color:var(--green)}
+#bug[aria-pressed=true]{background:var(--warn);border-color:var(--warn)}
+.buttons{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px}
+#examples{margin:10px 0 22px}
+#examples button{padding:4px 6px;font:13px/1.4 var(--mono);background:#eff5f0;border:1px solid transparent;color:var(--green)}
+#examples button:hover{border-color:var(--green)}
+code,pre{font:14px/1.5 var(--mono);overflow-wrap:anywhere}
+pre{background:#f6f5ed;padding:11px 13px;margin:13px 0 0;white-space:pre-wrap;border-left:3px solid #c4ae73}
+.results{background:#113c35;color:white;display:flex;flex-direction:column;justify-content:center;gap:6px}
+.results small{color:#a8d5c6}
+output{display:block;font:clamp(30px,4.5vw,44px)/1.25 var(--mono);letter-spacing:-.05em}
+#actual{color:#b9f4d6}
+#status{border-top:1px solid #648a7e;padding-top:13px;margin:10px 0 0;color:#b9f4d6}
+.results.error{background:#50251f}
+.error #actual,.error #status{color:#ffcfad}
+.error #status{border-color:#ab796c}
+.error small{color:#edd9d3}
+.split{display:grid;grid-template-columns:1.25fr 1fr;gap:36px;margin-top:30px}
+.split section{min-width:0}
+#trace{padding:0;margin:12px 0 5px;list-style:none}
+#trace li{border-top:1px solid var(--line);display:flex;justify-content:space-between;padding:10px 0;padding-left:calc(var(--indent)*18px);gap:6px;font:15px/1.45 var(--mono)}
+#trace span{overflow-wrap:anywhere}
+#trace strong{color:var(--green)}
+#trace li.changed strong,#trace li.changed span{color:var(--warn)}
+#trace span.nested:before{content:'↳ ';color:#67867c}
+#explain{color:var(--muted);font-size:14px}
+#check{max-width:none;border-top:1px solid var(--line);padding-top:14px;margin:23px 0 10px;color:var(--muted);font-size:14px}
+#check code{color:var(--green);font-weight:bold}
+@media(max-width:800px){.panel,.split{grid-template-columns:1fr}.split{gap:22px}.panel section{padding:20px}.results{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}#status{grid-column:span 2}output{font-size:clamp(22px,6vw,36px)}}
+@media(max-width:460px){button{font-size:13px;padding:7px 8px}.panel section{padding:16px}.fields{gap:8px}#trace li{font-size:13px;padding-left:calc(var(--indent)*10px)}header small{font-size:10px}.results small{font-size:10px}h1{margin-top:22px}}
+</style>
+<main>
+<header><b>Rue</b><small>Language experiment &nbsp; / &nbsp; Verified calls</small></header>
+<h1>The missing leap day</h1>
+<p>How can a safe program lose a day? Choose <strong>Year 4000 bug</strong> to replace one helper. See how a single wrong answer changes the date calculation.</p>
+<div class="panel">
+<section aria-label="Choose a date and implementation">
+<div class="fields">
+<label>Year<input id="year" inputmode="numeric" value="4000"></label>
+<label>Month<input id="month" inputmode="numeric" value="2"></label>
+<label>Day<input id="day" inputmode="numeric" value="29"></label>
+</div>
+<div class="buttons" id="examples">
+<button>1900-02-29</button><button>2000-02-29</button><button>4000-02-29</button><button>4000-03-01</button><button>9999-12-31</button>
+</div>
+<small>Change one line in leap(year)</small>
+<div class="buttons" id="options">
+<button id="original" aria-pressed="true">Original</button>
+<button id="rewrite" aria-pressed="false">Valid rewrite</button>
+<button id="bug" aria-pressed="false">Year 4000 bug</button>
+</div>
+<pre id="delta"></pre>
+</section>
+<section class="results" aria-label="Comparison" aria-live="polite">
+<div><small>Rue day number</small><output id="actual"></output></div>
+<div><small>Calendar rule</small><output id="expected"></output></div>
+<p id="status"></p>
+</section>
+</div>
+<div class="split">
+<section>
+<h2>Calls made for this date</h2>
+<ol id="trace"></ol>
+<div id="explain"></div>
+</section>
+<section>
+<h2>What the proof says</h2>
+<p id="claim"></p>
+<p>Day 1 is January 1 of year 1. The rule adds up all completed years, then the completed months, then the day. Invalid dates and years outside 1–9999 give zero.</p>
+</section>
+</div>
+<p id="check">This page runs the compiler’s word code locally in JavaScript. The displayed proof results come from a separate Lean run. To check all three versions, run <code>python3 review.py --lean</code> in the experiment directory.</p>
+</main>
+<script>
+"use strict";
+const plans = {"original": ["0200000000000000000100000000000000002001000000000000000000020000000000000000010f2700000000000024010000000000000000000201000000000000000100000000000000002001000000000000000000020100000000000000010c0000000000000024010000000000000000000202000000000000000100000000000000002001000000000000000000020200000000000000011f000000000000002401000000000000000000020200000000000000020000000000000000020100000000000000050400000000000000020000000000000024010000000000000000000200000000000000000501000000000000000100000000000000020000000000000000020100000000000000050200000000000000020000000000000010020200000000000000100000000000000000", "02000000000000000001010000000000000020010000000000000000000200000000000000000101000000000000001103016d0100000000000002000000000000000012020000000000000000010400000000000000131002000000000000000001900100000000000013100200000000000000000164000000000000001311040000", "0201000000000000000102000000000000002302010000000000000001010000000000000011011f000000000000001200020100000000000000010300000000000000110503000000000000000100000000000000013b00000000000000100200000000000000000505000000000000000100000000000000100000", "01990000000000000002000000000000000012010200000000000000100105000000000000001300", "02010000000000000001020000000000000020011c000000000000000200000000000000000505000000000000000100000000000000100002010000000000000001040000000000000020011e000000000000000002010000000000000001060000000000000020011e000000000000000002010000000000000001090000000000000020011e0000000000000000020100000000000000010b0000000000000020011e0000000000000000011f00000000000000000000000000", "02000000000000000001900100000000000014010000000000000000200101000000000000000002000000000000000001640000000000000014010000000000000000200100000000000000000002000000000000000001040000000000000014010000000000000000200101000000000000000001000000000000000000000000"], "bug": "02000000000000000001a00f00000000000020010000000000000000000200000000000000000190010000000000001401000000000000000020010100000000000000000200000000000000000164000000000000001401000000000000000020010000000000000000000200000000000000000104000000000000001401000000000000000020010100000000000000000100000000000000000000000000", "rewrite": "02000000000000000001900100000000000014010000000000000000200101000000000000000002000000000000000001640000000000000014010000000000000000200100000000000000000002000000000000000001040000000000000014010000000000000000210100000000000000000001010000000000000000000000"};
+const names = ["ordinal","before_year","before_month","since_march","days_in_month","leap"];
+const max = (1n << 64n) - 1n;
+const byId = id => document.getElementById(id);
+const fields = ["year","month","day"].map(byId);
+const format = n => n.toLocaleString("en-US");
+const descriptions = {
+  original: ["if year % 4 == 0 { 1 } else { 0 }",
+    "All six functions together give the Gregorian day number for every triple of 64-bit inputs. Two callers rely on leap. February uses it to check the day. Later months use it to count past February."],
+  rewrite: ["if year % 4 != 0 { 0 } else { 1 }",
+    "Flipping the test and swapping its answers changes the bytes. Lean checked this helper against the same rule, then reused the other five functions’ proofs. Every input still gets the same answer."],
+  bug: ["if year == 4000 { return 0; }",
+    "The new first line passes the safety proof and all 2,021 sample tests. Lean proved a counterexample. February 29 of year 4000 returns zero. Try March 1 to see a different caller use the same faulty helper."]
+};
+let mode = "original";
+
+// Read literal compiler output. A branch contains two terminated blocks.
+function decode(hex) {
+  const bytes = new DataView(Uint8Array.from(hex.match(/../g), s => parseInt(s,16)).buffer);
+  let at = 0;
+  function word() { const n = bytes.getBigUint64(at,true); at += 8; return n; }
+  function block() {
+    const instructions = [];
+    while (true) {
+      const op = bytes.getUint8(at++);
+      if (!op) return instructions;
+      if (op === 1 || op === 2) instructions.push([op,word()]);
+      else if (op === 5) instructions.push([op,Number(word()),Number(word())]);
+      else if (op >= 32 && op <= 37) instructions.push([op,block(),block()]);
+      else if (op === 3 || op === 4 || (op >= 16 && op <= 20)) instructions.push([op]);
+      else throw Error("Unknown instruction");
+    }
+  }
+  const result = block();
+  if (at !== bytes.byteLength) throw Error("Trailing bytes");
+  return result;
+}
+const bodies = plans.original.map(decode);
+const leaves = {original:bodies[5], rewrite:decode(plans.rewrite), bug:decode(plans.bug)};
+const math = [(a,b)=>a+b,(a,b)=>a-b,(a,b)=>a*b,(a,b)=>a/b,(a,b)=>a%b];
+const compare = [(a,b)=>a===b,(a,b)=>a!==b,(a,b)=>a<b,(a,b)=>a<=b,(a,b)=>a>b,(a,b)=>a>=b];
+
+function execute(args, choice) {
+  const trace = [];
+  function call(id,params,depth) {
+    const row = {id,params,depth};
+    trace.push(row);
+    const slots = params.slice(), stack = [];
+    function run(block) {
+      for (const [op,p,q] of block) {
+        if (op === 1) stack.push(p);
+        else if (op === 2) stack.push(slots[Number(p)]);
+        else if (op === 3) slots.unshift(stack.pop());
+        else if (op === 4) slots.shift();
+        else if (op === 5) stack.push(call(p,stack.splice(stack.length-q,q),depth+1));
+        else {
+          const b = stack.pop(), a = stack.pop();
+          if (op < 32) stack.push(BigInt.asUintN(64,math[op-16](a,b)));
+          else run(compare[op-32](a,b) ? p : q);
+        }
+      }
+    }
+    run(id === 5 ? leaves[choice] : bodies[id]);
+    if (stack.length !== 1) throw Error("Invalid return frame");
+    row.value = stack.pop();
+    return row.value;
+  }
+  return {answer:call(0,args,0),trace};
+}
+
+// Deliberately use a slow sum and a month table, independent of Rue.
+function ordinal([year,month,day]) {
+  if (year<1n || year>9999n || month<1n || month>12n || day<1n || day>31n) return 0n;
+  const y=Number(year), m=Number(month), d=Number(day);
+  const leap = n => n%4===0 && (n%100!==0 || n%400===0);
+  const lengths = [31,leap(y)?29:28,31,30,31,30,31,31,30,31,30,31];
+  if (d>lengths[m-1]) return 0n;
+  let n=d;
+  for (let i=1;i<y;i++) n += leap(i)?366:365;
+  for (let i=0;i<m-1;i++) n += lengths[i];
+  return BigInt(n);
+}
+
+function refresh() {
+  const results = document.querySelector(".results");
+  const values = fields.map(f=>f.value);
+  const list = byId("trace");
+  list.replaceChildren();
+  byId("explain").textContent = "";
+  byId("delta").textContent = descriptions[mode][0];
+  byId("claim").textContent = descriptions[mode][1];
+  if (values.some(v=>!/^\d{1,20}$/.test(v) || BigInt(v)>max)) {
+    results.classList.add("error");
+    byId("actual").textContent = byId("expected").textContent = "—";
+    byId("status").textContent = "Enter three whole numbers from 0 to " + format(max) + ".";
+    return;
+  }
+  const args = values.map(BigInt);
+  const {answer,trace} = execute(args,mode);
+  const expected = ordinal(args);
+  const previous = execute(args,"original").trace;
+  const same = answer === expected;
+  byId("actual").textContent = format(answer);
+  byId("expected").textContent = format(expected);
+  results.classList.toggle("error",!same);
+  byId("status").textContent = !same ?
+    (answer===0n ? "Mismatch. Rue rejected a valid leap day." : "Mismatch. Rue is one day behind.") :
+    (expected===0n ? "Match. Both reject this date." : "Match. Both give the same day number.");
+  for (const row of trace) {
+    const li=document.createElement("li"), name=document.createElement("span"), value=document.createElement("strong");
+    li.style.setProperty("--indent",row.depth);
+    const baseline = previous.find(entry=>entry.id===row.id);
+    if (baseline && baseline.value!==row.value) li.className="changed";
+    name.textContent=names[row.id]+"("+row.params.join(", ")+")";
+    if (row.depth) name.className="nested";
+    value.textContent=format(row.value);
+    li.append(name,value);
+    list.append(li);
+  }
+  byId("explain").textContent = same ?
+    "Indented calls run inside the function above them. Each value on the right is a return value." :
+    "Highlighted values differ from the original." + (trace.length<previous.length ? " The zero return skips the remaining calls." : "");
+}
+for (const input of fields) input.addEventListener("input",refresh);
+for (const button of document.querySelectorAll("#examples button")) button.onclick=()=>{
+  button.textContent.split("-").forEach((v,i)=>fields[i].value=String(Number(v)));
+  refresh();
+};
+for (const button of document.querySelectorAll("#options button")) button.onclick=()=>{
+  byId(mode).setAttribute("aria-pressed","false");
+  mode=button.id;
+  button.setAttribute("aria-pressed","true");
+  refresh();
+};
+refresh();
+</script>
+</html>

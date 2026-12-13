@@ -1,0 +1,1 @@
+{"function":"days_in_month","no_panic":true,"requires":[[1,9999],[1,12]],"ensures":[28,31],"body":["if","==",["var",1],["lit",2],["bin","+",["lit",28],["call",5,[["var",0]]]],["if","==",["var",1],["lit",4],["lit",30],["if","==",["var",1],["lit",6],["lit",30],["if","==",["var",1],["lit",9],["lit",30],["if","==",["var",1],["lit",11],["lit",30],["lit",31]]]]]]}

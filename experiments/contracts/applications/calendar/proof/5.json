@@ -1,0 +1,1 @@
+{"function":"leap","no_panic":true,"requires":[[1,9999]],"ensures":[0,1],"body":["if","==",["bin","%",["var",0],["lit",400]],["lit",0],["lit",1],["if","==",["bin","%",["var",0],["lit",100]],["lit",0],["lit",0],["if","==",["bin","%",["var",0],["lit",4]],["lit",0],["lit",1],["lit",0]]]]}
