@@ -491,8 +491,75 @@ def output_limit_test():
         close(process)
 
 
+CAPTURE_SOURCE = """enum E { A, B(i32, i32) }
+
+fn f(n: i32) -> i32 {
+    let m = 2;
+    let k = 10;
+    {
+        let j = 100;
+        n + m + k + j
+    }
+}
+
+fn g(e: E, x: i32) -> i32 {
+    match e {
+        E.A => x,
+        E.B(p, q) => p + q + x,
+    }
+}
+
+fn main() -> i32 {
+    let r = f(1) + g(E.B(1, 2), 3);
+    let out: i32 = r % 7;
+    out
+}
+"""
+
+
+def program_call(process, request_id, name, arguments, timeout=60):
+    send(process, tool_call(request_id, name, arguments))
+    return assert_tool_views(receive_id(process, request_id, timeout=timeout))
+
+
+def rename_capture_tests(process, directory):
+    """A rename whose new name another declaration already binds at a use is refused."""
+    main = pathlib.Path(directory) / "capture" / "main.rue"
+    main.parent.mkdir()
+    main.write_text(CAPTURE_SOURCE, encoding="utf-8")
+
+    def rename(request_id, line, column, new_name):
+        return program_call(process, request_id, "rename", {
+            "root": str(main), "path": str(main), "line": line, "column": column, "newName": new_name,
+        })
+
+    # `k` -> `j`: the inner `j` would capture the renamed `k` in `n + m + k + j`.
+    # `m` -> `n` and `n` -> `m`: the parameter and the local swap identities.
+    for request_id, line, column, new_name in [
+        ("capture-inner", 5, 9, "j"), ("capture-param", 4, 9, "n"), ("capture-local", 3, 6, "m"),
+    ]:
+        result = rename(request_id, line, column, new_name)
+        assert result["refused"] == "capture", result
+        assert pathlib.Path(result["detail"]["path"]).resolve() == main.resolve(), result
+    # A variant-pattern binding has no declaration site the projection reports.
+    result = rename("payload-binding", 15, 22, "x")
+    assert result["refused"] == "no-declaration-site", result
+    # The same local under a fresh name is accepted, and the dry run writes nothing.
+    result = rename("fresh-name", 5, 9, "kk")
+    assert "refused" not in result, result
+    assert main.read_text(encoding="utf-8") == CAPTURE_SOURCE
+
+
+def program_tool_tests():
+    process = server()
+    with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
+        rename_capture_tests(process, directory)
+    close(process)
+
+
 def main():
     protocol_and_real_producer_tests()
+    program_tool_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()
 

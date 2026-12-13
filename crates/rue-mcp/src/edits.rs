@@ -154,6 +154,136 @@ fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Where `offset` in the original text lands after `edits`, or the edit it
+/// falls inside.
+enum Mapped {
+    At(u32),
+    Inside(u32, u32),
+}
+
+fn map_offset(edits: &[TextEdit], offset: u32) -> Mapped {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if offset < edit.start {
+            break;
+        }
+        let new_start = (edit.start as i64 + delta) as u32;
+        let new_end = new_start + edit.text.len() as u32;
+        if offset < edit.end || (offset == edit.start && edit.start == edit.end) {
+            return Mapped::Inside(new_start, new_end);
+        }
+        delta += edit.text.len() as i64 - (edit.end - edit.start) as i64;
+    }
+    Mapped::At((offset as i64 + delta) as u32)
+}
+
+/// The first resolved site whose declaration differs after the edit, or
+/// `None` when every site of the user's files still resolves the same way.
+/// Positions are compared by path relative to the program directory, so the
+/// overlay copy and the original line up.
+fn resolution_change(
+    before: &Analysis,
+    after: &Analysis,
+    base: &Path,
+    overlay_dir: &Path,
+    edits_by_path: &BTreeMap<PathBuf, Vec<TextEdit>>,
+) -> Option<Value> {
+    let relative = |physical: &Path, root: &Path| {
+        let canonical = std::fs::canonicalize(physical).unwrap_or_else(|_| physical.to_path_buf());
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        canonical.strip_prefix(&root).ok().map(Path::to_path_buf)
+    };
+    let mut after_files = BTreeMap::new();
+    for info in after.files.iter().filter(|info| !info.is_std) {
+        if let Some(path) = relative(&info.physical, overlay_dir) {
+            after_files.insert(path, info.file);
+        }
+    }
+    // Declaration of each site in the edited program, by file and start.
+    // One token can carry two sites (a shorthand field initialiser is also a
+    // read of the local), so each position keeps every declaration.
+    let mut after_sites: BTreeMap<(u32, u32), Vec<Option<(u32, u32)>>> = BTreeMap::new();
+    for site in after.sites.iter().filter(|site| site.exact) {
+        let declaration = after
+            .declaration_names
+            .get(&site.target)
+            .map(|(file, start, _)| (*file, *start));
+        after_sites
+            .entry((site.file, site.start))
+            .or_default()
+            .push(declaration);
+    }
+    let empty = Vec::new();
+    // Map a position of the original program into the edited one.
+    let locate = |file: u32, offset: u32| -> Option<(u32, Mapped)> {
+        let info = before.file(file)?;
+        let rel = relative(&info.physical, base)?;
+        let after_file = *after_files.get(&rel)?;
+        let canonical =
+            std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+        let edits = edits_by_path.get(&canonical).unwrap_or(&empty);
+        Some((after_file, map_offset(edits, offset)))
+    };
+    let describe = |file: u32, offset: u32, why: &str| {
+        let info = before.file(file)?;
+        let (line, column) = info.line_col(offset);
+        Some(
+            json!({"path": info.path, "line": line, "column": column, "problem": why, "text": info.line_text(line).trim()}),
+        )
+    };
+    for site in before.sites.iter().filter(|site| site.exact) {
+        if before.file(site.file).is_none_or(|info| info.is_std) {
+            continue;
+        }
+        let Some(&(decl_file, decl_start, _)) = before.declaration_names.get(&site.target) else {
+            continue;
+        };
+        let Some((after_file, at)) = locate(site.file, site.start) else {
+            continue;
+        };
+        let expected = match locate(decl_file, decl_start) {
+            Some((file, Mapped::At(offset))) => Some((file, offset, offset)),
+            Some((file, Mapped::Inside(start, end))) => Some((file, start, end)),
+            // A declaration outside the user's files (std) does not move.
+            None => None,
+        };
+        let resolves_as_expected = |declaration: &Option<(u32, u32)>| match (declaration, expected)
+        {
+            (Some((file, start)), Some((expected_file, low, high))) => {
+                *file == expected_file && low <= *start && *start <= high
+            }
+            // A standard-library declaration: compare by the unchanged target.
+            (Some(_), None) | (None, _) => true,
+        };
+        match at {
+            Mapped::At(offset) => match after_sites.get(&(after_file, offset)) {
+                Some(declarations) if declarations.iter().any(resolves_as_expected) => {}
+                Some(_) => {
+                    return describe(
+                        site.file,
+                        site.start,
+                        "now refers to a different declaration",
+                    );
+                }
+                None => return describe(site.file, site.start, "no longer resolves"),
+            },
+            Mapped::Inside(low, high) => {
+                let found = after_sites
+                    .range((after_file, low)..(after_file, high))
+                    .any(|(_, declarations)| declarations.iter().any(resolves_as_expected));
+                if !found {
+                    return describe(
+                        site.file,
+                        site.start,
+                        "the edited name refers to a different declaration",
+                    );
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Check `changes` in the overlay and, with `commit`, write them when the
 /// check finds no new diagnostics and no file changed since `analysis`.
 pub(crate) fn check_and_apply(
@@ -162,6 +292,7 @@ pub(crate) fn check_and_apply(
     changes: Vec<FileChange>,
     commit: bool,
     full_diff: bool,
+    preserve_resolution: bool,
 ) -> Result<Vec<(&'static str, Value)>, Refusal> {
     let started = Instant::now();
     let mut edited = Vec::new();
@@ -258,6 +389,33 @@ pub(crate) fn check_and_apply(
             result
         }
     };
+    let overlay_dir = overlay.dir.path().to_path_buf();
+    // A rename or signature change must not change what any other name means:
+    // every site resolved before the edit must resolve to the same
+    // declaration after it (ADR-0099 Phase 4).
+    if preserve_resolution && let Ok(after) = &check {
+        let edits_by_path = changes
+            .iter()
+            .map(|(physical, _, _, edits)| {
+                let mut edits = edits.clone();
+                edits.sort_by_key(|edit| edit.start);
+                (
+                    std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
+                    edits,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        if let Some(problem) =
+            resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path)
+        {
+            program.overlay = None;
+            return Err(Refusal::new(
+                "capture",
+                "the edit changes what an existing name refers to; nothing was written",
+            )
+            .with(problem));
+        }
+    }
     let after = match check {
         Ok(after) => diagnostic_keys(&after.rejected),
         Err(refusal) => {
