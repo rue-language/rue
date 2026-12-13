@@ -94,6 +94,10 @@ pub(crate) struct FileInfo {
     pub(crate) path: String,
     pub(crate) physical: PathBuf,
     pub(crate) is_std: bool,
+    /// Whether tools may match in and write to the file: it is under the
+    /// root's directory and is not part of the standard library. Files
+    /// whose location cannot be established are never editable.
+    pub(crate) editable: bool,
     /// The module's logical path, as declarations name it.
     logical: String,
     module: rue_compiler::SyntaxModuleView,
@@ -259,6 +263,26 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
                 .collect::<Vec<_>>()
         )));
     }
+    let root_dir = host
+        .root_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let options = CompileOptions::default();
+    let mut resolved = ResolvedUses::default();
+    let mut failures = Vec::new();
+    for (name, selection) in [
+        ("executable", RootSelection::Executable),
+        ("tests", RootSelection::Tests),
+    ] {
+        match host.unstable_resolved_uses(&options, &[selection]) {
+            Ok(uses) => merge(&mut resolved, uses),
+            Err(errors) => failures.push((name, errors)),
+        }
+    }
+    // Read the published syntax only after analysing: analysis acquires the
+    // standard-library modules the program reaches, and they must be listed
+    // (and classified) on the first call too.
     let syntax = host
         .syntax()
         .ok_or_else(|| Refusal::new("not-parsed", "no published syntax for the program"))?;
@@ -276,28 +300,16 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
             path: display_path(&physical),
             physical,
             is_std: false,
+            editable: false,
             logical: String::new(),
             module,
             line_starts,
         });
     }
-    let root_dir = host
-        .root_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let options = CompileOptions::default();
-    let mut resolved = ResolvedUses::default();
-    let mut rejected = Vec::new();
-    for (name, selection) in [
-        ("executable", RootSelection::Executable),
-        ("tests", RootSelection::Tests),
-    ] {
-        match host.unstable_resolved_uses(&options, &[selection]) {
-            Ok(uses) => merge(&mut resolved, uses),
-            Err(errors) => rejected.push((name, render_errors(&errors, &files))),
-        }
-    }
+    let rejected = failures
+        .into_iter()
+        .map(|(name, errors)| (name, render_errors(&errors, &files)))
+        .collect::<Vec<_>>();
     for module in &resolved.modules {
         if let Some(info) = files.iter_mut().find(|info| info.file == module.file) {
             let physical = PathBuf::from(&*module.physical_path);
@@ -322,8 +334,28 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
         .filter(|module| module.is_standard_library)
         .map(|module| module.file)
         .collect::<BTreeSet<_>>();
+    // The projection only lists modules when a root analyses, so the std
+    // and project boundaries are also drawn from the paths themselves.
+    let canonical_dir = |path: &Path| std::fs::canonicalize(path).ok();
+    let std_root = std::env::var_os("RUE_STD_PATH")
+        .map(PathBuf::from)
+        .and_then(|path| canonical_dir(&path));
+    let project_root = canonical_dir(&root_dir);
     for info in &mut files {
-        info.is_std = std_files.contains(&info.file);
+        // Standard-library modules the toolchain provides have virtual paths.
+        if !info.physical.is_absolute() && !info.physical.starts_with("\0") {
+            let beside_root = root_dir.join(&info.physical);
+            info.physical = if beside_root.exists() {
+                beside_root
+            } else {
+                host.resolve_path(&info.physical)
+            };
+            info.path = display_path(&info.physical);
+        }
+        let canonical = std::fs::canonicalize(&info.physical).ok();
+        let under = |base: &Option<PathBuf>| matches!((&canonical, base), (Some(path), Some(base)) if path.starts_with(base));
+        info.is_std = std_files.contains(&info.file) || canonical.is_none() || under(&std_root);
+        info.editable = !info.is_std && under(&project_root);
     }
     let file_index = files
         .iter()
@@ -1180,7 +1212,7 @@ fn select_target(
                 analysis
                     .files
                     .iter()
-                    .filter(|info| !info.is_std)
+                    .filter(|info| info.editable)
                     .take(20)
                     .map(|info| info.path.clone())
                     .collect::<Vec<_>>()
@@ -1317,6 +1349,35 @@ fn target_is_std(target: &ResolvedUseTarget, analysis: &Analysis) -> bool {
         .is_some_and(|info| info.is_std)
 }
 
+/// Refuse to edit a declaration that lives in the standard library or
+/// outside the root's directory.
+fn refuse_foreign_target(target: &ResolvedUseTarget, analysis: &Analysis) -> Result<(), Refusal> {
+    let Some((file, ..)) = analysis.declaration_names.get(target) else {
+        return Ok(());
+    };
+    // A declaration in a file the program does not list is not editable.
+    let Some(info) = analysis.file(*file) else {
+        return Err(Refusal::new(
+            "outside-project",
+            "the declaration is not in a file of the program",
+        ));
+    };
+    if info.is_std {
+        Err(Refusal::new(
+            "standard-library",
+            "the declaration is in the standard library",
+        ))
+    } else if !info.editable {
+        Err(Refusal::new(
+            "outside-project",
+            "the declaration is outside the root's directory",
+        )
+        .with(json!({"path": info.path})))
+    } else {
+        Ok(())
+    }
+}
+
 // --- Reference collection ----------------------------------------------------
 
 struct References<'a> {
@@ -1388,7 +1449,7 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
             }
             _ => None,
         };
-        for info in analysis.files.iter().filter(|info| !info.is_std) {
+        for info in analysis.files.iter().filter(|info| info.editable) {
             let Some(tree) = info.tree() else { continue };
             let bodies = analysis
                 .resolved
@@ -1503,7 +1564,7 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
         .iter()
         .map(|site| site.file)
         .chain(definition.map(|(file, ..)| file))
-        .filter(|file| analysis.file(*file).is_some_and(|info| !info.is_std))
+        .filter(|file| analysis.file(*file).is_some_and(|info| info.editable))
         .count();
     let others = same_named
         .saturating_sub(confirmed_in_user_files)
@@ -1575,7 +1636,7 @@ fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
                 && declaration
                     .location
                     .and_then(|(file, ..)| analysis.file(file))
-                    .is_some_and(|info| !info.is_std)
+                    .is_some_and(|info| info.editable)
         })
         .count();
     let mut value = json!({"unanalysedFunctions": unanalysed});
@@ -1827,12 +1888,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
     }
     with_program(root, |program, analysis, timing| {
         let target = select_target(arguments, analysis)?;
-        if target_is_std(&target, analysis) {
-            return Err(Refusal::new(
-                "standard-library",
-                "the declaration is in the standard library",
-            ));
-        }
+        refuse_foreign_target(&target, analysis)?;
         // A local without a declaration site (a match payload binding, a
         // destructuring pattern) cannot be renamed consistently.
         if matches!(
@@ -2166,12 +2222,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                     format!("`{name}` is a {}", id.kind),
                 ));
             }
-            if target_is_std(&target, analysis) {
-                return Err(Refusal::new(
-                    "standard-library",
-                    format!("`{name}` is in the standard library"),
-                ));
-            }
+            refuse_foreign_target(&target, analysis)?;
             let references = collect_references(analysis, target.clone());
             if !references.unverified.is_empty() {
                 let (rows, count, _) = grouped(

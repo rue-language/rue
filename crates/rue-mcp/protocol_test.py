@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import select
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -44,12 +45,12 @@ def receive_id(process, request_id, timeout=10):
     return response
 
 
-def server(extra_env=None):
+def server(extra_env=None, cwd=None):
     environment = os.environ.copy()
     environment.update(extra_env or {})
     return subprocess.Popen(
         [environment["RUE_MCP_BINARY"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, env=environment,
+        stderr=subprocess.PIPE, text=True, env=environment, cwd=cwd,
     )
 
 
@@ -550,10 +551,120 @@ def rename_capture_tests(process, directory):
     assert main.read_text(encoding="utf-8") == CAPTURE_SOURCE
 
 
+def write_program(directory, name, files):
+    base = pathlib.Path(directory) / name
+    for relative, text in files.items():
+        path = base / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return base
+
+
+def only_path(rows):
+    """The single file a grouped result lists, resolved."""
+    assert len(rows) == 1, rows
+    return pathlib.Path(next(iter(rows))).resolve()
+
+
+CHOOSE = "if a < b { a } else { b }"
+CHOOSE_PATTERN = "if $c { $a } else { $b }"
+
+
+def foreign_file_tests(process, directory):
+    """Tools never match in or write to std or files outside the root's directory."""
+    # A symlinked directory satisfies the compiler's lexical import check but
+    # resolves outside the root's directory.
+    project = write_program(directory, "outside", {
+        "lib/util.rue": "pub fn pick(a: i32, b: i32) -> i32 {\n    " + CHOOSE + "\n}\n",
+        "app/main.rue": (
+            'const util = @import("lib/util.rue");\n\n'
+            "fn local(a: i32, b: i32) -> i32 {\n    " + CHOOSE + "\n}\n\n"
+            "fn main() -> i32 {\n    util.pick(1, 2) + local(3, 4)\n}\n"
+        ),
+    })
+    (project / "app" / "lib").symlink_to(project / "lib", target_is_directory=True)
+    root = str(project / "app" / "main.rue")
+    result = program_call(process, "outside-rename", "rename", {"root": root, "name": "pick", "newName": "choose"})
+    assert result["refused"] == "outside-project", result
+    result = program_call(process, "outside-find", "find", {"root": root, "rules": [{"pattern": CHOOSE_PATTERN}]})
+    assert result["count"] == 1 and only_path(result["matches"]) == pathlib.Path(root).resolve(), result
+
+    # With baseline errors no root analyses, so the projection lists no
+    # modules; std must still be recognised from its path.
+    broken = write_program(directory, "broken", {"main.rue": (
+        'const std = @import("std");\n\n'
+        "fn least(a: i32, b: i32) -> i32 {\n    " + CHOOSE + "\n}\n\n"
+        "fn main() -> i32 {\n    let wrong: bool = 3;\n    least(1, std.cmp.min(i32, 2, 3))\n}\n"
+    )})
+    root = str(broken / "main.rue")
+    result = program_call(process, "broken-find", "find", {"root": root, "rules": [{"pattern": CHOOSE_PATTERN}]})
+    assert result["count"] == 1 and only_path(result["matches"]) == pathlib.Path(root).resolve(), result
+    # std's own `min` has the same shape, and its methods read `self.len`.
+    result = program_call(process, "broken-std", "rewrite", {
+        "root": root, "rules": [{"pattern": "self.len", "template": "self.len_renamed"}], "commit": True,
+    })
+    assert result["refused"] == "no-matches", result
+
+    clean = write_program(directory, "clean", {"main.rue": (
+        'const std = @import("std");\n\n'
+        "fn main() -> i32 {\n    std.cmp.min(i32, 2, 3)\n}\n"
+    )})
+    root = str(clean / "main.rue")
+    result = program_call(process, "std-rename", "rename", {
+        "root": root, "path": root, "line": 4, "column": 13, "newName": "smallest",
+    })
+    assert result["refused"] == "standard-library", result
+
+
+BOTH_ROOTS_FAIL = """const std = @import("std");
+
+fn helper() -> u64 {
+    let mut xs = std.arraybuf.ArrayBuf(i32).new();
+    xs.push(1);
+    undefined_name(xs.len())
+}
+
+fn main() -> i32 {
+    helper();
+    0
+}
+
+test "t" {
+    helper();
+}
+"""
+
+
+def std_copy_tests(directory):
+    """With both roots failing, a std copy's files are still never matched or written.
+
+    The standard library is a copy at RUE_STD_PATH, once beside the project
+    and once inside the root's directory: std by path wins over being under
+    the root.
+    """
+    for name, inside in [("std-beside", False), ("std-inside", True)]:
+        base = pathlib.Path(directory) / name
+        project = base / "project"
+        project.mkdir(parents=True)
+        std_copy = (project if inside else base) / "stdcopy"
+        shutil.copytree(os.environ["RUE_STD_PATH"], std_copy)
+        (project / "m.rue").write_text(BOTH_ROOTS_FAIL, encoding="utf-8")
+        before = (std_copy / "arraybuf.rue").read_text(encoding="utf-8")
+        process = server({"RUE_STD_PATH": str(std_copy)}, cwd=project)
+        result = program_call(process, name, "rewrite", {
+            "root": "m.rue", "rules": [{"pattern": "self.len", "template": "self.len_renamed"}], "commit": True,
+        })
+        assert result["refused"] == "no-matches", result
+        assert (std_copy / "arraybuf.rue").read_text(encoding="utf-8") == before
+        close(process)
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         rename_capture_tests(process, directory)
+        foreign_file_tests(process, directory)
+        std_copy_tests(directory)
     close(process)
 
 
