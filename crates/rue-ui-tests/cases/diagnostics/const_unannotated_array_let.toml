@@ -6,8 +6,9 @@ Declaration-time evaluation does not infer an unannotated `let`'s array type
 from its uses yet (RUE-2360), so such a binding does not reduce. Until it
 does, the diagnostic names the array literal and the annotation that makes it
 reduce today, instead of a bare "did not reduce to a value" (RUE-2352). The
-programs are valid: the `cli.const_array_literal_context` corpus holds their
-expected values as known bugs.
+same path also catches a literal whose elements are ill-typed, so the wording
+does not claim the literal is valid. The valid programs' expected values are
+held as known bugs in the `cli.const_array_literal_context` corpus.
 """
 
 [[case]]
@@ -18,14 +19,14 @@ fn main() -> i32 { C }
 """
 compile_fail = true
 expected_error = """
-error: [E1200]: comptime evaluation failed: an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet
+error: [E1200]: comptime evaluation failed: an array literal bound by a `let` without a type annotation did not reduce to a value
  --> test.rue:1:26
   |
 1 | const C: i32 = { let a = [1]; 3 };
   |                          ^^^
   |
-  = note: declaration-time evaluation does not yet infer an unannotated array's type from its uses
-  = help: give the `let` an array type annotation, such as `let a: [i32; 2] = [40, 2];`
+  = note: declaration-time evaluation does not yet infer an unannotated array's type from its uses, so this literal was not type-checked here
+  = help: if its elements are well-typed, an array type annotation on the `let` lets it reduce, for example `let a: [i32; 2] = [40, 2];`
 """
 
 [[case]]
@@ -37,8 +38,23 @@ fn main() -> i32 { C }
 compile_fail = true
 error_contains = [
     "E1200",
-    "an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet",
+    "an array literal bound by a `let` without a type annotation did not reduce to a value",
     "1 | const C: i32 = { let a = [0; 2]; 3 };\n  |                          ^^^^^^",
+]
+
+[[case]]
+name = "ill_typed_unannotated_array_let_in_const_does_not_claim_validity"
+description = "An ill-typed literal reaches the same diagnostic; its wording leaves the type error open rather than calling the literal valid."
+source = """
+const C: [i32; 2] = { let a = [1, true]; [1, 2] };
+fn main() -> i32 { C[0] }
+"""
+compile_fail = true
+error_contains = [
+    "E1200",
+    "an array literal bound by a `let` without a type annotation did not reduce to a value",
+    "so this literal was not type-checked here",
+    "help: if its elements are well-typed",
 ]
 
 [[case]]
@@ -52,9 +68,23 @@ fn main() -> i32 { K }
 compile_fail = true
 error_contains = [
     "E1200",
-    "an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet",
+    "an array literal bound by a `let` without a type annotation did not reduce to a value",
     " --> test.rue:1:40",
-    "help: give the `let` an array type annotation",
+    "help: if its elements are well-typed, an array type annotation on the `let` lets it reduce",
+]
+
+[[case]]
+name = "unannotated_array_let_in_comptime_call_from_comptime_block_names_the_literal"
+description = "A comptime call inside a body `comptime {}` block is evaluated at declaration time too, so it reports the same diagnostic at the literal."
+source = """
+fn f(comptime n: i32) -> i32 { let a = [n, 2]; a[0] + a[1] }
+fn main() -> i32 { comptime { f(40) } }
+"""
+compile_fail = true
+error_contains = [
+    "E1200",
+    "an array literal bound by a `let` without a type annotation did not reduce to a value",
+    " --> test.rue:1:40",
 ]
 
 [[case]]
@@ -67,8 +97,8 @@ fn main() -> i32 { K }
 exit_code = 42
 
 [[case]]
-name = "unannotated_array_let_in_comptime_block_still_reduces"
-description = "Body comptime evaluation is unchanged: there the same binding reduces."
+name = "unannotated_array_let_inline_in_comptime_block_still_reduces"
+description = "A `let` written directly in a body `comptime {}` block is evaluated by the body host, which is unchanged: there the binding reduces."
 source = """
 fn main() -> i32 { comptime { let a = [40, 2]; a[0] + a[1] } }
 """

@@ -5,10 +5,14 @@
 # or local to a comptime function takes no type from the constant's
 # declared type: it is never checked against it (no false E0206 "expected
 # i32, found [{integer}; 2]"). The body path accepts every program below,
-# but the declaration-time evaluator does not reduce them yet: it types such
-# an array from its elements, as `i64`, or from an enclosing type that does
-# not fit, and reports E1200. Each case asserts the value the program has
-# and is an expected failure until its issue is fixed.
+# but the declaration-time evaluator does not reduce them yet: it does not
+# infer such an array's type from its uses, and the enclosing type it has as
+# a hint does not fit, so it reports E1200. An array bound by an unannotated
+# `let`, in the initializer or in a comptime function it calls, is reported
+# at the literal as an unannotated array `let` (RUE-2352); the other cases
+# report that declaration-time comptime did not reduce to a value. Each case
+# asserts the value the program has and is an expected failure until its
+# issue is fixed.
 
 [section]
 id = "cli.const_array_literal_context"
