@@ -1,0 +1,130 @@
+// Convert one raw Netpbm P6 RGB image to P5 grayscale. Preserve the header
+// (including comments), changing only the magic number. Read and write
+// two-byte samples most significant byte first when maxval exceeds 255.
+
+fn space(c: u64) -> bool no_panic {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+fn magic(borrow data: [u64]) -> bool no_panic {
+    let tag: [u8] = "P6";
+    if data.len() < 3 { return false; }
+    data[0] == u64(tag[0]) && data[1] == u64(tag[1]) && space(data[2])
+}
+
+// Saturate at the first invalid value. An arbitrarily long decimal cannot
+// wrap around into an apparently valid width, height or sample limit.
+fn decimal(n: u32, c: u64) -> u32 no_panic ensures result <= 65536 {
+    if c < 48 { return u32(65536); }
+    if c > 57 { return u32(65536); }
+    let v = u64(n) * 10 + (c - 48);
+    if v > 65535 { u32(65536) } else { u32(v) }
+}
+
+fn dimension(n: u32) -> u16 no_panic {
+    let v = u64(n);
+    if v > 65535 { return u16(0); }
+    u16(v)
+}
+
+fn advance(part: u64) -> u64 no_panic ensures result <= 3 {
+    if part >= 3 { return 3; }
+    part + 1
+}
+
+// The stream adapter supplies one word per byte. Keep the helper total
+// even on an arbitrary word slice. The raster length is checked separately.
+fn octet(borrow data: [u64], i: u64) -> u8 no_panic {
+    if i >= data.len() { return u8(0); }
+    let v = data[i];
+    if v > 255 { return u8(0); }
+    u8(v)
+}
+
+fn channel(borrow data: [u64], pos: u64, wide: bool) -> u16 no_panic
+    requires pos < 18446744073709551615
+{
+    let first = u16(octet(borrow data, pos));
+    if !wide { return first; }
+    first * u16(256) + u16(octet(borrow data, pos + 1))
+}
+
+// Use fixed-point luma coefficients. The largest sum, including the
+// rounding term, is 65,535,500. All intermediates fit in u32.
+fn luma(r: u16, g: u16, b: u16) -> u16 no_panic {
+    let sum = u32(r) * u32(299) + u32(g) * u32(587) + u32(b) * u32(114);
+    u16((sum + u32(500)) / u32(1000))
+}
+
+fn convert!(borrow out: Console, borrow data: [u64], start: u64,
+            width: u16, height: u16, limit: u16) -> u64 no_panic
+    requires start <= 255 ensures result <= 4
+{
+    let wide = limit > u16(255);
+    let step = if wide { 2 } else { 1 };
+    let pixels = u64(width) * u64(height);
+    if data.len() != start + pixels * 3 * step { return 3; }
+
+    // Validate even the last channel before emitting any bytes.
+    let mut valid: bool = true;
+    for i in 0..pixels * 3 {
+        let sample = channel(borrow data, start + i * step, wide);
+        valid = valid && sample <= limit;
+    }
+    if !valid { return 4; }
+
+    out.write!("P5");
+    for i in 2..start {
+        out.write!(octet(borrow data, i));
+    }
+    for i in 0..pixels {
+        let pos = start + i * 3 * step;
+        let red = channel(borrow data, pos, wide);
+        let green = channel(borrow data, pos + step, wide);
+        let blue = channel(borrow data, pos + 2 * step, wide);
+        let y = luma(red, green, blue);
+        let high = if wide { out.write!(y / u16(256)); 0 } else { 0 };
+        out.write!(y % u16(256));
+    }
+    0
+}
+
+fn main!(borrow out: Console, borrow data: [u64]) -> u64 no_panic
+    ensures result <= 4
+{
+    if !magic(borrow data) { return 2; }
+    let mut width: u16 = u16(0);
+    let mut height: u16 = u16(0);
+    let mut limit: u16 = u16(0);
+    let mut part: u64 <= 3 = 0;
+    let mut number: u32 <= 65536 = u32(0);
+    let mut start: u64 <= 255 = 0;
+    let mut reading: bool = false;
+    let mut comment: bool = false;
+    let mut bad: bool = false;
+
+    // The header must end in the first 255 bytes. The first whitespace
+    // after maxval ends the header, even if the first pixel looks like text.
+    let n = data.len();
+    let cap = if n > 255 { 255 } else { n };
+    for i in 3..cap {
+        let c = u64(octet(borrow data, i));
+        let active = start == 0 && !comment;
+        let digit = active && c >= 48 && c <= 57;
+        let hash = !reading && c == 35;
+        let gap = space(c);
+        let finish = active && reading && gap;
+        let value = dimension(number);
+        bad = bad || (active && !digit && !gap && !hash) || (finish && value == u16(0));
+        width = if finish && part == 0 { value } else { width };
+        height = if finish && part == 1 { value } else { height };
+        limit = if finish && part == 2 { value } else { limit };
+        start = if finish && part == 2 { i + 1 } else { start };
+        part = if finish { advance(part) } else { part };
+        number = if digit { decimal(number, c) } else { u32(0) };
+        reading = digit;
+        comment = (hash || comment) && c != 10 && c != 13;
+    }
+    if bad || start == 0 { return 2; }
+    convert!(borrow out, borrow data, start, width, height, limit)
+}
