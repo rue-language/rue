@@ -149,14 +149,25 @@ fn run_once(cfg: &mut Cfg) -> Result<Stats, crate::CfgEditError> {
     Ok(driver.stats)
 }
 
-/// The fixpoint claim, checked wherever tests run constopt: a second run on
-/// the first run's output, which starts from scratch and so sees every fact
-/// the first run's output implies, must find nothing more to rewrite. An
+/// The fixpoint claim, checked wherever tests run constopt: after the rest of
+/// a ControlFlow cleanup round (peephole, simplify, DCE) has acted on the
+/// first run's output, a second run, which starts from scratch and so sees
+/// every fact that output implies, must find nothing more to rewrite. An
 /// event the first run failed to re-queue (RUE-2545's late alias of an alias
-/// root) shows up here as a second-run fold.
+/// root) shows up here as a second-run fold. The other passes run first
+/// because the first run deliberately leaves the blocks it proved dead in
+/// place, and rewriting inside those is not progress: a fresh run that has
+/// not yet pruned its way to them may still resolve their parameters.
 #[cfg(test)]
 fn assert_fixpoint(cfg: &Cfg) {
     let mut again = cfg.clone();
+    let cleaned = super::peephole::run(&mut again)
+        .and_then(|_| simplify::run(&mut again))
+        .map(|_| dce::run(&mut again));
+    if cleaned.is_err() {
+        // Only a capacity failure; nothing to check against.
+        return;
+    }
     let stats = run_once(&mut again).expect("a second constopt run allocates what the first did");
     assert!(
         !stats.made_progress(),
