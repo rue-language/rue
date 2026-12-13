@@ -34,6 +34,8 @@ struct Match {
     start: u32,
     end: u32,
     holes: Vec<(String, String)>,
+    /// Each hole's captured byte range, parallel to `holes`.
+    ranges: Vec<(u32, u32)>,
 }
 
 fn parse_pattern(pattern: &str) -> Result<Vec<PatternToken>, Refusal> {
@@ -249,7 +251,7 @@ fn match_tokens(
     t: usize,
     last: usize,
     source: &str,
-    bound: &mut Vec<(String, String)>,
+    bound: &mut Vec<(String, String, u32, u32)>,
 ) -> bool {
     if p == pattern.len() {
         return t == last + 1;
@@ -264,7 +266,7 @@ fn match_tokens(
         }
         PatternToken::Hole(name) => {
             let start = index.tokens[t].0;
-            if let Some((_, text)) = bound.iter().find(|(hole, _)| hole == name).cloned() {
+            if let Some((_, text, _, _)) = bound.iter().find(|(hole, ..)| hole == name).cloned() {
                 // A repeated hole must capture the same tokens again.
                 for end_token in t..=last {
                     let end = index.tokens[end_token].1;
@@ -286,6 +288,8 @@ fn match_tokens(
                 bound.push((
                     name.clone(),
                     source[start as usize..end as usize].to_owned(),
+                    start,
+                    end,
                 ));
                 if match_tokens(pattern, p + 1, index, end_token + 1, last, source, bound) {
                     return true;
@@ -352,29 +356,112 @@ fn find_matches(rules: &[Rule], file: u32, tree: &SyntaxTree, source: &str, out:
                     file,
                     start,
                     end,
-                    holes: bound,
+                    holes: bound
+                        .iter()
+                        .map(|(name, text, _, _)| (name.clone(), text.clone()))
+                        .collect(),
+                    ranges: bound
+                        .iter()
+                        .map(|(_, _, start, end)| (*start, *end))
+                        .collect(),
                 });
             }
         }
     }
 }
 
-/// Keep the outermost of nested or overlapping matches, earlier rules first.
-fn outermost(mut matches: Vec<Match>) -> (Vec<Match>, usize) {
+/// Matches arranged for a bottom-up rewrite: a match that sits inside a hole
+/// capture of another is its child, and its rewrite is applied inside that
+/// capture. A match that overlaps another without sitting in one of its
+/// holes cannot be rewritten consistently and is counted as skipped.
+struct Nesting {
+    /// Indices of matches that are not inside another.
+    roots: Vec<usize>,
+    /// For each match, its children by hole index.
+    children: Vec<Vec<(usize, usize)>>,
+    skipped: usize,
+}
+
+fn nest(matches: &mut Vec<Match>) -> Nesting {
     matches.sort_by_key(|m| (m.file, m.start, std::cmp::Reverse(m.end), m.rule));
-    let mut kept: Vec<Match> = Vec::new();
-    let mut dropped = 0;
-    for candidate in matches {
-        if kept
-            .last()
-            .is_some_and(|last| last.file == candidate.file && candidate.start < last.end)
-        {
-            dropped += 1;
-            continue;
+    // Two rules matching the same range: the earlier rule wins.
+    matches.dedup_by(|later, earlier| {
+        later.file == earlier.file && later.start == earlier.start && later.end == earlier.end
+    });
+    let mut nesting = Nesting {
+        roots: Vec::new(),
+        children: vec![Vec::new(); matches.len()],
+        skipped: 0,
+    };
+    // Open matches, outermost first; each still has unclaimed room after
+    // `cursor` in the hole it is filling.
+    let mut stack: Vec<usize> = Vec::new();
+    let mut claimed_end: Vec<u32> = vec![0; matches.len()];
+    for index in 0..matches.len() {
+        let m = &matches[index];
+        while let Some(&open) = stack.last() {
+            if matches[open].file == m.file && m.start < matches[open].end {
+                break;
+            }
+            stack.pop();
         }
-        kept.push(candidate);
+        let Some(&parent) = stack.last() else {
+            nesting.roots.push(index);
+            stack.push(index);
+            continue;
+        };
+        let hole = matches[parent]
+            .ranges
+            .iter()
+            .position(|(start, end)| *start <= m.start && m.end <= *end);
+        match hole {
+            Some(hole) if m.start >= claimed_end[parent] => {
+                claimed_end[parent] = m.end;
+                nesting.children[parent].push((hole, index));
+                stack.push(index);
+            }
+            _ => nesting.skipped += 1,
+        }
     }
-    (kept, dropped)
+    nesting
+}
+
+/// The replacement text of match `index`, with its children's rewrites
+/// applied inside the hole captures they sit in.
+fn render(
+    index: usize,
+    matches: &[Match],
+    nesting: &Nesting,
+    rules: &[Rule],
+    source: &str,
+) -> String {
+    let m = &matches[index];
+    let holes = m
+        .holes
+        .iter()
+        .zip(&m.ranges)
+        .enumerate()
+        .map(|(hole, ((name, _), (start, end)))| {
+            let mut text = String::new();
+            let mut cursor = *start;
+            for &(child_hole, child) in &nesting.children[index] {
+                if child_hole != hole {
+                    continue;
+                }
+                let inner = &matches[child];
+                text.push_str(&source[cursor as usize..inner.start as usize]);
+                text.push_str(&render(child, matches, nesting, rules, source));
+                cursor = inner.end;
+            }
+            text.push_str(&source[cursor as usize..*end as usize]);
+            (name.clone(), text)
+        })
+        .collect::<Vec<_>>();
+    let template = rules[m.rule]
+        .template
+        .as_deref()
+        .expect("rewrite rules have templates");
+    instantiate(template, &holes)
 }
 
 fn path_selected(path: &str, arguments: &Map<String, Value>) -> bool {
@@ -430,7 +517,8 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
             let Some(tree) = info.tree() else { continue };
             find_matches(&rules, info.file, tree, info.text(), &mut matches);
         }
-        let (matches, nested) = outermost(matches);
+        let mut matches = matches;
+        let nesting = nest(&mut matches);
         let mut per_rule = vec![0usize; rules.len()];
         for m in &matches {
             per_rule[m.rule] += 1;
@@ -441,8 +529,8 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
             "files": files,
             "perRule": per_rule,
         });
-        if nested > 0 {
-            result["skippedNested"] = json!(nested);
+        if nesting.skipped > 0 {
+            result["skippedOverlapping"] = json!(nesting.skipped);
         }
         if !rewrite {
             let mut rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -474,15 +562,13 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
             return Err(Refusal::new("no-matches", "no code matches the patterns"));
         }
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
-        for m in &matches {
-            let template = rules[m.rule]
-                .template
-                .as_deref()
-                .expect("rewrite rules have templates");
+        for &root in &nesting.roots {
+            let m = &matches[root];
+            let source = analysis.file(m.file).expect("file of a match").text();
             edits.entry(m.file).or_default().push(TextEdit {
                 start: m.start,
                 end: m.end,
-                text: instantiate(template, &m.holes),
+                text: render(root, &matches, &nesting, &rules, source),
             });
         }
         let changes = edits
