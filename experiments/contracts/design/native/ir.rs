@@ -1,0 +1,48 @@
+//! Typed plan shared by the native emitter and the independent Lean checker.
+//! A Local is an index into Function.locals. Branches declare disjoint locals.
+pub type Local = usize;
+pub type Ty = String;
+pub type Block = Vec<Op>;
+#[derive(Clone, Debug)]
+pub enum Op {
+    Lit(Local, u64),
+    New(Local),
+    Copy(Local, Local),
+    Move(Local, Local),
+    Pack(Local, Vec<Local>),
+    Get(Local, Local, String),
+    Len(Local, Local),
+    At(Local, Local, Local),
+    Remove(Local, Local, Local),
+    Bin(Local, String, Local, Local),
+    Call(Local, String, Vec<Local>),
+    Set(Local, Local),
+    Push(Local, Local),
+    Put(Local, Local, Local),
+    Out(Local),
+    Drop(Local),
+    If(Local, Block, Block),
+    For(Local, Local, Local, Block),
+    Scope(Block),
+    Ret(Local),
+}
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<(String, Local, Ty)>, // "borrow" or "value", id, type
+    pub result: Ty,
+    pub locals: Vec<Ty>,
+    pub body: Block,
+}
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+    pub invariants: Vec<(String, String, String)>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Program {
+    pub types: Vec<Record>,
+    pub ranges: Vec<(String, u64, u64)>,
+    pub functions: Vec<Function>, // entry is "main"
+}
