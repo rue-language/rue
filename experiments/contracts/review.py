@@ -116,6 +116,9 @@ def data_review(work, native):
           " rejected an edited back edge and proved all 16,384 pitch bend positions.", flush=True)
     print(f"PASS  {r['generated']} generated values, {r['malformed']} malformed programs,"
           f" {r['midi']['cases']} MIDI files and all 256 packet inputs.")
+    copies = r["copies"]
+    print(f"PASS  {copies['programs']} copy programs over {copies['distinct_strides']} distinct"
+          f" strides matched {copies['numbers']:,} expected numbers.")
     if native:
         m = r["native_midi"]
         print(f"PASS  Each backend matched {r['packets']['heap_bytes']} raw heap bytes across growth"

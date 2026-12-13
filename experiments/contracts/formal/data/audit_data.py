@@ -13,6 +13,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from applications.midi import sweep as midi
 from formal.data import check_data as data
+from formal.data.shapes import programs
 from formal.flow import check as flow
 from oracle import Program, SCALARS
 from ruex import Compiler
@@ -133,6 +134,34 @@ def generated_shapes(work, compiler):
             require(all(r["value"] == row[0] for row, r in zip(rows, answers)), path.read_text())
             n += len(rows)
     return n
+
+
+def copy_check(work, compiler):
+    path = work / "copy.ruex"
+    strides = set()
+    outputs = 0
+    count = 0
+    for source, stdout, result in programs():
+        path.write_text(source)
+        p = Program(source)
+        strides.add(sum(data.layout_table(p)["T"]))
+        rows = [[]]
+        answers = data.compare(p, "main", rows, compiler=compiler, source=path)
+        answer, = answers
+        require((bytes(answer["output"]), answer["value"]) == (stdout, result),
+                ("copy", count, source, answer))
+        if compiler:
+            data.native_main(compiler, path, p, rows, answers)
+            # Keep the modeled program monomorphic. Also check that using
+            # an opaque generic identity preserves its behavior natively.
+            generic = source.replace("fn copy(v: T) -> T", "fn copy<V>(v: V) -> V")
+            require(generic != source, "missing identity function")
+            path.write_text(generic)
+            data.native_main(compiler, path, Program(generic), rows, answers)
+        outputs += stdout.count(b"\n") + 1
+        count += 1
+    return dict(programs=count, distinct_strides=len(strides), min_bytes=min(strides),
+                max_bytes=max(strides), numbers=outputs)
 
 
 def packet_check(work, compiler):
@@ -300,6 +329,7 @@ def audit(work, frontend=None):
     report = dict(spec_sha256=data.spec_digest(), native=bool(compiler), scan_plan=plan.hex(),
                   audited_theorems=lean_proofs(plan), samples=sample_check(work, compiler),
                   malformed=reject_bad_terms(), generated=generated_shapes(work, compiler),
+                  copies=copy_check(work, compiler),
                   packets=packet_check(work, compiler), midi=midi_check(compiler),
                   recording=frame_check(work, compiler), bend=midi.proof(frontend))
     if compiler:
