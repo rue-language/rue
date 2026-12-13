@@ -33,7 +33,8 @@ converse modulo fuel, is `eval_small_to_big` (`Equivalence.lean`).
   `⟨H ; φ ; K ; E[e]⟩` is `run H φ (frames(E) ++ K♭) (eval e)`, where `K♭`
   writes `ret(E', φ')·K` as `call φ' :: frames(E') ++ K♭` and
   `loopβ(E', e', φ')·K` as `loop e' φ' :: frames(E') ++ K♭`: a frame's
-  recorded context is the frames below it. This is the usual
+  recorded context is the frames below it down to the next `call` or `loop`
+  frame. This is the usual
   refocusing of a context grammar into a stack machine; it needs no runtime
   term syntax, so `Expr` (`Syntax.lean`) is unchanged.
 * The focus (`Focus`) says what the top of the configuration is doing:
@@ -87,7 +88,7 @@ representation; none changes what a checked program does.
   an evaluation-state and a return-state constructor per context production
   rather than one congruence rule, (Panic-Lift) is the shape of every trap
   rule, and the context a `ret(E, φ)` or `loopβ(E, e, φ)` frame records is the
-  frames below it.
+  frames below it down to the next `call` or `loop` frame.
 * **`endscope` pops by count.** §6.7 never restores `ρ` after a binding dies,
   because elaboration α-renames binders and a dead name is never looked up.
   Bindings here are de Bruijn indices, so (D-EndScope) resumes in `⟨ρ; s minus
@@ -175,7 +176,7 @@ flattened onto it (the module docstring says how the two correspond). Every
 production of §6.2's `E` grammar the fragment has is a frame whose hole is the
 top of the stack; `endscope` is §6.7's administrative form; `loop` is
 §6.10's `loopβ(E, e, φ)` and `call` is §6.9's `ret(E, φ)`, each with `E` the
-frames below it. -/
+frames below it down to the next `call` or `loop` frame. -/
 inductive Kont where
   /-- `E ⊕ e` (§6.2): the left operand is being reduced. -/
   | binopL (op : BinOp) (e₂ : Expr)
@@ -212,11 +213,11 @@ inductive Kont where
   pops them off the activation record by count (the module docstring says why a pop). -/
   | endscope (ℓs : List Nat)
   /-- `loopβ(E, e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn
-  starts in, its context `E` the frames below this one; `break` unwinds to
-  here. -/
+  starts in, its context `E` the frames below this one down to the next `call`
+  or `loop` frame; `break` unwinds to here. -/
   | loop (e : Expr) (φ : Activation)
   /-- `ret(E, φ)` (§6.1, §6.9): a caller suspended in activation record `φ`, its context
-  `E` the frames below this one. -/
+  `E` the frames below this one down to the next `call` or `loop` frame. -/
   | call (φ : Activation)
 deriving Repr
 

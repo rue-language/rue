@@ -28143,7 +28143,7 @@ flattened onto it (the module docstring says how the two correspond). Every
 production of §6.2's `E` grammar the fragment has is a frame whose hole is the
 top of the stack; `endscope` is §6.7's administrative form; `loop` is
 §6.10's `loopβ(E, e, φ)` and `call` is §6.9's `ret(E, φ)`, each with `E` the
-frames below it.
+frames below it down to the next `call` or `loop` frame.
 
 ```lean
 inductive RueCore.Kont : Type
@@ -28248,13 +28248,13 @@ RueCore.Kont.ret : Kont
 RueCore.Kont.endscope (ℓs : List Nat) : Kont
 ```
 
-**`Kont.loop`** — `loopβ(E, e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn starts in, its context `E` the frames below this one; `break` unwinds to here.
+**`Kont.loop`** — `loopβ(E, e, φ)` (§6.1, §6.10): the loop's body and the activation record each turn starts in, its context `E` the frames below this one down to the next `call` or `loop` frame; `break` unwinds to here.
 
 ```lean
 RueCore.Kont.loop (e : Expr) (φ : Activation) : Kont
 ```
 
-**`Kont.call`** — `ret(E, φ)` (§6.1, §6.9): a caller suspended in activation record `φ`, its context `E` the frames below this one.
+**`Kont.call`** — `ret(E, φ)` (§6.1, §6.9): a caller suspended in activation record `φ`, its context `E` the frames below this one down to the next `call` or `loop` frame.
 
 ```lean
 RueCore.Kont.call (φ : Activation) : Kont

@@ -2206,16 +2206,20 @@ rules that drive every reduction:
   ⟨ H ; φ ; K ; E[r] ⟩ → ↯κ
 ```
 
-<a id="core:6.2:3"></a>**[core:6.2:3]** The `Call`/`Return`/`break` steps that rewrite `φ`/`K` appear below with
-the activation record explicit, and each states its own context: `(D-Call)`
-at `E[ g(a1,…,am) ]` (§6.9), `(D-Loop-Enter)` at `E[ loop { e } ]` (§6.10),
-and the unwinding rules at `E[return v]` / `E[break]` (`core:6.2:4`). A rule
-that states its own context is **not** lifted by (Search): its `E` is the
-whole context of the focus, so it never fires under a further one. Lifted, `(D-Call)` or `(D-Loop-Enter)` would run the body inside the
-outer context instead of recording that context in its `ret` or `loopβ`
-frame (RUE-2398). (Panic-Lift) is why a trap anywhere
-abandons the whole configuration: a panic is not a value and no context can
-consume it, so it propagates to the top and halts (`Interp::run`).
+<a id="core:6.2:3"></a>**[core:6.2:3]** The `Call`/`Return`/`break` steps that rewrite `φ`/`K` appear below
+with the activation record explicit. Most state the context of their focus:
+`(D-Call)` at `E[ g(a1,…,am) ]` (§6.9), `(D-Loop-Enter)` at
+`E[ loop { e } ]` (§6.10), and the unwinding rules at `E'[return v]` /
+`E'[break]` (`core:6.2:4`). The rest, `(D-Return-Value)` (§6.9) and
+`(D-Loop-Iter)` (§6.10), fire only when the whole focus is a value, and a
+value is never a redex for (Search). A rule that states the context of its
+focus is **not** lifted by (Search): the context it states is the whole
+context of the focus, so it never fires under a further one. Lifted,
+`(D-Call)` or `(D-Loop-Enter)` would run the body inside the outer context
+instead of recording that context in its `ret` or `loopβ` frame (RUE-2398).
+(Panic-Lift) is why a trap anywhere abandons the whole configuration: a panic
+is not a value and no context can consume it, so it propagates to the top and
+halts (`Interp::run`).
 
 <a id="core:6.2:4"></a>**[core:6.2:4]** `return v` and `break` have the same *shape* of behavior — no context can
 consume them, so they discard the context around them — but unlike a panic
