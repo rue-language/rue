@@ -41,8 +41,11 @@ struct Match {
 fn parse_pattern(pattern: &str) -> Result<Vec<PatternToken>, Refusal> {
     // `$name` is not Rue syntax; stand each hole in for a unique identifier,
     // lex the result, and map the identifiers back.
+    // A hole is recognised by the exact range its placeholder occupies, so
+    // the same spelling written in the pattern itself stays ordinary text.
     let mut text = String::with_capacity(pattern.len());
     let mut names = Vec::new();
+    let mut placeholders = HashMap::new();
     let mut chars = pattern.char_indices().peekable();
     while let Some((_, ch)) = chars.next() {
         if ch == '$' {
@@ -61,7 +64,9 @@ fn parse_pattern(pattern: &str) -> Result<Vec<PatternToken>, Refusal> {
                     "`$` must be followed by a hole name",
                 ));
             }
+            let start = text.len() as u32;
             text.push_str(&format!("__rue_hole_{}", names.len()));
+            placeholders.insert((start, text.len() as u32), names.len());
             names.push(name);
         } else {
             text.push(ch);
@@ -76,11 +81,8 @@ fn parse_pattern(pattern: &str) -> Result<Vec<PatternToken>, Refusal> {
             continue;
         }
         let spelling = &text[token.span.start as usize..token.span.end as usize];
-        match spelling
-            .strip_prefix("__rue_hole_")
-            .and_then(|index| index.parse::<usize>().ok())
-        {
-            Some(index) => out.push(PatternToken::Hole(names[index].clone())),
+        match placeholders.get(&(token.span.start, token.span.end)) {
+            Some(&index) => out.push(PatternToken::Hole(names[index].clone())),
             None => out.push(PatternToken::Text(spelling.to_owned())),
         }
     }
