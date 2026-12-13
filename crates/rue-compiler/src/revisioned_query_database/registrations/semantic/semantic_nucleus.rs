@@ -988,6 +988,7 @@ $runtime
                                     let (result, provider) = {
                                         let outcome = evaluate_durable_comptime_root(
                                             &mut authority,
+                                            &[],
                                             frame,
                                             env,
                                         );
@@ -1926,6 +1927,7 @@ $runtime
                                                 env.canonical_identity = Some(root_identity);
                                                 let outcome = evaluate_durable_comptime_root(
                                                     &mut authority,
+                                                    &call.declared_anonymous_nominals,
                                                     frame,
                                                     env,
                                                 );

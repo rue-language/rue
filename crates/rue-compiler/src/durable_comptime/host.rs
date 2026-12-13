@@ -89,6 +89,21 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
         }
     }
 
+    /// Treat `declared`, anonymous structs a runtime caller is still
+    /// declaring (RUE-2607), as under construction for this root, as if this
+    /// host had issued their `Self` itself (RUE-2665).
+    pub(crate) fn with_anonymous_self_under_construction(
+        mut self,
+        declared: &[crate::AnonymousNominalKey],
+    ) -> Self {
+        self.anonymous_self_under_construction.extend(
+            declared
+                .iter()
+                .map(|key| key.with_canonical_producer().into_owned()),
+        );
+        self
+    }
+
     /// A type's diagnostic spelling, naming each anonymous literal this root
     /// has seen bound by `let` by that name (RUE-2589).
     fn display_type(&self, ty: &DurableType) -> String {

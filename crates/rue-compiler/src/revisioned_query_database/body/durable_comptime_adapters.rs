@@ -353,8 +353,14 @@ impl<'db> DurableComptimeRootAuthority<'db> {
     }
 }
 
+/// `declared` names the anonymous nominals a runtime caller is still
+/// declaring (RUE-2607): their `Self` is under construction for this root
+/// exactly as one the root issues itself, so a bounded constructor applied
+/// to one is refused the same way in a `let` and a `const` literal
+/// (RUE-2620, RUE-2665).
 pub(in crate::revisioned_query_database) fn evaluate_durable_comptime_root(
     authority: &mut DurableComptimeRootAuthority<'_>,
+    declared: &[crate::AnonymousNominalKey],
     frame: crate::durable_comptime::DurableComptimeConstFrame,
     mut env: rue_air::ComptimeEnv<
         crate::durable_comptime::EvaluatedSemanticConst,
@@ -369,7 +375,8 @@ pub(in crate::revisioned_query_database) fn evaluate_durable_comptime_root(
 > {
     env.defining_file = frame.context.clone();
     env.expected_result = frame.expected_result.clone();
-    let mut host = crate::durable_comptime::DurableComptimeHost::new(authority);
+    let mut host = crate::durable_comptime::DurableComptimeHost::new(authority)
+        .with_anonymous_self_under_construction(declared);
     rue_air::ComptimeEngine::new(&mut host).evaluate(frame, &mut env)
 }
 

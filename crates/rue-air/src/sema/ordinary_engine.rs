@@ -1389,10 +1389,13 @@ impl<'h, H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'h, H> {
     /// struct field or enum payload) under explicit type substitutions and
     /// the body's lexical scope at this point. A length or constructor
     /// argument naming a runtime binding keeps its own diagnostic (E0481,
-    /// E1201), as does a constructor's interface-bound check, which the
-    /// declaration path reports in the same words (E0302-E0305, and its
-    /// E1200 refusals; RUE-2665). Any other failure is the declaration's
-    /// unknown type, as before (RUE-2446).
+    /// E1201). So does a constructor's interface-bound check (E0302-E0305),
+    /// and so does any comptime evaluation failure (E1200), with or without
+    /// the interfaces preview, both as the declaration path reports them:
+    /// a constructor dividing by zero, overflowing, given an out-of-range
+    /// value argument or not returning a type is reported as that failure
+    /// (RUE-2665). Any other failure is the declaration's unknown type, as
+    /// before (RUE-2446).
     pub(crate) fn resolve_body_declaration_type(
         &mut self,
         syntax: RirTypeSyntaxRef,
