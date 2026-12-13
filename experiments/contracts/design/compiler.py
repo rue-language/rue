@@ -96,6 +96,22 @@ class Workspace:
                         )
                     self.types[name] = d
                     plan["types"].append({k: d[k] for k in ("name", "fields", "invariants")})
+                elif kind == "enum":
+                    variants = d["variants"]
+                    check(
+                        variants and unique([k for k, _ in variants]),
+                        at,
+                        "need at least one variant and distinct names",
+                    )
+                    for _, ty in variants:
+                        if ty is not None:
+                            self.validate_type(d, ty)
+                            # Move rules apply to the type, even when the
+                            # particular value has a payload-free tag.
+                            if self.owned(ty):
+                                self.owners.add(name)
+                    self.types[name] = d
+                    plan["types"].append({"name": name, "variants": variants})
                 elif kind == "fn":
                     self.header(d)
                     if previous is None:
@@ -171,7 +187,12 @@ class Workspace:
                 check(not base.startswith("["), at, "cannot store borrowed slices")
         if mode != "using" and base in ("u64", "bool"):
             return
-        kind = "capability" if mode == "using" else "type" if base in self.ranges else "struct"
+        if mode == "using":
+            kind = "capability"
+        elif base in self.types:
+            kind = self.types[base]["kind"]
+        else:
+            kind = "type" if base in self.ranges else "struct"
         t = self.lookup(d["module"], base, kind, at)
         check(
             local or not d["public"] or d["name"] == "main" or t["public"],
@@ -310,7 +331,7 @@ class Function:
             )
             check(v.id not in self.held, e.at, "cannot transfer while borrowed by another argument")
             check(
-                not self.w.explicit or e.op in ("move", "call", "pack", "remove"),
+                not self.w.explicit or e.op in ("move", "call", "pack", "variant", "remove"),
                 e.at,
                 f"ownership transfer requires move {e.args[0]}",
             )
@@ -352,6 +373,19 @@ class Function:
                 f"cannot prove {ty} invariant {a} {op} {b}",
             )
         return self.temp(ty, "pack", [v.id for v in values.values()])
+
+    def variants(self, ty, at):
+        d = self.w.lookup(self.mod, ty, "enum", at)
+        return {name: (i, t) for i, (name, t) in enumerate(d["variants"])}
+
+    def variant(self, e):
+        ty, name, payload = e.args
+        choices = self.variants(ty, e.at)
+        check(name in choices, e.at, f"unknown variant {ty}::{name}")
+        tag, t = choices[name]
+        check((t is None) == (payload is None), e.at, f"wrong payload arity for {ty}::{name}")
+        source = self.consume(payload, t).id if payload is not None else None
+        return self.temp(ty, "variant", tag, source)
 
     def place_root(self, arg):
         root = arg
@@ -409,6 +443,8 @@ class Function:
             return self.call(e)
         if op == "pack":
             return self.construct(e)
+        if op == "variant":
+            return self.variant(e)
         if op == "service":
             receiver, method, arg = args
             cap = self.grants.get(receiver.args[0]) if receiver.op == "name" else None
@@ -544,7 +580,7 @@ class Function:
             if self.w.owned(ty):
                 # A fresh result has a unique temporary already. A named transfer
                 # gets a new binding to make invalidation explicit to the verifier.
-                if expr.op in ("call", "pack", "remove"):
+                if expr.op in ("call", "pack", "variant", "remove"):
                     v = rhs
                     self.live[v.id] = None
                 else:
@@ -598,16 +634,19 @@ class Function:
         self.facts = {k: v.copy() for k, v in self.facts.items()}
         self.narrow, self.code = self.narrow.copy(), []
         self.assume(test, positive)
+        bound = None
         if binding:
             name, make = binding
-            self.bind(name, make())
+            value = make()
+            self.bind(name, value)
+            bound = value.id
         keep = saved[1] if keep is None else keep
         done = self.block(body, keep)
         if not done:
             self.cleanup(keep)
         code, live = self.code, self.live
         self.env, self.live, self.facts, self.narrow, self.code = saved
-        return code, None if done else live
+        return code, None if done else live, bound
 
     def branch(self, cond, yes, no, keep):
         test = None
@@ -618,8 +657,8 @@ class Function:
         else:
             v = self.eval(cond)
             self.require(v, "bool")
-        a, left = self.nested(yes, test, True, keep=keep)
-        b, right = self.nested(no, test, False, keep=keep)
+        a, left, _ = self.nested(yes, test, True, keep=keep)
+        b, right, _ = self.nested(no, test, False, keep=keep)
         self.code.append(["if", v.id, a, b])
         if left is None and right is None:
             return True
@@ -630,9 +669,35 @@ class Function:
         self.live = right if left is None else left
         return False
 
+    def case(self, source, arms, keep):
+        value = self.consume(source)
+        pending = self.variants(value.ty, source.at)
+        code = []
+        after = None
+        for at, ty, name, binder, body in arms:
+            self.at = at
+            check(ty == value.ty, at, f"expected an arm of {value.ty}")
+            check(name in pending, at, f"unknown or repeated arm {ty}::{name}")
+            tag, t = pending.pop(name)
+            check((t is None) == (binder is None), at, f"wrong payload arity for {ty}::{name}")
+            # Like a loop item, the arm binding starts inside its own cleanup
+            # region. No other arm can see or release this payload.
+            binding = (binder, lambda t=t: self.temp(t)) if binder is not None else None
+            block, live, dest = self.nested(body, binding=binding, keep=keep)
+            code.append([tag, dest, block])
+            if live is not None:
+                check(after is None or after == live, at, "inconsistent ownership after match")
+                after = live
+        check(not pending, source.at, f"missing match arms for {', '.join(pending)}")
+        self.code.append(["case", value.id, code])
+        if after is None:
+            return True
+        self.live = after
+        return False
+
     def loop(self, body, name, lo, hi, make_item):
         index = self.temp("u64")
-        code, rest = self.nested(body, binding=(name, lambda: make_item(index)))
+        code, rest, _ = self.nested(body, binding=(name, lambda: make_item(index)))
         check(rest is None or rest == self.live, self.at, "loop would consume an outer owner")
         self.code.append(["for", index.id, lo.id, hi.id, code])
 
@@ -688,11 +753,12 @@ class Function:
                 self.code.append(["set", v.id, rhs.id])
             elif op == "effect":
                 self.effect(*a)
-            elif op == "if":
-                # At a block's final conditional both arms exit this scope.
+            elif op in ("if", "match"):
+                # At a block's final conditional all arms exit this scope.
                 # Clean up dying locals before joining. This lets a filter
                 # transfer its item on one arm and release it on the other.
-                done = self.branch(*a, keep=keep if position + 1 == len(statements) else None)
+                lower = self.branch if op == "if" else self.case
+                done = lower(*a, keep=keep if position + 1 == len(statements) else None)
             elif op == "for":
                 name, lo, hi, body = a
                 x = self.number(self.eval(lo))

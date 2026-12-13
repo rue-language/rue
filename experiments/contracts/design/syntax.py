@@ -5,6 +5,10 @@ from dataclasses import dataclass
 
 from oracle import MAX, PRECEDENCE, RELATION, RESERVED, TOKEN
 
+# A qualified variant starts a match arm. Keep its separator distinct
+# from the single colon in a field initializer after an opening brace.
+TOKENS = re.compile(r"::|" + TOKEN.pattern)
+
 
 class Error(ValueError):
     pass
@@ -38,7 +42,7 @@ class Parser:
         self.source = source
         self.tokens = [
             (m[0], m.start())
-            for m in TOKEN.finditer(source)
+            for m in TOKENS.finditer(source)
             if not m[0][0].isspace() and not m[0].startswith("//")
         ]
         self.tokens.append(("", len(source)))
@@ -111,6 +115,13 @@ class Parser:
         self.need(":")
         return [name, self.ty()]
 
+    def payload(self, parse):
+        if not self.accept("("):
+            return None
+        item = parse()
+        self.need(")")
+        return item
+
     def param(self):
         mode = "borrow" if self.accept("borrow") else "using" if self.accept("using") else "value"
         return [mode, *self.field()]
@@ -129,7 +140,9 @@ class Parser:
             public = self.accept("pub")
             opaque = self.accept("opaque")
             kind = self.tok
-            if kind not in ("struct", "type", "capability", "fn") or (opaque and kind != "struct"):
+            if kind not in ("struct", "enum", "type", "capability", "fn") or (
+                opaque and kind != "struct"
+            ):
                 raise Error(f"{self.at}: expected a declaration")
             self.i += 1
             name = self.name()
@@ -159,6 +172,15 @@ class Parser:
                         break
                 self.need("}")
                 item.update(fields=fields, invariants=invariants, opaque=opaque)
+            elif kind == "enum":
+                self.need("{")
+                variants = []
+                while self.tok != "}":
+                    variants.append([self.name(), self.payload(self.ty)])
+                    if not self.accept(","):
+                        break
+                self.need("}")
+                item["variants"] = variants
             elif kind == "capability":
                 self.need("{")
                 self.need("fn")
@@ -197,6 +219,20 @@ class Parser:
 
     def statement(self):
         at = self.at
+        if self.accept("match"):
+            source = self.expr()
+            self.need("{")
+            arms = []
+            while not self.accept("}"):
+                start = self.at
+                ty = self.name()
+                self.need("::")
+                name = self.name()
+                binder = self.payload(self.name)
+                self.need("=>")
+                arms.append((start, ty, name, binder, self.block()))
+                self.accept(",")
+            return Node(at, "match", (source, arms))
         if self.accept("if"):
             # A conjunction with no else is nested control flow. Each
             # successive condition sees the previous one's true facts.
@@ -269,7 +305,9 @@ class Parser:
             e = Node(at, "lit", (self.number(), "u64"))
         else:
             name = self.name()
-            if (
+            if self.accept("::"):
+                e = Node(at, "variant", (name, self.name(), self.payload(self.expr)))
+            elif (
                 self.tok == "{"
                 and self.i + 2 < len(self.tokens)
                 and self.tokens[self.i + 2][0] == ":"

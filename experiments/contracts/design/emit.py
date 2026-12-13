@@ -129,7 +129,7 @@ def binary(op, x, y):
 def emit(plan: dict) -> str:
     """Use function locals for resolved types, including each pack destination."""
     code = [RUNTIME]
-    records = {t["name"]: t["fields"] for t in plan["types"]}
+    enums = {t["name"]: t["variants"] for t in plan["types"] if "variants" in t}
     scalars = {"u64", "bool"} | {r[0] for r in plan["ranges"]}
 
     def ctype(ty):
@@ -143,24 +143,52 @@ def emit(plan: dict) -> str:
         if ty.startswith("Buffer<"):
             return "drop_buffer"
         if ty in owning:
-            return f"drop_record_{ident(ty)}"
+            prefix = "drop_enum_" if ty in enums else "drop_record_"
+            return prefix + ident(ty)
         return None
 
-    # Declarations are ordered by dependency. A helper per owning record
-    # keeps the emitted code linear even with many occurrences of a type.
-    owning = set()
-    for name, fields in records.items():
-        code.append(f"{ctype(name)} {{")
+    def variant(ty, tag, local):
+        choices = enums[ty]
+        if type(tag) is not int or not 0 <= tag < len(choices):
+            raise ValueError(f"invalid {ty} tag {tag!r}")
+        if (choices[tag][1] is None) != (local is None):
+            raise ValueError(f"wrong payload arity for {ty} tag {tag}")
+        return f"payload.p_{tag}"
+
+    def enum_body(choices):
+        # The tag is always present. Omit the union for fieldless enums.
+        code.append("    uint64_t tag;")
+        payloads = [(i, t) for i, (_, t) in enumerate(choices) if t is not None]
+        if payloads:
+            code.append("    union {")
+            for i, t in payloads:
+                code.append(f"        {ctype(t)} p_{i};")
+            code.append("    } payload;")
+        return [
+            f"    if (x.tag == {i}) {callback}(&x.payload.p_{i});"
+            for i, t in payloads
+            if (callback := destructor(t))
+        ]
+
+    def record_body(fields):
         for field, ty in fields:
             code.append(f"    {ctype(ty)} m_{ident(field)};")
         if not fields:
             code.append("    uint64_t empty;")
-        code.append("};")
-        cleanup = [
+        return [
             f"    {callback}(&x.m_{ident(field)});"
             for field, ty in reversed(fields)
             if (callback := destructor(ty))
         ]
+
+    # Declarations are ordered by dependency. A helper per owning type
+    # keeps the emitted code linear even with many occurrences of a type.
+    owning = set()
+    for decl in plan["types"]:
+        name = decl["name"]
+        code.append(f"{ctype(name)} {{")
+        cleanup = enum_body(enums[name]) if name in enums else record_body(decl["fields"])
+        code.append("};")
         if cleanup:
             owning.add(name)
             code.append(f"void {destructor(name)}(const void *item) {{")
@@ -204,6 +232,20 @@ def emit(plan: dict) -> str:
                     line(f"memcpy(&{v}, at({buf}, {idx}), sizeof {v});")
             elif op == "set":
                 line(f"{v} = {var(args[0])};")
+            elif op == "case":
+                line(f"switch ({v}.tag) {{")
+                for tag, dest, body in args[0]:
+                    field = variant(types[d], tag, dest)
+                    line(f"case {tag}: {{")
+                    if dest is not None:
+                        x = var(dest)
+                        line(f"    {ctype(types[dest])} {x} = {v}.{field}; (void){x};")
+                    block(body, depth + 1)
+                    line("    break;")
+                    line("}")
+                # Impossible for a checked plan with an exhaustive match.
+                line("default: abort();")
+                line("}")
             elif op == "if":
                 line(f"if ({v}) {{")
                 block(args[0], depth + 1)
@@ -232,6 +274,11 @@ def emit(plan: dict) -> str:
                     rhs = var(args[0])
                 elif op == "pack":
                     rhs = "{" + (", ".join(map(var, args[0])) or "0") + "}"
+                elif op == "variant":
+                    tag, src = args
+                    field = variant(types[d], tag, src)
+                    data = f", .{field} = {var(src)}" if src is not None else ""
+                    rhs = f"{{.tag = {tag}{data}}}"
                 elif op == "get":
                     rhs = f"{var(args[0])}.m_{ident(args[1])}"
                 elif op == "len":
