@@ -3587,18 +3587,15 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
-    /// Preserve the effective, already-validated AIR call contract on the
-    /// CFG value. The verifier later compares optimized operands with this
-    /// snapshot instead of deriving a second signature from the call name.
     /// Emit the runtime panic that replaces a read through a pointer to an
     /// uninhabited type (spec 9.2:6f) and end the current block.
     ///
     /// The call is an ordinary `-> !` runtime call: it takes no arguments, the
     /// optimizer keeps it as it keeps every call, and codegen lowers it in
     /// both backends through the shared runtime-call plan. Its `name` is the
-    /// read's own intrinsic symbol, already in the body's symbol domain; a
-    /// runtime call is resolved and printed by its typed helper identity,
-    /// never by that name.
+    /// read's own intrinsic symbol, already in the body's symbol domain;
+    /// codegen resolves a runtime call by its typed helper identity, never
+    /// by that name (`--emit cfg` still shows it beside the helper kind).
     fn emit_uninhabited_read_panic(&mut self, name: Spur, span: rue_span::Span) -> ExprResult {
         let value = self.emit(
             CfgInstData::Call {
@@ -3616,6 +3613,9 @@ impl<'a> CfgBuilder<'a> {
         Self::diverged()
     }
 
+    /// Preserve the effective, already-validated AIR call contract on the
+    /// CFG value. The verifier later compares optimized operands with this
+    /// snapshot instead of deriving a second signature from the call name.
     fn call_contract(&self, args: &rue_air::AirCallArgs, result: Type) -> CfgCallContract {
         CfgCallContract::new(
             self.air.get_call_args(args).map(|arg| CfgCallContractArg {

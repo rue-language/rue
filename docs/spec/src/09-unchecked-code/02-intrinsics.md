@@ -243,7 +243,8 @@ a `T` at an offset that does not satisfy `@align_of(T)`.
 `@free(p, size, align)` releases a block previously returned by
 `@alloc`/`@alloc_zeroed`/`@realloc`. The `size` and `align` must equal those the
 block currently carries: the allocator keeps no per-block header, so the caller
-returns the layout. Using `p` after it is freed is undefined behavior. Freeing a
+returns the layout. Using `p` after it is freed is undefined behavior, except a
+read whose pointee type is uninhabited, which is a runtime panic (9.2:6f). Freeing a
 null pointer is permitted and has no effect.
 
 {{ rule(id="9.2:12", cat="dynamic-semantics") }}

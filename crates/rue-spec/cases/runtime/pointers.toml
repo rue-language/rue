@@ -613,10 +613,10 @@ runtime_error = "read of uninhabited type"
 params = [
   { read = "ptr_read", pointer = "null", make = "@int_to_ptr(zero)", spec_extra = ["9.2:6b", "9.2:6c"] },
   { read = "ptr_read", pointer = "misaligned", make = "@int_to_ptr(@ptr_to_int(@ptr_offset(block, 1)))", spec_extra = ["9.2:6b"] },
-  { read = "ptr_read", pointer = "dangling", make = "{ @free(block, 16, 8); @int_to_ptr(@ptr_to_int(block)) }", spec_extra = ["9.2:6b"] },
+  { read = "ptr_read", pointer = "dangling", make = "{ let a = @ptr_to_int(block); @free(block, 16, 8); @int_to_ptr(a) }", spec_extra = ["9.2:6b"] },
   { read = "ptr_read_unaligned", pointer = "null", make = "@int_to_ptr(zero)", spec_extra = ["9.2:14k", "9.2:6c"] },
   { read = "ptr_read_unaligned", pointer = "misaligned", make = "@int_to_ptr(@ptr_to_int(@ptr_offset(block, 1)))", spec_extra = ["9.2:14k"] },
-  { read = "ptr_read_unaligned", pointer = "dangling", make = "{ @free(block, 16, 8); @int_to_ptr(@ptr_to_int(block)) }", spec_extra = ["9.2:14k"] },
+  { read = "ptr_read_unaligned", pointer = "dangling", make = "{ let a = @ptr_to_int(block); @free(block, 16, 8); @int_to_ptr(a) }", spec_extra = ["9.2:14k"] },
 ]
 
 # =============================================================================
