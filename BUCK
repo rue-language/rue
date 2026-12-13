@@ -1863,7 +1863,7 @@ rue_sh_test(
 # round-trip test (//crates/rue-parser:syntax-round-trip-test, RUE-2676). A
 # glob in another package cannot descend into this one.
 filegroup(
-    name = "syntax-round-trip-sources",
+    name = "syntax-round-trip-corpus",
     srcs = glob(["cli-test-fixtures/**/*.rue", "reproducibility/**/*.rue"]),
     visibility = ["//crates/rue-parser:"],
 )
