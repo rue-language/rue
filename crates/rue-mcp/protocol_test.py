@@ -1124,6 +1124,24 @@ def binding_identity_tests(process, directory):
     assert "O.Some(p) => base + p," in root.read_text(encoding="utf-8")
 
 
+def reused_check_dependency_tests(process, directory):
+    """A dry run's check is not reused once any source it read has changed."""
+    root = write_program(directory, "reuse-dependency", {
+        "main.rue": 'const u = @import("u.rue");\n\nfn main() -> i32 {\n    u.scale(3)\n}\n',
+        "u.rue": "pub fn scale(x: i32) -> i32 { x * 3 }\n\npub fn triple(x: i32) -> i32 { x * 3 }\n",
+    }) / "main.rue"
+    original = root.read_text(encoding="utf-8")
+    arguments = {"root": str(root), "rules": [{"pattern": "u.scale($x)", "template": "u.triple($x)"}]}
+    result = program_call(process, "reuse-dependency-dry-run", "rewrite", arguments)
+    assert result["newDiagnostics"] == [] and "refused" not in result, result
+    # Only main.rue is edited, but the check also read u.rue, which now
+    # drops the function the edit calls; the unedited program still builds.
+    (root.parent / "u.rue").write_text("pub fn scale(x: i32) -> i32 { x * 3 }\n", encoding="utf-8")
+    result = program_call(process, "reuse-dependency-commit", "rewrite", dict(arguments, commit=True))
+    assert result["refused"] == "new-diagnostics", result
+    assert root.read_text(encoding="utf-8") == original
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1131,6 +1149,7 @@ def program_tool_tests():
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
         binding_identity_tests(process, directory)
+        reused_check_dependency_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
         baseline_error_tests(process, directory)

@@ -591,12 +591,22 @@ pub(crate) fn check_and_apply(
         edited.push((physical.clone(), original.clone(), new_text));
     }
 
-    // A commit of exactly the edits the last dry run checked, to files that
-    // still read as they did then, reuses that check.
+    // A commit of exactly the edits the last dry run checked reuses that
+    // check only if every source the check read still reads the same: the
+    // analysis was re-observed from disk for this call, so its source
+    // revision (every module and its content, the standard library
+    // included) and every program file's text are part of the key.
     let key = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         preserve_resolution.hash(&mut hasher);
+        analysis.source_revision().hash(&mut hasher);
+        for info in &analysis.files {
+            (&info.physical, info.text()).hash(&mut hasher);
+        }
+        for introduced in &introduced {
+            (&introduced.name, &introduced.scope).hash(&mut hasher);
+        }
         for (physical, _, original, edits) in &changes {
             physical.hash(&mut hasher);
             original.hash(&mut hasher);
