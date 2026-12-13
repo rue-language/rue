@@ -97,6 +97,10 @@ pub enum ResolvedUseRole {
         position: u32,
     },
     VariantConstruction,
+    /// The variant arm `arm` of a `match` tests, in arm order.
+    VariantPattern {
+        arm: u32,
+    },
     LocalDeclaration,
     Read,
     Write,
@@ -136,6 +140,9 @@ pub enum ResolvedTypeShape {
     Pointer(Box<ResolvedTypeShape>),
     Slice(Box<ResolvedTypeShape>),
     Function(Vec<ResolvedTypeShape>, Box<ResolvedTypeShape>),
+    /// A type a generic produced, such as `ArrayBuf(Demand)`: its type
+    /// arguments in order.
+    Generic(Vec<ResolvedTypeShape>),
     Other,
 }
 
@@ -156,6 +163,36 @@ impl ResolvedTypeShape {
                     .collect(),
                 Box::new(Self::from_type(result)),
             ),
+            T::AnonymousNominal(key) => Self::from_anonymous(key),
+            _ => Self::Other,
+        }
+    }
+
+    fn from_anonymous(
+        key: &rue_air::AnonymousNominalKey<crate::StableDefinitionKey, crate::ModuleId>,
+    ) -> Self {
+        match key.producer_arguments() {
+            Some(arguments) if !arguments.types.is_empty() => {
+                Self::Generic(arguments.types.iter().map(Self::from_instance).collect())
+            }
+            _ => Self::Other,
+        }
+    }
+
+    fn from_instance(
+        ty: &rue_air::TypeInstanceKey<crate::StableDefinitionKey, crate::ModuleId>,
+    ) -> Self {
+        use rue_air::TypeInstanceKey as I;
+        match ty {
+            I::Nominal(rue_air::NominalInstanceKey::Named(key)) => {
+                Self::Named(ResolvedDefinitionId::from_key(key))
+            }
+            I::Nominal(rue_air::NominalInstanceKey::Anonymous(key)) => Self::from_anonymous(key),
+            I::Array { element, .. } => Self::Array(Box::new(Self::from_instance(element))),
+            I::Slice { element, .. } => Self::Slice(Box::new(Self::from_instance(element))),
+            I::PtrConst(element) | I::PtrMut(element) => {
+                Self::Pointer(Box::new(Self::from_instance(element)))
+            }
             _ => Self::Other,
         }
     }
@@ -169,6 +206,7 @@ impl ResolvedTypeShape {
             Self::Function(params, result) => {
                 params.iter().any(Self::names_anything) || result.names_anything()
             }
+            Self::Generic(arguments) => arguments.iter().any(Self::names_anything),
             Self::Other => false,
         }
     }
@@ -189,6 +227,8 @@ pub enum ResolvedTypeSlot {
     },
     /// The written type of a constant.
     Const,
+    /// The value of a type-valued constant (`const Ids = ArrayBuf(Id);`).
+    ConstValue,
 }
 
 /// One declaration of the program and where it is written.
@@ -460,7 +500,12 @@ fn declaration_types(
                 }
             }
         }
-        P::Const { ty, .. } => push(ResolvedTypeSlot::Const, ty),
+        P::Const { ty, value } => {
+            push(ResolvedTypeSlot::Const, ty);
+            if let rue_air::SemanticImportConstValue::Type(value) = value {
+                push(ResolvedTypeSlot::ConstValue, value);
+            }
+        }
         P::ModuleBinding { .. } | P::Destructor => {}
     }
     types
@@ -540,6 +585,24 @@ fn collect_body_uses(
                         },
                         ResolvedUseRole::VariantConstruction,
                     );
+                }
+            }
+            D::Match { arms, .. } => {
+                for (arm, case) in arms.iter().enumerate() {
+                    if let rue_air::SemanticBodyPattern::EnumVariant {
+                        enum_key: rue_air::NominalInstanceKey::Named(key),
+                        variant_index,
+                    } = &case.pattern
+                    {
+                        push(
+                            anchor,
+                            ResolvedUseTarget::Variant {
+                                owner: ResolvedDefinitionId::from_key(key),
+                                index: *variant_index,
+                            },
+                            ResolvedUseRole::VariantPattern { arm: arm as u32 },
+                        );
+                    }
                 }
             }
             D::Alloc { slot, .. } => push(

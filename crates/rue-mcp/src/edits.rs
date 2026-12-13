@@ -248,7 +248,7 @@ pub(crate) fn check_and_apply(
     let check = match overlay.host.as_mut() {
         Some(host) => host
             .reobserve()
-            .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))
+            .map_err(crate::semantic::load_refusal)
             .and_then(|()| analyse(host)),
         None => {
             let root_text = overlay_root.to_string_lossy().into_owned();
