@@ -1,0 +1,13 @@
+{"version": "1.2.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "«rue-flow»",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../flow",
+   "configFile": "lakefile.toml"}],
+ "name": "«rue-data»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

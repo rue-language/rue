@@ -1,0 +1,13 @@
+name = "rue-data"
+defaultTargets = ["RueData", "rue-data"]
+
+[[require]]
+name = "rue-flow"
+path = "../flow"
+
+[[lean_lib]]
+name = "RueData"
+
+[[lean_exe]]
+name = "rue-data"
+root = "Main"

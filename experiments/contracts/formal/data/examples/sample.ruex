@@ -1,0 +1,11 @@
+struct Sample { channel: u8, reading: u16 }
+enum Entry { Empty, Ready(Sample), Failed(u32) }
+
+fn latest(item: Entry) -> u16 no_panic {
+    let log: [Entry] = [Entry.Empty, item];
+    match log[1] {
+        Entry.Ready(s) => { s.reading },
+        Entry.Failed(code) => { u16(0) },
+        Entry.Empty => { u16(0) }
+    }
+}

@@ -1,0 +1,62 @@
+// Eight call slots, 15 bytes in an array or buffer. The u8 in Pair
+// shares its slot with Number's u32, so it occupies four bytes here.
+struct Pair { a: u8, b: u16 }
+enum Reading { Absent, Split(Pair), Number(u32) }
+struct Row { time: u32, reading: Reading, valid: bool }
+enum Message { Empty, Report(Row), Flag(bool) }
+struct Packet { key: u8, body: Message, check: u8 }
+
+fn reading(n: u64) -> Reading no_panic requires n <= 255 {
+    if n % 3 == 0 { return Reading.Absent; }
+    if n % 3 == 1 {
+        Reading.Split(Pair { a: u8(n), b: u16(65535 - n) })
+    } else {
+        Reading.Number(u32(4294967295 - n))
+    }
+}
+
+fn packet(n: u64) -> Packet no_panic requires n <= 255 {
+    let msg = if n % 2 == 0 {
+        Message.Report(Row { time: u32(257 * n), reading: reading(n), valid: n % 4 == 0 })
+    } else {
+        if n % 7 == 0 { Message.Flag(n == 7) } else { Message.Empty }
+    };
+    Packet { key: u8(n), body: msg, check: u8(255 - n) }
+}
+
+fn decode(m: Message) -> u64 no_panic ensures result < 9000000000 {
+    match m {
+        Message.Empty => { 1 },
+        Message.Flag(x) => { if x { 2 } else { 3 } },
+        Message.Report(row) => {
+            let count = match row.reading {
+                Reading.Absent => { 0 },
+                Reading.Split(pair) => { u64(pair.a) + u64(pair.b) },
+                Reading.Number(n) => { u64(n) }
+            };
+            u64(row.time) + count + if row.valid { 4 } else { 0 }
+        }
+    }
+}
+
+fn checksum(borrow packets: [Packet]) -> u64 no_panic ensures result < 1000000007 {
+    let mut sum: u64 < 1000000007 = 0;
+    for i in 0..packets.len() {
+        let x = decode(packets[i].body) + u64(packets[i].key) + u64(packets[i].check);
+        sum = (sum * 17 + x) % 1000000007;
+    }
+    sum
+}
+
+fn main() -> u64 no_panic {
+    let fixed: [Packet] = [packet(1), packet(2), packet(3), packet(4)];
+    let mut xs: Buffer<Packet> = [];
+    for i in 0..19 { xs.push!(packet(i)); }
+    if xs.len() < 4 { return 0; }
+    let saved = xs[2];
+    xs.set!(0, packet(2));
+    xs.set!(3, packet(7));
+    xs.set!(1, packet(10));
+    xs.set!(2, packet(9));
+    checksum(borrow fixed) + checksum(borrow xs) + decode(saved.body) + decode(packet(8).body)
+}
