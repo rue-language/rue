@@ -24,7 +24,11 @@ The [scoring proof](design/native/proof/Score.lean) now starts from a borrowed l
 
 [Owned enums](design/ENUMS.md) make normal failures explicit. A MIDI decoding error releases the unfinished track. A telemetry error returns its checksum evidence to the caller. Both fit one consuming match rule. Keep the rule for this trial. The telemetry author wanted to inspect queued statuses without removing them, so a borrowed match is worth exploring.
 
-The [stale evidence test](design/native/tests/diagnostics.py) also motivates deriving refinement checks from the plan. An ownership-correct hand-edited plan can trap while a separate numeric policy still passes on earlier evidence. The ordinary compilers reject the corresponding invalid source.
+## Can an earlier proof cover a new instruction?
+
+The [stale evidence test](design/native/tests/diagnostics.py) exposed a zero divisor in an ownership-correct plan. Both source compilers rejected the bad source. The old numeric checker accepted an earlier report. Keep [certification from the plan](design/VERIFYING.md) as the verification boundary. The checker now derives obligations and call edges directly, including on unreachable arms. A passing report about a different set of operands cannot satisfy the checker.
+
+One agent wrote a monitor with refined enum payloads and traversals. Across 614 operand edits, 207 passed ownership and shape checking. Of those, 23 trapped on our 31 inputs. Certification rejected all 23. Another 80 passed certification but changed the answer. A [separate behavioral specification](design/examples/monitor.spec) catches even a valid substitution of one nonzero denominator for another. Keep both kinds of check. The next proof challenge is to show that abstract facts remain true in all reachable interpreter states.
 
 ## Findings from agent trials
 

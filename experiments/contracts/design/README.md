@@ -1,5 +1,7 @@
 # Who owns a value after a call?
 
+[What justifies this division?](VERIFYING.md) Trace the path from an enum constructor to a checked division and compare a safe program with its behavioral specification.
+
 **Two ways to run these programs.** [Compile directly to x86-64](native/README.md) with the standalone Rust compiler or use the Python reference and generated C below. `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` runs a MIDI example and checks the machine code of its ranking function with Lean. [Follow a move in memory](native/MEMORY.md) to see how a selected track keeps its notes.
 
 [Owned enums](ENUMS.md) let a function return a complete song or a specific decoding error. The [smallest example](formal/payload.ruex) uses a consuming `match` to distinguish a buffer from a missing value. The demo checks the plan, the actual match instructions and the cleanup that follows.
@@ -28,6 +30,7 @@ python3 -m design run design/examples/echo.ruex
 (cd design/formal && lake build)
 python3 -m design run --lean design/examples/echo.ruex
 python3 -m design plan --lean design/examples/echo.ruex
+python3 -m design explain design/formal/divisor.ruex
 ```
 
 The trace reports `result` 42, `created` 1 and `drops` [0]. Each buffer gets an ID when created, even if it stays empty. Printed numbers go to stdout. A run reports its result, trap status and cleanup trace on stderr. To build a standalone instrumented executable, use `build -o /tmp/echo` instead of `run`. Executables read raw bytes, return success at the process level on a normal Rue return, and exit 101 on a panic.
@@ -110,7 +113,9 @@ The full audit needs Linux, `cc` and a linker supporting GNU `--wrap`. It compar
 | Does matching release the right payload? | [Enums](formal/Enums.lean) proves active-payload release and coverage. [Payload](formal/Payload.lean) checks both arms of a compiled example. | Ownership and cleanup start at the typed plan. The native comparison covers this fixture's installed blocks. |
 | Can a returned track outlive the queue? | [Traversal](formal/Traversal.lean) covers discarded prefixes, early selection and filtering. [Handoff](formal/Handoff.lean) proves exact results and release orders for both selections over all pairs of 64-bit inputs. | General traversal proofs start at cleanup schedules. Handoff starts at the instruction plan. |
 | Can the return value hide a leak? | [Echo](formal/Echo.lean) proves identity for all 64-bit inputs. Deleting one drop gives the same answer for every input while leaving a live allocation. [EchoCheck](formal/EchoCheck.lean) proves the validator accepts the original JSON and rejects this exact mutation. | The audit compares source compilation to the pinned JSON. The parser and lowering are trusted. |
-| Are refinement and delegation decisions sound? | [Rules](formal/Rules.lean) proves interval containment, comparison implications and transitive delegation for the supplied obligations and graph. | The frontend supplies path facts, call edges and grants. The checker assumes this evidence is complete and accurate. |
+| How is a narrowing justified? | [Certification](formal/Certification.lean) derives numeric obligations from the actual instructions. [Divisor](formal/Divisor.lean) checks the stale-evidence counterexample. | [Branch and arithmetic proofs](formal/Facts.lean) assume correct incoming facts. Preservation for arbitrary executions is open. |
+| Who can authorize a query or output? | [Authority](formal/Authority.lean) recovers call paths and effects. Every reachable use requires a grant at the entry point. | The typed plan supplies grants and provider links. Source translation is trusted. |
+| Can a safe division give the wrong answer? | [The monitor](VERIFYING.md#safety-and-intent) catches a wrong denominator. [Monitor](formal/Monitor.lean) proves the two mathematical algorithms agree on all lists. | The comparison of both actual plans covers 1,555 inputs. |
 | Is the sensor algorithm correct? | [Sensor](formal/Sensor.lean) proves a one-pass algorithm equivalent to filtering then collapsing runs for every list. It also proves idempotence, range and accounting laws. | The two submitted Rue programs have bounded comparisons with that algorithm. |
 
 The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and general native code generation remain outside these proofs. A [separate translation proof](native/proof/README.md) covers canonical decision functions and the MIDI ranking call. This prototype explores a deliberately small intersection of the language. It has no borrowed matching, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.

@@ -2,7 +2,7 @@
 
 [Audition](../examples/tracks/README.md) reads a Standard MIDI File, groups takes by channel and picks two for a musician to preview. The compiler here takes both Rue modules all the way to an x86-64 executable. Lean checks the installed instructions for a ranking decision and [what happens in memory when a track leaves the queue](MEMORY.md).
 
-The [owned enum guide](../ENUMS.md) follows a second executable through a consuming match, including a missing payload. The demo runs both examples.
+The [owned enum guide](../ENUMS.md) follows a second executable through a consuming match, including a missing payload. The demo also [checks a monitor and rejects a zero divisor](../VERIFYING.md) directly from the typed plans.
 
 **Try it from `experiments/contracts`** on x86-64 Linux with 4 KiB pages, `mincore`, Rust (tested on 1.92.0), its host linker, GNU binutils including `ld`, coreutils including `sha256sum`, awk and Lean 4.33.1 with Lake. Give the script a new directory.
 
@@ -37,7 +37,7 @@ PATH='' "$out/handoff"
 Expect `result 60` and drops `2 1 3 0`. The compiler writes a new file and refuses to overwrite one. A built `ruec` compiles programs directly with no assembler, linker, Python or C compiler on its path. Generated executables have no dynamic interpreter or libc dependency.
 
 * `check` reads modules in dependency order and checks types, ownership, grants, effects and `no_panic`. Use `--provide Tariff=graduated` for a provider defined by an earlier module. `--implicit` selects the comparison rule for ownership transfer.
-* `plan` and `policy` print the corresponding JSON for the independent Lean checks. No unchecked plan input can reach this compiler's emitter.
+* `plan` emits a complete input for [Lean certification](../VERIFYING.md). `policy` emits a separate report for frontend comparisons. No unchecked plan input can reach this compiler's emitter.
 * `build -o PATH` uses the general backend. `--kernel choose=FILE` requests a particular machine implementation of a pure, checked function. [The binder](kernel.rs) regenerates its exact bytes from the application's typed plan, refusing a different body, signature or effect. **Binding does not run Lean.** Use the demo or [replay instructions](proof/README.md) to check the actual bytes separately.
 
 ## What is proved?
@@ -69,6 +69,7 @@ The script includes the Rust and runtime suites, Lean proof and axiom checks, as
 | Evidence | What is compared |
 | --- | --- |
 | [General compilation](audit.py) | 19 programs on 8,072 inputs including 216 panics, plus 128 [generated queue programs](tests/queues.py) on 768 inputs. Compare both frontends' plans and policy evidence, Lean, independent predictions, C and direct executables. Include exact stdout, status and order of drops. |
+| [Plan verification](../VERIFYING.md) | Derive checks from both compilers, reject stale evidence, probe capability uses and compare a monitor with an independent answer on 259 inputs across Lean, C and direct executables. |
 | Static rejection | 40 invalid programs, 864 relation checks and tests for use after transfer, stale facts and missing grants. |
 | [Rue producer](producer/README.md) | 354 byte comparisons against GNU as, 2,304 guarded differences against order enumeration, rejection tests and five deliberately altered compilers. |
 | [Machine trials](kernels.py) | Three functions on 49,683 full-width inputs on real hardware, plus 629 driver inputs per function per backend. Reject all 1,832 single-bit function edits. |

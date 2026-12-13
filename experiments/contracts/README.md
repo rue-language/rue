@@ -1,5 +1,7 @@
 # Experimental Rue compiler
 
+**Can an edited program pass with yesterday’s proof?** [Change a divisor to zero](design/VERIFYING.md) and try it. Lean now derives obligations from the typed program. [A sensor monitor](design/examples/monitor.ruex) and its [independent specification](design/examples/monitor.spec) show why a safe division can still produce the wrong answer.
+
 **Who owns the error?** [The owned enum guide](design/ENUMS.md) shows how a decoder can return a song or a typed error. Follow a [compiled match](design/formal/payload.ruex) through both arms, then [watch a track outlive its queue](design/native/MEMORY.md#which-pages-disappear). The demo below runs both checks.
 
 **From source to a real x86 call.** Run `sh design/native/demo.sh /tmp/rue-demo` from this directory on x86-64 Linux with Rust, binutils and Lean 4.33.1. The [native ownership compiler](design/native/README.md) builds the MIDI application directly. The [earlier self-hosted Rue compiler](native/README.md) builds a [small compiler written in Rue](design/native/producer/README.md) for the ranking function. [Lean checks the installed instructions](design/native/proof/README.md) for every possible set of four 64-bit scores. The [memory and ownership guide](design/native/MEMORY.md) follows a track through `remove!`, including a stale pointer in the old final slot. The new general compiler is written in Rust.

@@ -86,7 +86,7 @@ Both native models assume the reviewed instruction sequences are reached with va
 
 The [telemetry trial](native/tests/telemetry.ruex) asks the reverse question. Can an error carry an owned buffer? A corrupt packet returns the original checksum evidence to the caller. A deliberately changed version prints the same numbers and returns the same code, but copies the evidence and allocates a seventh buffer. [The test](native/tests/enum_trial.py) distinguishes the two histories. It covers 402 input streams, 10 invalid sources and 13 altered plans. Matching by borrow would let the program inspect queued statuses before deciding which entries to remove.
 
-A separate [refinement test](native/tests/diagnostics.py) exposes a verifier boundary. Both frontends reject a zero constructor argument for a payload refined to 1 through 10. Change a checked plan's literal from 2 to 0 and retain the old numeric obligations. The ownership check and the separate policy check still succeed, although the interpreter traps on division by zero. Recompiling the source and comparing the plan catches the edit. The Rust emitter accepts source only. A future checker should reconstruct the obligations from their actual operands and control flow.
+The [refinement test](native/tests/diagnostics.py) changes a constructor argument from 2 to 0 while retaining the original numeric report. The ownership and detached policy checks still succeed individually. [The plan verifier](VERIFYING.md) now rejects the edit at the constructor, before division, even with all old obligations removed. The Rust emitter accepts source only.
 
 After the demo, these commands run both evaluations with Python 3.9+ and `cc` from `experiments/contracts`.
 
