@@ -2,6 +2,8 @@
 
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
 
+The **[executable Lean specification](formal/README.md)** gives a precise meaning to checked scalar expressions. It proves the [clock implementation and its embedded specification](formal/examples/Clock.lean) agree on every allowed input, and proves exact laws for unsigned distance and saturating multiplication over all pairs of words. Lean is optional and runs separately from normal compilation.
+
 The **[native compiler](native/README.md)** is written in experimental Rue. It checks its own contracts, emits x86-64 ELF objects or assembly and rebuilds itself byte for byte on Linux. It supports the experimental language in this guide. The original Rue language has a larger and different feature set.
 
 The **seed frontend** is written in the repository's existing Rue language and built with the Rust compiler. Its two backends emit native assembly or ordinary Rue. The separate [C bootstrap](bootstrap/README.md) implements a smaller language and remains available as an independent comparison.
@@ -312,18 +314,18 @@ python3 ruex.py --frontend /tmp/ruex verify evals/line_total.ruex --against eval
 ## Executable specifications in source
 
 ```rue
-fn advance(seconds: u64) -> u64 no_panic requires seconds < 86400 {
+fn advance(seconds: u64) -> u64 no_panic requires seconds < 86400 ensures result < 86400 {
     if seconds >= 86340 { seconds - 86340 } else { seconds + 60 }
 }
 
 spec advance {
-    fn advance(t: u64) -> u64 no_panic requires t < 86400 {
+    fn advance(t: u64) -> u64 no_panic requires t < 86400 ensures result < 86400 {
         (t + 60) % 86400
     }
 }
 ```
 
-A `spec` block contains its own program. Define the named function again, using any helpers and types declared inside the block. Neither program sees names from the other. The compiler checks the reference independently and the two signatures together. The implementation must accept the reference's whole input domain and keep its declared result guarantees. Both entry points need `no_panic`. This static check is part of an ordinary build. The reference is absent from emitted code. Only `verify` runs the comparisons.
+A `spec` block contains its own program. Define the named function again, using any helpers and types declared inside the block. Neither program sees names from the other. The compiler checks the reference independently and the two signatures together. The implementation must accept the reference's whole input domain and keep its declared result guarantees. Both entry points need `no_panic`. This static check is part of an ordinary build. The reference is absent from emitted code. Use `verify` for finite comparisons or the optional Lean driver for a supported scalar law.
 
 Place up to eight specs after all functions, one per target. Use pure u64 signatures for a scalar comparison. Each reference parameter's inclusive interval contributes a dimension of the domain. For byte filters use `spec main over [0, 10, 13, 65, 128, 255] through 5 { … }`, with a complete stream program inside. The alphabet is a nonempty list of distinct bytes. The length limit includes zero and the stated maximum.
 
@@ -336,6 +338,17 @@ python3 bench.py --frontend /tmp/ruex --specs
 ```
 
 [The clock](samples/seconds.ruex) covers 86,400 inputs. [The line normalizer](samples/lines.ruex) covers 9,331. Use `specs` to inspect half-open byte ranges in the original file. `contracts` marks a target with `has_spec`, and `diff` flags a removed or changed specification. Neither is evidence that the program agrees with the reference.
+
+### Checking a mathematical law
+
+With the [rebuilt compiler](#rebuild-the-compiler) and the pinned Lean toolchain, try the same clock with the [formal driver](formal/README.md).
+
+```sh
+python3 formal/gold.py --frontend /tmp/rue-native/stage3 --seed /tmp/ruex \
+    samples/seconds.ruex advance --law advance --all
+```
+
+Changing `seconds + 60` to `seconds + 59` preserves the declared range and panic guarantee. The exact law reports the first mismatch at midnight. The kernel checks the exported expressions. Native machine code is tested separately, exhaustively for this clock.
 
 ### Reviewing a verification report
 

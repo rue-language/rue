@@ -67,6 +67,19 @@ The parser processes one function at a time in declaration order. Children prece
 | 37,42,43,45,47 | %,*,+,-,/ | lhs | rhs | | |
 | 60,62,260,261,262,263 | <,>,==,!=,<=,>= | lhs | rhs | | |
 
+## Checked scalar export
+
+`core FILE NAME` checks the whole file and then [exports one body](core.ruex). The output is a compact UTF-8 JSON object followed by a newline. Fields in order are `function`, `no_panic`, `requires`, `ensures` and `body`. The input intervals follow declaration order. Every interval is an inclusive pair of decimal u64 integers. The [Lean encoder](../formal/RueGold/Wire.lean) reproduces this representation from a proof term.
+
+| Checked node | Export |
+| --- | --- |
+| Literal (10), binding use (11) | `["lit",n]` or `["var",slot]` |
+| Arithmetic | `["bin",op,left,right]` with the original operator spelling |
+| Conditional or return guard (17) | `["if",comparison,left,right,yes,no]` |
+| Local binding (20) | `["let",initializer,body]` |
+
+Parameters begin at slot zero. A let initializer uses the surrounding scope. Its body places the new binding at slot zero, shifting the rest by one. Export visits both branches even if the checker knows one is unreachable. Missing names, unsupported signatures and unsupported bodies fail before serialization. The target has pure u64 parameters and result, with no calls, effects or type parameters. The `no_panic` marker is optional.
+
 ## Pass entry points
 
 Each checking pass returns 1 for success and 0 after recording the first error via `invalid!(inout db, at, code)`. [Diagnostic messages](diagnostic.ruex) group errors by pass. Codes 100–199 cover declarations, 200–299 parsing, 300–399 types and effects, 400–499 contracts, 500 specialization limits and 600–699 specifications.

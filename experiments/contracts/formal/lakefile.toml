@@ -1,0 +1,9 @@
+name = "rue-gold"
+defaultTargets = ["RueGold", "rue-gold"]
+
+[[lean_lib]]
+name = "RueGold"
+
+[[lean_exe]]
+name = "rue-gold"
+root = "Main"

@@ -1,0 +1,13 @@
+name = "rue-history-check"
+defaultTargets = ["Correspondence"]
+
+[[require]]
+name = "rue-gold"
+path = ".."
+
+[[require]]
+name = "RueCore"
+path = "../../../../docs/formal/lean"
+
+[[lean_lib]]
+name = "Correspondence"

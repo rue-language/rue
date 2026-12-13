@@ -229,3 +229,15 @@ Run `python3 applications/benchmark.py --frontend /tmp/rue-native/stage3` with t
 | Run ELF build | 22.17 ± 2.60 | 23.36 ± 1.21 |
 
 There is no consistent speed advantage on the smaller application. The system link cost is a large fraction of either build. Next, test whether a reviewed external corpus and independent, adversarial changes to the whole-filter specification expose disagreements the current checks miss.
+
+## Executable scalar laws
+
+**Can we distinguish safety from intent, and check the correspondence mechanically?** The [Lean project](formal/README.md) gives an independent meaning to checked scalar expressions. The native compiler exports its checked tree. The independent parser reconstructs the same tree, and the Lean kernel checks that the proved expression encodes to those exact bytes. Proof replay runs on demand outside of compilation.
+
+* The [clock proof](formal/examples/Clock.lean) covers the implementation and the isolated Rue reference on every second of the day. Running all 86,400 inputs agreed across checked Lean evaluation, the Lean stack machine, Python, seed assembly, native assembly and native ELF. Unchecked word evaluation matched every successful result.
+* A one-second error in the implementation passed the interval proof. The exact law returned input `0`, expected `60`, actual `59`. Making the same mistake in the reference alone also failed. Commuting the addition passed exhaustive execution but the old proof no longer applied. The driver returned `inconclusive`. Changing a byte in the certificate's export or attaching the clock law to the wrong expression failed kernel replay.
+* [Distance](samples/distance.ruex) and [saturating multiplication](samples/saturate.ruex) need relational facts beyond the interval analysis. Direct proofs cover all 2¹²⁸ input pairs per function. The concrete runs covered 512 pairs each. The [audit](formal/audit.py) also generated 30 programs over all 36 pairs in `0..5` for 1,080 cases including 81 traps. The checker certified 12 of the programs. The runtime distinguishes overflow from a zero divisor. Lean and Python also distinguish division from remainder by zero.
+* Kernel reduction of one long JSON string consumed over 6 GiB in a stress case with 60 additions of zero. Comparing a byte builder with short UTF-8 chunks brought replay of the same expression down to about a second on the test machine. This case is in the audit.
+* The native build reached a fixed point at 469 functions. The [conformance run](evals/README.md#native-compiler-conformance) passed 208 tests with 430 accepted and 411 rejected inputs. These are separate checks on implementation behavior.
+
+**Decision.** Keep the mathematical law and the input domain independently reviewable. Pin them when evaluating an agent's implementation. The [check erasure theorem](formal/RueGold/Fast.lean) establishes that arithmetic guards can be omitted in a UInt64 model on proved inputs. Keep native guards until the compiler's lowering and calling assumptions have a comparable justification.
