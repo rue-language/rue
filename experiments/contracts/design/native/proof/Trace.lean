@@ -1,5 +1,4 @@
-import Release
-import CheckMemory
+import CheckRelease
 
 /-! A comparison with live addresses in the Rust hardware probe. The
 probe captures one call to take. Its trace format is intentionally fixed
@@ -71,6 +70,9 @@ def check (image : Bytes) (before after : Snapshot) (stderr : Option String := n
   let m := memory before regions
   -- Decidable instances of the exact predicates in the transfer theorem.
   guard (ready m root xs 3 out)
+  let ids := fun a => (load m (a+40)).getD (modulus-1)
+  guard (word before 56 == some 0)
+  guard (Release.prepared m ids root xs out)
   let .done n ← execute image m p 3 out | none
   -- Compare every captured byte, including slack, metadata and stale tail.
   guard (regions.all (same after n))

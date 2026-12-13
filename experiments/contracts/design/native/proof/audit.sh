@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 lake build
 lake env lean -DwarningAsError=true ./Examples.lean
-lake env leanchecker -v Literals Source X86 Correct Validate Layout Examples Call Score Shift Memory Borrow Take Transfer Lifetime CheckMemory Witness
+lake env leanchecker -v Literals Source X86 Correct Validate Layout Examples Call Score Shift Memory Borrow Take Transfer Lifetime CheckMemory Pages Release Destructor Reclaim CheckRelease Witness
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 set -- extend safe_total lower executes accepted validation_sound unique_bytes installed image_sound Layout.mapped \
@@ -18,7 +18,17 @@ set -- extend safe_total lower executes accepted validation_sound unique_bytes i
   Buffer.tail_extent Buffer.remove_ok Buffer.slot_frame Buffer.slot_shift Buffer.reborrow \
   Buffer.relocate Buffer.extract_perm Buffer.transfer Buffer.discarded Buffer.kept \
   Buffer.survives Buffer.score_after_release Buffer.accepts Buffer.pick_ok \
-  Buffer.ready_sound Buffer.Witness.prepared Buffer.Witness.alias_rejected Buffer.Witness.overlap
+  Buffer.ready_sound Buffer.Witness.prepared Buffer.Witness.alias_rejected Buffer.Witness.overlap \
+  Buffer.Pages.contained Buffer.Pages.disjoint Buffer.Pages.end_bound Buffer.Pages.pairwise \
+  Buffer.Pages.erase_append Buffer.Pages.erase_at Buffer.Pages.erase_ok Buffer.Pages.execute_ok \
+  Buffer.Pages.run_eq Buffer.Pages.run_ok Buffer.Pages.execute_prefix Buffer.Pages.failure \
+  Buffer.Pages.underflow Buffer.Release.storage_ok Buffer.Release.good Buffer.Release.part \
+  Buffer.Release.unrounded Buffer.Release.apart Buffer.Release.untouched Buffer.Release.Header.preserve \
+  Buffer.Release.leaf_ok Buffer.Release.walk_ok Buffer.Release.Ready.member Buffer.Release.Ready.good \
+  Buffer.Release.log_order Buffer.Release.destroy_ok Buffer.Release.after_take \
+  Buffer.Release.separate_order Buffer.Release.unique_pages Buffer.Release.gone \
+  Buffer.Release.kept_alive Buffer.Release.transfer_and_drop Buffer.Release.prepared_sound \
+  Buffer.Witness.release_ready Buffer.Witness.stack_safe Buffer.Witness.padding Buffer.Witness.concrete_drop
 {
   echo "import Witness"
   echo "import Layout"
