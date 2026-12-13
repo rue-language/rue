@@ -146,7 +146,7 @@ class EnumInterpreter(unittest.TestCase):
         for decl in [
             "enum E {}", "enum E {" + tags + ", V16}", "enum E { A, A(u64) }",
             "enum E { A(E) }", "enum E { A(R) } struct R { x:u64 }",
-            "enum E { A } enum F { B(E) }", "enum E { A } struct E { x:u64 }",
+            "enum E { A(F) } enum F { B }", "enum E { A } struct E { x:u64 }",
             "enum E { A(u64 != 1) }", "enum E { A(u64 < 0) }",
         ]:
             with self.subTest(decl=decl), self.assertRaises(SourceError):

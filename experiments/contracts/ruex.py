@@ -167,7 +167,7 @@ def main():
     streams.add_argument("--max-length", type=int, required=True)
     for cmd in (verify, streams):
         cmd.add_argument("--backend", choices=["x64", "obj"], default="x64")
-    for mode in ("obj", "flow", "check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
+    for mode in ("obj", "flow", "data", "layout", "check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
         if mode == "diff":
@@ -194,7 +194,7 @@ def main():
         compiler = Compiler(work, args.frontend)
         backend = getattr(args, "backend", None)
         native = native_platform and args.mode not in ("bootstrap", "emit") and backend != "host"
-        if not args.frontend and (native or args.mode in ("obj", "flow") or backend == "obj"):
+        if not args.frontend and (native or args.mode in ("obj", "flow", "data", "layout") or backend == "obj"):
             # The original Rue seed emits assembly. Bootstrap the native
             # compiler on demand unless a previous one was supplied.
             from rebuild import build

@@ -57,6 +57,9 @@ def term(node, lower):
     if not isinstance(node, tuple):
         return node
     tag, *parts = node
+    # A mutation stores its index and value as an operand pair, not an AST node.
+    if tag in ("push", "set"):
+        parts[1] = list(parts[1])
     if tag in ("len", "index", "count"):
         if parts[0][0] != "name":
             raise ValueError("expected named collection")

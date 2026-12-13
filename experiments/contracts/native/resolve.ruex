@@ -6,6 +6,7 @@
 // 300 expected u64, 301 function result, 302 inconsistent branch results,
 // 303 expected value (view escaped), 304 expected collection, 305 mutation
 // requires Buffer, 306 wrong element type, 307 invalid concrete element.
+// 308 wrong field value type.
 // 310 expected record, 311 wrong number of fields, 312 field out of order,
 // 313 unknown field, 314 expected enum, 315 wrong variant payload,
 // 316 wrong subject type, 317 invalid pattern, 318 duplicate arm, 319 missing arm.
@@ -56,7 +57,8 @@ fn resolve_field!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<No
     if r.op != 1 { return invalid!(inout db, e.at, 310); }
     let field = member(borrow source, borrow tokens, borrow db, ty, e.at);
     if field == 0 { return invalid!(inout db, e.at, 313); }
-    db.set!(i, linked(e, e.x, field - r.x, 0));
+    let result = db[field].ty;
+    db.set!(i, typed(linked(e, e.x, field - r.x, 0), result));
     1
 }
 
@@ -68,7 +70,7 @@ fn resolve_fields!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<N
     if identical(borrow source, borrow tokens, a.at, db[r.x + n].at) == 0 {
         return invalid!(inout db, a.at, 312);
     }
-    if db[a.x].ty != 0 { return invalid!(inout db, a.at, 300); }
+    if db[a.x].ty != db[r.x + n].ty { return invalid!(inout db, a.at, 308); }
     resolve_fields!(borrow source, borrow tokens, inout db, r, at, a.y, n + 1)
 }
 

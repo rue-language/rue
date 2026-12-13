@@ -78,7 +78,7 @@ fn obj_rt_grow!(inout code:Buffer<Piece>, ready:u64)->u64 no_panic {
 }
 
 // Append takes the descriptor in %rdi and stride in %rsi. Return the
-// address of the new element's highest word in %rcx.
+// new element's end address minus eight in %rcx.
 fn obj_rt_append!(inout code:Buffer<Piece>)->u64 no_panic {
     let append = obj_label!(inout code, 7);
     let count = x4!(inout code, 72, 139, 71, 8);       // mov 8(%rdi),%rax

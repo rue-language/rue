@@ -1,0 +1,63 @@
+// Recognize the lowered form of a short-circuit byte search. Return
+// 256 for unsupported shapes so that even a zero needle is unambiguous.
+fn scan_node(borrow db:[Node], id:u64, op:u64, x:u64)->u64 {
+    let e = db[id];
+    if e.op != op { return 0; }
+    if e.x == x { 1 } else { 0 }
+}
+
+fn scan_probe(borrow db:[Node], arg:u64, slot:u64, index:u64, id:u64)->u64 {
+    let branch = db[id];
+    if branch.op != 17 { return 256; }
+    if scan_node(borrow db, branch.x, 11, slot) == 0 { return 256; }
+    if scan_node(borrow db, branch.y, 10, 1) == 0 { return 256; }
+    let test = db[branch.z];
+    if test.op != 260 { return 256; }
+    if scan_node(borrow db, test.x, 28, arg) == 0 { return 256; }
+    if scan_node(borrow db, db[test.x].y, 11, index) == 0 { return 256; }
+    let cast = db[test.y];
+    if cast.op != 33 { return 256; }
+    if cast.ty != 10000003 { return 256; }
+    let literal = db[cast.x];
+    if literal.op != 10 { return 256; }
+    literal.x
+}
+
+fn scan_candidate(borrow db:[Node], f:Node)->u64 {
+    if f.op != 3 { return 256; }
+    if f.aux != 2 { return 256; }
+    if f.extra != 0 { return 256; }
+    if f.ty != 10000002 { return 256; }
+    if f.y != 1 { return 256; }
+    if db[f.x].ty != 110000003 { return 256; }
+    let init = db[f.z];
+    if init.op != 20 { return 256; }
+    if db[init.x].aux != 5 { return 256; }
+    if scan_node(borrow db, init.y, 10, 0) == 0 { return 256; }
+    let range = db[init.z];
+    if range.op != 35 { return 256; }
+    let index = db[range.x];
+    if scan_node(borrow db, index.z, 10, 0) == 0 { return 256; }
+    if scan_node(borrow db, index.other, 27, f.x) == 0 { return 256; }
+    if scan_node(borrow db, range.z, 11, init.x) == 0 { return 256; }
+    if scan_node(borrow db, range.y, 34, init.x) == 0 { return 256; }
+    let store = db[range.y];
+    if scan_node(borrow db, store.z, 10, 0) == 0 { return 256; }
+    scan_probe(borrow db, f.x, init.x, range.x, store.y)
+}
+
+// Absolute jumps use byte offsets. See formal/data/RueData/Scan.lean.
+fn scan_plan!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node])->u64 {
+    let id = find_export(borrow source, borrow tokens, borrow db, 1);
+    if id == 0 { return report!(borrow out, borrow source, borrow tokens, 0, 222); }
+    let k = scan_candidate(borrow db, db[id]);
+    if k > 255 { return report!(borrow out, borrow source, borrow tokens, db[id].at, 109); }
+    out.write!(64); out.write!(10); // exit at the slice bound
+    out.write!(65); out.write!(7);  // already found
+    out.write!(66);                // load
+    out.write!(67); out.write!(k); // compare
+    out.write!(68);                // increment
+    out.write!(69); out.write!(0);  // back edge
+    out.write!(70);                // return
+    0
+}

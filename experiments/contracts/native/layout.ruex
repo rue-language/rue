@@ -1,0 +1,93 @@
+// A value crosses calls as up to 17 logical words. Inside collections
+// every word has a byte width from {1, 2, 4, 8}. Cache this vector in
+// little-endian base 9. The maximum code is 9^17 - 1, well below u64.
+// Empty payloads have no slots, so 0 is also the empty layout.
+fn layout_vector(borrow db:[Node], ty:u64)->u64 no_panic {
+    if ty == 0 { return 8; }
+    if ty == 10000001 { return 0; }
+    if ty == 10000002 { return 1; }
+    if ty == 10000003 { return 1; }
+    if ty == 10000004 { return 2; }
+    if ty == 10000005 { return 4; }
+    if ty >= db.len() { return 0; }
+    db[ty].other
+}
+
+fn layout_bytes(borrow db:[Node], ty:u64)->u64 no_panic {
+    if scalar_value(ty) == 1 { return layout_vector(borrow db, ty); }
+    if ty >= db.len() { return 0; }
+    db[ty].extra
+}
+
+fn layout_digit(code:u64, i:u64)->u64 no_panic ensures result <= 8 {
+    if i == 0 { return code % 9; }
+    if code == 0 { return 0; }
+    layout_digit(code / 9, i - 1)
+}
+
+fn layout_size(borrow db:[Node], ty:u64, index:u64)->u64 no_panic ensures result <= 8 {
+    layout_digit(layout_vector(borrow db, ty), index)
+}
+
+fn layout_sum(code:u64, n:u64)->u64 no_panic {
+    if code == 0 { return 0; }
+    if n == 0 { return 0; }
+    let rest = layout_sum(code / 9, n - 1);
+    if rest > 18446744073709551607 { return 0; }
+    rest + code % 9
+}
+
+fn layout_offset(borrow db:[Node], ty:u64, index:u64)->u64 no_panic {
+    layout_sum(layout_vector(borrow db, ty), index)
+}
+
+fn layout_field(borrow db:[Node], ty:u64, index:u64)->u64 no_panic {
+    if ty >= db.len() { return 0; }
+    let first = db[ty].x;
+    if index > 18446744073709551615 - first { return 0; }
+    let id = first + index;
+    if id >= db.len() { return 0; }
+    db[id].x
+}
+
+// Component-wise maximum lets any variant use exactly the same loads
+// and stores. A narrow active word is zero extended. Unused words are
+// initialized to zero by the enum constructor before any copy.
+fn layout_overlay(left:u64, right:u64)->u64 {
+    if left == 0 { return right; }
+    if right == 0 { return left; }
+    let a = left % 9;
+    let b = right % 9;
+    let size = if a > b { a } else { b };
+    size + 9 * layout_overlay(left / 9, right / 9)
+}
+
+fn layout_concat(left:u64, right:u64)->u64 {
+    if left == 0 { return right; }
+    left % 9 + 9 * layout_concat(left / 9, right)
+}
+
+// Cache each declaration once, in dependency order. In particular,
+// repeated references to the same payload never re-expand its type.
+fn layout_members!(inout db:Buffer<Node>, d:Node, i:u64, words:u64, code:u64)->u64 {
+    if i >= d.y { return code; }
+    let field = db[d.x + i];
+    let part = layout_vector(borrow db, field.ty);
+    if d.op == 2 {
+        return layout_members!(inout db, d, i + 1, 0, layout_overlay(code, part));
+    }
+    let count = width(borrow db, field.ty);
+    db.set!(d.x + i, linked(field, words, field.y, field.z));
+    layout_members!(inout db, d, i + 1, words + count, layout_concat(code, part))
+}
+
+fn layout_finish!(inout db:Buffer<Node>, id:u64)->u64 {
+    let d = db[id];
+    if d.op == 3 { return 1; }
+    if d.z > 17 { return invalid!(inout db, d.at, 144); }
+    let body = layout_members!(inout db, d, 0, 0, 0);
+    let code = if d.op == 1 { body } else { 1 + 9 * body };
+    let bytes = layout_sum(code, d.z);
+    db.set!(id, full_node(d.op, d.at, d.x, d.y, d.z, d.ty, d.lo, d.hi, d.aux, bytes, code, d.prev));
+    1
+}

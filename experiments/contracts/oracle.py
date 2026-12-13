@@ -108,7 +108,7 @@ class Record:
 class Variant:
     name: str
     tag: str
-    payload: Optional[Union[int, Record]] = None
+    payload: Optional[Union[int, Record, "Variant"]] = None
 
 
 @dataclass(frozen=True)
@@ -177,6 +177,9 @@ class Parser:
         self.console = None
         self.records = {}
         self.enums = {}
+        # Insertion order preserves the source order of interleaved type declarations.
+        self.widths = {}
+        self.depths = {}
         self.scope = set()
         self.spec_calls = None
 
@@ -305,6 +308,18 @@ class Parser:
             raise SourceError("empty contract interval")
         return lo, hi
 
+    def register_type(self, name, members, *, enum):
+        types = [ty for ty, _ in members.values()]
+        widths = [0 if ty is None else self.widths.get(ty, 1) for ty in types]
+        width = 1 + max(widths) if enum else sum(widths)
+        if width > 17:
+            raise SourceError(f"{name} exceeds 17 logical words")
+        depth = 1 + max(self.depths.get(ty, 0) for ty in types)
+        if depth > 32:
+            raise SourceError(f"{name} exceeds 32 nested type declarations")
+        self.widths[name] = width
+        self.depths[name] = depth
+
     def record_declaration(self):
         name = self.declared_type()
         fields = {}
@@ -313,13 +328,14 @@ class Parser:
             if field in fields:
                 raise SourceError(f"duplicate field {name}.{field}")
             self.expect(":")
-            self.expect("u64")
-            fields[field] = self.scalar_bound()
+            ty = self.type_name(None)
+            fields[field] = (ty, self.scalar_bound(ty))
             if not self.accept(","):
                 self.expect("}")
                 break
         if not 1 <= len(fields) <= 16:
             raise SourceError(f"{name} must declare 1 to 16 fields")
+        self.register_type(name, fields, enum=False)
         self.records[name] = fields
 
     def enum_declaration(self):
@@ -331,11 +347,8 @@ class Parser:
                 raise SourceError(f"duplicate variant {name}.{tag}")
             payload = bound = None
             if self.accept("("):
-                payload = "u64" if self.accept("u64") else self.name()
-                if payload == "u64":
-                    bound = self.scalar_bound()
-                elif payload not in self.records:
-                    raise SourceError(f"{name}.{tag} expects u64 or an earlier record type")
+                payload = self.type_name(None)
+                bound = self.scalar_bound(payload)
                 self.expect(")")
             variants[tag] = (payload, bound)
             if not self.accept(","):
@@ -343,6 +356,7 @@ class Parser:
                 break
         if not 1 <= len(variants) <= 16:
             raise SourceError(f"{name} must declare 1 to 16 variants")
+        self.register_type(name, variants, enum=True)
         self.enums[name] = variants
 
     def postconditions(self, params, result_type):
@@ -492,7 +506,7 @@ class Parser:
 
             # Reuse the token cursor, but no declarations from another
             # program. Resolve forward references after reading all helpers.
-            self.records, self.enums = {}, {}
+            self.records, self.enums, self.widths, self.depths = {}, {}, {}, {}
             self.spec_calls = set()
             model = self.declarations()
             if self.current == "spec":
@@ -795,6 +809,7 @@ class Program:
             self.functions = parser.declarations()
             self.records = parser.records
             self.enums = parser.enums
+            self.widths = parser.widths
             self.specs = []
             if parser.current == "spec":
                 self.production_end, self.specs = parser.specifications(source, self.functions)
@@ -835,16 +850,18 @@ class Program:
         """Decode external values only at the boundary. Internal calls never coerce."""
         if ty == "bool" and type(arg) in (int, bool) and arg in (0, 1):
             return bool(arg)
-        if ty in UNSIGNED and type(arg) is int:
+        if ty in UNSIGNED and (type(arg) is int or isinstance(arg, Narrow) and arg.ty == ty):
             if not 0 <= arg <= UNSIGNED[ty]:
                 raise SourceError(f"argument {arg} outside {ty}")
             return checked_word(ty, arg)
+        if ty in SCALARS:
+            raise SourceError(f"expected an argument of type {ty}")
         if ty.startswith("[") and isinstance(arg, (bytes, list, tuple)):
             if len(arg) > MAX_INPUT:
                 raise SourceError("slice input exceeds 16 Mi elements")
             element = ty[1:-1]
-            if element not in SCALARS:
-                raise SourceError("external slices must contain scalar values")
+            if element in self.widths:
+                return Slice(element, tuple(self.entry_arg(element, item) for item in arg))
             values = arg if isinstance(arg, bytes) else tuple(arg)
             if not isinstance(values, bytes) or element == "bool":
                 types = (int, bool) if element == "bool" else (int,)
@@ -852,18 +869,30 @@ class Program:
                 if any(type(item) not in types or not 0 <= item <= limit for item in values):
                     raise SourceError(f"slice input requires {element} elements")
             return Slice(element, ScalarInput(element, values))
+        if ty in self.widths and value_type(arg) != ty:
+            raise SourceError(f"expected an argument of type {ty}, got {value_type(arg)}")
         if isinstance(arg, Record) and arg.name in self.records:
-            self.check_fields(arg.name, arg.values)
+            fields = self.records[arg.name]
+            if len(fields) != len(arg.values):
+                raise SourceError(f"{arg.name} expects {len(fields)} fields")
+            values = tuple(self.entry_arg(t, v) for (t, _), v in zip(fields.values(), arg.values))
+            self.check_fields(arg.name, values)
+            return Record(arg.name, values)
         elif isinstance(arg, Variant):
+            expected, _ = self.enums.get(arg.name, {}).get(arg.tag, (None, None))
+            if expected is not None and arg.payload is not None:
+                arg = Variant(arg.name, arg.tag, self.entry_arg(expected, arg.payload))
             self.check_variant(arg)
         elif type(arg) is not int or not 0 <= arg <= MAX:
             raise SourceError(f"expected an argument of type {ty}")
         return arg
 
     @staticmethod
-    def check_scalar(label, value, bound):
-        if type(value) is not int or not 0 <= value <= MAX:
-            raise SourceError(f"expected u64 in {label}")
+    def check_member(label, value, ty, bound):
+        # Aggregate operands have been checked at construction or entry.
+        # Testing their nominal type suffices for immutable values.
+        if value_type(value) != ty:
+            raise SourceError(f"expected {ty} in {label}")
         if bound is not None:
             op, limit = bound
             if not RELATION[op](value, limit):
@@ -873,8 +902,8 @@ class Program:
         fields = self.records[name]
         if len(values) != len(fields):
             raise SourceError(f"{name} expects {len(fields)} fields")
-        for (field, bound), value in zip(fields.items(), values):
-            self.check_scalar(f"{name}.{field}", value, bound)
+        for (field, (ty, bound)), value in zip(fields.items(), values):
+            self.check_member(f"{name}.{field}", value, ty, bound)
 
     def check_variant(self, value):
         label = f"{value.name}.{value.tag}"
@@ -885,12 +914,8 @@ class Program:
         if expected is None:
             if payload is not None:
                 raise SourceError(f"{label} takes no payload")
-        elif expected == "u64":
-            self.check_scalar(label, payload, bound)
-        elif not isinstance(payload, Record) or payload.name != expected:
-            raise SourceError(f"{label} expects a {expected} payload")
         else:
-            self.check_fields(payload.name, payload.values)
+            self.check_member(label, payload, expected, bound)
 
     def call(self, name, args, execution):
         fn = self.functions.get(name)

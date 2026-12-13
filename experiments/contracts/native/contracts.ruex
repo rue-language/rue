@@ -22,10 +22,17 @@ fn json_range!(borrow out:Console, n:Node)->u64 {
     0
 }
 
-fn json_field!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], f:Node)->u64 {
+fn json_field!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+               borrow db:[Node], inout seen:Buffer<u64>, f:Node)->u64 {
     out.write!("[");
     let name = json_name!(borrow out, borrow source, tokens[f.at]);
     out.write!(",");
+    // Preserve the original [name, lo, hi] for u64 fields.
+    let typed_field = if f.ty == 0 { 0 } else {
+        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, 1, f.ty);
+        out.write!(",");
+        0
+    };
     let low = asm_num!(borrow out, f.lo);
     out.write!(",");
     let high = asm_num!(borrow out, f.hi);
@@ -34,13 +41,13 @@ fn json_field!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], f
 }
 
 fn json_variant!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
-                 borrow db:[Node], v:Node)->u64 {
+                 borrow db:[Node], inout seen:Buffer<u64>, v:Node)->u64 {
     out.write!("{\"name\":");
     let name = json_name!(borrow out, borrow source, tokens[v.at]);
     let data = if v.ty == 10000001 { 0 } else {
         out.write!(",\"payload\":");
-        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, v.ty);
-        if v.ty == 0 {
+        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, 2, v.ty);
+        if scalar_value(v.ty) == 1 {
             out.write!(",\"bounds\":");
             json_range!(borrow out, v)
         } else { 0 }
@@ -50,17 +57,17 @@ fn json_variant!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
 }
 
 fn json_list!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
-              borrow db:[Node], r:Node, i:u64)->u64 {
+              borrow db:[Node], inout seen:Buffer<u64>, r:Node, i:u64)->u64 {
     if i >= r.y { return 0; }
     let sep = if i > 0 { out.write!(","); 0 } else { 0 };
     let item = db[r.x + i];
     let entry = if r.op == 1 {
-        json_field!(borrow out, borrow source, borrow tokens, item)
+        json_field!(borrow out, borrow source, borrow tokens, borrow db, inout seen, item)
     } else {
-        if r.op == 2 { json_variant!(borrow out, borrow source, borrow tokens, borrow db, item) }
-        else { json_type!(borrow out, borrow source, borrow tokens, borrow db, item.ty) }
+        if r.op == 2 { json_variant!(borrow out, borrow source, borrow tokens, borrow db, inout seen, item) }
+        else { json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, 3, item.ty) }
     };
-    json_list!(borrow out, borrow source, borrow tokens, borrow db, r, i + 1)
+    json_list!(borrow out, borrow source, borrow tokens, borrow db, inout seen, r, i + 1)
 }
 
 fn json_scalar!(borrow out:Console, ty:u64)->u64 {
@@ -73,31 +80,51 @@ fn json_scalar!(borrow out:Console, ty:u64)->u64 {
     }
 }
 
+// Only new member edges can introduce arbitrary sharing. Keep the seed's
+// inline types for standalone parameters, results and enum->record edges.
+// Else serialize a named aggregate just once per function: declarations
+// form a DAG, so every ref denotes an earlier, complete definition.
+fn json_repeated!(inout seen:Buffer<u64>, owner:u64, kind_id:u64, ty:u64)->u64 {
+    if owner == 3 { return 0; }
+    let legacy = if owner == 2 { if kind_id == 1 { 1 } else { 0 } } else { 0 };
+    if legacy == 1 { return 0; }
+    if spec_seen(borrow seen, ty, 0) == 1 { return 1; }
+    seen.push!(ty);
+    0
+}
+
 fn json_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
-              borrow db:[Node], ty:u64)->u64 {
+              borrow db:[Node], inout seen:Buffer<u64>, owner:u64, ty:u64)->u64 {
     if scalar_value(ty) == 1 { return json_scalar!(borrow out, ty); }
     if ty == 10000000 { out.write!("{\"parameter\":0}"); 0 } else {
-        json_concrete_type!(borrow out, borrow source, borrow tokens, borrow db, ty)
+        json_concrete_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, owner, ty)
     }
 }
 
 fn json_concrete_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
-                       borrow db:[Node], ty:u64)->u64 {
+                       borrow db:[Node], inout seen:Buffer<u64>, owner:u64, ty:u64)->u64 {
     if ty >= 100000000 {
         let prefix = if ty >= 200000000 { out.write!("{\"inout_buffer\":"); 0 }
                      else { out.write!("{\"borrowed_slice\":"); 0 };
-        let value = json_type!(borrow out, borrow source, borrow tokens, borrow db, ty % 100000000);
+        let value = json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, owner, ty % 100000000);
         out.write!("}");
         0
     } else {
         let r = db[ty];
-        out.write!("{\"name\":");
-        let name = json_name!(borrow out, borrow source, tokens[r.at]);
-        let prefix = if r.op == 1 { out.write!(",\"fields\":["); 0 }
-                     else { out.write!(",\"variants\":["); 0 };
-        let members = json_list!(borrow out, borrow source, borrow tokens, borrow db, r, 0);
-        out.write!("]}");
-        0
+        if json_repeated!(inout seen, owner, r.op, ty) == 1 {
+            out.write!("{\"ref\":");
+            let ref = json_name!(borrow out, borrow source, tokens[r.at]);
+            out.write!("}");
+            0
+        } else {
+            out.write!("{\"name\":");
+            let name = json_name!(borrow out, borrow source, tokens[r.at]);
+            let prefix = if r.op == 1 { out.write!(",\"fields\":["); 0 }
+                         else { out.write!(",\"variants\":["); 0 };
+            let members = json_list!(borrow out, borrow source, borrow tokens, borrow db, inout seen, r, 0);
+            out.write!("]}");
+            0
+        }
     }
 }
 
@@ -138,9 +165,10 @@ fn json_function!(borrow out:Console, borrow source:[u64], borrow tokens:[Token]
     let scalar = if f.ty == 0 { pure_words(borrow db, f.x, f.y) } else { 0 };
     let types = if scalar == 1 { 0 } else {
         out.write!(",\"types\":{\"params\":[");
-        let params = json_list!(borrow out, borrow source, borrow tokens, borrow db, f, 0);
+        let mut seen:Buffer<u64> = [];
+        let params = json_list!(borrow out, borrow source, borrow tokens, borrow db, inout seen, f, 0);
         out.write!("],\"result\":");
-        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, f.ty);
+        let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, 3, f.ty);
         out.write!("}");
         0
     };

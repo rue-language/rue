@@ -14,7 +14,7 @@ fn asm_rt_buffers!(borrow out: Console) -> u64 no_panic {
     out.write!("call free@PLT\nleave\npopq %rax\n.Lbuffer_empty:\nret\n");
 
     // Append takes the descriptor in %rdi and the byte stride in %rsi.
-    // Return the address of the new element's highest word in %rcx.
+    // Return the new element's end address minus eight in %rcx.
     out.write!(".Lbuffer_append:\nmovq 8(%rdi),%rax\nimulq %rsi,%rax\n");
     out.write!("movq 16(%rdi),%rcx\nsubq %rax,%rcx\ncmpq (%rdi),%rcx\nje .Lbuffer_grow\n");
     out.write!(".Lbuffer_ready:\nincq 8(%rdi)\nsubq $8,%rcx\nret\n");

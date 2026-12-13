@@ -26,8 +26,8 @@ fn obj_length!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:
     }
 }
 
-// A descending slice starts at the highest word. Preserve a null base
-// for unallocated buffers and empty arrays.
+// A descending slice passes end minus eight as its base. Preserve a
+// null base for unallocated buffers and empty arrays.
 fn obj_base!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
     let n = db[slot];
     if n.ty >= 200000000 {
@@ -59,24 +59,71 @@ fn obj_view!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)
     x1!(inout code, 81)
 }
 
-// Push words starting at (%rcx) and pop them in reverse order.
-fn obj_element_load!(inout code:Buffer<Piece>, i:u64, end:u64)->u64 {
-    if i == end { return 0; }
-    let word_at = if i == 0 { x2!(inout code, 255, 49) } else {
-        obj_down!(inout code, 255, 49, i * 8)
-    };
-    obj_element_load!(inout code, i + 1, end)
+// A slot starts at 8 - stride + offset relative to the descending slice
+// address. The extreme displacements are -128 (17 words) and +7 (u8).
+fn obj_element_addr!(inout code:Buffer<Piece>, borrow db:[Node], ty:u64, i:u64, modrm:u64)->u64
+    requires modrm < 64 {
+    let stride = layout_bytes(borrow db, ty);
+    let at = 8 + layout_offset(borrow db, ty, i);
+    if at == stride { return x1!(inout code, modrm); }
+    if stride > at + 128 { return obj_piece!(inout code, 7, 0, 0); }
+    if at > stride + 127 { return obj_piece!(inout code, 7, 0, 0); }
+    x2!(inout code, 64 + modrm, (256 + at - stride) % 256)
 }
 
-fn obj_element_store!(inout code:Buffer<Piece>, words:u64)->u64 {
+fn obj_load_op!(inout code:Buffer<Piece>, bytes:u64)->u64 no_panic {
+    if bytes == 8 { return x1!(inout code, 255); } // pushq m64
+    if bytes == 4 { return x1!(inout code, 139); } // movl m32,%eax
+    if bytes == 2 { return x2!(inout code, 15, 183); } // movzwl m16,%eax
+    x2!(inout code, 15, 182) // movzbl m8,%eax
+}
+
+fn obj_element_load!(inout code:Buffer<Piece>, borrow db:[Node], ty:u64, i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    let bytes = layout_size(borrow db, ty, i);
+    let op = obj_load_op!(inout code, bytes);
+    let reg = if bytes == 8 { 49 } else { 1 }; // /6 for push, /0 for %eax
+    let address = obj_element_addr!(inout code, borrow db, ty, i, reg);
+    let push = if bytes == 8 { 0 } else { x1!(inout code, 80) }; // pushq %rax
+    obj_element_load!(inout code, borrow db, ty, i + 1, end)
+}
+
+fn obj_store_op!(inout code:Buffer<Piece>, bytes:u64)->u64 no_panic {
+    if bytes == 8 { return x1!(inout code, 143); } // popq m64
+    let pop = x1!(inout code, 88); // popq %rax
+    if bytes == 4 { return x1!(inout code, 137); } // movl %eax,m32
+    if bytes == 2 { return x2!(inout code, 102, 137); } // movw %ax,m16
+    x1!(inout code, 136) // movb %al,m8
+}
+
+fn obj_element_store!(inout code:Buffer<Piece>, borrow db:[Node], ty:u64, words:u64)->u64 {
     if words == 0 { return 0; }
-    if words == 1 { return x2!(inout code, 143, 1); }
-    let word_at = obj_down!(inout code, 143, 1, (words - 1) * 8);
-    obj_element_store!(inout code, words - 1)
+    let op = obj_store_op!(inout code, layout_size(borrow db, ty, words - 1));
+    let address = obj_element_addr!(inout code, borrow db, ty, words - 1, 1);
+    obj_element_store!(inout code, borrow db, ty, words - 1)
+}
+
+// Move %rcx backward to the last element, then forward by one stride
+// for each value popped from the stack.
+fn obj_array_pack!(inout code:Buffer<Piece>, borrow db:[Node], ty:u64, n:u64)->u64 {
+    let store = obj_element_store!(inout code, borrow db, ty, width(borrow db, ty));
+    if n == 1 { return 0; }
+    let step = obj_adjust!(inout code, 193, layout_bytes(borrow db, ty)); // addq $stride,%rcx
+    obj_array_pack!(inout code, borrow db, ty, n - 1)
+}
+
+fn obj_array!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let n = db[slot].y;
+    if n == 0 { return 0; }
+    let ty = asm_element_type(borrow db, slot);
+    if ty == 0 { return obj_store!(inout code, asm_place(borrow db, frame, slot), n); }
+    let base = obj_base!(inout code, borrow db, frame, slot);
+    let last = obj_adjust!(inout code, 233, (n - 1) * layout_bytes(borrow db, ty)); // subq $offset,%rcx
+    obj_array_pack!(inout code, borrow db, ty, n)
 }
 
 // imulq $stride,%rax. The signed byte form is too small for a
-// sixteen-word record or a tagged value containing one.
+// record with sixteen u64 fields or a tagged value containing one.
 fn obj_stride!(inout code:Buffer<Piece>, stride:u64)->u64 {
     if stride <= 127 { return x4!(inout code, 72, 107, 192, stride); }
     let opcode = x3!(inout code, 72, 105, 192);
@@ -84,7 +131,7 @@ fn obj_stride!(inout code:Buffer<Piece>, stride:u64)->u64 {
 }
 
 fn obj_element!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
-    let scale = obj_stride!(inout code, asm_element_width(borrow db, slot) * 8);
+    let scale = obj_stride!(inout code, asm_element_stride(borrow db, slot));
     let base = obj_base!(inout code, borrow db, frame, slot);
     x3!(inout code, 72, 41, 193) // subq %rax,%rcx
 }
@@ -108,7 +155,8 @@ fn obj_count!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64
     let check = x5!(inout code, 72, 57, 200, 15, 131); // cmpq %rcx,%rax, jae done
     let stop = obj_hole!(inout code);
     let address = obj_element!(inout code, borrow db, frame, e.x);
-    let words = obj_element_load!(inout code, 0, asm_element_width(borrow db, e.x));
+    let ty = asm_element_type(borrow db, e.x);
+    let words = obj_element_load!(inout code, borrow db, ty, 0, width(borrow db, ty));
     let store = obj_bind!(inout code, borrow db, frame, e.y);
     let condition = obj_expr!(inout code, borrow db, frame, e.z, 0);
     let count = x6!(inout code, 88, 72, 1, 68, 36, 8); // popq %rax, addq %rax,8(%rsp)
@@ -123,7 +171,7 @@ fn obj_sequence!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:
     if e.op < 28 { return obj_view!(inout code, borrow db, frame, e); }
     if e.op == 29 { return obj_count!(inout code, borrow db, frame, id); }
     let address = obj_index!(inout code, borrow db, frame, e);
-    obj_element_load!(inout code, 0, asm_element_width(borrow db, e.x))
+    obj_element_load!(inout code, borrow db, e.ty, 0, width(borrow db, e.ty))
 }
 
 fn obj_buffer!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
@@ -137,8 +185,8 @@ fn obj_buffer!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Nod
     obj_call!(inout code, 8) // buffer_drop
 }
 
-fn obj_set!(inout code:Buffer<Piece>, stride:u64)->u64 {
-    let index = obj_peek!(inout code, stride);
+fn obj_set!(inout code:Buffer<Piece>, stack:u64, stride:u64)->u64 {
+    let index = obj_peek!(inout code, stack);
     let check = x6!(inout code, 72, 59, 65, 8, 15, 131); // cmpq 8(%rcx),%rax, jae bounds
     let bounds = obj_ref!(inout code, 3);
     let scale = obj_stride!(inout code, stride);
@@ -156,13 +204,15 @@ fn obj_mutate!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Nod
         pair.y
     };
     let operand = obj_expr!(inout code, borrow db, frame, value, 0);
-    let words = asm_element_width(borrow db, e.x);
+    let ty = asm_element_type(borrow db, e.x);
+    let words = width(borrow db, ty);
+    let packed = layout_bytes(borrow db, ty);
     let base = obj_descriptor!(inout code, borrow db, frame, e.x);
     let address = if e.op == 23 {
         let descriptor = x4!(inout code, 72, 137, 207, 190); // movq %rcx,%rdi, movl $stride,%esi
-        let stride = obj_raw!(inout code, words * 8, 4);
+        let stride = obj_raw!(inout code, packed, 4);
         obj_call!(inout code, 7) // buffer_append
-    } else { obj_set!(inout code, words * 8) };
-    let store = obj_element_store!(inout code, words);
+    } else { obj_set!(inout code, words * 8, packed) };
+    let store = obj_element_store!(inout code, borrow db, ty, words);
     if e.op == 24 { obj_release!(inout code, 1) } else { 0 }
 }

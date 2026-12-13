@@ -58,31 +58,38 @@ fn asm_literal!(borrow out:Console, n:u64)->u64 {
     }
 }
 
-fn asm_field!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
-    let base = db[e.x];
-    let words = width(borrow db, base.ty);
-    // Common in the compiler itself: project one word without copying
-    // the entire Node value. Keep the original bounds check.
-    if base.op == 28 { return asm_indexed_field!(borrow out, borrow db, frame, base, e.y); }
-    if base.op == 11 {
-        out.write!("pushq ");
-        let direct = asm_address!(borrow out, asm_place(borrow db, frame, base.x), e.y);
-        out.write!("\n");
-        0
-    } else {
-        let value = asm_expr!(borrow out, borrow db, frame, e.x, 0);
-        out.write!("movq ");
-        let displacement = asm_num!(borrow out, 8 * (words - e.y - 1));
-        out.write!("(%rsp),%rax\n");
-        let release = asm_release!(borrow out, words);
-        out.write!("pushq %rax\n");
-        0
-    }
+// The temporary base occupies N stack words, in descending address
+// order. Move the selected words to the high end, high first so even
+// overlapping ranges are safe. Release all other words together.
+fn asm_slice_move!(borrow out:Console, top:u64, offset:u64, words:u64)->u64 {
+    if words == 0 { return 0; }
+    out.write!("movq ");
+    let read = asm_num!(borrow out, (top - offset - 1) * 8);
+    out.write!("(%rsp),%rax\nmovq %rax,");
+    let write = asm_num!(borrow out, (top - 1) * 8);
+    out.write!("(%rsp)\n");
+    asm_slice_move!(borrow out, top - 1, offset, words - 1)
 }
 
-fn asm_indexed_field!(borrow out:Console, borrow db:[Node], frame:AsmFrame, base:Node, index:u64)->u64 {
-    let address = asm_index!(borrow out, borrow db, frame, base);
-    asm_element_load!(borrow out, index, index + 1)
+fn asm_project!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node,
+                offset:u64, words:u64)->u64 {
+    let base = db[e.x];
+    let first = layout_field(borrow db, base.ty, e.y) + offset;
+    // Collapse chains before evaluating their base. In particular, a[i].b.c
+    // evaluates i and checks bounds once, then loads only the slots of c.
+    if base.op == 12 { return asm_project!(borrow out, borrow db, frame, base, first, words); }
+    if base.op == 11 {
+        return asm_load!(borrow out, asm_place(borrow db, frame, base.x), first, first + words);
+    }
+    if base.op == 28 {
+        let address = asm_index!(borrow out, borrow db, frame, base);
+        asm_element_load!(borrow out, borrow db, base.ty, first, first + words)
+    } else {
+        let n = width(borrow db, base.ty);
+        let value = asm_expr!(borrow out, borrow db, frame, e.x, 0);
+        let move = if first == 0 { 0 } else { asm_slice_move!(borrow out, n, first, words) };
+        asm_release!(borrow out, n - words)
+    }
 }
 
 fn asm_pad!(borrow out:Console, words:u64)->u64 {
@@ -105,7 +112,7 @@ fn asm_value!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail
     if e.op == 11 {
         return asm_load!(borrow out, asm_place(borrow db, frame, e.x), 0, asm_width(borrow db, e.ty, frame.shape));
     }
-    if e.op == 12 { return asm_field!(borrow out, borrow db, frame, e); }
+    if e.op == 12 { return asm_project!(borrow out, borrow db, frame, e, 0, width(borrow db, e.ty)); }
     if e.op == 13 { return asm_arguments!(borrow out, borrow db, frame, e.y); }
     if e.op == 14 { return asm_tagged!(borrow out, borrow db, frame, e); }
     asm_call!(borrow out, borrow db, frame, e, tail)

@@ -65,30 +65,94 @@ fn asm_view!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 
     0
 }
 
-fn asm_element_width(borrow db:[Node], slot:u64)->u64 {
-    width(borrow db, db[slot].ty % 100000000)
+// The slice base points eight bytes below the end of the first element.
+// Elements descend. Slots within each element ascend in packed byte order.
+// With at most 17 logical words all displacements fit in a signed byte.
+fn asm_element_type(borrow db:[Node], slot:u64)->u64 {
+    db[slot].ty % 100000000
 }
 
-fn asm_element_load!(borrow out:Console, i:u64, end:u64)->u64 {
+fn asm_element_stride(borrow db:[Node], slot:u64)->u64 {
+    layout_bytes(borrow db, asm_element_type(borrow db, slot))
+}
+
+fn asm_element_addr!(borrow out:Console, borrow db:[Node], ty:u64, i:u64)->u64 {
+    let stride = layout_bytes(borrow db, ty);
+    let at = 8 + layout_offset(borrow db, ty, i);
+    let offset = if at > stride {
+        asm_num!(borrow out, at - stride)
+    } else {
+        out.write!("-");
+        asm_num!(borrow out, stride - at)
+    };
+    out.write!("(%rcx)");
+    0
+}
+
+fn asm_load_op!(borrow out:Console, bytes:u64)->u64 {
+    if bytes == 8 { out.write!("pushq "); 0 } else {
+        if bytes == 4 { out.write!("movl "); 0 } else {
+            if bytes == 2 { out.write!("movzwl "); 0 } else { out.write!("movzbl "); 0 }
+        }
+    }
+}
+
+fn asm_element_load!(borrow out:Console, borrow db:[Node], ty:u64, i:u64, end:u64)->u64 {
     if i == end { return 0; }
-    out.write!("pushq -");
-    let offset = asm_num!(borrow out, i * 8);
-    out.write!("(%rcx)\n");
-    asm_element_load!(borrow out, i + 1, end)
+    let bytes = layout_size(borrow db, ty, i);
+    let op = asm_load_op!(borrow out, bytes);
+    let address = asm_element_addr!(borrow out, borrow db, ty, i);
+    let extend = if bytes == 8 { out.write!("\n"); 0 } else {
+        out.write!(",%eax\npushq %rax\n"); 0
+    };
+    asm_element_load!(borrow out, borrow db, ty, i + 1, end)
 }
 
-fn asm_element_store!(borrow out:Console, words:u64)->u64 {
+fn asm_store_op!(borrow out:Console, bytes:u64)->u64 {
+    if bytes == 8 { out.write!("popq "); 0 } else {
+        out.write!("popq %rax\n");
+        if bytes == 4 { out.write!("movl %eax,"); 0 } else {
+            if bytes == 2 { out.write!("movw %ax,"); 0 } else { out.write!("movb %al,"); 0 }
+        }
+    }
+}
+
+fn asm_element_store!(borrow out:Console, borrow db:[Node], ty:u64, words:u64)->u64 {
     if words == 0 { return 0; }
-    out.write!("popq -");
-    let offset = asm_num!(borrow out, (words - 1) * 8);
-    out.write!("(%rcx)\n");
-    asm_element_store!(borrow out, words - 1)
+    let op = asm_store_op!(borrow out, layout_size(borrow db, ty, words - 1));
+    let address = asm_element_addr!(borrow out, borrow db, ty, words - 1);
+    out.write!("\n");
+    asm_element_store!(borrow out, borrow db, ty, words - 1)
+}
+
+// Initializers have already executed left to right. Pop whole values
+// in reverse order, advancing one packed stride toward the frame.
+fn asm_array_pack!(borrow out:Console, borrow db:[Node], ty:u64, n:u64)->u64 {
+    let store = asm_element_store!(borrow out, borrow db, ty, width(borrow db, ty));
+    if n == 1 { return 0; }
+    out.write!("addq $");
+    let step = asm_num!(borrow out, layout_bytes(borrow db, ty));
+    out.write!(",%rcx\n");
+    asm_array_pack!(borrow out, borrow db, ty, n - 1)
+}
+
+fn asm_array!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let n = db[slot].y;
+    if n == 0 { return 0; }
+    let ty = asm_element_type(borrow db, slot);
+    if ty == 0 { return asm_store!(borrow out, asm_place(borrow db, frame, slot), n); }
+    let base = asm_base!(borrow out, borrow db, frame, slot);
+    if n == 1 { return asm_array_pack!(borrow out, borrow db, ty, n); }
+    out.write!("subq $");
+    let last = asm_num!(borrow out, (n - 1) * layout_bytes(borrow db, ty));
+    out.write!(",%rcx\n");
+    asm_array_pack!(borrow out, borrow db, ty, n)
 }
 
 // The index in %rax has already passed the unsigned bounds check.
 fn asm_element!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
     out.write!("imulq $");
-    let stride = asm_num!(borrow out, asm_element_width(borrow db, slot) * 8);
+    let stride = asm_num!(borrow out, asm_element_stride(borrow db, slot));
     out.write!(",%rax\n");
     let base = asm_base!(borrow out, borrow db, frame, slot);
     out.write!("subq %rax,%rcx\n");
@@ -113,7 +177,8 @@ fn asm_count!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64)->u64
     let stop = asm_label!(borrow out, frame, id);
     out.write!("\n");
     let address = asm_element!(borrow out, borrow db, frame, e.x);
-    let words = asm_element_load!(borrow out, 0, asm_element_width(borrow db, e.x));
+    let ty = asm_element_type(borrow db, e.x);
+    let words = asm_element_load!(borrow out, borrow db, ty, 0, width(borrow db, ty));
     let store = asm_bind!(borrow out, borrow db, frame, e.y);
     let condition = asm_expr!(borrow out, borrow db, frame, e.z, 0);
     out.write!("popq %rax\naddq %rax,8(%rsp)\nincq (%rsp)\njmp .Lcount_");
@@ -129,7 +194,7 @@ fn asm_sequence!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64)->
     if e.op < 28 { return asm_view!(borrow out, borrow db, frame, e); }
     if e.op == 29 { return asm_count!(borrow out, borrow db, frame, id); }
     let address = asm_index!(borrow out, borrow db, frame, e);
-    asm_element_load!(borrow out, 0, asm_element_width(borrow db, e.x))
+    asm_element_load!(borrow out, borrow db, e.ty, 0, width(borrow db, e.ty))
 }
 
 fn asm_buffer!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
@@ -143,9 +208,9 @@ fn asm_buffer!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u6
     0
 }
 
-fn asm_set!(borrow out:Console, stride:u64)->u64 {
+fn asm_set!(borrow out:Console, stack:u64, stride:u64)->u64 {
     out.write!("movq ");
-    let position = asm_num!(borrow out, stride);
+    let position = asm_num!(borrow out, stack);
     out.write!("(%rsp),%rax\ncmpq 8(%rcx),%rax\njae .Lbounds\nimulq $");
     let bytes = asm_num!(borrow out, stride);
     out.write!(",%rax\nmovq 16(%rcx),%rcx\nsubq %rax,%rcx\nsubq $8,%rcx\n");
@@ -161,14 +226,16 @@ fn asm_mutate!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u6
         pair.y
     };
     let operand = asm_expr!(borrow out, borrow db, frame, value, 0);
-    let words = asm_element_width(borrow db, e.x);
+    let ty = asm_element_type(borrow db, e.x);
+    let words = width(borrow db, ty);
+    let packed = layout_bytes(borrow db, ty);
     let base = asm_descriptor!(borrow out, borrow db, frame, e.x);
     let address = if e.op == 23 {
         out.write!("movq %rcx,%rdi\nmovq $");
-        let stride = asm_num!(borrow out, words * 8);
+        let stride = asm_num!(borrow out, packed);
         out.write!(",%rsi\ncall .Lbuffer_append\n");
         0
-    } else { asm_set!(borrow out, words * 8) };
-    let store = asm_element_store!(borrow out, words);
+    } else { asm_set!(borrow out, words * 8, packed) };
+    let store = asm_element_store!(borrow out, borrow db, ty, words);
     if e.op == 24 { asm_release!(borrow out, 1) } else { 0 }
 }

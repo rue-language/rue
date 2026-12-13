@@ -59,10 +59,15 @@ fn emit_program!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     if mode == 2 { return contracts!(borrow out, borrow source, borrow tokens, borrow defs, borrow db); }
     if mode == 3 { return manifest!(borrow out, borrow source, borrow tokens, borrow defs, db[0].x); }
     if mode == 5 { return instances!(borrow out, borrow source, borrow tokens, borrow db); }
-    if mode == 12 {
+    if mode == 15 { return scan_plan!(borrow out, borrow source, borrow tokens, borrow db); }
+    if mode == 14 { return data!(borrow out, borrow source, borrow tokens, borrow db, mode); }
+    if mode >= 12 {
         return if defs.len() > db[0].x {
             report!(borrow out, borrow source, borrow tokens, defs[db[0].x].first, 109)
-        } else { flow!(borrow out, borrow source, borrow tokens, borrow db) };
+        } else {
+            if mode == 12 { flow!(borrow out, borrow source, borrow tokens, borrow db) }
+            else { data!(borrow out, borrow source, borrow tokens, borrow db, mode) }
+        };
     }
     if mode >= 8 { return core!(borrow out, borrow source, borrow tokens, borrow db); }
     let export = if mode == 4 { 1 } else { if mode == 7 { 1 } else { 0 } };

@@ -64,7 +64,7 @@ class Enums(unittest.TestCase):
             ("enum Bad {}", "at least one"),
             ("enum Bad { A, A(u64) }", "duplicate variant"),
             ("enum Bad { A(Bad) }", "unknown"),
-            ("enum Bad { A(Item) }", "earlier record"),
+            ("enum Bad { A(Item < 2) }", "earlier record"),
             ("enum Bad { A(u64 < 0) }", "empty contract"),
             ("enum Bad { A(u64, u64) }", "payload type"),
             ("enum Span { Conflict }", "duplicate"),

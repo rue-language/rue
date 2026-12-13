@@ -1,0 +1,157 @@
+// The data model reuses flow expressions. Keep a separate schema and
+// refer to named types by spelling, so a shared declaration appears once.
+fn data_null!(borrow out:Console)->u64 { out.write!("null"); 0 }
+
+fn data_kind!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], ty:u64)->u64 {
+    if ty == 10000001 { return data_null!(borrow out); }
+    let inner = ty % 100000000;
+    if scalar_value(inner) == 1 { return flow_kind!(borrow out, ty); }
+    let t = tokens[db[inner].at];
+    if ty < 100000000 { return json_name!(borrow out, borrow source, t); }
+    out.write!("\"[");
+    let name = json_spelling!(borrow out, borrow source, t.start, t.end);
+    out.write!("]\"");
+    0
+}
+
+fn data_members!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                 borrow db:[Node], i:u64, end:u64)->u64 {
+    if i >= end { return 0; }
+    let m = db[i];
+    out.write!("[");
+    let name = json_name!(borrow out, borrow source, tokens[m.at]);
+    out.write!(",");
+    let kind_id = data_kind!(borrow out, borrow source, borrow tokens, borrow db, m.ty);
+    out.write!(",");
+    let lo = asm_num!(borrow out, m.lo);
+    out.write!(",");
+    let hi = asm_num!(borrow out, m.hi);
+    out.write!("]");
+    if i + 1 >= end { return 0; }
+    out.write!(",");
+    data_members!(borrow out, borrow source, borrow tokens, borrow db, i + 1, end)
+}
+
+fn data_widths!(borrow out:Console, code:u64)->u64 {
+    if code == 0 { return 0; }
+    let n = asm_num!(borrow out, code % 9);
+    if code < 9 { return 0; }
+    out.write!(",");
+    data_widths!(borrow out, code / 9)
+}
+
+fn data_types!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+               borrow db:[Node], id:u64, widths:u64)->u64 {
+    let d = db[id];
+    if d.op == 3 { return id; }
+    let sep = if id == 1 { 0 } else { out.write!(","); 0 };
+    out.write!("[");
+    let row = if widths == 1 { data_widths!(borrow out, d.other) } else {
+        let intro = if d.op == 1 { out.write!("\"struct\","); 0 } else { out.write!("\"enum\","); 0 };
+        let name = json_name!(borrow out, borrow source, tokens[d.at]);
+        out.write!(",[");
+        let values = data_members!(borrow out, borrow source, borrow tokens, borrow db, d.x, d.x + d.y);
+        out.write!("]");
+        0
+    };
+    out.write!("]");
+    data_types!(borrow out, borrow source, borrow tokens, borrow db, id + 1, widths)
+}
+
+fn data_arms!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], id:u64)->u64 {
+    let a = db[id];
+    out.write!("[");
+    let name = json_name!(borrow out, borrow source, tokens[a.at]);
+    out.write!(",");
+    let binder = if a.x == 0 { out.write!("null"); 0 }
+                 else { json_name!(borrow out, borrow source, tokens[db[a.x].at]) };
+    out.write!(",");
+    let body = flow_block!(borrow out, borrow source, borrow tokens, borrow db, a.y);
+    out.write!("]");
+    if a.z == 0 { return 0; }
+    out.write!(",");
+    data_arms!(borrow out, borrow source, borrow tokens, borrow db, a.z)
+}
+
+fn data_match!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+               borrow db:[Node], e:Node)->u64 {
+    out.write!("\"match\",");
+    let subject = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.x);
+    out.write!(",");
+    let name = json_name!(borrow out, borrow source, tokens[db[e.z].at]);
+    out.write!(",[");
+    let arms = data_arms!(borrow out, borrow source, borrow tokens, borrow db, e.y);
+    out.write!("]");
+    0
+}
+
+fn data_expr!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], e:Node)->u64 {
+    if e.op == 12 {
+        out.write!("\"field\",");
+        let base = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.x);
+        out.write!(",");
+        let field = db[db[db[e.x].ty].x + e.y];
+        json_name!(borrow out, borrow source, tokens[field.at])
+    } else { data_construct!(borrow out, borrow source, borrow tokens, borrow db, e) }
+}
+
+fn data_construct!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                   borrow db:[Node], e:Node)->u64 {
+    let intro = if e.op == 13 { out.write!("\"record\","); 0 } else { out.write!("\"variant\","); 0 };
+    let d = db[e.x];
+    let name = json_name!(borrow out, borrow source, tokens[d.at]);
+    if e.op == 13 {
+        out.write!(",[");
+        let args = flow_args!(borrow out, borrow source, borrow tokens, borrow db, e.y);
+        out.write!("]");
+        0
+    } else {
+        out.write!(",");
+        let tag = json_name!(borrow out, borrow source, tokens[db[d.x + e.y].at]);
+        out.write!(",");
+        if e.z == 0 { out.write!("null"); 0 } else {
+            flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.z)
+        }
+    }
+}
+
+fn data_unsupported(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], i:u64)->u64 {
+    if i >= db.len() { return 0; }
+    let e = db[i];
+    let ok = if e.op == 3 {
+        if e.aux > 3 { 0 } else { if e.prev != 0 { 0 } else { 1 } }
+    } else {
+        if e.op <= 19 { 1 } else { flow_allowed(borrow source, borrow tokens, e) }
+    };
+    if ok == 0 { return i; }
+    data_unsupported(borrow source, borrow tokens, borrow db, i + 1)
+}
+
+fn data!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+         borrow db:[Node], mode:u64)->u64 {
+    if mode == 13 {
+        if db[0].x > 1024 { report!(borrow out, borrow source, borrow tokens, db[1025].at, 109) }
+        else {
+            let bad = data_unsupported(borrow source, borrow tokens, borrow db, 1);
+            if bad != 0 { report!(borrow out, borrow source, borrow tokens, db[bad].at, 109) }
+            else { data_emit!(borrow out, borrow source, borrow tokens, borrow db, 1) }
+        }
+    } else { data_emit!(borrow out, borrow source, borrow tokens, borrow db, 0) }
+}
+
+fn data_emit!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], include_functions:u64)->u64 {
+    out.write!("{\"types\":[");
+    let start = data_types!(borrow out, borrow source, borrow tokens, borrow db, 1, 0);
+    out.write!("],\"layouts\":[");
+    let widths = data_types!(borrow out, borrow source, borrow tokens, borrow db, 1, 1);
+    let rest = if include_functions == 0 { 0 } else {
+        out.write!("],\"functions\":[");
+        flow_functions!(borrow out, borrow source, borrow tokens, borrow db, start)
+    };
+    out.write!("]}\n");
+    0
+}

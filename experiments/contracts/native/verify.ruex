@@ -5,13 +5,13 @@
 // effect, 405 precondition, 406 postcondition, 407 field, 408 payload,
 // 409 relative length guarantee, 410 byte output outside its range.
 
-// Zero is never a binding. Reserve sixteen additional keys per binding
+// Zero is never a binding. Reserve seventeen additional keys per binding
 // for the fields of a stable projection. A missing or unrepresentable
 // key carries no evidence, just like a projection on a temporary.
-fn proof_key(slot:u64, field:u64)->u64 no_panic requires field <= 16 {
+fn proof_key(slot:u64, field:u64)->u64 no_panic requires field <= 17 {
     if slot == 0 { return 0; }
-    if slot > (18446744073709551615 - 16) / 17 { return 0; }
-    slot * 17 + field
+    if slot > (18446744073709551615 - 17) / 18 { return 0; }
+    slot * 18 + field
 }
 
 fn proof_stable_key(borrow db:[Node], slot:u64)->u64 no_panic {
@@ -20,16 +20,31 @@ fn proof_stable_key(borrow db:[Node], slot:u64)->u64 no_panic {
     proof_key(slot, 0)
 }
 
+// A path through immutable record fields identifies one logical word
+// of the original binding. Absolute slot offsets keep x.a.n distinct
+// from x.b.n even though both projections end at field zero.
+fn proof_projection(borrow db:[Node], id:u64, offset:u64)->u64 no_panic
+    requires offset <= 16 {
+    if id >= db.len() { return 0; }
+    let e = db[id];
+    if e.op == 11 { return proof_key(e.x, offset + 1); }
+    if e.op != 12 { return 0; }
+    if e.x >= id { return 0; }
+    if e.x >= db.len() { return 0; }
+    let start = layout_field(borrow db, db[e.x].ty, e.y);
+    if start > 16 { return 0; }
+    let next = offset + start;
+    if next > 16 { return 0; }
+    proof_projection(borrow db, e.x, next)
+}
+
 fn proof_place(borrow db:[Node], id:u64)->u64 no_panic {
     if id >= db.len() { return 0; }
     let e = db[id];
     // A mutable value is never a stable operand of a relational guard.
     if e.op == 11 { return proof_stable_key(borrow db, e.x); }
     if e.op != 12 { return 0; }
-    if e.y >= 16 { return 0; }
-    if e.x >= db.len() { return 0; }
-    let base = db[e.x];
-    if base.op == 11 { proof_key(base.x, e.y + 1) } else { 0 }
+    proof_projection(borrow db, id, 0)
 }
 
 fn proof_same(borrow db:[Node], a:u64, b:u64)->u64 no_panic {
@@ -421,6 +436,20 @@ fn proof_store!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Nod
     proof_visit!(borrow db, inout facts, path, e.z, strict)
 }
 
+// If the loop executes at all, its first index is below the
+// sampled end. A literal cannot change on later iterations. Keep
+// this fact strictly inside the body (an empty slice skips it).
+fn proof_loop_first!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, slot:Node)->u64 no_panic {
+    if slot.z >= db.len() { return head; }
+    if db[slot.z].op != 10 { return head; }
+    let end = guard_origin(borrow db, slot.other);
+    if end >= db.len() { return head; }
+    if db[end].op != 27 { return head; }
+    let path = facts.len();
+    facts.push!(ProofFact { prev:head, place:0, lo:0, hi:0, lhs:slot.z, op:60, rhs:end, local:0 });
+    path
+}
+
 // Endpoints are evaluated once in the enclosing scope. Check the body
 // with only the declared mutable invariants, for every possible index.
 // Facts about immutable values and lower bounds on buffer lengths survive.
@@ -435,7 +464,8 @@ fn proof_loop!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node
     if first.lo >= stop.hi { return proof_visit!(borrow db, inout facts, head, e.z, strict); }
     let bounds = proof_below(proof_span(first.lo, 18446744073709551615), stop.hi);
     let outer = proof_loop_head!(inout facts, head);
-    let inner = proof_assume!(inout facts, outer, proof_key(e.x, 0), bounds, 0);
+    let taken = proof_loop_first!(borrow db, inout facts, outer, slot);
+    let inner = proof_assume!(inout facts, taken, proof_key(e.x, 0), bounds, 0);
     let body = proof_visit!(borrow db, inout facts, inner, e.y, strict);
     if body.error != 0 { return body; }
     proof_visit!(borrow db, inout facts, outer, e.z, strict)

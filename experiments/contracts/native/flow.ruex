@@ -63,7 +63,7 @@ fn flow_params!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     out.write!("[");
     let name = json_name!(borrow out, borrow source, tokens[p.at]);
     out.write!(",");
-    let ty = flow_kind!(borrow out, p.ty);
+    let ty = data_kind!(borrow out, borrow source, borrow tokens, borrow db, p.ty);
     out.write!("]");
     if i + 1 == end { return 0; }
     out.write!(",");
@@ -138,6 +138,15 @@ fn flow_read!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
 fn flow_term!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
               borrow db:[Node], e:Node)->u64 {
     if e.op == 10 { return flow_atom!(borrow out, e); }
+    if e.op == 18 { return data_match!(borrow out, borrow source, borrow tokens, borrow db, e); }
+    if e.op > 11 {
+        if e.op <= 14 { data_expr!(borrow out, borrow source, borrow tokens, borrow db, e) }
+        else { flow_tail!(borrow out, borrow source, borrow tokens, borrow db, e) }
+    } else { flow_read!(borrow out, borrow source, borrow tokens, borrow db, e) }
+}
+
+fn flow_tail!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], e:Node)->u64 {
     if e.op == 15 { return flow_call!(borrow out, borrow source, borrow tokens, borrow db, e); }
     if e.op == 17 { return flow_choice!(borrow out, borrow source, borrow tokens, borrow db, e); }
     if e.op <= 29 { return flow_read!(borrow out, borrow source, borrow tokens, borrow db, e); }
@@ -215,7 +224,7 @@ fn flow_bind!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     } else { 0 };
     if e.op == 20 { return flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.y); }
     let form = if e.op == 21 { out.write!("[\"array\","); 0 } else { out.write!("[\"buffer\","); 0 };
-    let element = json_scalar!(borrow out, s.ty % 100000000);
+    let element = data_kind!(borrow out, borrow source, borrow tokens, borrow db, s.ty % 100000000);
     let values = if e.op == 21 {
         out.write!(",[");
         let items = flow_args!(borrow out, borrow source, borrow tokens, borrow db, e.y);
@@ -304,7 +313,7 @@ fn flow_functions!(borrow out:Console, borrow source:[u64], borrow tokens:[Token
     out.write!(",\"params\":[");
     let params = flow_params!(borrow out, borrow source, borrow tokens, borrow db, f.x, f.x + f.y);
     out.write!("],\"result\":");
-    let result = json_scalar!(borrow out, f.ty);
+    let result = data_kind!(borrow out, borrow source, borrow tokens, borrow db, f.ty);
     out.write!(",\"requires\":[");
     let args = json_ranges!(borrow out, borrow db, f, 0);
     out.write!("],\"ensures\":");

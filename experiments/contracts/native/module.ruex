@@ -78,6 +78,7 @@ fn headers!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], borr
         } else { invalid!(inout db, 0, 103) };
     }
     if signature!(borrow source, borrow tokens, borrow pairs, inout db, defs[id - 1], id) == 0 { return 0; }
+    if layout_finish!(inout db, id) == 0 { return 0; }
     headers!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db, id + 1)
 }
 

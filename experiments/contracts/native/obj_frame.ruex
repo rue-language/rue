@@ -1,18 +1,17 @@
 // 48 83 takes a sign-extended byte. Larger frames need 48 81 and imm32.
-fn obj_adjust!(inout code:Buffer<Piece>, modrm:u64, words:u64)->u64 requires modrm <= 255 {
-    if words == 0 { return 0; }
-    let bytes = words * 8;
+fn obj_adjust!(inout code:Buffer<Piece>, modrm:u64, bytes:u64)->u64 requires modrm <= 255 {
+    if bytes == 0 { return 0; }
     if bytes <= 127 { return x4!(inout code, 72, 131, modrm, bytes); }
     let prefix = x3!(inout code, 72, 129, modrm);
     obj_raw!(inout code, bytes, 4)
 }
 
 fn obj_release!(inout code:Buffer<Piece>, words:u64)->u64 {
-    obj_adjust!(inout code, 196, words) // add $size,%rsp
+    obj_adjust!(inout code, 196, words * 8) // add $size,%rsp
 }
 
 fn obj_reserve!(inout code:Buffer<Piece>, words:u64)->u64 {
-    obj_adjust!(inout code, 236, words) // sub $size,%rsp
+    obj_adjust!(inout code, 236, words * 8) // sub $size,%rsp
 }
 
 // The caller supplies the opcode and low six ModR/M bits. Select mod 01
@@ -37,12 +36,16 @@ fn obj_mem!(inout code:Buffer<Piece>, opcode:u64, modrm:u64, place:AsmPlace, ind
     obj_raw!(inout code, bytes, 4)
 }
 
-// mov bytes(%rsp),%rax. The SIB byte is required for the stack pointer.
-fn obj_peek!(inout code:Buffer<Piece>, bytes:u64)->u64 {
-    if bytes == 0 { return x4!(inout code, 72, 139, 4, 36); }
-    if bytes <= 127 { return x5!(inout code, 72, 139, 68, 36, bytes); }
-    let prefix = x4!(inout code, 72, 139, 132, 36);
+// Move a word between %rax and bytes(%rsp), with the mandatory SIB byte.
+fn obj_stack_move!(inout code:Buffer<Piece>, op:u64, bytes:u64)->u64 requires op <= 255 {
+    if bytes == 0 { return x4!(inout code, 72, op, 4, 36); }
+    if bytes <= 127 { return x5!(inout code, 72, op, 68, 36, bytes); }
+    let prefix = x4!(inout code, 72, op, 132, 36);
     obj_raw!(inout code, bytes, 4)
+}
+
+fn obj_peek!(inout code:Buffer<Piece>, bytes:u64)->u64 {
+    obj_stack_move!(inout code, 139, bytes)
 }
 
 // Push words in declaration order (ff /6), pop in reverse order (8f /0).
@@ -59,6 +62,7 @@ fn obj_store!(inout code:Buffer<Piece>, place:AsmPlace, words:u64)->u64 {
 }
 
 fn obj_bind!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    if db[slot].aux == 1 { return obj_array!(inout code, borrow db, frame, slot); }
     let place = asm_place(borrow db, frame, slot);
     obj_store!(inout code, place, asm_slot_words(borrow db, db[slot], frame.shape))
 }

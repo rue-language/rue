@@ -51,21 +51,32 @@ fn obj_literal!(inout code:Buffer<Piece>, n:u64)->u64 no_panic {
     }
 }
 
-fn obj_field!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+// Copy a temporary's selected slots towards higher addresses before
+// releasing the rest of the value. Visit the highest address first
+// so a write never clobbers a slot we still need to read.
+fn obj_slice_move!(inout code:Buffer<Piece>, top:u64, offset:u64, words:u64)->u64 {
+    if words == 0 { return 0; }
+    let read = obj_peek!(inout code, (top - offset - 1) * 8);
+    let write = obj_stack_move!(inout code, 137, (top - 1) * 8);
+    obj_slice_move!(inout code, top - 1, offset, words - 1)
+}
+
+fn obj_project!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node,
+                offset:u64, words:u64)->u64 {
     let base = db[e.x];
+    let first = layout_field(borrow db, base.ty, e.y) + offset;
+    if base.op == 12 { return obj_project!(inout code, borrow db, frame, base, first, words); }
     if base.op == 11 {
-        return obj_mem!(inout code, 255, 53, asm_place(borrow db, frame, base.x), e.y);
+        return obj_load!(inout code, asm_place(borrow db, frame, base.x), first, first + words);
     }
     if base.op == 28 {
-        // Project just one word after checking the index.
         let address = obj_index!(inout code, borrow db, frame, base);
-        obj_element_load!(inout code, e.y, e.y + 1)
+        obj_element_load!(inout code, borrow db, base.ty, first, first + words)
     } else {
+        let n = width(borrow db, base.ty);
         let value = obj_expr!(inout code, borrow db, frame, e.x, 0);
-        let words = width(borrow db, base.ty);
-        let field = obj_peek!(inout code, 8 * (words - e.y - 1));
-        let release = obj_release!(inout code, words);
-        x1!(inout code, 80) // push %rax
+        let move = if first == 0 { 0 } else { obj_slice_move!(inout code, n, first, words) };
+        obj_release!(inout code, n - words)
     }
 }
 
@@ -89,7 +100,7 @@ fn obj_value!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node
     if e.op == 11 {
         return obj_load!(inout code, asm_place(borrow db, frame, e.x), 0, asm_width(borrow db, e.ty, frame.shape));
     }
-    if e.op == 12 { return obj_field!(inout code, borrow db, frame, e); }
+    if e.op == 12 { return obj_project!(inout code, borrow db, frame, e, 0, width(borrow db, e.ty)); }
     if e.op == 13 { return obj_arguments!(inout code, borrow db, frame, e.y); }
     if e.op == 14 { return obj_tagged!(inout code, borrow db, frame, e); }
     obj_invoke!(inout code, borrow db, frame, e, tail)

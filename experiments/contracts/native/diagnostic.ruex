@@ -35,17 +35,17 @@ fn diagnostic_100!(borrow out:Console, code:u64)->u64 no_panic {
     let e106 = if code == 106 { out.write!("expected a pure scalar export"); 1 } else { 0 };
     let e107 = if code == 107 { out.write!("unsupported scalar core signature"); 1 } else { 0 };
     let e108 = if code == 108 { out.write!("unsupported scalar core expression"); 1 } else { 0 };
+    let e109 = if code == 109 { out.write!("unsupported in the selected executable model"); 1 } else { 0 };
     let e110 = if code == 110 { out.write!("type declared after a function"); 1 } else { 0 };
     let e111 = if code == 111 { out.write!("reserved type name"); 1 } else { 0 };
     let e112 = if code == 112 { out.write!("empty struct or enum"); 1 } else { 0 };
     let e113 = if code == 113 { out.write!("more than 16 fields or variants"); 1 } else { 0 };
     let e114 = if code == 114 { out.write!("invalid member name"); 1 } else { 0 };
     let e115 = if code == 115 { out.write!("duplicate field or variant"); 1 } else { 0 };
-    let e116 = if code == 116 { out.write!("expected ': u64' on a field"); 1 } else { 0 };
+    let e116 = if code == 116 { out.write!("expected ': Type' with a scalar or earlier declaration"); 1 } else { 0 };
     let e117 = if code == 117 { out.write!("expected a comma between members"); 1 } else { 0 };
-    let e118 = if code == 118 { out.write!("invalid variant payload type"); 1 } else { 0 };
+    let e118 = if code == 118 { out.write!("expected a scalar or earlier payload type"); 1 } else { 0 };
     let e119 = if code == 119 { out.write!("expected ')' after payload"); 1 } else { 0 };
-    let e109 = if code == 109 { out.write!("unsupported in the executable scalar and loop model"); 1 } else { 0 };
     0
 }
 
@@ -78,6 +78,9 @@ fn diagnostic_140!(borrow out:Console, code:u64)->u64 no_panic {
     let e141 = if code == 141 { out.write!("expected a borrowed slice"); 1 } else { 0 };
     let e142 = if code == 142 { out.write!("duplicate length guarantee"); 1 } else { 0 };
     let e143 = if code == 143 { out.write!("expected .len() after slice"); 1 } else { 0 };
+    let e144 = if code == 144 { out.write!("aggregate exceeds 17 logical words"); 1 } else { 0 };
+    let e145 = if code == 145 { out.write!("only unsigned members may declare a bound"); 1 } else { 0 };
+    let e146 = if code == 146 { out.write!("aggregate nesting exceeds 32 declarations"); 1 } else { 0 };
     0
 }
 
@@ -155,6 +158,7 @@ fn diagnostic_300!(borrow out:Console, code:u64)->u64 no_panic {
     let e305 = if code == 305 { out.write!("mutation requires Buffer"); 1 } else { 0 };
     let e306 = if code == 306 { out.write!("wrong element type"); 1 } else { 0 };
     let e307 = if code == 307 { out.write!("invalid collection element type"); 1 } else { 0 };
+    let e308 = if code == 308 { out.write!("field value type mismatch"); 1 } else { 0 };
     let e310 = if code == 310 { out.write!("expected record"); 1 } else { 0 };
     let e311 = if code == 311 { out.write!("wrong number of fields"); 1 } else { 0 };
     let e312 = if code == 312 { out.write!("field out of order"); 1 } else { 0 };

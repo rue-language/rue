@@ -181,7 +181,7 @@ fn main() -> u64 no_panic {{ pack(8, make(1), 7) }}
             "too many fields": "struct Point { " + ", ".join(f"f{i}: u64" for i in range(17)) + " }",
             "duplicate field": "struct Point { row: u64, row: u64 }",
             "empty field bound": "struct Point { row: u64 < 0 }",
-            "nested record field": POINT + "struct View { origin: Point }",
+            "forward record field": "struct View { origin: Point } " + POINT,
         }
         for description, declarations in cases.items():
             with self.subTest(description=description):
