@@ -53,6 +53,7 @@ class Function:
     requires: list
     ensures: list
     body: tuple
+    no_panic: bool
 
 
 @dataclass(frozen=True)
@@ -332,7 +333,7 @@ class Parser:
                 raise SourceError(f"{name} must use {type_parameter} in a parameter type")
             self.expect("->")
             result_type = self.type_name(type_parameter)
-            self.accept("no_panic")
+            no_panic = self.accept("no_panic")
             requires = []
             while self.accept("requires"):
                 param = self.name()
@@ -347,7 +348,7 @@ class Parser:
             body = self.body(tail=True)
             self.expect("}")
             functions[name] = Function(params, self.bang, self.console is not None, type_parameter,
-                                       result_type, requires, ensures, body)
+                                       result_type, requires, ensures, body, no_panic)
         if not functions:
             raise SourceError("expected at least one function")
         return functions

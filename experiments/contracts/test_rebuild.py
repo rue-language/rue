@@ -169,6 +169,45 @@ fn main()->u64 no_panic {
         bad = evidence.run(self.compiler, self.input, report["spec_set_sha256"])
         self.assertEqual(bad["checks"][0]["first"]["input_hex"], "0d0a")
 
+    def test_checked_scalar_term_and_scope(self):
+        self.input.write_text("""
+fn f(a:u64,b:u64)->u64 no_panic requires a < 10 ensures result < 10 {
+    let x = a;
+    if b == 0 { return x; }
+    let y = x / b;
+    if y > 5 { let z = y; z } else { let z = x; z }
+}""")
+        v = lambda i: ["var", i]
+        core = json.loads(self.compiler.request("core", self.input, "f"))
+        self.assertEqual(core, {
+            "function": "f", "no_panic": True, "requires": [[0, 9], [0, 2**64-1]],
+            "ensures": [0, 9],
+            "body": ["let", v(0), ["if", "==", v(2), ["lit", 0], v(0),
+                     ["let", ["bin", "/", v(0), v(2)],
+                      ["if", ">", v(0), ["lit", 5], ["let", v(0), v(0)], ["let", v(1), v(0)]]]]]
+        })
+        for op in ("+", "-", "*", "/", "%"):
+            for cmp in ("<", "<=", ">", ">=", "==", "!="):
+                self.input.write_text(f"fn f(x:u64,y:u64)->u64 {{ if x {cmp} y {{ x {op} y }} else {{ 0 }} }}")
+                core = json.loads(self.compiler.request("core", self.input, "f"))
+                self.assertFalse(core["no_panic"])
+                self.assertEqual(core["body"], ["if", cmp, v(0), v(1), ["bin", op, v(0), v(1)], ["lit", 0]])
+
+    def test_core_rejects_unsupported_features_before_json(self):
+        for code, src in [
+            (222, "fn other()->u64 {0}"),
+            (107, "fn f<T>(x:T)->T {x}"),
+            (107, "fn f!(borrow o:Console)->u64 {o.print!(0); 0}"),
+            (108, "fn f()->u64 {let xs:[u64] = [7]; xs[0]}"),
+            (108, "fn f()->u64 {if 0 == 1 {f()} else {0}}"),
+            (402, "fn f()->u64 no_panic {1/0}"),
+        ]:
+            self.input.write_text(src)
+            run = subprocess.run([self.stage, "core", self.input, "f"], capture_output=True, timeout=5)
+            self.assertEqual(run.returncode, 1)
+            self.assertRegex(run.stdout, rb"^error %d at byte [0-9]+, .+\n$" % code)
+            self.assertNotIn(b"{", run.stdout)
+
     def test_build_refuses_symlinks_and_input_collisions(self):
         out = self.work / "unsafe"
         out.mkdir()

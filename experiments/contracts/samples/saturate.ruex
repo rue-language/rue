@@ -1,0 +1,8 @@
+// Compute min(x * y, u64::MAX) without overflowing the product.
+fn saturate(x:u64, y:u64)->u64 no_panic {
+    if y == 0 { return 0; }
+    if x > 18446744073709551615 / y { return 18446744073709551615; }
+    x * y
+}
+
+fn main()->u64 no_panic { saturate(18446744073709551615, 2) }

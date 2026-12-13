@@ -59,6 +59,7 @@ fn emit_program!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     if mode == 2 { return contracts!(borrow out, borrow source, borrow tokens, borrow defs, borrow db); }
     if mode == 3 { return manifest!(borrow out, borrow source, borrow tokens, borrow defs, db[0].x); }
     if mode == 5 { return instances!(borrow out, borrow source, borrow tokens, borrow db); }
+    if mode == 8 { return core!(borrow out, borrow source, borrow tokens, borrow db); }
     let export = if mode == 4 { 1 } else { if mode == 7 { 1 } else { 0 } };
     if export == 1 {
         let id = find_export(borrow source, borrow tokens, borrow db, 1);

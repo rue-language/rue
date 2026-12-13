@@ -33,6 +33,8 @@ fn diagnostic_100!(borrow out:Console, code:u64)->u64 no_panic {
     let e104 = if code == 104 { out.write!("put type declarations before functions"); 1 } else { 0 };
     let e105 = if code == 105 { out.write!("executable requires main"); 1 } else { 0 };
     let e106 = if code == 106 { out.write!("expected a pure scalar export"); 1 } else { 0 };
+    let e107 = if code == 107 { out.write!("unsupported scalar core signature"); 1 } else { 0 };
+    let e108 = if code == 108 { out.write!("unsupported scalar core expression"); 1 } else { 0 };
     let e110 = if code == 110 { out.write!("type declared after a function"); 1 } else { 0 };
     let e111 = if code == 111 { out.write!("reserved type name"); 1 } else { 0 };
     let e112 = if code == 112 { out.write!("empty struct or enum"); 1 } else { 0 };
