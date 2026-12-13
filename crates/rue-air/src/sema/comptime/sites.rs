@@ -33,6 +33,19 @@ pub struct ComptimeSite<P> {
     pub(super) span: Span,
 }
 
+/// What an integer operation's result was computed from, handed to
+/// `ComptimeHost::finish_arith` with the result: the operand values in
+/// source order, and whether the operation's context gave it an integer type
+/// (a declared result type or the host's expression type). Evaluation never
+/// depends on it. A host may read it to name the result in a later
+/// diagnostic: the durable declaration host names an operation on untyped
+/// literals alone `{integer}`, as the body path does (RUE-2668).
+#[derive(Debug, Clone, Copy)]
+pub struct ComptimeArithOperands<'a, V> {
+    pub operands: &'a [&'a V],
+    pub contextual_type: bool,
+}
+
 /// The exact owning program and source range for an engine-created diagnostic.
 /// Unlike `ComptimeSite`, this carries no semantic occurrence classification:
 /// terminal hooks need only the active program and the span supplied by the

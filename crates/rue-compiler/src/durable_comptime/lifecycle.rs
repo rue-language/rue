@@ -2480,9 +2480,8 @@ pub(crate) fn bind_durable_comptime_argument(
     // An operation on untyped literals alone (`-7`, `3 + 4`) carries the
     // `i32` it defaulted to and is checked as one, but a mismatch names it
     // as the literal is (RUE-2668).
-    let untyped_operation = untyped_literal_origin
-        && durable_int_width(&expected).is_none()
-        && !matches!(&expected, DurableType::F32 | DurableType::F64);
+    let untyped_operation =
+        durable_names_as_untyped_integer(&value, untyped_literal_origin, Some(&expected));
     if let Some(found) = ty
         && found != expected
         && !contextual_float

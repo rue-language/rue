@@ -1758,6 +1758,7 @@ impl ComptimeValueAlgebra for FakeHost {
         result: CheckedIntegerResult,
         _ty: Option<Self::Type>,
         op: &str,
+        _operands: ComptimeArithOperands<'_, Self::Value>,
         site: &ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> ComptimeHostResult<Option<Self::Value>, Self::Failure> {
         FINISH_ARITH_OPERATIONS.with(|operations| operations.borrow_mut().push(op.to_owned()));
