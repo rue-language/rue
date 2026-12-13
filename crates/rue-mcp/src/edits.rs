@@ -8,7 +8,7 @@
 
 use crate::semantic::{Analysis, Overlay, Program, Refusal, TextEdit, analyse, open_host};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -295,6 +295,23 @@ pub(crate) fn check_and_apply(
     preserve_resolution: bool,
 ) -> Result<Vec<(&'static str, Value)>, Refusal> {
     let started = Instant::now();
+    // Every tool funnels its writes through here, so this is where the
+    // standard library and files outside the root's directory are protected.
+    let editable = analysis
+        .files
+        .iter()
+        .filter(|info| info.editable)
+        .filter_map(|info| std::fs::canonicalize(&info.physical).ok())
+        .collect::<BTreeSet<_>>();
+    for (physical, path, _, _) in &changes {
+        if !std::fs::canonicalize(physical).is_ok_and(|canonical| editable.contains(&canonical)) {
+            return Err(Refusal::new(
+                "outside-project",
+                "the edit would change a file outside the root's directory or in the standard library; nothing was written",
+            )
+            .with(json!({"path": path})));
+        }
+    }
     let mut edited = Vec::new();
     let mut diffs = Vec::new();
     let mut changed_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();

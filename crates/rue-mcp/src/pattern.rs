@@ -510,7 +510,7 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         .unwrap_or(false);
     with_program(root, |program, analysis, timing| {
         let mut matches: Vec<Match> = Vec::new();
-        for info in analysis.files.iter().filter(|info| !info.is_std) {
+        for info in analysis.files.iter().filter(|info| info.editable) {
             if !path_selected(&info.path, arguments) {
                 continue;
             }
