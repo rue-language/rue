@@ -211,31 +211,78 @@ fn is_atomic(text: &str) -> bool {
     true
 }
 
-/// Whether text placed between `before` and `after` sits where no operator
-/// can bind into it: between an opening delimiter (`(`, `[`, `{`, `,`, `;`,
-/// `=`, `=>`) and a closing one (`)`, `]`, `}`, `,`, `;`), or at an end of
-/// the text, where the text it lands in is itself checked when placed.
-fn delimited(before: &str, after: &str) -> bool {
-    let before = before.trim_end();
-    let after = after.trim_start();
-    let assignment = before
-        .strip_suffix('=')
-        .is_some_and(|rest| !rest.ends_with(['=', '!', '<', '>']));
-    let opens = before.is_empty()
-        || assignment
-        || before.ends_with("=>")
-        || before.ends_with(['(', '[', '{', ',', ';']);
-    let closes = after.is_empty() || after.starts_with([')', ']', '}', ',', ';']);
-    opens && closes
+/// Whether a token right before inserted text could bind into it: a binary
+/// or prefix operator.
+fn binds_from_left(kind: &rue_lexer::TokenKind) -> bool {
+    use rue_lexer::TokenKind as K;
+    matches!(
+        kind,
+        K::Plus
+            | K::Minus
+            | K::Star
+            | K::Slash
+            | K::Percent
+            | K::EqEq
+            | K::BangEq
+            | K::Lt
+            | K::Gt
+            | K::LtEq
+            | K::GtEq
+            | K::AmpAmp
+            | K::PipePipe
+            | K::Amp
+            | K::Pipe
+            | K::Caret
+            | K::LtLt
+            | K::GtGt
+            | K::Bang
+            | K::Tilde
+    )
 }
 
-/// `text` as it must be written between `before` and `after` so that it
-/// keeps its meaning: parenthesised unless it is atomic or delimited.
-fn grouped(text: &str, before: &str, after: &str) -> String {
-    if is_atomic(text) || delimited(before, after) {
-        text.to_owned()
-    } else {
+/// Whether a token right after inserted text could bind into it: a binary
+/// operator or a postfix (`.`, `[`, `(`, `?`).
+fn binds_from_right(kind: &rue_lexer::TokenKind) -> bool {
+    use rue_lexer::TokenKind as K;
+    (binds_from_left(kind) && !matches!(kind, K::Bang | K::Tilde))
+        || matches!(kind, K::Dot | K::LBracket | K::LParen | K::Question)
+}
+
+/// The last token of `before` and the first of `after`, lexed, so comments
+/// and layout never count. `$` hole markers lex as names.
+fn neighbours(
+    before: &str,
+    after: &str,
+) -> (Option<rue_lexer::TokenKind>, Option<rue_lexer::TokenKind>) {
+    let lex = |text: &str| {
+        rue_lexer::Lexer::new(&text.replace('$', "_"))
+            .tokenize()
+            .map(|(tokens, _)| {
+                tokens
+                    .into_iter()
+                    .map(|token| token.kind)
+                    .filter(|kind| *kind != rue_lexer::TokenKind::Eof)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    (lex(before).pop(), lex(after).into_iter().next())
+}
+
+/// `text` as it must be written between tokens `previous` and `next` so
+/// that it keeps its meaning: parenthesised only when it is not atomic and
+/// an operator or postfix on either side could bind into it. A statement or
+/// item never has one next to it, so it is never wrapped.
+fn grouped(
+    text: &str,
+    previous: Option<&rue_lexer::TokenKind>,
+    next: Option<&rue_lexer::TokenKind>,
+) -> String {
+    let binds = previous.is_some_and(binds_from_left) || next.is_some_and(binds_from_right);
+    if binds && !is_atomic(text) {
         format!("({text})")
+    } else {
+        text.to_owned()
     }
 }
 
@@ -252,7 +299,8 @@ fn instantiate(template: &str, holes: &[(String, String)]) -> String {
         rest = &after_dollar[length..];
         match holes.iter().find(|(hole, _)| hole == name) {
             Some((_, text)) => {
-                let text = grouped(text, &out, rest);
+                let (previous, next) = neighbours(&out, rest);
+                let text = grouped(text, previous.as_ref(), next.as_ref());
                 out.push_str(&text);
             }
             None => {
@@ -522,7 +570,8 @@ fn render(
                 text.push_str(&source[cursor as usize..inner.start as usize]);
                 let replacement = render(child, matches, nesting, rules, source);
                 let after = &source[inner.end as usize..*end as usize];
-                text.push_str(&grouped(&replacement, &text, after));
+                let (previous, next) = neighbours(&text, after);
+                text.push_str(&grouped(&replacement, previous.as_ref(), next.as_ref()));
                 cursor = inner.end;
             }
             text.push_str(&source[cursor as usize..*end as usize]);
@@ -625,14 +674,35 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         for &root in &nesting.roots {
             let m = &matches[root];
-            let source = analysis.file(m.file).expect("file of a match").text();
+            let info = analysis.file(m.file).expect("file of a match");
+            let source = info.text();
+            // The match's neighbours come from the syntax tree, so a comment
+            // next to the match is never mistaken for code. Trivia before the
+            // match belongs to its first token, so the previous token ends
+            // before that token's full range.
+            let (previous, next) = info
+                .tree()
+                .map(|tree| {
+                    let previous = tree
+                        .token_at_offset(m.start)
+                        .and_then(|first| first.full_range().start.checked_sub(1))
+                        .and_then(|offset| tree.token_at_offset(offset))
+                        .filter(|token| token.text_range().end <= m.start)
+                        .map(|token| token.kind());
+                    let next = tree
+                        .token_at_offset(m.end)
+                        .filter(|token| token.text_range().start >= m.end)
+                        .map(|token| token.kind());
+                    (previous, next)
+                })
+                .unwrap_or_default();
             edits.entry(m.file).or_default().push(TextEdit {
                 start: m.start,
                 end: m.end,
                 text: grouped(
                     &render(root, &matches, &nesting, &rules, source),
-                    &source[..m.start as usize],
-                    &source[m.end as usize..],
+                    previous.as_ref(),
+                    next.as_ref(),
                 ),
             });
         }
@@ -692,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn captures_are_grouped_unless_atomic_or_delimited() {
+    fn captures_are_grouped_only_where_an_operator_binds() {
         for atomic in [
             "x",
             "s.items[i]",
@@ -706,12 +776,20 @@ mod tests {
         for compound in ["a + b", "-x", "!done", "a == b", "if c { a } else { b }"] {
             assert!(!is_atomic(compound), "{compound}");
         }
-        assert_eq!(grouped("a + b", "f(", ")"), "a + b");
-        assert_eq!(grouped("a + b", "g(x, ", ", y)"), "a + b");
-        assert_eq!(grouped("a + b", "let v = ", ";"), "a + b");
-        assert_eq!(grouped("a + b", "", " * 2"), "(a + b)");
-        assert_eq!(grouped("a + b", "v == ", ";"), "(a + b)");
-        assert_eq!(grouped("a + b", "x <= ", ";"), "(a + b)");
+        let group = |before: &str, after: &str| {
+            let (previous, next) = neighbours(before, after);
+            grouped("a + b", previous.as_ref(), next.as_ref())
+        };
+        assert_eq!(group("f(", ")"), "a + b");
+        assert_eq!(group("g(x, ", ", y)"), "a + b");
+        assert_eq!(group("let v = ", ";"), "a + b");
+        assert_eq!(group("", " * 2"), "(a + b)");
+        assert_eq!(group("v == ", ";"), "(a + b)");
+        assert_eq!(group("x <= ", ";"), "(a + b)");
+        assert_eq!(group("", ".len()"), "(a + b)");
+        // A comment is not code, whatever it ends with.
+        assert_eq!(group("2 * // scale it;\n", ";"), "(a + b)");
+        assert_eq!(group("let v = // and (\n", ";"), "a + b");
         assert_eq!(
             instantiate("$x * 2 + f($x)", &[("x".to_owned(), "a + b".to_owned())]),
             "(a + b) * 2 + f(a + b)"

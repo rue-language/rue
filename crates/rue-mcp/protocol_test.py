@@ -1142,6 +1142,43 @@ def reused_check_dependency_tests(process, directory):
     assert root.read_text(encoding="utf-8") == original
 
 
+GROUPING_SOURCE = """fn id(x: i32) -> i32 { x }
+
+fn main() -> i32 {
+    let a = 1;
+    let b = 2;
+    let r1 = 2 * // scale it;
+        id(a + b);
+    let n = id(a) * 2;
+    let mut m = 0;
+    m = b;
+    r1 + n + m
+}
+"""
+
+
+def grouping_context_tests(process, directory):
+    """Parentheses depend on the neighbouring tokens, never on comment text,
+    and statement- or item-level rewrites are never wrapped."""
+    root = write_program(directory, "grouping", {"main.rue": GROUPING_SOURCE}) / "main.rue"
+    for request_id, pattern, template in [
+        ("rewrite-let", "let $n = id($v) * 2;", "let $n = $v * 2;"),
+        ("rewrite-assign", "m = $v;", "m = $v + 1;"),
+        ("rewrite-item", "fn id($p) -> i32 { $b }", "fn id($p) -> i32 { $b + 0 }"),
+    ]:
+        result = program_call(process, request_id, "rewrite", {
+            "root": str(root), "rules": [{"pattern": pattern, "template": template}],
+        })
+        assert result["count"] == 1 and result["newDiagnostics"] == [], result
+    # The match follows `*` across a comment that ends in `;`.
+    result = program_call(process, "rewrite-after-comment", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "id($x)", "template": "$x"}], "commit": True,
+    })
+    assert result["committed"] is True, result
+    lines = root.read_text(encoding="utf-8").splitlines()
+    assert "        (a + b);" in lines and "    let n = a * 2;" in lines, lines
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1156,6 +1193,7 @@ def program_tool_tests():
         pattern_tests(process, directory)
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
+        grouping_context_tests(process, directory)
         argument_validation_tests(process, directory)
         alias_name_tests(process, directory)
         change_signature_tests(process, directory)
