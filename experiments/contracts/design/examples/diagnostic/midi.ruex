@@ -1,0 +1,142 @@
+module DiagnosticMidi;
+
+// A successful song owns all of its tracks. A decoding error owns none of
+// them, including when the decoder has already read part of the last track.
+pub type MidiByte = u64 where 0 <= self <= 127;
+pub struct Attack { tick: u64, key: MidiByte, velocity: MidiByte }
+pub struct Track { number: u64, channel: u64, attacks: Buffer<Attack> }
+pub struct Song { ppqn: u64, tracks: Buffer<Track> }
+pub enum DecodeResult {
+    Success(Song),
+    InvalidHeader,
+    Truncated(u64),
+    InvalidTrack(u64),
+    TrailingBytes(u64),
+    TooLarge(u64),
+}
+
+// The caller checks the entire header or chunk prefix before reading it.
+fn big_endian(borrow data: [u64], start: u64, width: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in start..start + width { word = word * 256 + data[i]; }
+    return word;
+}
+
+struct Quantity { value: u64, next: u64 }
+enum Length { Read(Quantity), Invalid }
+
+// A canonical variable-length quantity has at most four seven-bit groups.
+fn quantity(borrow data: [u64], start: u64, stop: u64) -> Length {
+    let mut word: u64 = 0;
+    for i in start..start + 4 {
+        if i >= stop { return Length::Invalid; }
+        let byte = data[i];
+        if i == start && byte == 128 { return Length::Invalid; }
+        word = word * 128 + byte % 128;
+        if byte < 128 { return Length::Read(Quantity { value: word, next: i + 1 }); }
+    }
+    return Length::Invalid;
+}
+
+enum TrackResult { Complete(Track), Malformed }
+
+fn read_track(borrow data: [u64], number: u64, start: u64, stop: u64) -> TrackResult {
+    let mut notes: Buffer<Attack> = [];
+    let mut cursor = start;
+    let mut tick: u64 = 0;
+    let mut running: u64 = 0;
+    let mut channel: u64 = 0;
+
+    // Each event advances at least one byte. Only an exact End of Track
+    // transfers the attack buffer. Every other exit releases it here.
+    for step in start..stop {
+        match quantity(borrow data, cursor, stop) {
+            Length::Invalid => { return TrackResult::Malformed; }
+            Length::Read(delta) => {
+                cursor = delta.next;
+                tick = tick + delta.value;
+            }
+        }
+        if cursor >= stop { return TrackResult::Malformed; }
+        let first = data[cursor];
+        if first == 255 {
+            running = 0;
+            if cursor + 1 >= stop { return TrackResult::Malformed; }
+            let kind = data[cursor + 1];
+            if kind > 127 { return TrackResult::Malformed; }
+            match quantity(borrow data, cursor + 2, stop) {
+                Length::Invalid => { return TrackResult::Malformed; }
+                Length::Read(size) => {
+                    cursor = size.next + size.value;
+                    if cursor > stop { return TrackResult::Malformed; }
+                    if kind == 47 {
+                        if size.value != 0 { return TrackResult::Malformed; }
+                        if cursor != stop { return TrackResult::Malformed; }
+                        return TrackResult::Complete(Track {
+                            number: number, channel: channel, attacks: move notes
+                        });
+                    }
+                }
+            }
+        } else {
+            if first >= 240 { return TrackResult::Malformed; }
+            if first >= 128 {
+                running = first;
+                cursor = cursor + 1;
+            }
+            if running == 0 { return TrackResult::Malformed; }
+            if cursor >= stop { return TrackResult::Malformed; }
+            let key = data[cursor];
+            if key > 127 { return TrackResult::Malformed; }
+            cursor = cursor + 1;
+            let op = running / 16;
+            // Program change and channel pressure use only one data byte.
+            if op != 12 && op != 13 {
+                if cursor >= stop { return TrackResult::Malformed; }
+                let value = data[cursor];
+                if value > 127 { return TrackResult::Malformed; }
+                cursor = cursor + 1;
+                if op == 9 && value > 0 {
+                    let incoming = running % 16 + 1;
+                    if channel != 0 && channel != incoming { return TrackResult::Malformed; }
+                    channel = incoming;
+                    notes.push!(Attack { tick: tick, key: key, velocity: value });
+                }
+            }
+        }
+    }
+    return TrackResult::Malformed;
+}
+
+// Truncated names the first absent file byte. A malformed event inside a
+// complete chunk reports the one-based track number, even for a short event.
+pub fn decode(borrow data: [u64]) -> DecodeResult {
+    let len = data.len();
+    if len < 14 { return DecodeResult::Truncated(len); }
+    if len > 8192 { return DecodeResult::TooLarge(len); }
+    if big_endian(borrow data, 0, 4) != 1297377380 { return DecodeResult::InvalidHeader; }
+    if big_endian(borrow data, 4, 4) != 6 { return DecodeResult::InvalidHeader; }
+    if big_endian(borrow data, 8, 2) != 1 { return DecodeResult::InvalidHeader; }
+    let count = big_endian(borrow data, 10, 2);
+    if count == 0 { return DecodeResult::InvalidHeader; }
+    if count > 128 { return DecodeResult::InvalidHeader; }
+    let ppqn = big_endian(borrow data, 12, 2);
+    if ppqn == 0 { return DecodeResult::InvalidHeader; }
+    if ppqn >= 32768 { return DecodeResult::InvalidHeader; }
+
+    let mut tracks: Buffer<Track> = [];
+    let mut offset: u64 = 14;
+    for i in 1..count + 1 {
+        if offset + 8 > len { return DecodeResult::Truncated(len); }
+        if big_endian(borrow data, offset, 4) != 1297379947 { return DecodeResult::InvalidTrack(i); }
+        let end = offset + 8 + big_endian(borrow data, offset + 4, 4);
+        if end > len { return DecodeResult::Truncated(len); }
+        match read_track(borrow data, i, offset + 8, end) {
+            TrackResult::Malformed => { return DecodeResult::InvalidTrack(i); }
+            TrackResult::Complete(track) => { tracks.push!(move track); }
+        }
+        offset = end;
+    }
+    if offset != len { return DecodeResult::TrailingBytes(offset); }
+    return DecodeResult::Success(Song { ppqn: ppqn, tracks: move tracks });
+}

@@ -1,0 +1,27 @@
+module ReportMidi;
+use DiagnosticMidi;
+
+capability Report { fn emit!(value: u64) }
+
+pub fn main!(borrow input: [u64], using out: Report) -> u64 {
+    match decode(borrow input) {
+        DecodeResult::Success(song) => {
+            out.emit!(song.ppqn);
+            out.emit!(song.tracks.len());
+            for track in borrow song.tracks {
+                let mut velocity: u64 = 0;
+                for note in borrow track.attacks { velocity = velocity + note.velocity; }
+                out.emit!(track.number);
+                out.emit!(track.channel);
+                out.emit!(track.attacks.len());
+                out.emit!(velocity);
+            }
+            return 0;
+        }
+        DecodeResult::InvalidHeader => { return 1; }
+        DecodeResult::Truncated(offset) => { out.emit!(offset); return 2; }
+        DecodeResult::InvalidTrack(number) => { out.emit!(number); return 3; }
+        DecodeResult::TrailingBytes(offset) => { out.emit!(offset); return 4; }
+        DecodeResult::TooLarge(bytes) => { out.emit!(bytes); return 5; }
+    }
+}
