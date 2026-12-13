@@ -697,23 +697,25 @@ fn tools_result() -> Value {
         tool("explain-error", "Return the compiler-owned explanation for an E-code.", json!({
             "type": "object", "properties": {"code": {"type": "string", "pattern": "^E[0-9]{4}$"}}, "required": ["code"], "additionalProperties": false
         })),
-        tool("definition", "Find the declaration a name resolves to, using the compiler's own name resolution. Select by path plus offset or line/column, or by name (`f`, `Type::method`, `Type.field`, `mod.rue::f`).", program_schema(&[])),
-        tool("references", "Every compiler-resolved use of a declaration, field, variant, local or parameter across the program reached from root (executable and test roots), grouped by file as [line, column, start, end, role]. Same-named tokens the compiler does not resolve are listed separately under `unverified`, never as references.", program_schema(&[
-            ("limit", json!({"type": "integer", "minimum": 1, "description": "Maximum sites returned (default 200); the rest are counted in `more`."})),
-            ("verbose", json!({"type": "boolean", "description": "Add each site's source line."})),
+        tool("definition", "Jump to the declaration a name resolves to. Use instead of grep to find where something is defined. Example: {root, name: \"Type::method\"}.", program_schema(&[])),
+        tool("references", "Find every use of a function, method, field, variant, local or parameter across all modules, including ones grep would confuse (same-named locals, fields, strings). One call returns all sites grouped by file. Example: {root, name: \"Scenario.demands\"}.", program_schema(&[
+            ("limit", json!({"type": "integer", "description": "Default 200."})),
+            ("verbose", json!({"type": "boolean", "description": "Include source lines."})),
         ])),
-        tool("rename", "Rename a declaration, field, variant, local or parameter everywhere the compiler resolves it. Dry run by default: returns the diff and only the diagnostics the change introduces, checked in a private copy. With commit: true, writes the files only if no new diagnostics appear and no file changed since analysis. Refuses with a reason when any same-named token is in a place the compiler does not resolve.", program_schema(&[
-            ("newName", json!({"type": "string", "minLength": 1})),
-            ("commit", json!({"type": "boolean", "description": "Write the files (default false: dry run)."})),
-            ("diff", json!({"type": "boolean", "description": "Return the full unified diff instead of only the changed line numbers."})),
-            ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "Same-named tokens the compiler does not resolve: refuse (default), rename them too, or leave them. The result is still checked."})),
+        tool("rename", "Rename a function, method, field, variant, local or parameter everywhere in one call. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
+            ("newName", json!({"type": "string"})),
+            ("commit", json!({"type": "boolean"})),
+            ("diff", json!({"type": "boolean", "description": "Return the diff, not just changed lines."})),
+            ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For same-named tokens the compiler cannot resolve. Default refuse."})),
         ])),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
-        tool("spec", "Query schema-v1 compiler/specification metadata produced by rue-spec.", json!({
+        tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId or errorCode for detail.", json!({
             "type": "object",
             "properties": {
-                "specId": {"type": "string", "minLength": 1, "description": "Optional exact specification rule ID."},
-                "errorCode": {"type": "string", "pattern": "^E[0-9]{4}$", "description": "Optional exact compiler error code."}
+                "section": {"type": "string", "minLength": 1, "description": "e.g. \"4.2\"."},
+                "specId": {"type": "string", "minLength": 1, "description": "e.g. \"4.2:1\"."},
+                "errorCode": {"type": "string", "pattern": "^E[0-9]{4}$"},
+                "full": {"type": "boolean", "description": "The complete index (large)."}
             },
             "additionalProperties": false
         })),
@@ -726,25 +728,19 @@ fn program_schema(extra: &[(&str, Value)]) -> Value {
     let mut properties = Map::from_iter([
         (
             "root".to_string(),
-            json!({"type": "string", "minLength": 1, "description": "Path to the program's single root .rue source."}),
-        ),
-        (
-            "path".to_string(),
-            json!({"type": "string", "minLength": 1, "description": "File containing the position."}),
-        ),
-        (
-            "offset".to_string(),
-            json!({"type": "integer", "minimum": 0, "description": "Byte offset in path."}),
-        ),
-        ("line".to_string(), json!({"type": "integer", "minimum": 1})),
-        (
-            "column".to_string(),
-            json!({"type": "integer", "minimum": 1, "description": "1-based, in characters."}),
+            json!({"type": "string", "description": "The program's root .rue file."}),
         ),
         (
             "name".to_string(),
-            json!({"type": "string", "minLength": 1, "description": "Instead of a position: `f`, `Type::method`, `Type.field`, `Enum::Variant`, or `mod.rue::f`."}),
+            json!({"type": "string", "description": "f, Type::method, Type.field, Enum::Variant or file.rue::f."}),
         ),
+        (
+            "path".to_string(),
+            json!({"type": "string", "description": "Or select by position: file plus line/column or offset."}),
+        ),
+        ("line".to_string(), json!({"type": "integer"})),
+        ("column".to_string(), json!({"type": "integer"})),
+        ("offset".to_string(), json!({"type": "integer"})),
     ]);
     let mut required = vec![json!("root")];
     for (key, schema) in extra {
@@ -1117,7 +1113,7 @@ fn spec_index_tool(
     control: &Arc<RequestControl>,
     shutting_down: &AtomicBool,
 ) -> Value {
-    if let Err(error) = reject_unknown(&arguments, &["specId", "errorCode"]) {
+    if let Err(error) = reject_unknown(&arguments, &["specId", "errorCode", "section", "full"]) {
         return rpc_error(id.clone(), INVALID_PARAMS, error);
     }
     let spec_id = match optional_string(&arguments, "specId") {
@@ -1127,6 +1123,15 @@ fn spec_index_tool(
     let error_code = match optional_string(&arguments, "errorCode") {
         Ok(value) => value,
         Err(error) => return rpc_error(id.clone(), INVALID_PARAMS, error),
+    };
+    let section = match optional_string(&arguments, "section") {
+        Ok(value) => value,
+        Err(error) => return rpc_error(id.clone(), INVALID_PARAMS, error),
+    };
+    let full = match arguments.get("full") {
+        None => false,
+        Some(Value::Bool(full)) => *full,
+        Some(_) => return rpc_error(id.clone(), INVALID_PARAMS, "full must be a boolean"),
     };
     if let Some(code) = error_code {
         if !valid_error_code_spelling(code) {
@@ -1166,11 +1171,22 @@ fn spec_index_tool(
     if index_object.get("schema_version").and_then(Value::as_u64) != Some(1) {
         return tool_error("unsupported canonical machine-index schema version");
     }
+    // The complete index is about half a megabyte, more than a client can
+    // usefully take in one result; without a filter, answer with a short
+    // index that says how to ask for detail.
+    if spec_id.is_none() && error_code.is_none() && section.is_none() && !full {
+        return tool_success(spec_short_index(index_object));
+    }
+    let section_prefix = section.map(|section| format!("{section}:"));
     let errors = filtered_array(index_object, "errors", |entry| {
         error_code.is_none_or(|code| entry.get("code").and_then(Value::as_str) == Some(code))
     });
     let rules = filtered_array(index_object, "spec_rules", |entry| {
-        spec_id.is_none_or(|id| entry.get("id").and_then(Value::as_str) == Some(id))
+        let rule = entry.get("id").and_then(Value::as_str);
+        spec_id.is_none_or(|id| rule == Some(id))
+            && section_prefix
+                .as_deref()
+                .is_none_or(|prefix| rule.is_some_and(|rule| rule.starts_with(prefix)))
     });
     let relationships = filtered_array(index_object, "error_spec_relationships", |entry| {
         error_code.is_none_or(|code| entry.get("error_code").and_then(Value::as_str) == Some(code))
@@ -1179,6 +1195,55 @@ fn spec_index_tool(
     tool_success(
         json!({"schema_version": 1, "errors": errors, "spec_rules": rules, "error_spec_relationships": relationships}),
     )
+}
+
+/// Sections (`X.Y`, with the first rule's title and a rule count) and error
+/// codes with titles, plus how to ask for detail.
+fn spec_short_index(index: &Map<String, Value>) -> Value {
+    let mut sections: Vec<(String, String, usize)> = Vec::new();
+    for rule in index
+        .get("spec_rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = rule.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let section = id.split(':').next().unwrap_or(id).to_owned();
+        match sections.last_mut() {
+            Some((last, _, count)) if *last == section => *count += 1,
+            _ => sections.push((
+                section,
+                rule.get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                1,
+            )),
+        }
+    }
+    let errors = index
+        .get("errors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|error| {
+            Some(format!(
+                "{} {}",
+                error.get("code")?.as_str()?,
+                error.get("title")?.as_str()?
+            ))
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "usage": "Pass section (\"4.2\"), specId (\"4.2:1\") or errorCode (\"E0206\") for rules, URLs and relationships; full: true for everything.",
+        "sections": sections
+            .into_iter()
+            .map(|(section, title, count)| format!("{section} {title} ({count})"))
+            .collect::<Vec<_>>(),
+        "errors": errors,
+    })
 }
 
 fn filtered_array<F: Fn(&Value) -> bool>(

@@ -276,6 +276,10 @@ pub(crate) fn check_and_apply(
         })
         .collect::<Vec<_>>();
     let check_ms = started.elapsed().as_millis();
+    // A retained overlay host would keep a second copy of the program's
+    // analysis alive between calls; renames re-analyse nearly everything
+    // anyway, so dropping it costs little and halves resident memory.
+    program.overlay = None;
 
     let mut committed = false;
     if commit {

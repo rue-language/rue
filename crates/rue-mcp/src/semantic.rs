@@ -1059,6 +1059,10 @@ struct References<'a> {
     sites: Vec<&'a Site>,
     unverified: Vec<(u32, u32, u32, &'static str)>,
     not_covered: Vec<&'static str>,
+    /// Same-named identifier tokens that are neither uses nor unverified:
+    /// other declarations, uses the compiler resolved elsewhere, and names in
+    /// positions this kind of target cannot occupy.
+    others: usize,
 }
 
 fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
@@ -1086,6 +1090,7 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
     let definition = analysis.declaration_names.get(&target).copied();
     let not_covered = not_covered(&target);
     let mut unverified = Vec::new();
+    let mut same_named = 0usize;
     let name = target_name(&target, analysis);
     if let Some(name) = name {
         let declared = analysis
@@ -1129,9 +1134,12 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
                     continue;
                 }
                 let range = token.text_range();
+                same_named += 1;
                 // Another declaration's own name is never a use of this one.
-                if confirmed.contains(&(info.file, range.start))
-                    || declared.contains(&(info.file, range.start))
+                if confirmed.contains(&(info.file, range.start)) {
+                    continue;
+                }
+                if declared.contains(&(info.file, range.start))
                     || resolved_elsewhere.contains(&(info.file, range.start))
                 {
                     continue;
@@ -1223,12 +1231,22 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
             }
         }
     }
+    let confirmed_in_user_files = sites
+        .iter()
+        .map(|site| site.file)
+        .chain(definition.map(|(file, ..)| file))
+        .filter(|file| analysis.file(*file).is_some_and(|info| !info.is_std))
+        .count();
+    let others = same_named
+        .saturating_sub(confirmed_in_user_files)
+        .saturating_sub(unverified.len());
     References {
         target,
         definition,
         sites,
         unverified,
         not_covered,
+        others,
     }
 }
 
@@ -1447,6 +1465,26 @@ pub(crate) fn references_tool(arguments: &Map<String, Value>) -> ToolResult {
             "count": count,
             "sites": sites,
         });
+        let files = references
+            .sites
+            .iter()
+            .map(|site| site.file)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let mut summary = format!("{count} uses in {files} files");
+        if references.others > 0 {
+            summary.push_str(&format!(
+                "; {} other same-named tokens are not uses",
+                references.others
+            ));
+        }
+        if !references.unverified.is_empty() {
+            summary.push_str(&format!(
+                "; {} could not be checked (see unverified)",
+                references.unverified.len()
+            ));
+        }
+        result["summary"] = json!(summary);
         if more > 0 {
             result["more"] = json!(more);
         }
