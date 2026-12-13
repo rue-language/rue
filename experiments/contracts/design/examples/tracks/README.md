@@ -4,7 +4,11 @@ Suppose each MIDI channel represents one instrument and later tracks on the same
 
 This is an application policy. The MIDI format itself assigns no meaning to the order of takes.
 
-## Run the example
+## Check the native ranking decision
+
+Run `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` on x86-64 Linux with Rust, binutils and Lean 4.33.1. The [standalone compiler](../../native/README.md) builds both modules. A [separate proof](../../native/proof/README.md) connects [the ranking source](../../native/examples/rank.ruex) to its installed instructions and the call in `best`. It assumes control reaches the call with four scores in the reviewed slots. Input decoding and the rest of track selection are covered by tests.
+
+## Run the reference example
 
 From `experiments/contracts` with Python, `cc` and Lean 4.33.1 installed, run
 
@@ -55,7 +59,7 @@ The late-error fixture ends inside the last track's third Note On, with a valid 
 
 ## Check the ranking rule
 
-Try changing `volume > strength` to `volume >= strength` in a copy of `audition.ruex`. Both versions pass static checks and return 2. Track 4 now wins the second slot instead of 5. The two takes have identical scores. Only the original preserves the earlier channel's priority.
+Try changing `b > d` to `b >= d` in a copy of `audition.ruex`. Both versions pass static checks and return 2. Track 4 now wins the second slot instead of 5. The two takes have identical scores. Only the original preserves the earlier channel's priority.
 
 [The independent Python reference](reference.py) reads chunks with a byte stream, groups by channel using insertion order and applies a stable sort. It also predicts the release sequence, including partial allocation on malformed files. The generated corpus covers all truncation points in the example, malformed events, running status, timing and size boundaries, growth and ranking ties. Use `python3 design/examples/tracks/reference.py` to regenerate the MIDI fixture and `python3 -m design.audit` to compare the model and generated C with the reference.
 

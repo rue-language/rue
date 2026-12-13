@@ -1,5 +1,11 @@
 # Behavioral evaluations
 
+## Blind decision task
+
+An agent received the four-argument decision grammar and a task to pick the stronger of two channels. Compare the smaller score of each pair first, then the larger score, and award exact ties to channel 1. The agent wrote [its first submission](../design/native/examples/pairs.ruex) without inspecting the compiler or trying the program. The assignment permits either order within each pair.
+
+[The separate mathematical law](../design/native/proof/Examples.lean) uses `min` and `max`. `pairs_rule` proves the submission meets it for every input, and `native_pairs` carries the result to 171 machine bytes. [The review](../design/native/README.md#reproduce-the-evaluation) also compares 16,561 hardware executions with sorting both pairs independently. The agent repeated the tie logic for each possible order. A helper call with its own checked summary would avoid that repetition. One submission is evidence about this task alone.
+
 ## Playlist traversal
 
 Compare [borrowed and consuming traversal](../design/COLLECTIONS.md#what-the-agents-tried) on the same playlist. Two independent submissions agree on results. The audit also predicts and checks the different release orders. Try [a MIDI ranking mutation](../design/examples/tracks/README.md#check-the-ranking-rule) that satisfies ownership and returns the correct count while choosing the wrong track.

@@ -12,6 +12,12 @@ Work lives on `experiment/panic-contracts`. Each decision below applies only to 
 | 6. Can an independent backend keep up? | Keep direct x64 alongside host Rue and a separate interpreter for comparison. All three agree on the tested scalar and multiword values, including calls with 16-field records. | The two compiler builds emit identical C on the bootstrap source. Compare code quality and runtime costs on larger programs before selecting an optimization pipeline. |
 | 7. Can the experiment build its compiler? | Keep the [self-hosted subset](bootstrap/README.md) as an executable test. It reaches identical C and native executables. The richer checker still uses a Rust seed. | Port static contract checking into the bootstrap language before considering a change of seed. Measure the cost of doing so without general heap ownership. |
 
+## How far can source verification reach into the executable?
+
+Keep the [Rust implementation](design/native/README.md) of the ownership dialect independent of the Python frontend and C backend. Use [a compiler in Rue](design/native/producer/README.md) to produce native code for a restricted sublanguage. A successful safety check on this compiler still permits it to emit the wrong conditional jump. [An independent validator](design/native/proof/README.md) caught that mutation. When the compiler and specification change together, only a separate statement of intent can detect a policy mistake. The MIDI example pins the earlier-channel tie rule.
+
+A second test changed where the caller loaded its operands. The leaf proof still passed. Checking the actual load, relative call and store sequence catches this class of mistakes for one reviewed call. An independent review then zeroed the file headers without touching either sequence. Replay now checks the ELF layout and file length too. The next useful test is to change how a score is **computed** before it reaches the stack. The current proof starts too late to notice that edit.
+
 ## Findings from agent trials
 
 The checker review singled out branch coverage and loss of correlation. A separate interpreter now executes generated tests over small domains, including 1,014 calls to six generated functions, plus unsigned boundary cases and arithmetic traps. Guard mutations are rejected. The checker handles `x - x` exactly and still conservatively rejects `x - (x / 2)`.

@@ -1,8 +1,14 @@
 # How to review experimental Rue
 
+## Check a compiled decision
+
+Start in `experiments/contracts` on x86-64 Linux with Rust, GNU binutils and Lean 4.33.1. Run `sh design/native/demo.sh /tmp/rue-demo` with a fresh output path. Expect tracks 3 and 5. [Try changing the tie rule](design/native/proof/README.md) and see which checks fail. This exercises a second implementation of the ownership dialect, a standalone Rust compiler with optional machine code from a compiler written in Rue.
+
+The [native review](design/native/README.md#reproduce-the-evaluation) has a separate command, `sh design/native/review.sh /absolute/path/to/stage3`. It checks the proof libraries and actual bytes, runs full-width hardware trials and compares the two ownership compilers. The `review.py` commands below cover the earlier compiler and reference experiments.
+
 ## Review the ownership experiment
 
-Run `python3 -m design.audit` for the new experiment alone, or `python3 -m design.audit --lean-only` without C compilation. It requires Lean 4.33.1 and Lake. The native tests use `cc` and a linker supporting GNU `--wrap`. [The design guide](design/README.md) shows how to inspect the pinned program that returns the right value even after removing its cleanup. [The booking example](design/examples/booking/README.md) shows a pricing mistake that passes the ownership checks. For a short check, [change one index in a queue](design/COLLECTIONS.md). The quick review checks the source tests and pinned Echo and Handoff plans. The longer reviews include the design audit.
+Run `python3 -m design.audit` for the reference implementation alone, or `python3 -m design.audit --lean-only` without C compilation. It requires Lean 4.33.1 and Lake. The native tests use `cc` and a linker supporting GNU `--wrap`. [The design guide](design/README.md) shows how to inspect the pinned program that returns the right value even after removing its cleanup. [The booking example](design/examples/booking/README.md) shows a pricing mistake that passes the ownership checks. For a short check, [change one index in a queue](design/COLLECTIONS.md). The quick review checks the source tests and pinned Echo and Handoff plans. The longer reviews include the design audit.
 
 Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
 

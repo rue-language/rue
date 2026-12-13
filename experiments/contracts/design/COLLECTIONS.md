@@ -12,7 +12,7 @@ The read leaves the queue intact. The second line takes the first track, shifts 
 
 ## Check it in two minutes
 
-Start in `experiments/contracts`. Python 3.9+ and a C11 compiler suffice for the first example.
+Start in `experiments/contracts`. [Use the standalone compiler](native/README.md#compile-without-a-proof-build) with Rust and binutils, or follow the reference path below with Python 3.9+ and a C11 compiler.
 
 ```sh
 python3 -m design run design/examples/handoff.ruex
@@ -38,7 +38,7 @@ d=design/examples/tracks
 python3 -m design run --lean "$d/midi.ruex" "$d/audition.ruex" < "$d/audition.mid"
 ```
 
-The [five-track example](examples/tracks/README.md) should select **tracks 3 and 5**. It parses a bounded subset of format 1 MIDI, keeps the newest take per channel, and ranks the survivors. It replaces old storage, borrows candidates, moves winners and returns a new list. Changing `volume > strength` to `volume >= strength` still returns 2 and releases every buffer, but selects track 4 instead of 5. The audit checks this counterexample against a separate decoder and stable sort.
+The [five-track example](examples/tracks/README.md) should select **tracks 3 and 5**. It parses a bounded subset of format 1 MIDI, keeps the newest take per channel, and ranks the survivors. It replaces old storage, borrows candidates, moves winners and returns a new list. Changing `b > d` to `b >= d` still returns 2 and releases every buffer, but selects track 4 instead of 5. The audit checks this counterexample against a separate decoder and stable sort.
 
 ## Source rules
 
@@ -107,4 +107,4 @@ python3 -m design.audit --lean-only
 ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 python3 -m design.collection_audit --sanitize
 ```
 
-The parser, source-to-plan translation, static projection as a whole and generated C remain outside the proofs. The MIDI program has bounded test evidence. Its validity policy and ranking rule are human choices. The most awkward part of the program is reporting errors. It currently uses a zero track number and an empty buffer. An enum that owns its payload would let the success path return real tracks and the failure path return a specific decoding error.
+The parser, source-to-plan translation, static projection as a whole and generated C remain outside the proofs. The MIDI program as a whole has bounded test evidence. A [separate machine-code proof](native/proof/README.md) covers the comparison and one call site. Its validity policy and ranking rule are human choices. The most awkward part of the program is reporting errors. It currently uses a zero track number and an empty buffer. An enum that owns its payload would let the success path return real tracks and the failure path return a specific decoding error.

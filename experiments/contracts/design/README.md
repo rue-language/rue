@@ -1,5 +1,7 @@
 # Who owns a value after a call?
 
+**Two ways to run these programs.** [Compile directly to x86-64](native/README.md) with the standalone Rust compiler or use the Python reference and generated C below. `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` runs a MIDI example and checks the machine code of its ranking function with Lean.
+
 Start with [a queue of tracks](COLLECTIONS.md). Every track owns its notes. Try moving the first track to another queue, then check the exact cleanup order in Lean. [The MIDI application](examples/tracks/README.md) uses the same operations to select two takes from five tracks.
 
 Or try [the room booking program](examples/booking/README.md). The calendar module owns its buffers. The billing module knows how to request a summary and has no access to the representation. A caller can see the point where responsibility for both buffers changes hands.
@@ -104,4 +106,4 @@ The full audit needs Linux, `cc` and a linker supporting GNU `--wrap`. It compar
 | Are refinement and delegation decisions sound? | [Rules](formal/Rules.lean) proves interval containment, comparison implications and transitive delegation for the supplied obligations and graph. | The frontend supplies path facts, call edges and grants. The checker assumes this evidence is complete and accurate. |
 | Is the sensor algorithm correct? | [Sensor](formal/Sensor.lean) proves a one-pass algorithm equivalent to filtering then collapsing runs for every list. It also proves idempotence, range and accounting laws. | The two submitted Rue programs have bounded comparisons with that algorithm. |
 
-The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and generated machine code remain outside the proofs. This prototype explores a deliberately small intersection of the language. It has no owned enum payloads, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.
+The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and general native code generation remain outside these proofs. A [separate translation proof](native/proof/README.md) covers canonical decision functions and the MIDI ranking call. This prototype explores a deliberately small intersection of the language. It has no owned enum payloads, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.
