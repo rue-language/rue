@@ -889,6 +889,54 @@ def argument_validation_tests(process, directory):
     assert result["count"] == 1 and only_path(result["matches"]).name == "bigmodel.rue", result
 
 
+def write_lifecycle_tests(directory):
+    """Overlays never outlive a check, a commit reuses its dry run, and a
+    cancelled commit writes nothing."""
+    temporary = pathlib.Path(directory) / "server-tmp"
+    temporary.mkdir()
+    process = server({"TMPDIR": str(temporary)})
+    root = write_program(directory, "lifecycle", {"main.rue": PARTIAL_SOURCE.split("test")[0]}) / "main.rue"
+    capture = write_program(directory, "lifecycle-capture", {"main.rue": CAPTURE_SOURCE}) / "main.rue"
+    original = root.read_text(encoding="utf-8")
+
+    def no_overlay_left():
+        assert list(temporary.iterdir()) == [], list(temporary.iterdir())
+
+    arguments = {"root": str(root), "name": "least", "newName": "smallest"}
+    result = program_call(process, "reuse-dry-run", "rename", arguments)
+    assert result["reusedCheck"] is False, result
+    no_overlay_left()
+    # A different edit set is checked afresh.
+    result = program_call(process, "reuse-other", "rename", dict(arguments, newName="tiniest"))
+    assert result["reusedCheck"] is False, result
+    result = program_call(process, "reuse-commit-other", "rename", dict(arguments, newName="tiniest", commit=True))
+    assert result["reusedCheck"] is True and result["committed"] is True, result
+    root.write_text(original, encoding="utf-8")
+    # Refusals after an overlay was made clean it up too.
+    result = program_call(process, "cleanup-capture", "rename", {
+        "root": str(capture), "path": str(capture), "line": 5, "column": 9, "newName": "j",
+    })
+    assert result["refused"] == "capture", result
+    no_overlay_left()
+    result = program_call(process, "cleanup-diagnostics", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "least(1, 2)", "template": "least(1)"}], "commit": True,
+    })
+    assert result["refused"] == "new-diagnostics", result
+    no_overlay_left()
+
+    # Cancelled while its check runs: the commit writes nothing and the
+    # request gets no response.
+    send(process, tool_call("cancelled-commit", "rename", dict(arguments, commit=True)))
+    send(process, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "cancelled-commit"}})
+    send(process, request("after-cancel", "tools/list"))
+    assert receive_id(process, "after-cancel", timeout=60)["result"]["tools"]
+    result = program_call(process, "after-cancel-call", "references", {"root": str(root), "name": "least"})
+    assert result["count"] == 1, result
+    assert root.read_text(encoding="utf-8") == original
+    no_overlay_left()
+    close(process)
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -901,6 +949,7 @@ def program_tool_tests():
         precedence_tests(process, directory)
         argument_validation_tests(process, directory)
         std_copy_tests(directory)
+        write_lifecycle_tests(directory)
     close(process)
 
 

@@ -2,11 +2,11 @@
 //! the caller's files only when no new diagnostics appear (ADR-0099 P5, P8).
 //!
 //! The overlay is a mirror of the program's own (non-standard-library) files
-//! under a temporary directory, with its own retained compiler host, so a
-//! second check of the same program is incremental. The caller's files are
-//! never touched by a dry run.
+//! under a temporary directory, analysed by a host of its own. Both live
+//! only for one check, so the directory is removed on every path out of
+//! it. The caller's files are never touched by a dry run.
 
-use crate::semantic::{Analysis, Overlay, Program, Refusal, TextEdit, analyse, open_host};
+use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse, open_host};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -284,6 +284,109 @@ fn resolution_change(
     None
 }
 
+/// Mirror the program's own files into a temporary overlay with `edited`
+/// applied, analyse it, and return the diagnostics the edits introduce.
+fn check_in_overlay(
+    program: &Program,
+    analysis: &Analysis,
+    changes: &[FileChange],
+    edited: &[(PathBuf, String, String)],
+    preserve_resolution: bool,
+) -> Result<Vec<String>, Refusal> {
+    let user_files = analysis
+        .files
+        .iter()
+        .filter(|info| !info.is_std)
+        .map(|info| std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone()))
+        .collect::<Vec<_>>();
+    let root = std::fs::canonicalize(program.host.root_path())
+        .unwrap_or_else(|_| program.host.root_path().to_path_buf());
+    let mut all = user_files.clone();
+    all.push(root.clone());
+    let base = common_base(&all)
+        .ok_or_else(|| Refusal::new("io", "no common directory for the program's files"))?;
+    let overlay = tempfile::tempdir().map_err(|error| Refusal::new("io", error.to_string()))?;
+    let edited_by_path = edited
+        .iter()
+        .map(|(physical, _, text)| {
+            (
+                std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
+                text.as_str(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    for (info, canonical) in analysis
+        .files
+        .iter()
+        .filter(|info| !info.is_std)
+        .zip(&user_files)
+    {
+        let relative = canonical.strip_prefix(&base).unwrap_or(canonical);
+        let target = overlay.path().join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| Refusal::new("io", error.to_string()))?;
+        }
+        let text = edited_by_path
+            .get(canonical)
+            .copied()
+            .unwrap_or(info.text());
+        let current = std::fs::read_to_string(&target).ok();
+        if current.as_deref() != Some(text) {
+            std::fs::write(&target, text).map_err(|error| Refusal::new("io", error.to_string()))?;
+        }
+    }
+    let overlay_root = overlay
+        .path()
+        .join(root.strip_prefix(&base).unwrap_or(&root));
+    let mut host = open_host(&overlay_root.to_string_lossy())?;
+    let check = analyse(&mut host);
+    let overlay_dir = overlay.path().to_path_buf();
+    // A rename or signature change must not change what any other name means:
+    // every site resolved before the edit must resolve to the same
+    // declaration after it (ADR-0099 Phase 4).
+    if preserve_resolution && let Ok(after) = &check {
+        let edits_by_path = changes
+            .iter()
+            .map(|(physical, _, _, edits)| {
+                let mut edits = edits.clone();
+                edits.sort_by_key(|edit| edit.start);
+                (
+                    std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
+                    edits,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        if let Some(problem) =
+            resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path)
+        {
+            return Err(Refusal::new(
+                "capture",
+                "the edit changes what an existing name refers to; nothing was written",
+            )
+            .with(problem));
+        }
+    }
+    let after = match check {
+        Ok(after) => diagnostic_keys(&after.rejected),
+        Err(refusal) => {
+            let mut keys = BTreeMap::new();
+            keys.insert(refusal.into_value().to_string(), 1);
+            keys
+        }
+    };
+    let before = diagnostic_keys(&analysis.rejected);
+    let overlay_prefix = overlay.path().to_string_lossy().into_owned();
+    let new_diagnostics = after
+        .iter()
+        .flat_map(|(key, count)| {
+            let extra = count.saturating_sub(before.get(key).copied().unwrap_or(0));
+            std::iter::repeat_n(key.replace(&overlay_prefix, ""), extra)
+        })
+        .collect::<Vec<_>>();
+    Ok(new_diagnostics)
+}
+
 /// How a writing tool's edits are checked and applied.
 pub(crate) struct ApplyOptions {
     pub(crate) commit: bool,
@@ -366,130 +469,36 @@ pub(crate) fn check_and_apply(
         edited.push((physical.clone(), original.clone(), new_text));
     }
 
-    // Mirror the program's own files into the overlay, with the edits.
-    let user_files = analysis
-        .files
-        .iter()
-        .filter(|info| !info.is_std)
-        .map(|info| std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone()))
-        .collect::<Vec<_>>();
-    let root = std::fs::canonicalize(program.host.root_path())
-        .unwrap_or_else(|_| program.host.root_path().to_path_buf());
-    let mut all = user_files.clone();
-    all.push(root.clone());
-    let base = common_base(&all)
-        .ok_or_else(|| Refusal::new("io", "no common directory for the program's files"))?;
-    if program
-        .overlay
-        .as_ref()
-        .is_some_and(|overlay| overlay.source_base != base)
-    {
-        program.overlay = None;
-    }
-    if program.overlay.is_none() {
-        program.overlay = Some(Overlay {
-            dir: tempfile::tempdir().map_err(|error| Refusal::new("io", error.to_string()))?,
-            source_base: base.clone(),
-            host: None,
-        });
-    }
-    let overlay = program.overlay.as_mut().expect("overlay");
-    let edited_by_path = edited
-        .iter()
-        .map(|(physical, _, text)| {
-            (
-                std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
-                text.as_str(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    for (info, canonical) in analysis
-        .files
-        .iter()
-        .filter(|info| !info.is_std)
-        .zip(&user_files)
-    {
-        let relative = canonical.strip_prefix(&base).unwrap_or(canonical);
-        let target = overlay.dir.path().join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| Refusal::new("io", error.to_string()))?;
+    // A commit of exactly the edits the last dry run checked, to files that
+    // still read as they did then, reuses that check.
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        preserve_resolution.hash(&mut hasher);
+        for (physical, _, original, edits) in &changes {
+            physical.hash(&mut hasher);
+            original.hash(&mut hasher);
+            for edit in edits {
+                (edit.start, edit.end, &edit.text).hash(&mut hasher);
+            }
         }
-        let text = edited_by_path
-            .get(canonical)
-            .copied()
-            .unwrap_or(info.text());
-        let current = std::fs::read_to_string(&target).ok();
-        if current.as_deref() != Some(text) {
-            std::fs::write(&target, text).map_err(|error| Refusal::new("io", error.to_string()))?;
-        }
-    }
-    let overlay_root = overlay
-        .dir
-        .path()
-        .join(root.strip_prefix(&base).unwrap_or(&root));
-    let check = match overlay.host.as_mut() {
-        Some(host) => host
-            .reobserve()
-            .map_err(crate::semantic::load_refusal)
-            .and_then(|()| analyse(host)),
-        None => {
-            let root_text = overlay_root.to_string_lossy().into_owned();
-            let mut host = open_host(&root_text)?;
-            let result = analyse(&mut host);
-            overlay.host = Some(host);
-            result
-        }
+        hasher.finish()
     };
-    let overlay_dir = overlay.dir.path().to_path_buf();
-    // A rename or signature change must not change what any other name means:
-    // every site resolved before the edit must resolve to the same
-    // declaration after it (ADR-0099 Phase 4).
-    if preserve_resolution && let Ok(after) = &check {
-        let edits_by_path = changes
-            .iter()
-            .map(|(physical, _, _, edits)| {
-                let mut edits = edits.clone();
-                edits.sort_by_key(|edit| edit.start);
-                (
-                    std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
-                    edits,
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if let Some(problem) =
-            resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path)
-        {
-            program.overlay = None;
-            return Err(Refusal::new(
-                "capture",
-                "the edit changes what an existing name refers to; nothing was written",
-            )
-            .with(problem));
-        }
-    }
-    let after = match check {
-        Ok(after) => diagnostic_keys(&after.rejected),
-        Err(refusal) => {
-            let mut keys = BTreeMap::new();
-            keys.insert(refusal.into_value().to_string(), 1);
-            keys
-        }
+    let reused = commit
+        && program
+            .last_check
+            .as_ref()
+            .is_some_and(|(last, _)| *last == key);
+    let new_diagnostics = if reused {
+        program.last_check.take().expect("checked").1
+    } else {
+        program.last_check = None;
+        check_in_overlay(program, analysis, &changes, &edited, preserve_resolution)?
     };
-    let before = diagnostic_keys(&analysis.rejected);
-    let overlay_prefix = overlay.dir.path().to_string_lossy().into_owned();
-    let new_diagnostics = after
-        .iter()
-        .flat_map(|(key, count)| {
-            let extra = count.saturating_sub(before.get(key).copied().unwrap_or(0));
-            std::iter::repeat_n(key.replace(&overlay_prefix, ""), extra)
-        })
-        .collect::<Vec<_>>();
+    if !commit {
+        program.last_check = Some((key, new_diagnostics.clone()));
+    }
     let check_ms = started.elapsed().as_millis();
-    // A retained overlay host would keep a second copy of the program's
-    // analysis alive between calls; renames re-analyse nearly everything
-    // anyway, so dropping it costs little and halves resident memory.
-    program.overlay = None;
 
     // When a root does not analyse, its errors can hide what the edit
     // breaks: the check is partial, and committing on it must be explicit.
@@ -530,6 +539,12 @@ pub(crate) fn check_and_apply(
                 ));
             }
         }
+        if !crate::claim_current_request() {
+            return Err(Refusal::new(
+                "cancelled",
+                "the request was cancelled; nothing was written",
+            ));
+        }
         for (physical, _, text) in &edited {
             write_replacing(physical, text)
                 .map_err(|error| Refusal::new("io", format!("{}: {error}", physical.display())))?;
@@ -550,5 +565,6 @@ pub(crate) fn check_and_apply(
             ("lines", json!(changed_lines))
         },
         ("checkMs", json!(check_ms)),
+        ("reusedCheck", json!(reused)),
     ])
 }
