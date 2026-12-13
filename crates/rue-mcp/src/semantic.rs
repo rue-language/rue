@@ -198,7 +198,31 @@ pub(crate) fn open_host(root: &str) -> Result<FilesystemCompilerHost, Refusal> {
         compiler_config: CompilerSessionConfig::default(),
         path_context: &path_context,
     })
-    .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))
+    .map_err(load_refusal)
+}
+
+/// A load failure as a short structured refusal: the compiler's own
+/// diagnostics when the sources do not parse, never a debug dump.
+pub(crate) fn load_refusal(error: rue_driver::SourceLoadError) -> Refusal {
+    match error {
+        rue_driver::SourceLoadError::Message(message) => Refusal::new("load-failed", message),
+        rue_driver::SourceLoadError::Compiler { errors, .. } => Refusal::new(
+            "does-not-parse",
+            "the program's sources have syntax or import errors",
+        )
+        .with(json!(
+            errors
+                .iter()
+                .take(10)
+                .map(|error| format!("{}: {error}", error.kind.code()))
+                .collect::<Vec<_>>()
+        )),
+        other => {
+            let mut text = format!("{other:?}");
+            text.truncate(300);
+            Refusal::new("load-failed", text)
+        }
+    }
 }
 
 pub(crate) fn render_errors(errors: &CompileErrors, files: &[FileInfo]) -> Vec<String> {
@@ -318,6 +342,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
     };
     narrow_sites(&mut analysis);
     locate_declaration_names(&mut analysis);
+    check_pattern_sites(&mut analysis);
     add_type_sites(&mut analysis);
     add_module_qualifier_sites(&mut analysis);
     analysis.analysed_ms = started.elapsed().as_millis();
@@ -526,13 +551,31 @@ fn narrow(
         ResolvedUseRole::VariantConstruction => {
             let node = find_kind(
                 node,
-                &[SyntaxKind::Call, SyntaxKind::Path, SyntaxKind::StructLit],
+                &[
+                    SyntaxKind::Call,
+                    SyntaxKind::MethodCall,
+                    SyntaxKind::Path,
+                    SyntaxKind::FieldAccess,
+                    SyntaxKind::StructLit,
+                ],
             )?;
             match node.kind() {
-                SyntaxKind::Call => name_before(node, is_arg_list),
+                SyntaxKind::Call | SyntaxKind::MethodCall => name_before(node, is_arg_list),
                 SyntaxKind::StructLit => name_before(node, is_open_brace),
                 _ => last_ident(node),
             }
+            .map(|r| (r.0, r.1, false))
+        }
+        ResolvedUseRole::VariantPattern { arm } => {
+            let node = find_kind(node, &[SyntaxKind::Match])?;
+            let arm = child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::MatchArm)
+                .nth(arm as usize)?;
+            let pattern = child_nodes(arm).next()?;
+            name_before(pattern, |child| {
+                matches!(child, SyntaxElement::Token(token)
+                    if matches!(token.kind(), rue_lexer::TokenKind::LParen | rue_lexer::TokenKind::LBrace))
+            })
             .map(|r| (r.0, r.1, false))
         }
         ResolvedUseRole::StructLiteral => {
@@ -603,6 +646,7 @@ fn role_name(role: ResolvedUseRole) -> &'static str {
         ResolvedUseRole::FieldWrite { .. } => "write",
         ResolvedUseRole::FieldInit { .. } => "init",
         ResolvedUseRole::VariantConstruction => "construct",
+        ResolvedUseRole::VariantPattern { .. } => "pattern",
         ResolvedUseRole::LocalDeclaration => "decl",
         ResolvedUseRole::Read => "read",
         ResolvedUseRole::Write => "write",
@@ -748,6 +792,28 @@ fn locate_declaration_names(analysis: &mut Analysis) {
     analysis.declaration_names = names;
 }
 
+/// A match arm's variant is mapped to its arm by position; keep it only when
+/// the written name is the variant's own name.
+fn check_pattern_sites(analysis: &mut Analysis) {
+    let names = &analysis.declaration_names;
+    let files = &analysis.files;
+    let index = &analysis.file_index;
+    analysis.sites.retain(|site| {
+        if site.role != "pattern" || !site.exact {
+            return site.role != "pattern";
+        }
+        let Some((file, start, end)) = names.get(&site.target) else {
+            return false;
+        };
+        let text = |file: &u32, start: u32, end: u32| {
+            index
+                .get(file)
+                .map(|i| files[*i].text()[start as usize..end as usize].to_owned())
+        };
+        text(file, *start, *end) == text(&site.file, site.start, site.end)
+    });
+}
+
 /// Type-name uses in signatures, fields, payloads, constants and annotated
 /// locals. The compiler records the resolved type of each such slot; this
 /// walks the written type in step with it, so `m.T`, `[T; 4]`, `ptr const T`
@@ -803,7 +869,63 @@ fn add_type_sites(analysis: &mut Analysis) {
                     map_type(tree, children[params.len()], result, file, out);
                 }
             }
+            ResolvedTypeShape::Generic(arguments) => {
+                let children = child_nodes(node)
+                    .filter(|child| child.kind() == SyntaxKind::Type)
+                    .collect::<Vec<_>>();
+                if children.len() == arguments.len() {
+                    for (child, argument) in children.iter().zip(arguments) {
+                        map_type(tree, *child, argument, file, out);
+                    }
+                }
+            }
             ResolvedTypeShape::Other => {}
+        }
+    }
+    /// A type written in expression position, as in `const Ids =
+    /// ArrayBuf(Id);`: a path names a declaration, a call applies a generic.
+    fn map_expression(
+        tree: &SyntaxTree,
+        node: SyntaxNode<'_>,
+        shape: &ResolvedTypeShape,
+        file: u32,
+        out: &mut Vec<Site>,
+    ) {
+        match shape {
+            ResolvedTypeShape::Named(id) => {
+                if let Some((start, end)) = last_ident(node)
+                    && matches!(node.kind(), SyntaxKind::Path | SyntaxKind::FieldAccess)
+                    && &tree.text()[start as usize..end as usize] == id.name.as_ref()
+                {
+                    out.push(Site {
+                        file,
+                        start,
+                        end,
+                        target: ResolvedUseTarget::Definition(id.clone()),
+                        role: "type",
+                        exact: true,
+                        shorthand: false,
+                    });
+                }
+            }
+            ResolvedTypeShape::Generic(arguments) => {
+                let Some(call) = find_kind(node, &[SyntaxKind::Call, SyntaxKind::MethodCall])
+                else {
+                    return;
+                };
+                let Some(list) =
+                    child_nodes(call).find(|child| child.kind() == SyntaxKind::ArgList)
+                else {
+                    return;
+                };
+                let children = child_nodes(list).collect::<Vec<_>>();
+                if children.len() == arguments.len() {
+                    for (child, argument) in children.iter().zip(arguments) {
+                        map_expression(tree, *child, argument, file, out);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     fn type_child(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
@@ -827,11 +949,21 @@ fn add_type_sites(analysis: &mut Analysis) {
         };
         let of_kind = |kind| child_nodes(node).filter(move |child| child.kind() == kind);
         for (slot, shape) in &declaration.types {
+            if matches!(slot, ResolvedTypeSlot::ConstValue) {
+                if let Some(value) = child_nodes(node)
+                    .filter(|child| child.kind() != SyntaxKind::Type)
+                    .last()
+                {
+                    map_expression(tree, value, shape, file, &mut sites);
+                }
+                continue;
+            }
             let written = match slot {
                 ResolvedTypeSlot::Parameter(index) => of_kind(SyntaxKind::Param)
                     .nth(*index as usize)
                     .and_then(type_child),
                 ResolvedTypeSlot::Result | ResolvedTypeSlot::Const => type_child(node),
+                ResolvedTypeSlot::ConstValue => None,
                 ResolvedTypeSlot::Field(index) => of_kind(SyntaxKind::Field)
                     .nth(*index as usize)
                     .and_then(type_child),
@@ -1211,7 +1343,7 @@ fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
             }
             _ => vec![],
         },
-        ResolvedUseTarget::Variant { .. } => vec!["match-arm patterns"],
+        ResolvedUseTarget::Variant { .. } => vec![],
         ResolvedUseTarget::Field { .. } => vec!["struct patterns"],
         _ => vec![],
     }
@@ -1509,10 +1641,7 @@ pub(crate) fn with_program<T>(
         cold = true;
     } else {
         let program = programs.get_mut(&key).expect("present");
-        program
-            .host
-            .reobserve()
-            .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))?;
+        program.host.reobserve().map_err(load_refusal)?;
     }
     let program = programs.get_mut(&key).expect("present");
     let revision = program
