@@ -708,6 +708,21 @@ fn tools_result() -> Value {
             ("diff", json!({"type": "boolean", "description": "Return the diff, not just changed lines."})),
             ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For same-named tokens the compiler cannot resolve. Default refuse."})),
         ])),
+        tool("change-signature", "Change function parameters and update every call site in one call: reorder, drop, or add with a default argument. Several functions per call. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, changes: [{name: \"routing.rue::path_weight\", params: [\"scenario\", \"mode\", \"path\", \"now\"]}], commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "changes": {"type": "array", "items": {"type": "object", "properties": {
+                    "name": {"type": "string", "description": "f, Type::method or file.rue::f."},
+                    "params": {"type": "array", "description": "New order: existing parameter names, or {name, type, default} to add one.", "items": {}},
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Parameters to drop (omitting one without this is refused)."}
+                }, "required": ["name", "params"]}},
+                "commit": {"type": "boolean"},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "changes"],
+            "additionalProperties": false
+        })),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId or errorCode for detail.", json!({
             "type": "object",
@@ -774,7 +789,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "name": name,
         "description": description,
         "inputSchema": input_schema,
-        "annotations": {"readOnlyHint": !matches!(name, "compile" | "rename"), "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        "annotations": {"readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature"), "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
     })
 }
 
@@ -848,6 +863,16 @@ fn call_tool(
             &["newName", "commit", "diff", "unverified"],
             semantic::rename_tool,
         ),
+        "change-signature" => {
+            if let Err(message) = reject_unknown(&arguments, &["root", "changes", "commit", "diff"])
+            {
+                return rpc_error(id, INVALID_PARAMS, message);
+            }
+            match semantic::change_signature_tool(&arguments) {
+                Ok(value) => tool_success(value),
+                Err(refusal) => tool_result(refusal.into_value(), false),
+            }
+        }
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
         _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
@@ -1790,6 +1815,7 @@ mod tests {
                 "definition",
                 "references",
                 "rename",
+                "change-signature",
                 "error-metadata",
                 "spec"
             ]

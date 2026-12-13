@@ -1687,3 +1687,501 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         Ok(result)
     })
 }
+
+// --- change-signature ----------------------------------------------------
+
+/// One entry of a new parameter list: an existing parameter kept by name, or
+/// an added one with the expression every call site passes for it.
+enum NewParam {
+    Keep(String),
+    Add { text: String, default: String },
+}
+
+/// Split the elements of a parenthesised list into their text ranges and
+/// the separators between them: the direct children of `list` between
+/// `open` and `close`, cut at direct commas. Returns the element ranges, the
+/// separator texts, and the text between the last element and `close`.
+fn list_elements(
+    source: &str,
+    list: SyntaxNode<'_>,
+    open_end: u32,
+    close_start: u32,
+    is_element: impl Fn(&SyntaxElement<'_>) -> bool,
+) -> (Vec<(u32, u32)>, Vec<String>, String) {
+    let mut elements: Vec<(u32, u32)> = Vec::new();
+    let mut current: Option<(u32, u32)> = None;
+    for child in list.children() {
+        let range = match &child {
+            SyntaxElement::Node(node) => node.text_range(),
+            SyntaxElement::Token(token) => token.text_range(),
+        };
+        if range.start < open_end || range.end > close_start {
+            continue;
+        }
+        let is_comma = matches!(&child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::Comma);
+        if is_comma {
+            if let Some(element) = current.take() {
+                elements.push(element);
+            }
+            continue;
+        }
+        if !is_element(&child) {
+            continue;
+        }
+        current = Some(match current {
+            Some((start, _)) => (start, range.end),
+            None => (range.start, range.end),
+        });
+    }
+    if let Some(element) = current {
+        elements.push(element);
+    }
+    let separators = elements
+        .windows(2)
+        .map(|pair| source[pair[0].1 as usize..pair[1].0 as usize].to_owned())
+        .collect::<Vec<_>>();
+    let trailing = elements
+        .last()
+        .map(|last| source[last.1 as usize..close_start as usize].to_owned())
+        .unwrap_or_default();
+    (elements, separators, trailing)
+}
+
+/// Join `items` reusing the original separators by position; a list that
+/// grows reuses the last separator (or `", "`).
+fn join_with(items: &[String], separators: &[String]) -> String {
+    let mut out = String::new();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            let separator = separators
+                .get(index - 1)
+                .or(separators.last())
+                .map(String::as_str)
+                .unwrap_or(", ");
+            out.push_str(separator);
+        }
+        out.push_str(item);
+    }
+    out
+}
+
+fn token_range_of_kind(
+    node: SyntaxNode<'_>,
+    kind: rue_lexer::TokenKind,
+    last: bool,
+) -> Option<(u32, u32)> {
+    let mut found = direct_tokens(node).filter(|token| token.kind() == kind);
+    let token = if last { found.last() } else { found.next() }?;
+    let range = token.text_range();
+    Some((range.start, range.end))
+}
+
+fn parse_new_params(value: &Value) -> Result<Vec<NewParam>, Refusal> {
+    let list = value
+        .as_array()
+        .ok_or_else(|| Refusal::new("bad-arguments", "params must be an array"))?;
+    list.iter()
+        .map(|entry| match entry {
+            Value::String(name) => Ok(NewParam::Keep(name.clone())),
+            Value::Object(object) => {
+                let name = object.get("name").and_then(Value::as_str);
+                let ty = object.get("type").and_then(Value::as_str);
+                let default = object.get("default").and_then(Value::as_str);
+                match (name, ty, default) {
+                    (Some(name), Some(ty), Some(default)) if valid_identifier(name) => {
+                        Ok(NewParam::Add {
+                            text: format!("{name}: {ty}"),
+                            default: default.to_owned(),
+                        })
+                    }
+                    _ => Err(Refusal::new(
+                        "bad-arguments",
+                        "an added parameter needs name, type and default",
+                    )),
+                }
+            }
+            _ => Err(Refusal::new(
+                "bad-arguments",
+                "a params entry is a parameter name or {name, type, default}",
+            )),
+        })
+        .collect()
+}
+
+/// A literal, a name, or a field path (`a.b.c`, with an optional `borrow` /
+/// `inout` marker): moving it cannot change what is evaluated first.
+fn simple_argument(text: &str) -> bool {
+    let text = text
+        .trim()
+        .trim_start_matches("borrow ")
+        .trim_start_matches("inout ")
+        .trim();
+    !text.is_empty()
+        && (text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            || (text.len() >= 2
+                && text.starts_with('"')
+                && text.ends_with('"')
+                && !text[1..text.len() - 1].contains('"')))
+}
+
+pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let commit = arguments
+        .get("commit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let full_diff = arguments
+        .get("diff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let changes = arguments
+        .get("changes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            Refusal::new(
+                "bad-arguments",
+                "changes must be an array of {name, params}",
+            )
+        })?
+        .clone();
+    if changes.is_empty() {
+        return Err(Refusal::new("bad-arguments", "changes is empty"));
+    }
+    with_program(root, |program, analysis, timing| {
+        let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
+        let mut summary = Vec::new();
+        let mut reordered_effectful_sites = 0usize;
+        for change in &changes {
+            let name = change
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Refusal::new("bad-arguments", "each change needs a name"))?;
+            let new_params = parse_new_params(change.get("params").unwrap_or(&Value::Null))?;
+            let removals = change
+                .get("remove")
+                .and_then(Value::as_array)
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            let mut selector = Map::new();
+            selector.insert("name".to_owned(), json!(name));
+            let target = select_target(&selector, analysis)?;
+            let ResolvedUseTarget::Definition(id) = &target else {
+                return Err(Refusal::new(
+                    "not-a-function",
+                    format!("`{name}` is not a function"),
+                ));
+            };
+            if !matches!(id.kind, "function" | "method" | "associated-function") {
+                return Err(Refusal::new(
+                    "not-a-function",
+                    format!("`{name}` is a {}", id.kind),
+                ));
+            }
+            if target_is_std(&target, analysis) {
+                return Err(Refusal::new(
+                    "standard-library",
+                    format!("`{name}` is in the standard library"),
+                ));
+            }
+            let references = collect_references(analysis, target.clone());
+            if !references.unverified.is_empty() {
+                let (rows, count, _) = grouped(
+                    analysis,
+                    references
+                        .unverified
+                        .iter()
+                        .map(|(f, s, e, r)| (*f, *s, *e, (*r).to_owned())),
+                    50,
+                    false,
+                );
+                return Err(Refusal::new(
+                    "unverified-sites",
+                    format!("`{name}`: {count} same-named tokens are in places the compiler does not resolve"),
+                )
+                .with(json!({"count": count, "sites": rows})));
+            }
+            if let Some(site) = references.sites.iter().find(|site| site.role != "call") {
+                let info = analysis.file(site.file).expect("file of a site");
+                return Err(Refusal::new(
+                    "function-reference",
+                    format!(
+                        "`{name}` is used as a value, so its call sites cannot all be rewritten"
+                    ),
+                )
+                .with(json!([
+                    info.path,
+                    site_row(info, site.start, site.end, site.role, true)
+                ])));
+            }
+
+            // The declaration's parameter list.
+            let declaration = analysis
+                .resolved
+                .declarations
+                .iter()
+                .find(|declaration| declaration.id == *id)
+                .and_then(|declaration| declaration.location)
+                .ok_or_else(|| {
+                    Refusal::new("not-found", format!("no declaration site for `{name}`"))
+                })?;
+            let (file, start, end) = declaration;
+            let info = analysis.file(file).expect("declaration file");
+            let tree = info
+                .tree()
+                .ok_or_else(|| Refusal::new("no-tree", "no syntax tree"))?;
+            let node = node_at(tree, start, end)
+                .or_else(|| tree.covering_node(start..end))
+                .ok_or_else(|| Refusal::new("no-tree", "declaration not found in the tree"))?;
+            let (open_start, open_end) =
+                token_range_of_kind(node, rue_lexer::TokenKind::LParen, false)
+                    .ok_or_else(|| Refusal::new("no-tree", "no parameter list"))?;
+            let _ = open_start;
+            let (close_start, _) = token_range_of_kind(node, rue_lexer::TokenKind::RParen, false)
+                .ok_or_else(|| Refusal::new("no-tree", "no parameter list"))?;
+            let params = child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::Param)
+                .filter(|child| {
+                    !child
+                        .tokens()
+                        .any(|token| token.kind() == rue_lexer::TokenKind::SelfValue)
+                })
+                .map(|child| {
+                    let range = child.text_range();
+                    let name = first_ident(child)
+                        .map(|(s, e)| info.text()[s as usize..e as usize].to_owned())
+                        .unwrap_or_default();
+                    (name, (range.start, range.end))
+                })
+                .collect::<Vec<_>>();
+            let (_, separators, _) =
+                list_elements(info.text(), node, open_end, close_start, |child| {
+                    matches!(child, SyntaxElement::Node(param) if param.kind() == SyntaxKind::Param
+                    && !param.tokens().any(|token| token.kind() == rue_lexer::TokenKind::SelfValue))
+                });
+            let old_names = params
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            let mut seen = BTreeSet::new();
+            for entry in &new_params {
+                if let NewParam::Keep(kept) = entry {
+                    if !old_names.contains(kept) {
+                        return Err(Refusal::new(
+                            "unknown-parameter",
+                            format!("`{name}` has no parameter `{kept}`"),
+                        )
+                        .with(json!({"parameters": old_names})));
+                    }
+                    if !seen.insert(kept.clone()) {
+                        return Err(Refusal::new(
+                            "duplicate-parameter",
+                            format!("`{kept}` is listed twice"),
+                        ));
+                    }
+                }
+            }
+            let dropped = old_names
+                .iter()
+                .filter(|old| !seen.contains(*old))
+                .cloned()
+                .collect::<Vec<_>>();
+            // An omitted parameter is removed only when the caller says so;
+            // an accidental omission is refused.
+            if let Some(missing) = dropped.iter().find(|old| !removals.contains(*old)) {
+                return Err(Refusal::new(
+                    "missing-parameter",
+                    format!("`{missing}` is not in params; list it, or add it to remove"),
+                ));
+            }
+            let has_self = child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::Param)
+                .any(|child| {
+                    child
+                        .tokens()
+                        .any(|token| token.kind() == rue_lexer::TokenKind::SelfValue)
+                });
+            let new_texts = new_params
+                .iter()
+                .map(|entry| match entry {
+                    NewParam::Keep(kept) => {
+                        let (_, (s, e)) = params
+                            .iter()
+                            .find(|(name, _)| name == kept)
+                            .expect("checked");
+                        info.text()[*s as usize..*e as usize].to_owned()
+                    }
+                    NewParam::Add { text, .. } => text.clone(),
+                })
+                .collect::<Vec<_>>();
+            if let (Some((_, (first, _))), Some((_, (_, last)))) = (params.first(), params.last()) {
+                edits.entry(file).or_default().push(TextEdit {
+                    start: *first,
+                    end: *last,
+                    text: join_with(&new_texts, &separators),
+                });
+            } else if !new_texts.is_empty() {
+                // `self` alone, or no parameters: insert after `(` or after
+                // the receiver.
+                let after_self = child_nodes(node)
+                    .filter(|child| child.kind() == SyntaxKind::Param)
+                    .last()
+                    .map(|receiver| receiver.text_range().end);
+                let (at, prefix) = match after_self {
+                    Some(end) => (end, ", "),
+                    None => (open_end, ""),
+                };
+                edits.entry(file).or_default().push(TextEdit {
+                    start: at,
+                    end: at,
+                    text: format!("{prefix}{}", new_texts.join(", ")),
+                });
+            }
+
+            // Every call site.
+            for site in &references.sites {
+                let info = analysis.file(site.file).expect("site file");
+                let tree = info
+                    .tree()
+                    .ok_or_else(|| Refusal::new("no-tree", "no syntax tree"))?;
+                let call = tree
+                    .token_at_offset(site.start)
+                    .map(|token| token.parent())
+                    .and_then(|mut node| {
+                        loop {
+                            if matches!(node.kind(), SyntaxKind::Call | SyntaxKind::MethodCall) {
+                                break Some(node);
+                            }
+                            node = node.parent()?;
+                        }
+                    })
+                    .ok_or_else(|| Refusal::new("inexact-site", "a call site has no call node"))?;
+                let arg_list = child_nodes(call)
+                    .find(|child| child.kind() == SyntaxKind::ArgList)
+                    .ok_or_else(|| {
+                        Refusal::new("inexact-site", "a call site has no argument list")
+                    })?;
+                let (_, open_end) =
+                    token_range_of_kind(arg_list, rue_lexer::TokenKind::LParen, false)
+                        .ok_or_else(|| Refusal::new("inexact-site", "argument list without `(`"))?;
+                let (close_start, _) =
+                    token_range_of_kind(arg_list, rue_lexer::TokenKind::RParen, true)
+                        .ok_or_else(|| Refusal::new("inexact-site", "argument list without `)`"))?;
+                let (args, separators, _) = list_elements(
+                    info.text(),
+                    arg_list,
+                    open_end,
+                    close_start,
+                    |child| !matches!(child, SyntaxElement::Token(token) if matches!(token.kind(), rue_lexer::TokenKind::LParen | rue_lexer::TokenKind::RParen)),
+                );
+                // A path call `T::f(x, a)` passes the receiver as its first
+                // argument; it stays first.
+                let receiver = usize::from(has_self && call.kind() == SyntaxKind::Call);
+                let (receiver_args, args) = args.split_at(receiver.min(args.len()));
+                let receiver_args = receiver_args.to_vec();
+                let separators = separators.get(receiver..).unwrap_or_default().to_vec();
+                if args.len() != old_names.len() {
+                    return Err(Refusal::new(
+                        "arity-mismatch",
+                        format!(
+                            "a call to `{name}` passes {} arguments for {} parameters",
+                            args.len(),
+                            old_names.len()
+                        ),
+                    )
+                    .with(json!([
+                        info.path,
+                        site_row(info, site.start, site.end, site.role, true)
+                    ])));
+                }
+                let new_args = new_params
+                    .iter()
+                    .map(|entry| match entry {
+                        NewParam::Keep(kept) => {
+                            let index = old_names
+                                .iter()
+                                .position(|old| old == kept)
+                                .expect("checked");
+                            let (s, e) = args[index];
+                            info.text()[s as usize..e as usize].to_owned()
+                        }
+                        NewParam::Add { default, .. } => default.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                // Moving an argument with side effects changes evaluation
+                // order; count such sites so the change is obvious.
+                let moved_effectful = new_params.iter().enumerate().any(|(position, entry)| {
+                    let NewParam::Keep(kept) = entry else {
+                        return false;
+                    };
+                    let index = old_names
+                        .iter()
+                        .position(|old| old == kept)
+                        .expect("checked");
+                    let (s, e) = args[index];
+                    index != position && !simple_argument(&info.text()[s as usize..e as usize])
+                });
+                if moved_effectful {
+                    reordered_effectful_sites += 1;
+                }
+                match (args.first(), args.last()) {
+                    (Some((first, _)), Some((_, last))) => {
+                        edits.entry(site.file).or_default().push(TextEdit {
+                            start: *first,
+                            end: *last,
+                            text: join_with(&new_args, &separators),
+                        })
+                    }
+                    _ if !new_args.is_empty() => {
+                        let (at, prefix) = match receiver_args.last() {
+                            Some((_, end)) => (*end, ", "),
+                            None => (open_end, ""),
+                        };
+                        edits.entry(site.file).or_default().push(TextEdit {
+                            start: at,
+                            end: at,
+                            text: format!("{prefix}{}", new_args.join(", ")),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let mut entry = json!({"name": name, "calls": references.sites.len()});
+            if !dropped.is_empty() {
+                entry["dropped"] = json!(dropped);
+            }
+            summary.push(entry);
+        }
+        let changes = edits
+            .into_iter()
+            .map(|(file, list)| {
+                let info = analysis.file(file).expect("file of an edit");
+                (
+                    info.physical.clone(),
+                    info.path.clone(),
+                    info.text().to_owned(),
+                    list,
+                )
+            })
+            .collect::<Vec<_>>();
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit, full_diff)?;
+        let mut result = json!({"changed": summary});
+        if reordered_effectful_sites > 0 {
+            result["behaviour"] = json!(format!(
+                "{reordered_effectful_sites} call sites move an argument that is not a literal, name or field path; its evaluation order changes"
+            ));
+        }
+        for (key, value) in outcome {
+            result[key] = value;
+        }
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}
