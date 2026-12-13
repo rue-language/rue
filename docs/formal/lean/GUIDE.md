@@ -255,7 +255,7 @@ metatheory row and `Step.lean`'s module docstring give the same list:
   so the rule that searches into a context is two constructors, an evaluation-state one
   entering the hole and a return-state one returning a value into it, and the
   context `E` that §6.9's `ret(E, φ)` and §6.10's `loopβ(E, e, φ)` record is
-  the frames below the `call` or `loop` frame;
+  the frames below the `call` or `loop` frame, down to the next such frame;
 - `endscope` pops its cells off the activation record by count, because bindings are de
   Bruijn indices where §6.7 relies on α-renaming;
 - `push-scope` is one drop scope read by length, so (D-Loop-Iter) and
