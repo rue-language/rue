@@ -1,5 +1,11 @@
 # Behavioral evaluations
 
+## When an error owns the evidence
+
+An agent wrote [a telemetry reassembler](../design/native/tests/telemetry.ruex) against the proposed enum syntax. The first submission ran unchanged. [The trial](../design/native/tests/enum_trial.py) covers 402 streams, including corrections, retractions and 176 single-bit packet edits. It compares both source compilers, Lean, native execution, C and independent predictions. Ten invalid source changes and thirteen altered ownership plans are rejected.
+
+A checksum mismatch returns a buffer with channel, observed checksum and expected checksum. Cloning it preserves the output `1 22 21` and result 4 but increases allocations from six to seven. A different change removes a bounds guard and leaves only the output and releases before the abort. The author wanted to inspect a queued status without taking ownership. See the [language rules](../design/ENUMS.md). One submission does not measure how often other agents would succeed.
+
 ## Rerouting a shipment
 
 An agent wrote [a dispatch program](../design/native/tests/ownership.ruex) where each shipment owns two buffers. The [test](../design/native/tests/ownership_trial.py) compares 164 input streams against an independent prediction, Lean, C and native execution. It exercises cancellation, rerouting, growth, index 255 and six bounds failures.

@@ -1,6 +1,8 @@
 # How to review experimental Rue
 
-## Check a compiled decision and a move
+## Check a compiled decision, a move and an enum
+
+Start with the [owned enum guide](design/ENUMS.md). The demo builds two 161-byte inputs that fail at different stages. Compare `short.trace` with `malformed.trace` in the output directory. The failed fifth track owns an extra buffer in only one of these runs. Check `Replay.checked_destroy`, `Replay.checked_lifetime` and `InstalledChunk.data` in the proof output.
 
 [Follow one track through a removal](design/native/MEMORY.md). The demo below checks the installed instructions, compares a real heap with the Lean model and tests whether a moved child survives destruction of its former queue.
 

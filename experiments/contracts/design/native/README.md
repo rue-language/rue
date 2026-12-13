@@ -2,7 +2,9 @@
 
 [Audition](../examples/tracks/README.md) reads a Standard MIDI File, groups takes by channel and picks two for a musician to preview. The compiler here takes both Rue modules all the way to an x86-64 executable. Lean checks the installed instructions for a ranking decision and [what happens in memory when a track leaves the queue](MEMORY.md).
 
-**Try it from `experiments/contracts`** on x86-64 Linux with Rust (tested on 1.92.0), its host linker, GNU binutils including `ld`, coreutils including `sha256sum`, awk and Lean 4.33.1 with Lake. Give the script a new directory.
+The [owned enum guide](../ENUMS.md) follows a second executable through a consuming match, including a missing payload. The demo runs both examples.
+
+**Try it from `experiments/contracts`** on x86-64 Linux with 4 KiB pages, `mincore`, Rust (tested on 1.92.0), its host linker, GNU binutils including `ld`, coreutils including `sha256sum`, awk and Lean 4.33.1 with Lake. Give the script a new directory.
 
 ```sh
 sh design/native/demo.sh /tmp/rue-demo
@@ -44,11 +46,11 @@ Expect `result 60` and drops `2 1 3 0`. The compiler writes a new file and refus
 
 For all `2^256` combinations of four input words, the reviewed function's **actual 39 bytes** implement that rule in the [x86 model](proof/X86.lean). The [call proof](proof/Call.lean) starts when control reaches four loads with valid score slots and ends after storing the decision. It covers 40 more bytes in the caller. Replay also checks the expected ELF headers, mapped extent and entry address. A [second proof](proof/Score.lean) starts earlier, from a borrowed list of up to 8,192 attacks and two incumbent words. Its block model checks 278 bytes of the score routine and 103 bytes of caller preparation. It proves the score uses the attack count and the sum of all velocities, then composes that result with the verified comparison.
 
-Why check the score too? Changing `total + note.velocity` to `total + note.key` in [energy](../examples/tracks/audition.ruex) changes **one byte** at file offset 12797. It selects tracks 3 and 4. The comparison and its caller are identical. Only the extended proof distinguishes the field read. The [memory proof](MEMORY.md) starts with valid descriptors and checks indexed lookup, overlapping copies and ownership transfer in a small machine model. The ordinary compiler pipeline, decoder, allocator, destructor, rest of the executable, OS loader and hardware remain outside the proof. [The proof guide](proof/README.md) gives the exact assumptions and a way to try breaking them.
+Why check the score too? Changing `total + note.velocity` to `total + note.key` in [energy](../examples/tracks/audition.ruex) changes **one byte** at file offset 12797. It selects tracks 3 and 4. The comparison and its caller are identical. Only the extended proof distinguishes the field read. The [memory proof](MEMORY.md) starts with valid descriptors and checks indexed lookup, overlapping copies and ownership transfer in a small machine model. It also checks the specific Track callback and buffer destructor with a page-level unmapping model. The ordinary compiler pipeline, decoder, allocator, other generated destructors, OS loader and hardware remain outside the proof. [The proof guide](proof/README.md) gives the exact assumptions and a way to try breaking them.
 
 ## Implementation choices
 
-[Parsing](parse.rs) feeds [checking and lowering](check.rs), then [typed instructions](ir.rs) feed the [emitter](x64.rs). Ordinary functions take a result pointer and an array of argument pointers. Locals use frame slots, records have inline fields and a buffer occupies one descriptor pointer. A move transfers cleanup responsibility in the plan. The compiler emits type-specific cleanup in reverse order. This simple internal calling convention prioritizes observable behavior. Only a bound decision uses four word registers and returns in RAX.
+[Parsing](parse.rs) feeds [checking and lowering](check.rs), then [typed instructions](ir.rs) feed the [emitter](x64.rs). Ordinary functions take a result pointer and an array of argument pointers. Locals use frame slots, records have inline fields and a buffer occupies one descriptor pointer. An enum occupies one tag word and room for its largest payload. Construction clears unused storage. The cleanup routine tail-calls the active payload’s callback if needed. A move transfers cleanup responsibility in the plan. The compiler emits type-specific cleanup in reverse order. This simple internal calling convention prioritizes observable behavior. Only a bound decision uses four word registers and returns in RAX.
 
 The [runtime](runtime.S) uses Linux system calls for byte input, decimal output and mappings. Logical IDs let tests compare release order across implementations with different allocators. A normal exit checks for unbalanced mappings. A modeled panic prints the trace so far and exits 101 without unwinding. Resource or I/O failures use 102. [ELF emission](elf.rs) separates read-only executable code from zero-filled writable state and declares a non-executable stack.
 
@@ -62,7 +64,7 @@ With a trusted [rebuilt earlier compiler](../../README.md#rebuild-the-compiler),
 sh design/native/review.sh /absolute/path/to/stage3
 ```
 
-The script includes the Rust and runtime suites, Lean proof and axiom checks, assembler comparisons, altered compilers, literal replays, cross-checks against the Lean ownership interpreter and three JSON reports. It is separate from `python3 review.py --full`, which checks the earlier compiler and reference implementation.
+The script includes the Rust and runtime suites, Lean proof and axiom checks, assembler comparisons, altered compilers, literal replays, cross-checks against the Lean ownership interpreter and five JSON reports. It is separate from `python3 review.py --full`, which checks the earlier compiler and reference implementation.
 
 | Evidence | What is compared |
 | --- | --- |
@@ -71,6 +73,8 @@ The script includes the Rust and runtime suites, Lean proof and axiom checks, as
 | [Rue producer](producer/README.md) | 354 byte comparisons against GNU as, 2,304 guarded differences against order enumeration, rejection tests and five deliberately altered compilers. |
 | [Machine trials](kernels.py) | Three functions on 49,683 full-width inputs on real hardware, plus 629 driver inputs per function per backend. Reject all 1,832 single-bit function edits. |
 | [Memory](MEMORY.md) | Compare before and after snapshots, 5,600 removals, eight bounds traps and 40,965 score decisions. Reject 792 one-bit instruction edits and six snapshot changes. |
+| [Destruction](proof/Destructor.lean) | Check 280 releases and the corresponding pages, plus corrupted callbacks, log order, all 1,416 one-bit changes in callback, drop, unmap and prefix, and eight validator mutations. |
+| [Enums](../ENUMS.md) | Replay the compiled `Chunk` fixture, tamper with its tag test and compare 402 telemetry streams and 1,574 diagnostic MIDI cases. |
 | [Shipment queue](tests/ownership_trial.py) | Run 164 input streams, including six traps. Compare nested releases even when two programs give identical results and output. |
 | MIDI | Run ordinary and bound code on 278 files and 1,296 single-bit edits of the fixture. Reject the wrong-field program, 12 scoring edits, six caller edits and seven changes to the ELF layout or file length. |
 

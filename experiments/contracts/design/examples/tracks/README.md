@@ -63,6 +63,8 @@ Try changing `b > d` to `b >= d` in a copy of `audition.ruex`. Both versions pas
 
 [The independent Python reference](reference.py) reads chunks with a byte stream, groups by channel using insertion order and applies a stable sort. It also predicts the release sequence, including partial allocation on malformed files. The generated corpus covers all truncation points in the example, malformed events, running status, timing and size boundaries, growth and ranking ties. Use `python3 design/examples/tracks/reference.py` to regenerate the MIDI fixture and `python3 -m design.audit` to compare the model and generated C with the reference.
 
+A [second decoder](../diagnostic/README.md) uses owned enum payloads to distinguish a truncated file from a malformed track. Its output describes all tracks. This audition example keeps the original selection policy and machine layout so the earlier proofs can be replayed.
+
 ## Input contract
 
 * Standard MIDI File format 1 with a six-byte header payload, 1–128 consecutive `MTrk` chunks and no trailing bytes. Maximum file size is 8,192 bytes. Timing uses 1–32,767 ticks per quarter note. SMPTE division is unsupported.

@@ -2,6 +2,8 @@
 
 **Two ways to run these programs.** [Compile directly to x86-64](native/README.md) with the standalone Rust compiler or use the Python reference and generated C below. `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` runs a MIDI example and checks the machine code of its ranking function with Lean. [Follow a move in memory](native/MEMORY.md) to see how a selected track keeps its notes.
 
+[Owned enums](ENUMS.md) let a function return a complete song or a specific decoding error. The [smallest example](formal/payload.ruex) uses a consuming `match` to distinguish a buffer from a missing value. The demo checks the plan, the actual match instructions and the cleanup that follows.
+
 Start with [a queue of tracks](COLLECTIONS.md). Every track owns its notes. Try moving the first track to another queue, then check the exact cleanup order in Lean. [The MIDI application](examples/tracks/README.md) uses the same operations to select two takes from five tracks.
 
 Or try [the room booking program](examples/booking/README.md). The calendar module owns its buffers. The billing module knows how to request a summary and has no access to the representation. A caller can see the point where responsibility for both buffers changes hands.
@@ -55,6 +57,10 @@ A `Buffer<T>` owns its storage and every element in it. Elements may include rec
 
 Read [Echo](examples/echo.ruex) alongside its [instruction plan](formal/echo.json). Replace `move first` with `first` to see the transfer diagnostic. The alternative `--implicit` mode accepts bare owner names and rejects the marker. [The trials](trials/README.md) explain why the default remains explicit.
 
+### Enums and exhaustive matching
+
+Use `enum Chunk { Data(Buffer<u64>), Missing }`. Construct a value with `Chunk::Data(move bytes)` or `Chunk::Missing`. A `match move chunk` statement has one arm per variant. The selected arm owns its payload and must transfer or release it. If any variant can own an allocation, every named value of that enum requires a move, including a missing value. [The rules and examples](ENUMS.md) cover joins, nested payloads and errors that own their evidence.
+
 ### Refinements and invariants
 
 ```rue
@@ -101,9 +107,10 @@ The full audit needs Linux, `cc` and a linker supporting GNU `--wrap`. It compar
 | --- | --- | --- |
 | Can a checked path lose an owner? | [Ownership](formal/Ownership.lean) proves every finite returning path through an accepted action tree balances issuance against transfers and releases. A consumed binding cannot be read again before reissuance. | [Projection](formal/OwnershipCheck.lean) reconstructs actions from typed instructions. The general theorem begins at the action tree. |
 | Does destruction release the right fields? | [Machine](formal/Machine.lean) proves recursive drop succeeds exactly for distinct live resource IDs. The release log follows reverse field order. | Logical heap, no allocator addresses. |
+| Does matching release the right payload? | [Enums](formal/Enums.lean) proves active-payload release and coverage. [Payload](formal/Payload.lean) checks both arms of a compiled example. | Ownership and cleanup start at the typed plan. The native comparison covers this fixture's installed blocks. |
 | Can a returned track outlive the queue? | [Traversal](formal/Traversal.lean) covers discarded prefixes, early selection and filtering. [Handoff](formal/Handoff.lean) proves exact results and release orders for both selections over all pairs of 64-bit inputs. | General traversal proofs start at cleanup schedules. Handoff starts at the instruction plan. |
 | Can the return value hide a leak? | [Echo](formal/Echo.lean) proves identity for all 64-bit inputs. Deleting one drop gives the same answer for every input while leaving a live allocation. [EchoCheck](formal/EchoCheck.lean) proves the validator accepts the original JSON and rejects this exact mutation. | The audit compares source compilation to the pinned JSON. The parser and lowering are trusted. |
 | Are refinement and delegation decisions sound? | [Rules](formal/Rules.lean) proves interval containment, comparison implications and transitive delegation for the supplied obligations and graph. | The frontend supplies path facts, call edges and grants. The checker assumes this evidence is complete and accurate. |
 | Is the sensor algorithm correct? | [Sensor](formal/Sensor.lean) proves a one-pass algorithm equivalent to filtering then collapsing runs for every list. It also proves idempotence, range and accounting laws. | The two submitted Rue programs have bounded comparisons with that algorithm. |
 
-The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and general native code generation remain outside these proofs. A [separate translation proof](native/proof/README.md) covers canonical decision functions and the MIDI ranking call. This prototype explores a deliberately small intersection of the language. It has no owned enum payloads, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.
+The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and general native code generation remain outside these proofs. A [separate translation proof](native/proof/README.md) covers canonical decision functions and the MIDI ranking call. This prototype explores a deliberately small intersection of the language. It has no borrowed matching, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.
