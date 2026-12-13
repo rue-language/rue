@@ -27,48 +27,60 @@ pub(crate) struct DurableComptimeCallContext {
     child_producer: crate::StableDefinitionKey,
     program: crate::body_query::DurableComptimeProgramKey,
     application_policy: DurableComptimeApplicationPolicy,
-    forwarded_bounds: Option<Arc<ForwardedBoundSite>>,
+    enclosing_bounds: Option<Arc<EnclosingBounds>>,
 }
 
-/// Where a call's forwarded interface bounds are reported (RUE-2667).
+/// The interface bounds of the comptime type parameters of the callable whose
+/// body is being evaluated, with the arguments this evaluation bound them to
+/// (RUE-2667).
 ///
-/// A bounded callee that passes its own type parameter on to an inner bounded
-/// call (`fn W(comptime T: Show) -> type { Opt(T) }`) observes the inner bound
-/// for the caller's argument too. That bound holds because the argument was
-/// supplied at this call, so it is reported at the call, as the callee's own
-/// bound is, rather than inside the callee's body. Without this, which of the
-/// two failing bounds surfaced depended on the digest order of their callables.
+/// A bounded constructor that forwards its own type parameter to an inner
+/// bounded call (`fn W(comptime T: Show) -> type { Opt(T) }`) already has the
+/// inner requirement discharged by its own bound, which the call that entered
+/// it checks at the user's site. The inner requirement is then a duplicate
+/// that would otherwise be reported inside the callee's body, and which of the
+/// two surfaced depended on the digest order of the callables.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ForwardedBoundSite {
-    type_arguments: Vec<DurableType>,
-    source: Arc<crate::semantic_query_nucleus::DeferredRequirementSource>,
+pub(crate) struct EnclosingBounds {
+    parameters: Vec<(DurableType, Arc<[crate::StableDefinitionKey]>)>,
 }
 
-impl ForwardedBoundSite {
-    fn new(
+impl EnclosingBounds {
+    pub(crate) fn new(
+        parameters: &[crate::durable_semantics::DurableSemanticParameter],
         type_arguments: &[(Arc<str>, DurableType)],
-        declaration: &crate::declaration_candidate::DeclarationCandidateKey,
-        start: u32,
-        end: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
-            type_arguments: type_arguments.iter().map(|(_, ty)| ty.clone()).collect(),
-            source: Arc::new(crate::semantic_query_nucleus::DeferredRequirementSource {
-                declaration: declaration.clone(),
-                start,
-                end,
-            }),
+            parameters: parameters
+                .iter()
+                .filter(|parameter| {
+                    parameter.ty == DurableType::ComptimeType && !parameter.deferred_type
+                })
+                .filter_map(|parameter| {
+                    let (_, argument) = type_arguments
+                        .iter()
+                        .find(|(name, _)| name.as_ref() == parameter.name.as_ref())?;
+                    Some((argument.clone(), parameter.bounds.clone()))
+                })
+                .collect(),
         })
     }
 
-    pub(crate) fn relocate(&self, gate: &mut DeferredRequirement) {
-        if matches!(
-            gate.kind,
-            crate::semantic_query_nucleus::DeferredRequirementKind::InterfaceBound { .. }
-        ) && self.type_arguments.contains(&gate.ty)
-        {
-            gate.source = self.source.clone();
+    /// `required` of `argument` is already required of every enclosing type
+    /// parameter bound to that same type. Sharing the value is the only
+    /// provenance available here, so each such parameter must carry the bound;
+    /// an unbounded or less-bounded sibling keeps the requirement.
+    fn implies(&self, argument: &DurableType, required: &[crate::StableDefinitionKey]) -> bool {
+        let mut shared = false;
+        for (value, bounds) in &self.parameters {
+            if value == argument {
+                shared = true;
+                if !required.iter().all(|bound| bounds.contains(bound)) {
+                    return false;
+                }
+            }
         }
+        shared
     }
 }
 
@@ -226,7 +238,7 @@ impl DurableComptimeCallContext {
                 configuration,
             },
             application_policy,
-            forwarded_bounds: None,
+            enclosing_bounds: None,
         })
     }
 
@@ -291,7 +303,7 @@ impl DurableComptimeCallContext {
                 configuration,
             },
             application_policy,
-            forwarded_bounds: None,
+            enclosing_bounds: None,
         }
     }
 }
@@ -312,24 +324,14 @@ pub(crate) struct DurableComptimeCallEdge {
     parent_producer: crate::StableDefinitionKey,
     parent_declaration: crate::declaration_candidate::DeclarationCandidateKey,
     application_policy: DurableComptimeApplicationPolicy,
-    forwarded_bounds: Option<Arc<ForwardedBoundSite>>,
+    enclosing_bounds: Option<Arc<EnclosingBounds>>,
     consumed: bool,
 }
 
 impl DurableComptimeCallEdge {
-    /// Report the callee's forwarded interface bounds at this call's site.
-    pub(crate) fn forward_bounds_to(
-        &mut self,
-        type_arguments: &[(Arc<str>, DurableType)],
-        start: u32,
-        end: u32,
-    ) {
-        self.forwarded_bounds = Some(ForwardedBoundSite::new(
-            type_arguments,
-            &self.parent_declaration,
-            start,
-            end,
-        ));
+    /// Record the callee's own bounds for the calls its body makes.
+    pub(crate) fn enclose_bounds(&mut self, bounds: Arc<EnclosingBounds>) {
+        self.enclosing_bounds = Some(bounds);
     }
 
     /// The exact declaration source captured when this edge was issued.
@@ -544,6 +546,7 @@ impl DurableComptimeSession {
         declaration: &crate::declaration_candidate::DeclarationCandidateKey,
         start: u32,
         end: u32,
+        enclosing: Option<&EnclosingBounds>,
     ) -> Vec<DeferredRequirement> {
         let mut requirements = parameters
             .iter()
@@ -557,6 +560,12 @@ impl DurableComptimeSession {
                     .find(|(name, _)| parameter.name.as_ref() == name.as_ref())?
                     .1
                     .clone();
+                // Forwarded from a parameter of the enclosing callable that
+                // already carries this bound: the call entering that callable
+                // checks it at the user's site (RUE-2667).
+                if enclosing.is_some_and(|bounds| bounds.implies(&argument, &parameter.bounds)) {
+                    return None;
+                }
                 Some(DeferredRequirement {
                     kind: crate::semantic_query_nucleus::DeferredRequirementKind::InterfaceBound {
                         callable: callable.clone(),
@@ -594,6 +603,12 @@ impl DurableComptimeSession {
                 }),
         );
         requirements
+    }
+
+    /// Record the bounds of the callable this root session evaluates, so a
+    /// bound it forwards from its own parameter is not re-reported inside it.
+    pub(crate) fn set_root_bounds(&mut self, bounds: Arc<EnclosingBounds>) {
+        self.lifecycle.root_enclosing_bounds = Some(bounds);
     }
 
     pub(crate) fn new(
@@ -876,18 +891,19 @@ impl DurableComptimeSession {
             &request.head_key,
             // The bound is located at this call, in the declaration that
             // spells it, as the ordinary comptime call path locates it. A
-            // bound the callee forwards to an inner bounded call still
-            // surfaces at that inner call first (RUE-2667).
+            // bound the callee forwards from its own bounded parameter to an
+            // inner bounded call is not staged again: this call's bound
+            // already covers it (RUE-2667).
             &edge.parent_declaration,
             request.call_span.start,
             request.call_span.end,
+            self.lifecycle.enclosing_bounds().as_deref(),
         );
         let mut edge = edge;
-        edge.forward_bounds_to(
+        edge.enclose_bounds(EnclosingBounds::new(
+            &admission.parameters,
             &request.type_arguments,
-            request.call_span.start,
-            request.call_span.end,
-        );
+        ));
         match lookup {
             ForeignComptimeCallLookup::Admitted(program) => {
                 // Validate every immutable child fact before consuming the
@@ -1465,9 +1481,13 @@ impl DurableComptimeSession {
             &edge.parent_declaration,
             call_span.start,
             call_span.end,
+            self.lifecycle.enclosing_bounds().as_deref(),
         );
         let mut edge = edge;
-        edge.forward_bounds_to(&bound.type_arguments, call_span.start, call_span.end);
+        edge.enclose_bounds(EnclosingBounds::new(
+            &bound.admission.parameters,
+            &bound.type_arguments,
+        ));
         match lookup {
             ForeignComptimeCallLookup::Ready(projection) => {
                 let expected_result = bound.expected_result.clone();
@@ -1648,6 +1668,7 @@ pub(crate) struct DurableComptimeCallLifecycle {
     contexts: BTreeMap<(u64, u64), DurableComptimeCallContext>,
     scopes: BTreeMap<(u64, u64), DurableComptimeEffects>,
     effects: DurableComptimeEffects,
+    root_enclosing_bounds: Option<Arc<EnclosingBounds>>,
 }
 
 #[allow(dead_code)]
@@ -1676,7 +1697,20 @@ impl DurableComptimeCallLifecycle {
             contexts: BTreeMap::new(),
             scopes: BTreeMap::new(),
             effects: DurableComptimeEffects::default(),
+            root_enclosing_bounds: None,
         })
+    }
+
+    /// The bounds of the callable whose body the innermost active frame (or
+    /// the root) is evaluating.
+    fn enclosing_bounds(&self) -> Option<Arc<EnclosingBounds>> {
+        match self.active.last() {
+            Some(key) => self
+                .contexts
+                .get(key)
+                .and_then(|context| context.enclosing_bounds.clone()),
+            None => self.root_enclosing_bounds.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -1737,7 +1771,7 @@ impl DurableComptimeCallLifecycle {
             parent_producer,
             parent_declaration,
             application_policy,
-            forwarded_bounds: None,
+            enclosing_bounds: None,
             consumed: false,
         })
     }
@@ -1835,7 +1869,7 @@ impl DurableComptimeCallLifecycle {
             edge.parent_declaration.clone(),
             edge.application_policy.clone(),
         )?;
-        context.forwarded_bounds = edge.forwarded_bounds.clone();
+        context.enclosing_bounds = edge.enclosing_bounds.clone();
         Ok(DurableComptimeCallTicket {
             owner: edge.owner,
             serial: edge.serial,
@@ -1896,7 +1930,6 @@ impl DurableComptimeCallLifecycle {
             &preserve,
         );
         edge.consumed = true;
-        ready.relocate_forwarded_bounds(edge.forwarded_bounds.as_deref());
         self.current_effects_mut()
             .merge_child(ready, &edge.application_policy);
         Ok(())
@@ -1987,8 +2020,6 @@ impl DurableComptimeCallLifecycle {
             .remove(&key)
             .expect("entered ticket must retain its effect scope");
         if matches!(outcome, rue_air::ComptimeOutcome::Known(_)) {
-            let mut scope = scope;
-            scope.relocate_forwarded_bounds(context.forwarded_bounds.as_deref());
             // First retain all direct observations alongside effects from
             // completed nested calls. The current call's policy is applied
             // only when this complete scope crosses into its parent/root.

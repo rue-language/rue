@@ -352,8 +352,9 @@ error: [E0206]: type mismatch: expected i32, found bool
 error: aborting due to 4 previous errors
 """
 
-name = "forwarded_bound_reported_at_the_caller_const_call"
-description = "A `const` initializer applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_const_call_zpt"
+description = "A `const` initializer applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
 preview = "interfaces"
 source = """
 interface Show { fn show(borrow self) -> i64; }
@@ -364,15 +365,22 @@ const O = W(N);
 fn main() -> i32 { 0 }
 """
 compile_fail = true
-error_contains = [
-    "[E0305]: type `N` does not conform to interface `Show`",
-    "--> test.rue:5:11",
-    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
-]
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:11
+  |
+3 | fn W(comptime T: Show) -> type { Zpt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | const O = W(N);
+  |           ^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
 
 [[case]]
-name = "forwarded_bound_reported_at_the_caller_struct_field"
-description = "A struct field type applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+name = "forwarded_bound_reported_at_the_caller_struct_field_zpt"
+description = "A struct field type applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
 preview = "interfaces"
 source = """
 interface Show { fn show(borrow self) -> i64; }
@@ -383,15 +391,22 @@ struct Q { n: W(N) }
 fn main() -> i32 { 0 }
 """
 compile_fail = true
-error_contains = [
-    "[E0305]: type `N` does not conform to interface `Show`",
-    "--> test.rue:5:1",
-    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
-]
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:1
+  |
+3 | fn W(comptime T: Show) -> type { Zpt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | struct Q { n: W(N) }
+  | ^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
 
 [[case]]
-name = "forwarded_bound_reported_at_the_caller_const_anonymous_struct"
-description = "A `const` anonymous struct field applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+name = "forwarded_bound_reported_at_the_caller_const_anonymous_struct_zpt"
+description = "A `const` anonymous struct field applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
 preview = "interfaces"
 source = """
 interface Show { fn show(borrow self) -> i64; }
@@ -402,15 +417,22 @@ const I = struct { v: i64, n: W(N) };
 fn main() -> i32 { 0 }
 """
 compile_fail = true
-error_contains = [
-    "[E0305]: type `N` does not conform to interface `Show`",
-    "--> test.rue:5:11",
-    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
-]
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:11
+  |
+3 | fn W(comptime T: Show) -> type { Zpt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | const I = struct { v: i64, n: W(N) };
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
 
 [[case]]
-name = "forwarded_bound_reported_at_the_caller_constructor_built_struct"
-description = "A struct built inside a type constructor applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+name = "forwarded_bound_reported_at_the_caller_constructor_built_struct_zpt"
+description = "A struct built inside a type constructor applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
 preview = "interfaces"
 source = """
 interface Show { fn show(borrow self) -> i64; }
@@ -422,9 +444,283 @@ const J = Mk();
 fn main() -> i32 { 0 }
 """
 compile_fail = true
-error_contains = [
-    "[E0305]: type `N` does not conform to interface `Show`",
-    "--> test.rue:5:19",
-    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
-]
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:19
+  |
+3 | fn W(comptime T: Show) -> type { Zpt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | fn Mk() -> type { struct { v: i64, n: W(N) } }
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
 
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_const_call_opt"
+description = "A `const` initializer applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Opt(T) }
+struct N { v: i64 }
+const O = W(N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:11
+  |
+3 | fn W(comptime T: Show) -> type { Opt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | const O = W(N);
+  |           ^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_struct_field_opt"
+description = "A struct field type applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Opt(T) }
+struct N { v: i64 }
+struct Q { n: W(N) }
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:1
+  |
+3 | fn W(comptime T: Show) -> type { Opt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | struct Q { n: W(N) }
+  | ^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_const_anonymous_struct_opt"
+description = "A `const` anonymous struct field applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Opt(T) }
+struct N { v: i64 }
+const I = struct { v: i64, n: W(N) };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:11
+  |
+3 | fn W(comptime T: Show) -> type { Opt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | const I = struct { v: i64, n: W(N) };
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_constructor_built_struct_opt"
+description = "A struct built inside a type constructor applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, naming the bound the user's callee states, not the inner constructor's and not inside the forwarding constructor's body (RUE-2667). Both inner constructor names are pinned because the old report followed the callables' digest order."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Opt(T) }
+struct N { v: i64 }
+fn Mk() -> type { struct { v: i64, n: W(N) } }
+const J = Mk();
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:5:19
+  |
+3 | fn W(comptime T: Show) -> type { Opt(T) }
+  | ----------------------------------------- info: required by the bound on parameter `T`
+4 | struct N { v: i64 }
+5 | fn Mk() -> type { struct { v: i64, n: W(N) } }
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_through_two_levels"
+description = "A bound forwarded through two constructors (W to V to Zpt) is reported once, at the user's call of W (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn V(comptime T: Show) -> type { Zpt(T) }
+fn W(comptime T: Show) -> type { V(T) }
+struct N { v: i64 }
+fn Mk() -> type { struct { v: i64, n: W(N) } }
+const J = Mk();
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:6:19
+  |
+4 | fn W(comptime T: Show) -> type { V(T) }
+  | --------------------------------------- info: required by the bound on parameter `T`
+5 | struct N { v: i64 }
+6 | fn Mk() -> type { struct { v: i64, n: W(N) } }
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_across_modules"
+description = "A bound forwarded by a constructor defined in another module is reported at the user's call in the constructor-built struct (RUE-2667)."
+preview = "interfaces"
+source = """
+const lib = @import("lib.rue");
+struct N { v: i64 }
+fn Mk() -> type { struct { v: i64, n: lib.W(N) } }
+const J = Mk();
+fn main() -> i32 { 0 }
+"""
+aux_files = { "lib.rue" = """
+pub interface Show { fn show(borrow self) -> i64; }
+pub fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+pub fn W(comptime T: Show) -> type { Zpt(T) }
+""" }
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:3:19
+  |
+3 | fn Mk() -> type { struct { v: i64, n: lib.W(N) } }
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+ ::: lib.rue:3:1
+  |
+3 | pub fn W(comptime T: Show) -> type { Zpt(T) }
+  | --------------------------------------------- info: required by the bound on parameter `T`
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_a_bound_on_a_concrete_argument_inside_the_constructor_stays_inside"
+description = "A bound on a concrete type the constructor passes inward (`Zpt(N)`, not its parameter) is a real error in the constructor's body and stays reported there, even though `T` is also `N` (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+interface Ord2 { fn cmp2(borrow self) -> i64; }
+fn Zpt(comptime T: Ord2) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Zpt(N) }
+struct N is Show { v: i64, fn show(borrow self) -> i64 { 0 } }
+const O = W(N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Ord2`
+ --> test.rue:4:34
+  |
+3 | fn Zpt(comptime T: Ord2) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+4 | fn W(comptime T: Show) -> type { Zpt(N) }
+  |                                  ^^^^^^
+  |
+  = help: add `N is Ord2;` to assert the conformance, or a `struct N is Ord2` header
+"""
+
+[[case]]
+name = "forwarded_bound_a_forwarded_parameter_needing_another_interface_stays_inside"
+description = "A parameter bounded by `Show` forwarded to a constructor that needs `Ord2` is not covered by the caller's bound, so the failure stays reported in the constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+interface Ord2 { fn cmp2(borrow self) -> i64; }
+fn Zpt(comptime T: Ord2) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Zpt(T) }
+struct N is Show { v: i64, fn show(borrow self) -> i64 { 0 } }
+const O = W(N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Ord2`
+ --> test.rue:4:34
+  |
+3 | fn Zpt(comptime T: Ord2) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+4 | fn W(comptime T: Show) -> type { Zpt(T) }
+  |                                  ^^^^^^
+  |
+  = help: add `N is Ord2;` to assert the conformance, or a `struct N is Ord2` header
+"""
+
+[[case]]
+name = "forwarded_bound_a_forwarded_unbounded_parameter_stays_inside"
+description = "An unbounded parameter forwarded to a bounded constructor is not covered by any bound of the caller, so the failure stays reported in the constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: type) -> type { Zpt(T) }
+struct N { v: i64 }
+const O = W(N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Show`
+ --> test.rue:3:34
+  |
+2 | fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+3 | fn W(comptime T: type) -> type { Zpt(T) }
+  |                                  ^^^^^^
+  |
+  = help: add `N is Show;` to assert the conformance, or a `struct N is Show` header
+"""
+
+[[case]]
+name = "forwarded_bound_a_sibling_parameter_with_the_same_argument_does_not_cover_the_forwarded_one"
+description = "`W(N, N)` binds both parameters to `N`; only `T` is bounded (by `Show`), so the `Ord2` bound `Zpt(U)` needs is not covered and the failure stays reported in the constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+interface Ord2 { fn cmp2(borrow self) -> i64; }
+fn Zpt(comptime T: Ord2) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show, comptime U: type) -> type { Zpt(U) }
+struct N is Show { v: i64, fn show(borrow self) -> i64 { 0 } }
+const O = W(N, N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `N` does not conform to interface `Ord2`
+ --> test.rue:4:52
+  |
+3 | fn Zpt(comptime T: Ord2) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+4 | fn W(comptime T: Show, comptime U: type) -> type { Zpt(U) }
+  |                                                    ^^^^^^
+  |
+  = help: add `N is Ord2;` to assert the conformance, or a `struct N is Ord2` header
+"""
