@@ -1,0 +1,29 @@
+import Call
+import Layout
+
+/-! A consumer-owned theorem about the literal files in this directory.
+No source characters or machine instructions are spliced in as Lean code. -/
+namespace Replay
+open Kernel Kernel.X86
+
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+def text := fileBytes% "source.ruex"
+def code := fileBytes% "code.bin"
+
+theorem passes : (validate text code).isSome = true := by rfl'
+
+theorem certified :
+    ∃ t, parse text = some t ∧ source t = text ∧ safe [] t = true ∧ code = encode t ∧
+    ∀ s : State, ∀ tail : Bytes, ∃ n,
+      eval s.args t = some n ∧ n < 2^64 ∧ run code.length (code ++ tail) s = some n := by
+  have h := passes
+  cases eq : validate text code with
+  | none => simp [eq] at h
+  | some t =>
+    obtain ⟨parsed, same, safeT, _, bytes, _⟩ := validation_sound eq
+    exact ⟨t,parsed,same.symm,safeT,bytes,installed eq⟩
+
+#print axioms certified
+end Replay

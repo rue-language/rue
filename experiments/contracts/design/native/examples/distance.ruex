@@ -1,0 +1,13 @@
+module Kernel;
+
+fn choose(a: u64, b: u64, c: u64, d: u64) -> u64 no_panic {
+    if a < b {
+        return b - a;
+    } else {
+        return a - b;
+    }
+}
+
+pub fn main(borrow input: [u64]) -> u64 {
+    return choose(input[0], input[1], input[2], input[3]);
+}

@@ -1,0 +1,24 @@
+
+namespace Replay
+open Kernel Kernel.X86 Kernel.Call Kernel.Examples
+
+def caller := fileBytes% "caller.bin"
+
+theorem known_site : decodeSite midiPC caller = some midiSite := by rfl
+theorem known_code : code = rankBytes := by rfl
+theorem known_policy : text = rankText := by rfl
+
+/-- The two checked byte slices belong to the input file by extraction.
+The theorem applies to any image containing them at these exact offsets. -/
+theorem checked_call (f : Frame) (s : State) {image : Bytes}
+    (body : (image.drop 4096).take code.length = code)
+    (site : (image.drop midiPC).take 40 = caller) :
+    invoke midiPC caller image f code.length s =
+      some (midiPC + 40, write f 184 (wins (f 152).val (f 176).val (f 48).val (f 64).val)) := by
+  rw [known_code] at body ⊢
+  rw [← site]
+  apply audition
+  simp [matchesMidi, site, known_site, body]
+
+#print axioms checked_call
+end Replay

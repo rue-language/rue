@@ -1,0 +1,28 @@
+
+namespace Replay
+open Kernel Kernel.X86
+
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+def headers := fileBytes% "headers.bin"
+def imageSize := fileSize% "image"
+theorem known_layout : Layout.matchesHeader headers imageSize code.length = true := by rfl'
+
+/-- Size, header and function slices are measured on the same snapshot. -/
+theorem checked_layout {image : Bytes} (h : image.take 232 = headers)
+    (n : image.length = imageSize) (body : (image.drop 4096).take code.length = code) :
+    image.take 232 = Layout.header image.length code.length ∧
+    Layout.base + Layout.page + code.length < Layout.base + image.length ∧
+    Layout.base + image.length ≤ Layout.globals ∧
+    ∃ t, checkImage text code image = some t := by
+  have ok : Layout.check image code = true := by
+    rw [Layout.check, h, n]
+    exact known_layout
+  obtain ⟨a,b,c⟩ := Layout.mapped ok
+  obtain ⟨t,valid⟩ := Option.isSome_iff_exists.mp passes
+  refine ⟨a,b,c,t,?_⟩
+  simp [checkImage, valid, body]
+
+#print axioms checked_layout
+end Replay

@@ -1,0 +1,253 @@
+
+// Compile a binary decision tree over four unsigned words. The native
+// compiler's own scan.ruex is prepended at build time. The parser works
+// with token indices. A successful production returns the next index.
+// Zero means failure and no output is written until the whole file parses.
+
+fn kind_at(borrow tokens: [Token], pos: u64) -> u64 no_panic {
+    if pos >= tokens.len() { return 0; }
+    tokens[pos].kind
+}
+
+// A pattern lists the required token spellings separated by single spaces.
+// Check the entire token even for punctuation and numeric literals.
+fn pattern_from(borrow src: [u64], borrow tokens: [Token], pos: u64,
+                borrow pattern: [u8], at: u64, cursor: u64) -> u64 no_panic {
+    if pos >= tokens.len() { return 0; }
+    let t = tokens[pos];
+    let next = pos + 1;
+    if at >= pattern.len() { return if cursor == t.end { next } else { 0 }; }
+    if cursor == t.end {
+        return if pattern[at] != u8(32) { 0 } else {
+            if next >= tokens.len() { 0 } else {
+                pattern_from(borrow src, borrow tokens, next, borrow pattern, at + 1, tokens[next].start)
+            }
+        };
+    }
+    if cursor >= src.len() { return 0; }
+    if src[cursor] != u64(pattern[at]) { return 0; }
+    pattern_from(borrow src, borrow tokens, pos, borrow pattern, at + 1, cursor + 1)
+}
+
+fn expect(borrow src: [u64], borrow tokens: [Token], pos: u64, borrow pattern: [u8]) -> u64 no_panic {
+    if pos >= tokens.len() { return 0; }
+    pattern_from(borrow src, borrow tokens, pos, borrow pattern, 0, tokens[pos].start)
+}
+
+fn header(borrow src: [u64], borrow tokens: [Token]) -> u64 no_panic {
+    let prefix: [u8] = "module Kernel ; fn choose ( a : u64 , b : u64 , c : u64 , d : u64 ) -> u64 no_panic {";
+    expect(borrow src, borrow tokens, 0, borrow prefix)
+}
+
+fn trailer(borrow src: [u64], borrow tokens: [Token], pos: u64) -> u64 no_panic {
+    let first: [u8] = "} pub fn main ( borrow input : [ u64 ] ) -> u64 {";
+    let start = expect(borrow src, borrow tokens, pos, borrow first);
+    if start == 0 { return 0; }
+    driver_body(borrow src, borrow tokens, start)
+}
+
+fn driver_body(borrow src: [u64], borrow tokens: [Token], start: u64) -> u64 no_panic {
+    let last: [u8] = "return choose ( input [ 0 ] , input [ 1 ] , input [ 2 ] , input [ 3 ] ) ; }";
+    expect(borrow src, borrow tokens, start, borrow last)
+}
+
+// Register numbers used by the System V AMD64 calling convention.
+// A zero result cannot name an argument. Register zero is the result.
+fn reg(borrow src: [u64], borrow tokens: [Token], pos: u64) -> u64 no_panic ensures result <= 7 {
+    if pos >= tokens.len() { return 0; }
+    let t = tokens[pos];
+    if t.start >= src.len() { return 0; }
+    if t.end != t.start + 1 { return 0; }
+    let name = src[t.start];
+    if name == 97 { return 7; } // a in RDI
+    if name == 98 { return 6; } // b in RSI
+    if name == 99 { return 2; } // c in RDX
+    if name == 100 { 1 } else { 0 } // d in RCX
+}
+
+fn digits(borrow src: [u64], pos: u64, stop: u64, n: u64) -> u64 no_panic requires n <= 255 {
+    if pos == stop { return n; }
+    if pos >= src.len() { return 256; }
+    let c = src[pos];
+    if c < 48 { return 256; }
+    if c > 57 { return 256; }
+    let next = n * 10 + (c - 48);
+    if next > 255 { return 256; }
+    digits(borrow src, pos + 1, stop, next)
+}
+
+fn literal(borrow src: [u64], t: Token) -> u64 no_panic {
+    if t.start >= t.end { return 256; }
+    if t.end - t.start > 3 { return 256; }
+    digits(borrow src, t.start, t.end, 0)
+}
+
+// Jump over the true arm when its predicate is false.
+fn jump(op: u64) -> u64 no_panic ensures result <= 119 {
+    if op == 60 { return 115; }  // <   jae
+    if op == 262 { return 119; } // <=  ja
+    if op == 62 { return 118; }  // >   jbe
+    if op == 263 { return 114; } // >=  jb
+    if op == 260 { return 117; } // ==  jne
+    if op == 261 { 116 } else { 0 } // !=  je
+}
+
+// Store one bit per ordered register pair. A set bit proves left >= right.
+// Only argument registers 1, 2, 6, 7 can occur here. Each subtree receives
+// facts by value, so a proof from one branch cannot leak into its sibling.
+fn bit(i: u64) -> u64 no_panic requires i <= 63 ensures result > 0 {
+    if i == 0 { return 1; }
+    // Keep the doubling check local. At i <= 63, the preceding power
+    // can be at most 2^62, though the recursive contract only says > 0.
+    let previous = bit(i - 1);
+    if previous > 9223372036854775807 { return previous; }
+    2 * previous
+}
+
+fn record(facts: u64, left: u64, right: u64) -> u64 no_panic
+    requires left <= 7 requires right <= 7 {
+    let mask = bit(8 * left + right);
+    if facts / mask % 2 != 0 { return facts; }
+    // Adding a missing bit cannot carry, but check the arithmetic too.
+    if facts > 18446744073709551615 - mask { return facts; }
+    facts + mask
+}
+
+fn known(facts: u64, left: u64, right: u64) -> bool no_panic
+    requires left <= 7 requires right <= 7 {
+    if left == right { return true; }
+    facts / bit(8 * left + right) % 2 == 1
+}
+
+fn refine(facts: u64, left: u64, op: u64, right: u64, taken: bool) -> u64 no_panic
+    requires left <= 7 requires right <= 7 {
+    // Equality is known on the true branch of == or the false branch of !=.
+    if op == 260 || op == 261 {
+        return if (op == 260) == taken {
+            record(record(facts, left, right), right, left)
+        } else { facts };
+    }
+    let less = op == 60 || op == 262;
+    if less == taken { record(facts, right, left) }
+    else { record(facts, left, right) }
+}
+
+fn finish!(inout code: Buffer<u8>, next: u64) -> u64 no_panic {
+    code.push!(u8(195)); // ret
+    next
+}
+
+fn leaf!(borrow src: [u64], borrow tokens: [Token], inout code: Buffer<u8>,
+         pos: u64, facts: u64) -> u64 no_panic {
+    if pos >= tokens.len() { return 0; }
+    if tokens.len() - pos < 2 { return 0; }
+    if kind_at(borrow tokens, pos) == 257 {
+        return constant!(borrow src, borrow tokens, inout code, pos);
+    }
+    let left = reg(borrow src, borrow tokens, pos);
+    if left == 0 { return 0; }
+    code.push!(u8(72));
+    code.push!(u8(137)); // mov rax, left
+    code.push!(u8(192 + 8 * left));
+    if kind_at(borrow tokens, pos + 1) == 59 {
+        return finish!(inout code, pos + 2);
+    }
+    if tokens.len() - pos < 4 { return 0; }
+    if kind_at(borrow tokens, pos + 1) != 45 { return 0; }
+    let right = reg(borrow src, borrow tokens, pos + 2);
+    if right == 0 { return 0; }
+    if !known(facts, left, right) { return 0; }
+    if kind_at(borrow tokens, pos + 3) != 59 { return 0; }
+    code.push!(u8(72));
+    code.push!(u8(41)); // sub rax, right
+    code.push!(u8(192 + 8 * right));
+    finish!(inout code, pos + 4)
+}
+
+fn constant!(borrow src: [u64], borrow tokens: [Token], inout code: Buffer<u8>, pos: u64) -> u64 no_panic {
+    if pos >= tokens.len() { return 0; }
+    if tokens.len() - pos < 2 { return 0; }
+    let n = literal(borrow src, tokens[pos]);
+    if n > 255 { return 0; }
+    if kind_at(borrow tokens, pos + 1) != 59 { return 0; }
+    code.push!(u8(184)); // mov eax, imm32 zero-extends to rax
+    code.push!(u8(n));
+    code.push!(u8(0));
+    code.push!(u8(0));
+    code.push!(u8(0));
+    finish!(inout code, pos + 2)
+}
+
+fn tree!(borrow src: [u64], borrow tokens: [Token], inout code: Buffer<u8>,
+         pos: u64, depth: u64, facts: u64) -> u64 no_panic {
+    if pos >= tokens.len() { return 0; }
+    let ret: [u8] = "return";
+    if expect(borrow src, borrow tokens, pos, borrow ret) != 0 {
+        return leaf!(borrow src, borrow tokens, inout code, pos + 1, facts);
+    }
+    if depth == 0 { return 0; }
+    if tokens.len() - pos < 5 { return 0; }
+    let branch: [u8] = "if";
+    if expect(borrow src, borrow tokens, pos, borrow branch) == 0 { return 0; }
+    let left = reg(borrow src, borrow tokens, pos + 1);
+    let op = kind_at(borrow tokens, pos + 2);
+    let right = reg(borrow src, borrow tokens, pos + 3);
+    if left == 0 || right == 0 || jump(op) == 0 { return 0; }
+    if kind_at(borrow tokens, pos + 4) != 123 { return 0; }
+    code.push!(u8(72));
+    code.push!(u8(57)); // cmp left, right
+    code.push!(u8(192 + 8 * right + left));
+    code.push!(u8(jump(op)));
+    let patch = code.len();
+    code.push!(u8(0));
+    let yes = refine(facts, left, op, right, true);
+    let no = refine(facts, left, op, right, false);
+    arms!(borrow src, borrow tokens, inout code, pos + 5, depth - 1, patch, yes, no)
+}
+
+// Every leaf returns. Only a forward jump to the false subtree is needed.
+// Wait for the full true subtree before committing the rel8 displacement.
+fn arms!(borrow src: [u64], borrow tokens: [Token], inout code: Buffer<u8>,
+         pos: u64, depth: u64, patch: u64, yes: u64, no: u64) -> u64 no_panic {
+    let mid = tree!(borrow src, borrow tokens, inout code, pos, depth, yes);
+    if mid == 0 { return 0; }
+    let split: [u8] = "} else {";
+    let other = expect(borrow src, borrow tokens, mid, borrow split);
+    if other == 0 { return 0; }
+    let length = code.len();
+    if patch >= length { return 0; }
+    let start = patch + 1;
+    if start >= length { return 0; }
+    let skip = length - start;
+    if skip > 127 { return 0; }
+    code.set!(patch, u8(skip));
+    let end = tree!(borrow src, borrow tokens, inout code, other, depth, no);
+    if end == 0 { return 0; }
+    if end >= tokens.len() { return 0; }
+    if kind_at(borrow tokens, end) != 125 { return 0; }
+    end + 1
+}
+
+fn compile!(borrow out: Console, borrow src: [u64], borrow tokens: [Token]) -> u64 no_panic {
+    let start = header(borrow src, borrow tokens);
+    if start == 0 { return 2; }
+    let mut code: Buffer<u8> = [];
+    let end = tree!(borrow src, borrow tokens, inout code, start, 64, 0);
+    if end == 0 { return 2; }
+    if trailer(borrow src, borrow tokens, end) != tokens.len() { return 2; }
+    for i in 0..code.len() {
+        out.write!(u64(code[i]));
+    }
+    0
+}
+
+fn main!(borrow out: Console, borrow src: [u64]) -> u64 no_panic {
+    if src.len() > 1048576 { return 2; }
+    let mut tokens: Buffer<Token> = [];
+    match tokenize!(borrow src, inout tokens) {
+        Lex.Done => { compile!(borrow out, borrow src, borrow tokens) },
+        Lex.InvalidByte(at) => { 2 },
+        Lex.InvalidEscape(at) => { 2 },
+        Lex.Unterminated(at) => { 2 }
+    }
+}

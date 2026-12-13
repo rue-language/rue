@@ -1,0 +1,14 @@
+name = "rue-x64"
+defaultTargets = ["Certificate", "rue-validate", "rue-challenge"]
+
+[[lean_lib]]
+name = "Certificate"
+roots = ["Literals", "Source", "X86", "Correct", "Validate", "Layout", "Examples", "Call"]
+
+[[lean_exe]]
+name = "rue-validate"
+root = "Main"
+
+[[lean_exe]]
+name = "rue-challenge"
+root = "Challenge"
