@@ -5,6 +5,7 @@ pub mod directives;
 pub mod intrinsics;
 mod parser;
 mod parser_policy;
+pub mod syntax;
 mod validate;
 
 /// Maximum number of detailed parser diagnostics retained for one source file.

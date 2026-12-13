@@ -7,6 +7,7 @@ impl Parser {
         self.pratt(0)
     }
     fn pratt(&mut self, min_bp: u8) -> PResult<Expr> {
+        let start = self.cursor;
         let lhs = match self.kind() {
             TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde => {
                 let token = self.bump();
@@ -17,6 +18,7 @@ impl Parser {
                 };
                 let operand = self.pratt(19)?;
                 let span = Span::with_file(self.file_id, token.span.start, operand.span().end);
+                self.finish_node(SyntaxKind::Unary, start);
                 Expr::Unary(UnaryExpr {
                     op,
                     operand: Box::new(operand),
@@ -25,11 +27,13 @@ impl Parser {
             }
             _ => self.primary()?,
         };
-        self.pratt_tail(lhs, min_bp)
+        self.pratt_tail(lhs, start, min_bp)
     }
 
-    pub(super) fn pratt_tail(&mut self, lhs: Expr, min_bp: u8) -> PResult<Expr> {
-        let mut lhs = self.postfix(lhs)?;
+    /// Continue an expression whose left operand `lhs` began at token
+    /// `lhs_start` with postfix and binary operators.
+    pub(super) fn pratt_tail(&mut self, lhs: Expr, lhs_start: usize, min_bp: u8) -> PResult<Expr> {
+        let mut lhs = self.postfix(lhs, lhs_start)?;
         loop {
             let Some((lbp, rbp, op)) = binary_binding(self.kind()) else {
                 break;
@@ -39,6 +43,7 @@ impl Parser {
             }
             self.bump();
             let rhs = self.pratt(rbp)?;
+            self.finish_node(SyntaxKind::Binary, lhs_start);
             let span = lhs.span().extend_to(rhs.span().end);
             lhs = Expr::Binary(BinaryExpr {
                 left: Box::new(lhs),
@@ -58,6 +63,15 @@ impl Parser {
     }
 
     pub(super) fn primary(&mut self) -> PResult<Expr> {
+        let start = self.cursor;
+        let expr = self.primary_unrecorded()?;
+        if let Some(kind) = primary_syntax_kind(&expr) {
+            self.finish_node(kind, start);
+        }
+        Ok(expr)
+    }
+
+    fn primary_unrecorded(&mut self) -> PResult<Expr> {
         let start = self.start();
         match self.kind() {
             TokenKind::Int(value) => {
@@ -413,9 +427,9 @@ impl Parser {
         Err(())
     }
 
-    fn postfix(&mut self, mut base: Expr) -> PResult<Expr> {
+    fn postfix(&mut self, mut base: Expr, base_start: usize) -> PResult<Expr> {
         loop {
-            match self.kind() {
+            let kind = match self.kind() {
                 TokenKind::Dot => {
                     self.reject_trailing_dot_float(&base)?;
                     self.bump();
@@ -435,6 +449,7 @@ impl Parser {
                             let span = base.span().extend_to(self.previous_end());
                             base = PathHead::qualified(base, field, Some(args))
                                 .into_struct_lit(fields, span);
+                            SyntaxKind::StructLit
                         } else {
                             let span = base.span().extend_to(self.previous_end());
                             base = Expr::MethodCall(MethodCallExpr {
@@ -443,11 +458,13 @@ impl Parser {
                                 args,
                                 span,
                             });
+                            SyntaxKind::MethodCall
                         }
                     } else if self.at(TokenKind::LBrace) && self.looks_like_fields() {
                         let fields = self.field_inits()?;
                         let span = base.span().extend_to(self.previous_end());
                         base = PathHead::qualified(base, field, None).into_struct_lit(fields, span);
+                        SyntaxKind::StructLit
                     } else {
                         let span = base.span().extend_to(field.span.end);
                         base = Expr::Field(FieldExpr {
@@ -455,6 +472,7 @@ impl Parser {
                             field,
                             span,
                         });
+                        SyntaxKind::FieldAccess
                     }
                 }
                 TokenKind::LBracket => {
@@ -467,6 +485,7 @@ impl Parser {
                         index: Box::new(index),
                         span,
                     });
+                    SyntaxKind::Index
                 }
                 TokenKind::Question => {
                     let end = self.bump().span.end;
@@ -475,9 +494,11 @@ impl Parser {
                         operand: Box::new(base),
                         span,
                     });
+                    SyntaxKind::Try
                 }
                 _ => break,
-            }
+            };
+            self.finish_node(kind, base_start);
         }
         Ok(base)
     }
@@ -497,6 +518,10 @@ impl Parser {
     }
 
     pub(super) fn call_args(&mut self) -> PResult<Vec<CallArg>> {
+        self.node(SyntaxKind::ArgList, Self::call_args_unrecorded)
+    }
+
+    fn call_args_unrecorded(&mut self) -> PResult<Vec<CallArg>> {
         self.expect(TokenKind::LParen)?;
         let mut args = Vec::new();
         if self.at(TokenKind::Comma) && self.nth(1) == TokenKind::RParen {
@@ -542,6 +567,7 @@ impl Parser {
         let mut fields = Vec::new();
         if !self.at(TokenKind::RBrace) {
             loop {
+                let start_token = self.cursor;
                 let start = self.start();
                 let name = self.ident()?;
                 let (value, shorthand) = if self.eat(TokenKind::Colon) {
@@ -555,6 +581,7 @@ impl Parser {
                     shorthand,
                     span: self.span_from(start),
                 });
+                self.finish_node(SyntaxKind::FieldInit, start_token);
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
@@ -896,6 +923,41 @@ pub(super) fn binary_binding(kind: TokenKind) -> Option<(u8, u8, BinaryOp)> {
         _ => return None,
     };
     Some((p, p + 1, op))
+}
+
+/// The node a [`Parser::primary`] production records for the expression it
+/// built, or `None` when a nested production already recorded that exact
+/// range (blocks and control flow record themselves wherever they are
+/// parsed).
+fn primary_syntax_kind(expr: &Expr) -> Option<SyntaxKind> {
+    Some(match expr {
+        Expr::Int(_) | Expr::Float(_) | Expr::String(_) | Expr::Bool(_) | Expr::Unit(_) => {
+            SyntaxKind::Literal
+        }
+        Expr::Ident(_) | Expr::SelfExpr(_) => SyntaxKind::Path,
+        Expr::Paren(_) => SyntaxKind::Paren,
+        Expr::Call(_) => SyntaxKind::Call,
+        Expr::StructLit(_) => SyntaxKind::StructLit,
+        Expr::ArrayLit(_) => SyntaxKind::ArrayLit,
+        Expr::IntrinsicCall(_) => SyntaxKind::Intrinsic,
+        Expr::Break(_) | Expr::Continue(_) | Expr::Return(_) | Expr::Yield(_) => SyntaxKind::Jump,
+        Expr::Comptime(_) | Expr::Checked(_) => SyntaxKind::PrefixedBlock,
+        Expr::TypeLit(_) => SyntaxKind::TypeLit,
+        Expr::Block(_)
+        | Expr::If(_)
+        | Expr::Match(_)
+        | Expr::While(_)
+        | Expr::Loop(_)
+        | Expr::For(_) => return None,
+        // Built by other productions, never returned by `primary` itself.
+        Expr::Binary(_)
+        | Expr::Unary(_)
+        | Expr::Field(_)
+        | Expr::MethodCall(_)
+        | Expr::Index(_)
+        | Expr::Try(_)
+        | Expr::Error(_) => return None,
+    })
 }
 
 #[cfg(test)]

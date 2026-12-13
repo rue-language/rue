@@ -1325,6 +1325,9 @@ pub struct ImportDiscoveryWave {
     /// Each accepted source's eager parse, staged for the published revision's
     /// canonical parse query so the same bytes are not lexed and parsed twice.
     staged_parses: Vec<crate::parsed_modules::StagedModuleParse>,
+    /// The session's lossless syntax mode, which a staged parse must share
+    /// with the canonical parse query that consumes it.
+    syntax_mode: rue_parser::syntax::SyntaxMode,
     /// A source that did not parse ends the wave at that hop's boundary, so the
     /// published revision holds exactly what the equivalent round would have and
     /// the canonical staging parse reports the diagnostics.
@@ -1339,6 +1342,7 @@ impl ImportDiscoveryWave {
         frontier: &ImportDemandFrontier,
         ledger: ImportObservationLedger,
         accepted_reads: Option<&AcceptedReadManifest>,
+        syntax_mode: rue_parser::syntax::SyntaxMode,
     ) -> CompileResult<Self> {
         if frontier.mode != ImportDemandMode::Rooted {
             return Err(invalid_input(
@@ -1372,6 +1376,7 @@ impl ImportDiscoveryWave {
             batch_observations: Vec::new(),
             accepted: Vec::new(),
             staged_parses: Vec::new(),
+            syntax_mode,
             sealed: false,
         })
     }
@@ -1460,6 +1465,7 @@ impl ImportDiscoveryWave {
                 &module,
                 source.canonical_path(),
                 source.source(),
+                self.syntax_mode,
             ) else {
                 self.sealed = true;
                 continue;

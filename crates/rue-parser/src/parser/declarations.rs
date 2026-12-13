@@ -6,6 +6,7 @@ impl Parser {
     pub(super) fn directives(&mut self) -> PResult<Directives> {
         let mut out = Directives::new();
         while self.at(TokenKind::At) {
+            let start_token = self.cursor;
             let start = self.bump().span.start;
             let name = self.ident()?;
             // Classify against the directive vocabulary once, here, so every
@@ -40,11 +41,31 @@ impl Parser {
                 args,
                 span: self.span_from(start),
             });
+            self.finish_node(SyntaxKind::Directive, start_token);
         }
         Ok(out)
     }
 
     pub(super) fn item(&mut self) -> PResult<Item> {
+        let start_token = self.cursor;
+        let item = self.item_unrecorded()?;
+        let kind = match &item {
+            Item::Function(_) => SyntaxKind::Function,
+            Item::Struct(_) => SyntaxKind::Struct,
+            Item::Enum(_) => SyntaxKind::Enum,
+            Item::Interface(_) => SyntaxKind::Interface,
+            Item::DropFn(_) => SyntaxKind::DropFn,
+            Item::Conformance(_) => SyntaxKind::Conformance,
+            Item::Extern(_) => SyntaxKind::ExternBlock,
+            Item::Const(_) => SyntaxKind::Const,
+            Item::Test(_) => SyntaxKind::Test,
+            Item::Error(_) => SyntaxKind::ErrorItem,
+        };
+        self.finish_node(kind, start_token);
+        Ok(item)
+    }
+
+    fn item_unrecorded(&mut self) -> PResult<Item> {
         let start = self.start();
         let directives = self.directives()?;
         let visibility = if matches!(
@@ -306,6 +327,10 @@ impl Parser {
     /// Parse a single body-less foreign function signature inside an `extern`
     /// block: `fn name(params) -> ret;`.
     fn extern_fn(&mut self) -> PResult<ExternFn> {
+        self.node(SyntaxKind::ExternFn, Self::extern_fn_unrecorded)
+    }
+
+    fn extern_fn_unrecorded(&mut self) -> PResult<ExternFn> {
         let start = self.start();
         self.expect(TokenKind::Fn)?;
         let name = self.ident()?;
@@ -437,6 +462,10 @@ impl Parser {
     /// Parse a struct-body associated type declaration
     /// `[pub] const Name = Type;` (spec 6.8:2, `struct_assoc_type`).
     fn assoc_type_decl(&mut self) -> PResult<AssocTypeDecl> {
+        self.node(SyntaxKind::AssocType, Self::assoc_type_decl_unrecorded)
+    }
+
+    fn assoc_type_decl_unrecorded(&mut self) -> PResult<AssocTypeDecl> {
         let start = self.start();
         let visibility = if self.eat(TokenKind::Pub) {
             Visibility::Public
@@ -533,6 +562,13 @@ impl Parser {
     /// Parse one interface member: `const Name: type;` or a bodiless method
     /// signature `fn name(...) [-> result];` (spec 6.8:2, `interface_member`).
     fn interface_requirement(&mut self) -> PResult<InterfaceRequirement> {
+        self.node(
+            SyntaxKind::InterfaceRequirement,
+            Self::interface_requirement_unrecorded,
+        )
+    }
+
+    fn interface_requirement_unrecorded(&mut self) -> PResult<InterfaceRequirement> {
         let start = self.start();
         match self.kind() {
             TokenKind::Const => {
@@ -592,6 +628,7 @@ impl Parser {
         self.expect(TokenKind::LBrace)?;
         let mut variants = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let start_token = self.cursor;
             let start = self.start();
             let name = self.ident()?;
             let mut payload = Vec::new();
@@ -616,6 +653,7 @@ impl Parser {
                 payload,
                 span: self.span_from(start),
             });
+            self.finish_node(SyntaxKind::Variant, start_token);
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -684,6 +722,10 @@ impl Parser {
     }
 
     pub(super) fn param(&mut self) -> PResult<Param> {
+        self.node(SyntaxKind::Param, Self::param_unrecorded)
+    }
+
+    fn param_unrecorded(&mut self) -> PResult<Param> {
         let start = self.start();
         let first_modifier = self.kind();
         let mode = match first_modifier {
@@ -750,6 +792,10 @@ impl Parser {
     }
 
     fn field_decl(&mut self) -> PResult<FieldDecl> {
+        self.node(SyntaxKind::Field, Self::field_decl_unrecorded)
+    }
+
+    fn field_decl_unrecorded(&mut self) -> PResult<FieldDecl> {
         let start = self.start();
         let name = self.ident_expected("identifier or '@' or 'fn' or '}'")?;
         self.expect(TokenKind::Colon)?;

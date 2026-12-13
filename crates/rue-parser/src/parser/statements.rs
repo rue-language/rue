@@ -5,6 +5,10 @@ use super::*;
 
 impl Parser {
     pub(super) fn if_expr(&mut self) -> PResult<Expr> {
+        self.node(SyntaxKind::If, Self::if_expr_unrecorded)
+    }
+
+    fn if_expr_unrecorded(&mut self) -> PResult<Expr> {
         let start = self.start();
         self.expect(TokenKind::If)?;
         let cond = self.condition_head_expr()?;
@@ -32,6 +36,10 @@ impl Parser {
         })))
     }
     pub(super) fn while_expr(&mut self) -> PResult<Expr> {
+        self.node(SyntaxKind::While, Self::while_expr_unrecorded)
+    }
+
+    fn while_expr_unrecorded(&mut self) -> PResult<Expr> {
         let start = self.start();
         self.bump();
         let cond = self.condition_head_expr()?;
@@ -43,6 +51,10 @@ impl Parser {
         }))
     }
     pub(super) fn for_expr(&mut self) -> PResult<Expr> {
+        self.node(SyntaxKind::For, Self::for_expr_unrecorded)
+    }
+
+    fn for_expr_unrecorded(&mut self) -> PResult<Expr> {
         let start = self.start();
         self.bump();
         let binder = self.for_binder()?;
@@ -57,6 +69,10 @@ impl Parser {
         }))
     }
     pub(super) fn loop_expr(&mut self) -> PResult<Expr> {
+        self.node(SyntaxKind::Loop, Self::loop_expr_unrecorded)
+    }
+
+    fn loop_expr_unrecorded(&mut self) -> PResult<Expr> {
         let start = self.start();
         self.bump();
         let body = self.block()?;
@@ -106,6 +122,7 @@ impl Parser {
             return Ok((head, self.block()?));
         }
         if let Some(pair) = condition::reclaim_as_condition_and_body(head) {
+            self.reshape_reclaimed_brace_group(&pair.0, true);
             Ok(pair)
         } else {
             self.error(format!(
@@ -115,7 +132,76 @@ impl Parser {
         }
     }
 
+    /// The head just parsed greedily took the brace group that ends at the
+    /// cursor as a struct literal and has been reclaimed as `head` (plus a
+    /// body block when `body_block`). Re-cover the brace group: drop the
+    /// records inside it, end the records that crossed into it at the brace,
+    /// relabel the struct literal's record as the expression it was reclaimed
+    /// to, and, for a body, record the block and its shorthand name.
+    fn reshape_reclaimed_brace_group(&mut self, head: &Expr, body_block: bool) {
+        if !self.record_syntax || self.cursor == 0 {
+            return;
+        }
+        let close = self.cursor - 1;
+        if self.tokens[close].kind != TokenKind::RBrace {
+            return;
+        }
+        let mut depth = 0usize;
+        let mut open = None;
+        for index in (0..=close).rev() {
+            match self.tokens[index].kind {
+                TokenKind::RBrace => depth += 1,
+                TokenKind::LBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(open) = open else {
+            return;
+        };
+        let open_index = open as u32;
+        let head_kind = reclaimed_tail_kind(head);
+        let first_affected = self
+            .syntax_records
+            .iter()
+            .rposition(|record| record.end <= open_index)
+            .map_or(0, |index| index + 1);
+        let mut kept = first_affected;
+        for index in first_affected..self.syntax_records.len() {
+            let mut record = self.syntax_records[index];
+            if record.start >= open_index {
+                continue;
+            }
+            if record.kind == SyntaxKind::StructLit {
+                record.kind = head_kind;
+            }
+            record.end = open_index;
+            self.syntax_records[kept] = record;
+            kept += 1;
+        }
+        self.syntax_records.truncate(kept);
+        if body_block {
+            if matches!(self.tokens[open + 1].kind, TokenKind::Ident(_)) {
+                self.syntax_records.push(NodeRecord {
+                    kind: SyntaxKind::Path,
+                    start: open_index + 1,
+                    end: open_index + 2,
+                });
+            }
+            self.finish_node(SyntaxKind::Block, open);
+        }
+    }
+
     pub(super) fn match_expr(&mut self) -> PResult<Expr> {
+        self.node(SyntaxKind::Match, Self::match_expr_unrecorded)
+    }
+
+    fn match_expr_unrecorded(&mut self) -> PResult<Expr> {
         let start = self.start();
         self.bump();
         let scrutinee = self.condition_head_expr()?;
@@ -146,6 +232,7 @@ impl Parser {
             return Err(());
         };
         if empty_arms_consumed {
+            self.reshape_reclaimed_brace_group(&scrutinee, false);
             return Ok(Expr::Match(MatchExpr {
                 scrutinee: Box::new(scrutinee),
                 arms: Vec::new(),
@@ -155,6 +242,7 @@ impl Parser {
         self.expect(TokenKind::LBrace)?;
         let mut arms = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            let arm_start_token = self.cursor;
             let arm_start = self.start();
             let pattern = self.pattern()?;
             self.expect(TokenKind::FatArrow)?;
@@ -164,6 +252,7 @@ impl Parser {
                 body,
                 span: self.span_from(arm_start),
             });
+            self.finish_node(SyntaxKind::MatchArm, arm_start_token);
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -177,6 +266,10 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> PResult<Pattern> {
+        self.node(SyntaxKind::Pattern, Self::pattern_unrecorded)
+    }
+
+    fn pattern_unrecorded(&mut self) -> PResult<Pattern> {
         let start = self.start();
         match self.kind() {
             TokenKind::Underscore => {
@@ -291,6 +384,10 @@ impl Parser {
     /// position accepts every head form a top-level pattern accepts
     /// (`E.A(b)`, `m.E.A(b)`, `Result(i32, E).Ok(v)`).
     fn pattern_element(&mut self) -> PResult<PatternElement> {
+        self.node(SyntaxKind::PatternElement, Self::pattern_element_unrecorded)
+    }
+
+    fn pattern_element_unrecorded(&mut self) -> PResult<PatternElement> {
         if self.at(TokenKind::Underscore) {
             let span = self.bump().span;
             return Ok(PatternElement::Binding(Ident {
@@ -342,6 +439,12 @@ impl Parser {
     }
 
     fn let_pattern(&mut self, after_mut: bool) -> PResult<LetPattern> {
+        self.node(SyntaxKind::LetPattern, |parser| {
+            parser.let_pattern_unrecorded(after_mut)
+        })
+    }
+
+    fn let_pattern_unrecorded(&mut self, after_mut: bool) -> PResult<LetPattern> {
         if self.at(TokenKind::Underscore) {
             Ok(LetPattern::Wildcard(self.bump().span))
         } else if matches!(self.kind(), TokenKind::Ident(_))
@@ -379,6 +482,10 @@ impl Parser {
     /// canonical type parser, so a pattern names its struct exactly as a `let`
     /// annotation would.
     fn struct_pattern(&mut self) -> PResult<StructPattern> {
+        self.node(SyntaxKind::StructPattern, Self::struct_pattern_unrecorded)
+    }
+
+    fn struct_pattern_unrecorded(&mut self) -> PResult<StructPattern> {
         let start = self.start();
         let ty = self.ty()?;
         self.expect(TokenKind::LBrace)?;
@@ -402,6 +509,13 @@ impl Parser {
     /// to a name of its own spelling, mirroring field-init shorthand in a
     /// struct literal (3.6:15).
     fn struct_pattern_field(&mut self) -> PResult<StructPatternField> {
+        self.node(
+            SyntaxKind::StructPatternField,
+            Self::struct_pattern_field_unrecorded,
+        )
+    }
+
+    fn struct_pattern_field_unrecorded(&mut self) -> PResult<StructPatternField> {
         let start = self.start();
         if self.eat(TokenKind::Mut) {
             let name = self.ident_expected("identifier")?;
@@ -441,6 +555,10 @@ impl Parser {
     }
 
     pub(super) fn block(&mut self) -> PResult<BlockExpr> {
+        self.node(SyntaxKind::Block, Self::block_unrecorded)
+    }
+
+    fn block_unrecorded(&mut self) -> PResult<BlockExpr> {
         let start = self.start();
         self.expect(TokenKind::LBrace)?;
         let mut statements = Vec::new();
@@ -510,7 +628,7 @@ impl Parser {
                             return Err(());
                         }
                     }
-                    self.pratt_tail(block_like, 0)
+                    self.pratt_tail(block_like, expr_start, 0)
                 } else {
                     self.expr()
                 }
@@ -548,6 +666,7 @@ impl Parser {
                     statements.push(Statement::Expr(Expr::Error(span)));
                     continue;
                 }
+                self.finish_node(SyntaxKind::Assign, expr_start);
                 statements.push(Statement::Assign(AssignStatement {
                     target,
                     op: compound,
@@ -561,6 +680,7 @@ impl Parser {
                 continue;
             }
             if self.eat(TokenKind::Semi) {
+                self.finish_node(SyntaxKind::ExprStatement, expr_start);
                 statements.push(Statement::Expr(value));
                 continue;
             }
@@ -596,6 +716,10 @@ impl Parser {
     }
 
     fn let_statement(&mut self) -> PResult<Statement> {
+        self.node(SyntaxKind::Let, Self::let_statement_unrecorded)
+    }
+
+    fn let_statement_unrecorded(&mut self) -> PResult<Statement> {
         let start = self.start();
         let directives = self.directives()?;
         self.expect(TokenKind::Let)?;
@@ -698,6 +822,19 @@ fn contains_method_call(expr: &Expr) -> bool {
         _ => false,
     }
 }
+/// The node kind of the expression a struct-literal tail was reclaimed to:
+/// the leaf of the right spine of a reclaimed condition head.
+fn reclaimed_tail_kind(head: &Expr) -> SyntaxKind {
+    match head {
+        Expr::Binary(binary) => reclaimed_tail_kind(&binary.right),
+        Expr::Unary(unary) => reclaimed_tail_kind(&unary.operand),
+        Expr::Field(_) => SyntaxKind::FieldAccess,
+        Expr::Call(_) => SyntaxKind::Call,
+        Expr::MethodCall(_) => SyntaxKind::MethodCall,
+        _ => SyntaxKind::Path,
+    }
+}
+
 fn is_control_flow(expr: &Expr) -> bool {
     matches!(
         expr,

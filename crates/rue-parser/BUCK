@@ -1,7 +1,11 @@
 load("//crates:defs.bzl", "rue_crate")
+load("//:test_defs.bzl", "rue_sh_test")
 
 rue_crate(
     name = "rue-parser",
+    test_deps = [
+        "//third-party:toml",
+    ],
     deps = [
         "//crates/rue-error:rue-error",
         "//crates/rue-lexer:rue-lexer",
@@ -12,4 +16,35 @@ rue_crate(
         "//third-party:smallvec",
         "//third-party:tracing",
     ],
+)
+
+# ADR-0099 Phase 2 gate (RUE-2676): every repository Rue source, and every
+# source embedded in a specification, UI, or CLI case, writes back from its
+# lossless syntax tree byte for byte. The corpus is declared as inputs so an
+# edit to any of it re-runs the check instead of serving a cached pass.
+rue_sh_test(
+    name = "syntax-round-trip-test",
+    args = [
+        "--ignored",
+        "syntax_round_trip",
+    ],
+    env = {
+        "RUE_ROUNDTRIP_CASES": " ".join([
+            "$(location //crates/rue-spec:cases)",
+            "$(location //crates/rue-ui-tests:cases)",
+            "$(location //crates/rue-cli-tests:cases)",
+        ]),
+        "RUE_ROUNDTRIP_SOURCES": " ".join([
+            "$(location //:syntax-round-trip-sources)",
+            "$(location //crates/rue-planted-miscompiles:lab-inputs)",
+            "$(location //crates/rue-runtime:syntax-round-trip-sources)",
+            "$(location //examples:rue-sources)",
+            "$(location //fixtures/rue-program:syntax-round-trip-sources)",
+            "$(location //performance:syntax-round-trip-sources)",
+            "$(location //std:std)",
+            "$(location //tests/std:syntax-round-trip-sources)",
+        ]),
+    },
+    labels = ["rue_dedicated_suite"],
+    test = ":rue-parser-test",
 )

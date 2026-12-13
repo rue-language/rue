@@ -1858,3 +1858,12 @@ rue_sh_test(
         "RUE_BUILD_SHARING_ROOT": "$(location :build-sharing-test-inputs)",
     },
 )
+
+# Every Rue source in this package, as an input of the parser's lossless
+# round-trip test (//crates/rue-parser:syntax-round-trip-test, RUE-2676). A
+# glob in another package cannot descend into this one.
+filegroup(
+    name = "syntax-round-trip-sources",
+    srcs = glob(["cli-test-fixtures/**/*.rue", "reproducibility/**/*.rue"]),
+    visibility = ["//crates/rue-parser:"],
+)

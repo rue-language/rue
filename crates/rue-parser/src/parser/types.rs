@@ -14,6 +14,10 @@ pub(super) struct MethodHead {
 
 impl Parser {
     pub(super) fn ty(&mut self) -> PResult<TypeExpr> {
+        self.node(SyntaxKind::Type, Self::ty_unrecorded)
+    }
+
+    fn ty_unrecorded(&mut self) -> PResult<TypeExpr> {
         let start = self.start();
         match self.kind() {
             TokenKind::LParen => {
@@ -300,6 +304,7 @@ impl Parser {
                     self.error("struct fields must precede methods");
                     return Err(());
                 }
+                let field_start_token = self.cursor;
                 let fs = self.start();
                 let name = self.ident()?;
                 self.expect(TokenKind::Colon)?;
@@ -309,6 +314,7 @@ impl Parser {
                     ty,
                     span: self.span_from(fs),
                 });
+                self.finish_node(SyntaxKind::Field, field_start_token);
                 if !self.eat(TokenKind::Comma)
                     && !self.at(TokenKind::RBrace)
                     && !self.at(TokenKind::Fn)
@@ -387,6 +393,10 @@ impl Parser {
     }
 
     pub(super) fn method(&mut self) -> PResult<Method> {
+        self.node(SyntaxKind::Method, Self::method_unrecorded)
+    }
+
+    fn method_unrecorded(&mut self) -> PResult<Method> {
         let start = self.start();
         let head = self.method_head()?;
         let anonymous_mark = self.anonymous_literal_mark();
@@ -478,6 +488,10 @@ impl Parser {
     }
 
     fn anonymous_drop_method(&mut self) -> PResult<Method> {
+        self.node(SyntaxKind::Method, Self::anonymous_drop_method_unrecorded)
+    }
+
+    fn anonymous_drop_method_unrecorded(&mut self) -> PResult<Method> {
         let start = self.start();
         self.expect(TokenKind::Drop)?;
         self.expect(TokenKind::Fn)?;
@@ -509,6 +523,10 @@ impl Parser {
     }
 
     fn array_length(&mut self) -> PResult<ArrayLength> {
+        self.node(SyntaxKind::ArrayLength, Self::array_length_unrecorded)
+    }
+
+    fn array_length_unrecorded(&mut self) -> PResult<ArrayLength> {
         match self.kind() {
             TokenKind::Int(n) => {
                 self.bump();

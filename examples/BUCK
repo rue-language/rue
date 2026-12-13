@@ -24,11 +24,14 @@ filegroup(
 
 # Only the Rue sources, for the frontend differential's corpus (//:frontend-
 # diff-corpus mounts this at its `examples/` key so the corpus manifest's
-# paths are unchanged).
+# paths are unchanged) and the parser's lossless round-trip test.
 filegroup(
     name = "rue-sources",
     srcs = glob(["**/*.rue"]),
-    visibility = ["//:"],
+    visibility = [
+        "//:",
+        "//crates/rue-parser:",
+    ],
 )
 
 # The committed Caldera capacity corpus is generator output;

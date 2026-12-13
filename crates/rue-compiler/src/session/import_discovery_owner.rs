@@ -173,6 +173,7 @@ impl CompilerSession {
             frontier,
             ledger,
             accepted_reads,
+            self.configuration.lossless_syntax(),
         )
     }
 
