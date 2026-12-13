@@ -1458,7 +1458,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit)?;
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit, full_diff)?;
         let mut result = json!({
             "target": target_label(&target, analysis),
             "from": old_name,
