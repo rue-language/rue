@@ -191,7 +191,7 @@ defines it.
 | Offsetting a pointer (`@ptr_offset`) outside the bounds of the allocation it addresses (a one-past-the-end pointer may be formed but not dereferenced). | §9.2 (9.2:7) |
 | Using a pointer after the block it addressed has been released with `@free` (use-after-free), or freeing a block that was not returned by `@alloc`/`@alloc_zeroed`/`@realloc`, or freeing one twice. A read whose pointee type is uninhabited is not undefined: it is a runtime panic (9.2:6f, B.2:6). | §9.2 (9.2:11) |
 | Accessing storage through a pointer produced by `@int_to_ptr` from an address that does not name valid, correctly typed, correctly aligned storage. | §9.2 (9.2:6c), ADR-0028 |
-| Using a pointer obtained from `@raw`/`@raw_mut`/`@field_ptr` after the value it borrowed has been moved, dropped, or otherwise gone out of scope (a dangling pointer). | ADR-0028 |
+| Using a pointer obtained from `@raw`/`@raw_mut`/`@field_ptr` after the value it borrowed has been moved, dropped, or otherwise gone out of scope (a dangling pointer). A read whose pointee type is uninhabited is not undefined: it is a runtime panic (9.2:6f, B.2:6). | ADR-0028 |
 | Mutating storage through a `ptr mut T` while another live pointer aliases the same storage in a way the program's reasoning assumes cannot happen (aliasing violation). | ADR-0028 |
 | Accessing storage through a pointer that does not satisfy the pointee type's alignment requirement, other than through `@ptr_read_unaligned`/`@ptr_write_unaligned`, for which an underaligned address is well defined. | §9.2 (9.2:6b, 9.2:14k), ADR-0028 |
 | Copying with `@byte_copy` between regions that overlap: `[dst, dst + size)` and `[src, src + size)` must be disjoint. `@byte_move` is the well-defined form for overlapping regions. | §9.2 (9.2:14g) |
@@ -202,7 +202,8 @@ defines it.
 {{ rule(id="B.3:3", cat="informative") }}
 
 These are the memory-safety obligations a `checked` block places on the
-programmer (ADR-0028): do not dereference null or dangling pointers, do not
+programmer (ADR-0028): do not dereference null or dangling pointers (a read
+whose pointee type is uninhabited is the one defined exception, B.2:6), do not
 create aliasing violations, respect alignment, keep pointed-to memory valid for
 its type, and do not let `@raw`/`@raw_mut` pointers outlive their source. Outside
 `checked` blocks, all of Rue's safety guarantees hold and none of the above is
