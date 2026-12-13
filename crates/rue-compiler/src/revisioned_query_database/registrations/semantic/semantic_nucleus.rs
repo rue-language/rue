@@ -1790,11 +1790,17 @@ $runtime
                                                 );
                                                 provider.deferred_requirements.insert(gate);
                                             }
-                                            let session = crate::durable_comptime::DurableComptimeSession::new(
+                                            let mut session = crate::durable_comptime::DurableComptimeSession::new(
                                                 producer_key.clone(),
                                                 call.declaration.declaration.clone(),
                                             )
                                             .expect("validated durable call session identity");
+                                            session.set_root_bounds(
+                                                crate::durable_comptime::EnclosingBounds::new(
+                                                    callable_parameters,
+                                                    &call.type_arguments,
+                                                ),
+                                            );
                                             let mut locals = BTreeMap::new();
                                             locals.extend(call.type_arguments.iter().map(
                                                 |(name, value)| {
