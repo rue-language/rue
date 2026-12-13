@@ -145,6 +145,12 @@ def protocol_and_real_producer_tests():
         "readOnlyHint": False, "destructiveHint": False,
         "idempotentHint": True, "openWorldHint": False,
     }
+    for entry in tools["tools"]:
+        if entry["name"] in ("rename", "change-signature", "rewrite"):
+            assert entry["annotations"]["destructiveHint"] is True, entry
+            assert entry["annotations"]["idempotentHint"] is False, entry
+        elif entry["name"] in ("definition", "references", "find"):
+            assert entry["annotations"]["readOnlyHint"] is True, entry
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -855,6 +861,34 @@ def precedence_tests(process, directory):
         assert line in text.splitlines(), text
 
 
+def argument_validation_tests(process, directory):
+    """Program tools check argument types, bounds and path components."""
+    root = write_program(directory, "arguments", {
+        "main.rue": 'const m = @import("model.rue");\nconst b = @import("bigmodel.rue");\n\nfn main() -> i32 { m.one() + b.one() }\n',
+        "model.rue": "pub fn one() -> i32 { 1 }\n",
+        "bigmodel.rue": "pub fn one() -> i32 { 1 }\n",
+    }) / "main.rue"
+    for request_id, name, arguments in [
+        ("line-type", "definition", {"root": str(root), "path": str(root), "line": "4"}),
+        ("offset-range", "definition", {"root": str(root), "path": str(root), "offset": 2 ** 32}),
+        ("negative-line", "references", {"root": str(root), "path": str(root), "line": -1}),
+        ("rules-type", "find", {"root": str(root), "rules": "one()"}),
+        ("rule-pattern-type", "find", {"root": str(root), "rules": [{"pattern": 3}]}),
+        ("unknown-argument", "rename", {"root": str(root), "name": "one", "newName": "two", "force": True}),
+        ("unverified-enum", "rename", {"root": str(root), "name": "one", "newName": "two", "unverified": "maybe"}),
+    ]:
+        send(process, tool_call(request_id, name, arguments))
+        assert_rpc_error(receive_id(process, request_id), -32602)
+    result = program_call(process, "path-components", "find", {
+        "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "paths": ["model.rue"],
+    })
+    assert result["count"] == 1 and only_path(result["matches"]).name == "model.rue", result
+    result = program_call(process, "exclude-components", "find", {
+        "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "exclude": ["model.rue"],
+    })
+    assert result["count"] == 1 and only_path(result["matches"]).name == "bigmodel.rue", result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -865,6 +899,7 @@ def program_tool_tests():
         pattern_tests(process, directory)
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
+        argument_validation_tests(process, directory)
         std_copy_tests(directory)
     close(process)
 

@@ -749,7 +749,7 @@ fn tools_result() -> Value {
             "type": "object", "properties": {"code": {"type": "string", "pattern": "^E[0-9]{4}$"}}, "required": ["code"], "additionalProperties": false
         })),
         tool("definition", "Jump to the declaration a name resolves to. Use instead of grep to find where something is defined. Example: {root, name: \"Type::method\"}.", program_schema(&[])),
-        tool("references", "Find every use of a function, method, field, variant, local or parameter across all modules, including ones grep would confuse (same-named locals, fields, strings). One call returns all sites grouped by file. Example: {root, name: \"Scenario.demands\"}.", program_schema(&[
+        tool("references", "Find every use of a function, method, field, variant, local or parameter across all modules, including ones grep would confuse (same-named locals, fields, strings). Covers type names, enum variants and match arms; use before changing a type or enum. One call returns all sites grouped by file. Example: {root, name: \"Scenario.demands\"}.", program_schema(&[
             ("limit", json!({"type": "integer", "description": "Default 200."})),
             ("verbose", json!({"type": "boolean", "description": "Include source lines."})),
         ])),
@@ -781,8 +781,8 @@ fn tools_result() -> Value {
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these."},
-                "exclude": {"type": "array", "items": {"type": "string"}},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these, compared by whole path components."},
+                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Skip files whose path ends with one of these, compared by whole path components."},
                 "limit": {"type": "integer", "description": "Default 50."}
             },
             "required": ["root", "rules"],
@@ -793,8 +793,8 @@ fn tools_result() -> Value {
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}, "template": {"type": "string"}}, "required": ["pattern", "template"]}},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these."},
-                "exclude": {"type": "array", "items": {"type": "string"}},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these, compared by whole path components."},
+                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Skip files whose path ends with one of these, compared by whole path components."},
                 "commit": {"type": "boolean"},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
@@ -832,9 +832,18 @@ fn program_schema(extra: &[(&str, Value)]) -> Value {
             "path".to_string(),
             json!({"type": "string", "description": "Or select by position: file plus line/column or offset."}),
         ),
-        ("line".to_string(), json!({"type": "integer"})),
-        ("column".to_string(), json!({"type": "integer"})),
-        ("offset".to_string(), json!({"type": "integer"})),
+        (
+            "line".to_string(),
+            json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+        ),
+        (
+            "column".to_string(),
+            json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+        ),
+        (
+            "offset".to_string(),
+            json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+        ),
     ]);
     let mut required = vec![json!("root")];
     for (key, schema) in extra {
@@ -848,13 +857,11 @@ fn program_schema(extra: &[(&str, Value)]) -> Value {
 
 fn program_tool(
     id: &Value,
+    name: &str,
     arguments: Map<String, Value>,
-    allowed: &[&str],
     run: fn(&Map<String, Value>) -> semantic::ToolResult,
 ) -> Value {
-    let mut keys = vec!["root", "path", "offset", "line", "column", "name"];
-    keys.extend_from_slice(allowed);
-    if let Err(message) = reject_unknown(&arguments, &keys) {
+    if let Err(message) = validate_arguments(name, &arguments) {
         return rpc_error(id.clone(), INVALID_PARAMS, message);
     }
     match run(&arguments) {
@@ -864,11 +871,19 @@ fn program_tool(
 }
 
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+    let edits_source = matches!(name, "rename" | "change-signature" | "rewrite");
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
-        "annotations": {"readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite"), "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        "annotations": {
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite"),
+            // The source-editing tools overwrite the program's files, and a
+            // second identical call edits the already-edited program.
+            "destructiveHint": edits_source,
+            "idempotentHint": !edits_source,
+            "openWorldHint": false
+        }
     })
 }
 
@@ -929,58 +944,12 @@ fn call_tool(
         "compile" => compile_tool(&id, arguments, true, control, shutting_down),
         "check" => compile_tool(&id, arguments, false, control, shutting_down),
         "explain-error" => explain_tool(&id, arguments),
-        "definition" => program_tool(&id, arguments, &[], semantic::definition_tool),
-        "references" => program_tool(
-            &id,
-            arguments,
-            &["limit", "verbose"],
-            semantic::references_tool,
-        ),
-        "rename" => program_tool(
-            &id,
-            arguments,
-            &["newName", "commit", "allowUnchecked", "diff", "unverified"],
-            semantic::rename_tool,
-        ),
-        "change-signature" => {
-            if let Err(message) = reject_unknown(
-                &arguments,
-                &["root", "changes", "commit", "allowUnchecked", "diff"],
-            ) {
-                return rpc_error(id, INVALID_PARAMS, message);
-            }
-            match semantic::change_signature_tool(&arguments) {
-                Ok(value) => tool_success(value),
-                Err(refusal) => tool_result(refusal.into_value(), false),
-            }
-        }
-        "find" | "rewrite" => {
-            let allowed: &[&str] = if name == "find" {
-                &["root", "rules", "paths", "exclude", "limit"]
-            } else {
-                &[
-                    "root",
-                    "rules",
-                    "paths",
-                    "exclude",
-                    "commit",
-                    "allowUnchecked",
-                    "diff",
-                ]
-            };
-            if let Err(message) = reject_unknown(&arguments, allowed) {
-                return rpc_error(id, INVALID_PARAMS, message);
-            }
-            let result = if name == "find" {
-                pattern::find_tool(&arguments)
-            } else {
-                pattern::rewrite_tool(&arguments)
-            };
-            match result {
-                Ok(value) => tool_success(value),
-                Err(refusal) => tool_result(refusal.into_value(), false),
-            }
-        }
+        "definition" => program_tool(&id, name, arguments, semantic::definition_tool),
+        "references" => program_tool(&id, name, arguments, semantic::references_tool),
+        "rename" => program_tool(&id, name, arguments, semantic::rename_tool),
+        "change-signature" => program_tool(&id, name, arguments, semantic::change_signature_tool),
+        "find" => program_tool(&id, name, arguments, pattern::find_tool),
+        "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
         _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
@@ -1783,6 +1752,92 @@ fn persist_output(staged: tempfile::NamedTempFile, destination: &Path) -> Result
         )
     })?;
     Ok(())
+}
+
+/// Check a program tool's arguments against its published input schema:
+/// types, enums, integer bounds, required keys and unknown keys, nested
+/// through arrays and objects.
+fn validate_arguments(tool: &str, arguments: &Map<String, Value>) -> Result<(), String> {
+    let tools = tools_result();
+    let schema = tools["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|candidate| candidate["name"] == tool))
+        .map(|tool| tool["inputSchema"].clone())
+        .ok_or_else(|| format!("unknown tool: {tool}"))?;
+    validate_value(&Value::Object(arguments.clone()), &schema, "arguments")
+}
+
+fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String> {
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
+    {
+        return Err(format!(
+            "{at} must be one of {}",
+            Value::Array(choices.clone())
+        ));
+    }
+    let Some(kind) = schema.get("type").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    match kind {
+        "string" if value.is_string() => Ok(()),
+        "boolean" if value.is_boolean() => Ok(()),
+        "integer" => {
+            let Some(number) = value
+                .as_i64()
+                .map(i128::from)
+                .or(value.as_u64().map(i128::from))
+            else {
+                return Err(format!("{at} must be an integer"));
+            };
+            let bound = |key| schema.get(key).and_then(Value::as_u64).map(i128::from);
+            if bound("minimum").is_some_and(|minimum| number < minimum)
+                || bound("maximum").is_some_and(|maximum| number > maximum)
+            {
+                return Err(format!("{at} is out of range"));
+            }
+            Ok(())
+        }
+        "array" => {
+            let items = value
+                .as_array()
+                .ok_or_else(|| format!("{at} must be an array"))?;
+            if let Some(item) = schema.get("items") {
+                for (index, element) in items.iter().enumerate() {
+                    validate_value(element, item, &format!("{at}[{index}]"))?;
+                }
+            }
+            Ok(())
+        }
+        "object" => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| format!("{at} must be an object"))?;
+            let properties = schema.get("properties").and_then(Value::as_object);
+            for required in schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !object.contains_key(required) {
+                    return Err(format!("{at}.{required} is required"));
+                }
+            }
+            for (key, element) in object {
+                match properties.and_then(|properties| properties.get(key)) {
+                    Some(property) => validate_value(element, property, &format!("{at}.{key}"))?,
+                    None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
+                        return Err(format!("unknown argument: {key}"));
+                    }
+                    None => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("{at} must be a {kind}")),
+    }
 }
 
 fn reject_unknown(arguments: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
