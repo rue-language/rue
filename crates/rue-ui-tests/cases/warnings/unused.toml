@@ -20,6 +20,42 @@ warning_contains = ["unused variable", "'x'"]
 expected_warning_count = 1
 
 [[case]]
+name = "unused_variable_in_tail_expression_body_is_pinned"
+description = "An unused local inside a body that is a single tail expression. The body's anchors start at the `if`, not at the brace. The warning's exact underline is pinned (RUE-2691)."
+source = """
+fn main() -> i32 {
+    if true { let x = 1; 0 } else { 1 }
+}
+"""
+exit_code = 0
+warning_contains = [
+    "unused variable",
+    "test.rue:2:15\n",
+    "2 |     if true { let x = 1; 0 } else { 1 }\n  |               ----------\n",
+]
+expected_warning_count = 1
+
+[[case]]
+name = "unused_variable_in_specialized_generic_is_pinned"
+description = "An unused local in a generic function's specialization. Its anchors are measured from the generic body, not from the declaration. The warning's exact underline is pinned (RUE-2691)."
+source = """
+fn id(comptime T: type, v: T) -> T {
+    if true { let y = 2; v } else { v }
+}
+
+fn main() -> i32 {
+    id(i32, 0)
+}
+"""
+exit_code = 0
+warning_contains = [
+    "unused variable",
+    "test.rue:2:15\n",
+    "2 |     if true { let y = 2; v } else { v }\n  |               ----------\n",
+]
+expected_warning_count = 1
+
+[[case]]
 name = "used_variable_no_warning"
 source = """
 fn main() -> i32 {

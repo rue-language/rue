@@ -649,6 +649,12 @@ pub struct ProviderOrdinaryBody<K, M> {
     pub owner: crate::BodyOwnerToken,
     pub work: ProviderBodyWork,
     pub export: crate::SemanticBodyExport,
+    /// Exact current-source span of the body instruction the export's
+    /// anchors are measured from. AstGen lowers a statement-free block to its
+    /// tail expression, so this can start after the body's brace. The
+    /// compiler converts it to a coordinate relative to the body locator
+    /// before retaining the transaction.
+    pub body_span: rue_span::Span,
     pub function: AnalyzedFunction,
     pub warnings: Vec<rue_error::CompileWarning>,
     pub strings: Vec<String>,
@@ -679,6 +685,9 @@ pub struct ProviderTransferRequirement {
 pub struct ProviderSpecializedBody<K, M> {
     pub work: ProviderBodyWork,
     pub export: crate::SemanticSpecializedBodyExport,
+    /// Exact current-source span of the generic body instruction the
+    /// export's anchors are measured from, as for [`ProviderOrdinaryBody`].
+    pub body_span: rue_span::Span,
     /// Exact body-local AIR and its issuing domains. The compiler currently
     /// publishes the durable export; the local materializer/CFG cutover can
     /// consume these without reconstructing a reachable-program semantic epoch.
@@ -8624,6 +8633,7 @@ where
             owner: host.owner,
             work,
             export,
+            body_span,
             function,
             warnings,
             strings,
@@ -9719,6 +9729,7 @@ where
         Ok(ProviderSpecializedBody {
             work,
             export,
+            body_span,
             function,
             warnings: specialized.warnings,
             strings: specialized.local_strings,

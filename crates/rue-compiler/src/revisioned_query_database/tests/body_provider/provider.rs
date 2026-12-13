@@ -3821,6 +3821,7 @@ fn retained_provider_specialization_materializes_with_live_air_parity() {
         .expect("specialization dependencies relocate");
     let canonical = crate::body_query::CanonicalBody::Specialization {
         identity,
+        anchor_origin: 0,
         body,
         dependencies: dependencies.into(),
         dependency_boundary_complete: analyzed.export.dependency_boundary_complete,

@@ -919,6 +919,8 @@ impl BodyTransactionEvaluator {
                     Ok(analyzed) => {
                         self.provider_observation_meter
                             .accrue_provider_body_work(analyzed.work);
+                        let ordinary_anchor_origin =
+                            relative_anchor_origin(analyzed.body_span, &input.source);
                         let mut references = analyzed
                             .referenced_definitions
                             .iter()
@@ -1036,6 +1038,7 @@ impl BodyTransactionEvaluator {
                                 crate::body_query::BodyTransaction::Success {
                                     body: Arc::new(crate::body_query::CanonicalBody::Ordinary {
                                         owner: definition.clone(),
+                                        anchor_origin: ordinary_anchor_origin,
                                         body,
                                     }),
                                     references: crate::body_query::BodyReferences(
@@ -1351,6 +1354,8 @@ impl BodyTransactionEvaluator {
                     Ok(analyzed) => {
                         self.provider_observation_meter
                             .accrue_provider_body_work(analyzed.work);
+                        let specialized_anchor_origin =
+                            relative_anchor_origin(analyzed.body_span, &input.source);
                         let definition_tokens = analyzed
                             .definition_tokens
                             .into_iter()
@@ -1502,6 +1507,7 @@ impl BodyTransactionEvaluator {
                                         body: Arc::new(
                                             crate::body_query::CanonicalBody::Specialization {
                                                 identity,
+                                                anchor_origin: specialized_anchor_origin,
                                                 body,
                                                 dependencies: dependencies.into(),
                                                 dependency_boundary_complete: analyzed
@@ -2269,4 +2275,25 @@ impl RevisionedQueryDatabase {
         };
         Some(transaction.clone())
     }
+}
+
+/// `body_span`'s start relative to `source`'s body start: the anchor origin a
+/// transaction records. The body instruction always lies inside the located
+/// body; anything else is reported as a zero origin and asserted in debug
+/// builds.
+fn relative_anchor_origin(
+    body_span: rue_span::Span,
+    source: &crate::body_query::BodySourceLocator,
+) -> u32 {
+    let origin = body_span
+        .start
+        .checked_sub(source.body_start)
+        .filter(|_| body_span.file_id == source.file_id && body_span.end <= source.body_end);
+    debug_assert!(
+        origin.is_some(),
+        "body instruction span {body_span:?} lies outside its located body {}..{}",
+        source.body_start,
+        source.body_end
+    );
+    origin.unwrap_or(0)
 }

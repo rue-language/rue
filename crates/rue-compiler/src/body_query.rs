@@ -25,51 +25,6 @@ pub(crate) struct BodySourceLocator {
     pub(crate) body_end: u32,
 }
 
-/// Where an ordinary or specialized body's semantic instruction anchors are
-/// measured from, as an absolute offset in the locator's file.
-///
-/// Sema exports anchors relative to the span of the body's RIR instruction,
-/// while [`BodySourceLocator::body_start`] is the parser's body block. The
-/// two agree except when AstGen lowers a block that has no statements to its
-/// tail expression alone (`gen_block_contents`): for `{ if c { a } else { b } }`
-/// the anchors start at `if`, not at the brace. This applies that rule over
-/// the module's syntax tree, so a consumer that rebases anchors onto source
-/// lands on the instruction's real text.
-pub(crate) fn semantic_anchor_origin(
-    locator: &BodySourceLocator,
-    module: Option<&crate::parsed_modules::ParsedModule>,
-) -> u32 {
-    use rue_parser::syntax::{SyntaxElement, SyntaxKind};
-    let (start, end) = (locator.body_start, locator.body_end);
-    let Some(tree) = module.and_then(|module| module.ast().syntax.tree()) else {
-        return start;
-    };
-    let Some(block) = tree.covering_node(start..end) else {
-        return start;
-    };
-    if block.kind() != SyntaxKind::Block || block.text_range() != (start..end) {
-        return start;
-    }
-    let mut children = block.children().filter_map(|child| match child {
-        SyntaxElement::Node(node) => Some(node),
-        SyntaxElement::Token(_) => None,
-    });
-    match (children.next(), children.next()) {
-        (Some(tail), None)
-            if !matches!(
-                tail.kind(),
-                SyntaxKind::Let
-                    | SyntaxKind::Assign
-                    | SyntaxKind::ExprStatement
-                    | SyntaxKind::ErrorStatement
-            ) =>
-        {
-            tail.text_range().start
-        }
-        _ => start,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BodyRelativeRange {
     pub(crate) start: u32,
@@ -674,6 +629,9 @@ impl QueryKey for BodyQueryKey {
 pub(crate) enum CanonicalBody {
     Ordinary {
         owner: crate::StableDefinitionKey,
+        /// Where the body's instruction anchors are measured from, relative
+        /// to the body locator's start (see [`CanonicalBody::anchor_base`]).
+        anchor_origin: u32,
         body: rue_air::SemanticBody<crate::StableDefinitionKey, crate::ModuleId>,
     },
     Anonymous {
@@ -684,10 +642,34 @@ pub(crate) enum CanonicalBody {
     Specialization {
         identity:
             rue_air::SemanticSpecializationIdentity<crate::StableDefinitionKey, crate::ModuleId>,
+        /// As for [`CanonicalBody::Ordinary`], relative to the generic body.
+        anchor_origin: u32,
         body: rue_air::SemanticBody<crate::StableDefinitionKey, crate::ModuleId>,
         dependencies: Arc<[crate::StableDefinitionKey]>,
         dependency_boundary_complete: bool,
     },
+}
+
+impl CanonicalBody {
+    /// The absolute offset, in `locator`'s file, that this body's instruction
+    /// anchors are measured from.
+    ///
+    /// Sema measures anchors from the span of the body's RIR instruction,
+    /// which is not always the locator's body start: AstGen lowers a block
+    /// with no statements to its tail expression alone, so for
+    /// `{ if c { a } else { b } }` the anchors start at `if`. The transaction
+    /// records sema's own origin relative to the locator, so every consumer
+    /// that rebases anchors onto source uses this one value rather than
+    /// re-deriving AstGen's rule. An anonymous member's anchors are relative
+    /// to its own body, a fragment inside the producer the locator describes.
+    pub(crate) fn anchor_base(&self, locator: &BodySourceLocator) -> u32 {
+        match self {
+            Self::Ordinary { anchor_origin, .. } | Self::Specialization { anchor_origin, .. } => {
+                locator.body_start + anchor_origin
+            }
+            Self::Anonymous { body_anchor, .. } => locator.body_start + body_anchor.start,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1103,7 +1085,7 @@ impl RetainedCharge for BodyQueryKey {
 impl RetainedCharge for CanonicalBody {
     fn retained_charge(&self) -> u64 {
         match self {
-            Self::Ordinary { owner, body } => owner
+            Self::Ordinary { owner, body, .. } => owner
                 .retained_charge()
                 .saturating_add(body.retained_charge()),
             Self::Anonymous { identity, body, .. } => identity
