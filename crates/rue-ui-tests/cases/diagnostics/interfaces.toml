@@ -237,3 +237,60 @@ error: [E1200]: comptime evaluation failed: `Self` cannot be an argument to `Opt
   |
   = help: declare the type as a named struct that states its conformance, e.g. `struct Name is Show { ... }`
 """
+
+[[case]]
+name = "let_anonymous_struct_field_reports_constructor_bound"
+description = """
+A bounded constructor applied to a non-conforming type in a `let`-bound
+anonymous struct's field reports the bound failure with the `const` form's
+message, label and help, not E0204 "unknown type" (RUE-2665).
+"""
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn main() -> i32 {
+    let I = struct { v: i64, n: Opt(i64) };
+    0
+}
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `i64` does not conform to interface `Show`
+ --> test.rue:4:13
+  |
+2 | fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+3 | fn main() -> i32 {
+4 |     let I = struct { v: i64, n: Opt(i64) };
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `i64 is Show;` to assert the conformance, or a `struct i64 is Show` header
+"""
+
+[[case]]
+name = "bounded_constructor_rejects_self_of_a_let_anonymous_struct_being_declared"
+description = """
+The `let` form of a bounded constructor applied to `Self` is rejected with the
+`const` form's "not supported yet" diagnostic rather than E0204 (RUE-2665).
+Whether such a type can satisfy the bound is not decided (RUE-2620).
+"""
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn main() -> i32 {
+    let I = struct { v: i64, n: Opt(Self), fn show(borrow self) -> i64 { self.v } };
+    0
+}
+"""
+compile_fail = true
+expected_error = """
+error: [E1200]: comptime evaluation failed: `Self` cannot be an argument to `Opt` here: parameter `T` is bounded by `Show`, and passing it the anonymous struct still being declared (`Self`) directly is not supported yet
+ --> test.rue:4:13
+  |
+4 |     let I = struct { v: i64, n: Opt(Self), fn show(borrow self) -> i64 { self.v } };
+  |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: declare the type as a named struct that states its conformance, e.g. `struct Name is Show { ... }`
+"""
