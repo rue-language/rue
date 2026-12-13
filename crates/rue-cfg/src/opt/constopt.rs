@@ -160,19 +160,84 @@ fn same_payload(a: &CfgInstData, b: &CfgInstData) -> bool {
     }
 }
 
-/// Follow recorded aliases to the value a value always equals.
-fn resolve(alias: &[Option<CfgValue>], mut value: CfgValue) -> CfgValue {
-    while let Some(&Some(next)) = alias.get(value.as_u32() as usize) {
-        value = next;
+/// Classes of values known to always hold the same value, as a union-find
+/// whose every member points straight at its class's representative and
+/// whose members are threaded on a circular list.
+///
+/// A merge must re-queue the users of every value whose class changed, not
+/// only the users of the two values the new fact names: if `p` is already
+/// known equal to `y`, learning `y == x` also makes `p - x` foldable. Merging
+/// the smaller class into the larger, and re-queuing only the smaller class's
+/// members, moves each value O(log n) times in total. Allocated on the first
+/// merge; most runs record none.
+#[derive(Default)]
+struct Aliases {
+    /// `root[v]`: the representative of v's class.
+    root: Vec<u32>,
+    /// `next[v]`: the next member of v's class, circularly.
+    next: Vec<u32>,
+    /// `size[r]`: the member count of the class r represents.
+    size: Vec<u32>,
+}
+
+impl Aliases {
+    fn find(&self, value: CfgValue) -> CfgValue {
+        match self.root.get(value.as_u32() as usize) {
+            Some(&root) => CfgValue::from_raw(root),
+            None => value,
+        }
     }
-    value
+
+    fn same(&self, a: CfgValue, b: CfgValue) -> bool {
+        self.find(a) == self.find(b)
+    }
+
+    /// Merge the classes of `a` and `b`, calling `moved` for every member of
+    /// the class that changed representative. Returns whether they were
+    /// distinct classes.
+    fn union(
+        &mut self,
+        value_count: usize,
+        a: CfgValue,
+        b: CfgValue,
+        mut moved: impl FnMut(CfgValue),
+    ) -> bool {
+        let (ra, rb) = (self.find(a).as_u32(), self.find(b).as_u32());
+        if ra == rb {
+            return false;
+        }
+        if self.root.is_empty() {
+            self.root = (0..value_count as u32).collect();
+            self.next = (0..value_count as u32).collect();
+            self.size = vec![1; value_count];
+        }
+        let (big, small) = if self.size[ra as usize] >= self.size[rb as usize] {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        let mut member = small;
+        loop {
+            self.root[member as usize] = big;
+            moved(CfgValue::from_raw(member));
+            member = self.next[member as usize];
+            if member == small {
+                break;
+            }
+        }
+        // Splice the two circular lists into one.
+        self.next.swap(big as usize, small as usize);
+        self.size[big as usize] += self.size[small as usize];
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Event {
     /// The value is now a `Const`/`BoolConst`.
     Const(CfgValue),
-    /// The value now has a recorded alias.
+    /// The value's alias class grew: it now equals values it was not known
+    /// to equal before.
     Alias(CfgValue),
 }
 
@@ -233,9 +298,8 @@ struct Driver {
     stats: Stats,
     entry: BlockId,
     queue: VecDeque<Event>,
-    /// `alias[v] = Some(w)`: v always holds w's value where both are used.
-    /// Allocated on the first alias; most runs record none.
-    alias: Vec<Option<CfgValue>>,
+    /// Values that always hold the same value where both are used.
+    aliases: Aliases,
     value_count: usize,
     watchers: Watchers,
 
@@ -412,7 +476,7 @@ impl Driver {
             stats: Stats::default(),
             entry: cfg.entry,
             queue: VecDeque::new(),
-            alias: Vec::new(),
+            aliases: Aliases::default(),
             value_count,
             loads_of_slot,
             slot_writes,
@@ -486,8 +550,8 @@ impl Driver {
 
     /// Try to fold `value`; failing that, record it as an identity alias.
     fn attempt(&mut self, cfg: &mut Cfg, value: CfgValue) {
-        let alias = &self.alias;
-        let same = |a: CfgValue, b: CfgValue| resolve(alias, a) == resolve(alias, b);
+        let aliases = &self.aliases;
+        let same = |a: CfgValue, b: CfgValue| aliases.same(a, b);
         self.stats.fold_attempts += 1;
         if constfold::fold_instruction(cfg, value, same) {
             self.stats.folded += 1;
@@ -496,32 +560,25 @@ impl Driver {
         }
         // Every identity shape is a foldable operation, so the cheap shape
         // test screens out loads, calls, and the rest first.
-        if self.alias_of(value).is_none()
-            && constfold::is_foldable_instruction(cfg, value)
+        if constfold::is_foldable_instruction(cfg, value)
             && let Some(target) = peephole::identity_target(cfg, value, same)
         {
             self.record_alias(value, target);
         }
     }
 
-    fn alias_of(&self, value: CfgValue) -> Option<CfgValue> {
-        self.alias.get(value.as_u32() as usize).copied().flatten()
-    }
-
-    /// Record `value` as always equal to `target`, unless that would close a
-    /// cycle (possible only through the parameters of a not-yet-retired dead
-    /// loop).
+    /// Record `value` as always equal to `target`, and re-queue the users of
+    /// every value that now equals something new.
     fn record_alias(&mut self, value: CfgValue, target: CfgValue) {
-        let root = resolve(&self.alias, target);
-        if root == value {
-            return;
+        let queue = &mut self.queue;
+        if self
+            .aliases
+            .union(self.value_count, value, target, |member| {
+                queue.push_back(Event::Alias(member))
+            })
+        {
+            self.stats.aliases_recorded += 1;
         }
-        if self.alias.is_empty() {
-            self.alias = vec![None; self.value_count];
-        }
-        self.alias[value.as_u32() as usize] = Some(root);
-        self.stats.aliases_recorded += 1;
-        self.queue.push_back(Event::Alias(value));
     }
 
     fn on_const(&mut self, cfg: &mut Cfg, use_index: &CfgUseIndex, value: CfgValue) {
@@ -633,7 +690,6 @@ impl Driver {
         }
         if live_edges == 1
             && let Some(arg) = only_arg
-            && self.alias_of(param).is_none()
         {
             self.record_alias(param, arg);
         }
