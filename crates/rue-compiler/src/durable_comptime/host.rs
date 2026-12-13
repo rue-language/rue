@@ -66,6 +66,11 @@ pub(crate) struct DurableComptimeHost<'a, A: DurableComptimeHostAuthority + ?Siz
     /// The `let` name each anonymous literal this host evaluated is bound
     /// to, by canonical identity (RUE-2589). Presentation only.
     anonymous_bindings: std::collections::BTreeMap<crate::AnonymousNominalKey, Arc<str>>,
+    /// Anonymous structs whose `Self` this host has issued and whose fields
+    /// are still resolving. A bounded constructor applied to one of them
+    /// would have to decide whether a type conforms before its declaration
+    /// is complete, which the language does not yet define (RUE-2620).
+    anonymous_self_under_construction: std::collections::BTreeSet<crate::AnonymousNominalKey>,
 }
 
 impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
@@ -74,6 +79,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
         Self {
             services: DurableComptimeServices::new(authority),
             anonymous_bindings: std::collections::BTreeMap::new(),
+            anonymous_self_under_construction: std::collections::BTreeSet::new(),
         }
     }
 
@@ -677,6 +683,67 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
             .expect("durable AIR diagnostic must reference a registered declaration program")
     }
 
+    /// Reject a bounded constructor parameter whose argument is an anonymous
+    /// struct still being declared (`n: Opt(Self)` inside
+    /// `const I = struct { ... }`). Whether such a type satisfies an
+    /// interface bound before its declaration completes is not yet defined
+    /// (RUE-2620), so the call is reported instead of reduced.
+    fn bounded_self_under_construction(
+        &self,
+        admission: &super::lifecycle::DurableComptimeCallableAdmission,
+        type_arguments: &[(Arc<str>, DurableType)],
+        program: &crate::body_query::DurableComptimeProgramKey,
+        span: rue_span::Span,
+    ) -> Option<rue_air::ComptimeHostError<DurableComptimeHostFailure>> {
+        if self.anonymous_self_under_construction.is_empty() {
+            return None;
+        }
+        admission.parameters.iter().find_map(|parameter| {
+            if !parameter.is_type_parameter() || parameter.bounds.is_empty() {
+                return None;
+            }
+            let (_, argument) = type_arguments
+                .iter()
+                .find(|(name, _)| name.as_ref() == parameter.name.as_ref())?;
+            let DurableType::AnonymousNominal(key) = argument else {
+                return None;
+            };
+            if !self
+                .anonymous_self_under_construction
+                .contains(key.with_canonical_producer().as_ref())
+            {
+                return None;
+            }
+            let callee = admission.identity.key.name();
+            let bounds = parameter
+                .bounds
+                .iter()
+                .map(|bound| bound.name().to_string())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let site = self
+                .services
+                .durable_session()
+                .diagnostic_site(program, span)
+                .expect("structured type call must reference a registered declaration program");
+            Some(durable_host_error(
+                DurableComptimeFailure::kind_at_site_with_metadata(
+                    &site,
+                    rue_error::ErrorKind::ComptimeEvaluationFailed {
+                        reason: format!(
+                            "`Self` cannot be an argument to `{callee}` here: parameter `{}` is bounded by `{bounds}`, and `Self` names the anonymous struct still being declared, whose conformance cannot be checked until its declaration is complete",
+                            parameter.name
+                        ),
+                    },
+                    Some(format!(
+                        "declare the type as a named struct that states its conformance, e.g. `struct Name is {bounds} {{ ... }}`"
+                    )),
+                    None,
+                ),
+            ))
+        })
+    }
+
     fn admit_call_for_module(
         &mut self,
         accessing_source: &crate::StableDefinitionKey,
@@ -976,6 +1043,8 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeTypeAlgebra
         // A durable anonymous nominal *is* its identity: the shape is
         // observed beside it rather than carried in the type. `Self` can
         // therefore name the nominal before its fields resolve (spec 6.4:18).
+        self.anonymous_self_under_construction
+            .insert(identity.key().with_canonical_producer().into_owned());
         Ok(Some(DurableComptimeType(DurableType::AnonymousNominal(
             identity.key().clone(),
         ))))
@@ -1003,6 +1072,10 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeTypeAlgebra
         type_subst: &AHashMap<Self::Name, Self::Type>,
         value_subst: &AHashMap<Self::Name, Self::Value>,
     ) -> rue_air::ComptimeHostResult<(Self::Type, bool), Self::Failure> {
+        // Every field and method type has resolved; the declaration is
+        // complete.
+        self.anonymous_self_under_construction
+            .remove(identity.key().with_canonical_producer().as_ref());
         let fields = fields
             .iter()
             .map(|field| rue_air::ComptimeField {
@@ -3027,6 +3100,14 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeStructuredTypes
                 parameter.deferred_type = false;
             }
             admission.parameters = parameters.into();
+        }
+        if let Some(failure) = self.bounded_self_under_construction(
+            &admission,
+            request.type_arguments(),
+            &program,
+            span,
+        ) {
+            return durable_host_error_outcome(failure);
         }
         let validated = match self
             .services

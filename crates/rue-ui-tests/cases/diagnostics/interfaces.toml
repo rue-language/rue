@@ -209,3 +209,31 @@ fn main() -> i32 { 0 }
 exit_code = 0
 warning_contains = ["unused function 'render'"]
 expected_warning_count = 1
+
+[[case]]
+name = "bounded_constructor_rejects_self_of_an_anonymous_struct_being_declared"
+description = """
+A bounded constructor applied to `Self` inside a `const` anonymous struct is
+reported as such, not as an internal structured-call contract failure
+(RUE-2620). Whether a type still being declared can satisfy a bound is not yet
+defined, so the call is rejected even when a later `I is Show;` would assert
+the conformance.
+"""
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+const I = struct { v: i64, n: Opt(Self), fn show(borrow self) -> i64 { self.v } };
+I is Show;
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+expected_error = """
+error: [E1200]: comptime evaluation failed: `Self` cannot be an argument to `Opt` here: parameter `T` is bounded by `Show`, and `Self` names the anonymous struct still being declared, whose conformance cannot be checked until its declaration is complete
+ --> test.rue:3:11
+  |
+3 | const I = struct { v: i64, n: Opt(Self), fn show(borrow self) -> i64 { self.v } };
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: declare the type as a named struct that states its conformance, e.g. `struct Name is Show { ... }`
+"""

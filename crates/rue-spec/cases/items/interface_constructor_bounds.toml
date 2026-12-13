@@ -420,3 +420,90 @@ fn main() -> i32 { f(BI, [1, 2]) }
 """
 compile_fail = true
 error_contains = ["E0305", "Box(i32)", "Equatable"]
+
+[[case]]
+name = "const_anonymous_struct_field_accepts_a_conforming_constructor_argument"
+spec = ["6.8:15", "6.8:24"]
+preview = "interfaces"
+preview_should_pass = true
+description = "A bounded constructor applied to a conforming type in a `const` anonymous struct's field reduces like the `let` form (RUE-2620)"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+struct P is Show { v: i64, fn show(borrow self) -> i64 { self.v } }
+const I = struct { v: i64, n: Opt(P) };
+fn main() -> i32 {
+    let x = I { v: 7, n: Opt(P).None };
+    let r: i32 = @intCast(x.v);
+    r
+}
+"""
+exit_code = 7
+
+[[case]]
+name = "constructor_built_anonymous_struct_field_accepts_a_conforming_constructor_argument"
+spec = ["6.8:15", "6.8:24"]
+preview = "interfaces"
+preview_should_pass = true
+description = "The same field inside a type constructor's anonymous struct, reached by a `const` call (RUE-2620)"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+struct P is Show { v: i64, fn show(borrow self) -> i64 { self.v } }
+fn Mk() -> type { struct { v: i64, n: Opt(P) } }
+const J = Mk();
+fn main() -> i32 {
+    let x = J { v: 9, n: Opt(P).None };
+    let r: i32 = @intCast(x.v);
+    r
+}
+"""
+exit_code = 9
+
+[[case]]
+name = "const_anonymous_struct_field_checks_constructor_bound"
+spec = ["6.8:15", "6.8:24"]
+preview = "interfaces"
+preview_should_pass = true
+description = "A non-conforming argument in a `const` anonymous struct's field fails the bound with E0305 (RUE-2620)"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+const I = struct { v: i64, n: Opt(i64) };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0305", "i64", "Show"]
+
+[[case]]
+name = "const_anonymous_struct_field_checks_constructor_bound_for_a_named_struct"
+spec = ["6.8:15", "6.8:24"]
+preview = "interfaces"
+preview_should_pass = true
+description = "A struct without an `is Show` header fails the bound in a `const` anonymous struct's field (RUE-2620)"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+struct P { v: i64, fn show(borrow self) -> i64 { self.v } }
+const I = struct { v: i64, n: Opt(P) };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0305", "`P`", "Show"]
+
+[[case]]
+name = "constructor_built_anonymous_struct_field_checks_constructor_bound"
+spec = ["6.8:15", "6.8:24"]
+preview = "interfaces"
+preview_should_pass = true
+description = "A non-conforming argument inside a type constructor's anonymous struct fails the bound at the `const` call (RUE-2620)"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+struct P { v: i64 }
+fn Mk() -> type { struct { v: i64, n: Opt(P) } }
+const J = Mk();
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0305", "`P`", "Show"]

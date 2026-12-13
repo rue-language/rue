@@ -164,6 +164,12 @@ pub(crate) struct DeclarationParameterHeader {
     pub(crate) name: Arc<str>,
     pub(crate) mode: DeclarationParameterMode,
     pub(crate) is_comptime: bool,
+    /// Whether the parameter is spelled `comptime X: type`. This is a
+    /// position-free syntactic fact: the shell resolves no names, so it
+    /// cannot tell that `comptime T: Show` names an interface bound. Whether
+    /// a parameter takes a type argument is the signature's classification,
+    /// `DurableSignatureParameter::is_type_parameter` (spec 6.8:14); call
+    /// binding reads that, never this flag (RUE-2620).
     pub(crate) is_type_parameter: bool,
 }
 
