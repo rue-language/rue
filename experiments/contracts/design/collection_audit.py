@@ -110,7 +110,7 @@ def audition(run):
     require(late["drops"] == midi.LATE_DROPS and late["result"] == 3, late)
 
     # Both programs have impeccable ownership and return 2. Which tracks did they pick?
-    altered = [(p, text.replace("volume > strength", "volume >= strength")) for p, text in sources]
+    altered = [(p, text.replace("b > d", "b >= d")) for p, text in sources]
     (bug,) = run(Workspace().build(altered), [midi.EXAMPLE])
     require(
         bug["result"] == example["result"]

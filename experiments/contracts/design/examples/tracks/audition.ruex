@@ -22,7 +22,24 @@ fn energy(borrow notes: [Attack]) -> u64 {
     return total;
 }
 
-// Keep the earlier slot on an exact tie.
+// Compare (attacks, velocity) with the current best. Keep the earlier
+// slot on an exact tie. This function also appears in native/examples/rank.ruex.
+fn choose(a: u64, b: u64, c: u64, d: u64) -> u64 no_panic {
+    if a > c {
+        return 1;
+    } else {
+        if a == c {
+            if b > d {
+                return 1;
+            } else {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+    }
+}
+
 fn best(borrow takes: [Track]) -> u64 {
     let mut choice: u64 = 0;
     let mut count: u64 = 0;
@@ -31,15 +48,10 @@ fn best(borrow takes: [Track]) -> u64 {
     for t in borrow takes {
         let n = t.attacks.len();
         let volume = energy(borrow t.attacks);
-        if n > count {
+        if choose(n, volume, count, strength) == 1 {
             choice = index;
             count = n;
             strength = volume;
-        } else {
-            if n == count && volume > strength {
-                choice = index;
-                strength = volume;
-            }
         }
         index = index + 1;
     }

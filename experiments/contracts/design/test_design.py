@@ -241,7 +241,7 @@ class Source(unittest.TestCase):
                 )
 
 
-def relations():
+def relations(compile_case=compile_text):
     """Check path reasoning against the three relative orders, with and without mutation."""
     ops = {"<": lt, "<=": le, "==": eq, "!=": ne, ">=": ge, ">": gt}
     modes = {
@@ -266,7 +266,7 @@ def relations():
         body = pre + f"if {x} {cond} {y} {{ " + tail
         decl = f"struct Pair {{a:u64,b:u64}} struct Bound {{a:u64,b:u64,invariant a {want} b}}"
         try:
-            compile_text(body, decl)
+            compile_case(body, decl)
             accepted = True
         except Error as e:
             if "cannot prove" not in str(e):
