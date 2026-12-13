@@ -470,6 +470,11 @@ pub(crate) struct AnalysisContext<'a> {
     /// must-consume obligation is discharged once its linear fields are
     /// consumed — vacuously for a struct with no fields (RUE-2540).
     pub linear_pattern_temporaries: AHashSet<Spur>,
+    /// Hidden struct-pattern temporaries whose type is a struct declared
+    /// `linear` that has a destructor. The pattern does not consume such a
+    /// value (5.1:24), so its temporary's must-consume check reports the
+    /// pattern rather than the temporary's unnameable name.
+    pub linear_pattern_destructor_temporaries: AHashSet<Spur>,
     /// AIR place handles for accessor calls already materialized in this
     /// expression. Compound assignment reuses the same yielded place rather
     /// than expanding and loaning the accessor a second time.
@@ -876,6 +881,9 @@ impl<'a> AnalysisContext<'a> {
             accessor_trailing_yield: self.accessor_trailing_yield,
             accessor_call_insts: self.accessor_call_insts.clone(),
             linear_pattern_temporaries: self.linear_pattern_temporaries.clone(),
+            linear_pattern_destructor_temporaries: self
+                .linear_pattern_destructor_temporaries
+                .clone(),
             accessor_place_refs: self.accessor_place_refs.clone(),
             inline_resolved_types: self.inline_resolved_types.clone(),
             place_aliases: self.place_aliases.clone(),
