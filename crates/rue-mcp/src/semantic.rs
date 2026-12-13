@@ -98,6 +98,13 @@ pub(crate) struct FileInfo {
     line_starts: Vec<u32>,
 }
 
+impl Analysis {
+    /// The source revision this analysis was computed from.
+    pub(crate) fn source_revision(&self) -> Option<&rue_compiler::SourceRevision> {
+        self.revision.as_ref()
+    }
+}
+
 impl FileInfo {
     pub(crate) fn tree(&self) -> Option<&SyntaxTree> {
         syntax_tree(&self.module)
