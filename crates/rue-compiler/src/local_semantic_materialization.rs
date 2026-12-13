@@ -1144,7 +1144,7 @@ pub(crate) fn materialize_canonical_body_with_indexes_in_space(
     symbol_space: rue_rir::SharedSymbolSpace,
 ) -> Result<LocalSemanticMaterialization, LocalMaterializationFailure> {
     let (identity, body) = match canonical {
-        crate::body_query::CanonicalBody::Ordinary { owner, body } => {
+        crate::body_query::CanonicalBody::Ordinary { owner, body, .. } => {
             (FunctionInstanceKey::Definition(owner.clone()), body)
         }
         crate::body_query::CanonicalBody::Anonymous { identity, body, .. } => {
@@ -2734,6 +2734,7 @@ mod tests {
             None,
         );
         let canonical = crate::body_query::CanonicalBody::Ordinary {
+            anchor_origin: 0,
             owner: function.clone(),
             body: body(),
         };
@@ -2788,6 +2789,7 @@ mod tests {
         );
         let strbuf = definition(module.clone(), StableDefinitionKind::Struct, "StrBuf", None);
         let canonical = crate::body_query::CanonicalBody::Ordinary {
+            anchor_origin: 0,
             owner: function.clone(),
             body: body(),
         };
@@ -2897,6 +2899,7 @@ mod tests {
         ];
         let error = materialize_canonical_body_for_test(
             &crate::body_query::CanonicalBody::Ordinary {
+                anchor_origin: 0,
                 owner: function.clone(),
                 body: body(),
             },
@@ -2981,6 +2984,7 @@ mod tests {
 
         materialize_canonical_body_for_test(
             &crate::body_query::CanonicalBody::Ordinary {
+                anchor_origin: 0,
                 owner: function,
                 body: body(),
             },
