@@ -30,7 +30,9 @@ fn guard_paths_follow_immutable_snapshots_only() {
             return length(Window { start:saved, end:hi });
         }
     "#;
-    compile(source).unwrap();
+    let p = compile(source).unwrap();
+    assert!(p.functions[0].no_panic);
+    assert!(!p.functions[1].no_panic);
     rejects(&source.replace("start:saved", "start:t"), "invariant");
     rejects(&source.replace("hi - lo", "lo - hi"), "may panic");
 }
@@ -153,7 +155,12 @@ fn calling_a_query_capability_checks_the_provider_even_when_the_code_is_dead() {
         )?;
         lower_with_policy(&[provider, consumer.clone()], &providers, true)
     };
-    let (_, policy) = try_price("no_panic {return t;}").unwrap();
+    let (program, policy) = try_price("no_panic {return t;}").unwrap();
+    let quote = &program.functions[1];
+    assert_eq!(quote.module, "App");
+    assert!(!quote.public && quote.no_panic);
+    assert_eq!(quote.grants, ["Charge"]);
+    assert!(policy.contains(r#""no_panic":true,"using":["Charge"]"#));
     assert!(policy.contains(r#""calls":[["price",[]]],"outputs":["Charge"]"#));
     assert!(try_price("{return t;}")
         .unwrap_err()

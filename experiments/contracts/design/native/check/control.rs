@@ -19,7 +19,7 @@ impl Lower<'_> {
                 "operation not granted by {cap}"
             );
             let id = self.number(&args[0])?;
-            self.code.push(Op::Out(id));
+            self.code.push(Op::Out(id, cap.clone()));
             self.evidence.outputs.push(cap);
             return Ok(());
         }

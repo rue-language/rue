@@ -94,11 +94,11 @@ inductive Instr where
   | read (d x i : String)
   | remove (d x i : String)
   | bin (d : String) (op : Op) (x y : String)
-  | call (d f : String) (args : List String)
+  | call (d f : String) (args : List String) (cap : Option String := none)
   | assign (x y : String)
   | push (x y : String)
   | put (x i y : String)
-  | out (x : String)
+  | out (x cap : String)
   | drop (x : String)
   | scope (body : List Instr)
   | branch (x : String) (yes no : List Instr)
@@ -311,13 +311,13 @@ def step (p : Program) (child : Block) (op : Instr) : Run (Option Value) := do
     save d v v.affine
   | .remove d x i => removeElement d x (← atom i)
   | .bin d k x y => save d (.atom (← binary k (← atom x) (← atom y)))
-  | .call d name args =>
+  | .call d name args _ =>
     let some f := p.lookup name | throw (.invalid "unknown function")
     save d (← invoke child f args)
   | .assign x y => save x (.atom (← atom y))
   | .push x y => appendElement x y
   | .put x i y => replaceElement x (← atom i) y
-  | .out x =>
+  | .out x _ =>
     let n ← atom x
     modify fun s => {s with output := s.output.push n}
   | .drop x => dropValue (← consume x)

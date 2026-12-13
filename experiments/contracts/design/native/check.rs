@@ -303,11 +303,18 @@ pub fn lower_with_policy(
                 }
                 Kind::Fn(f) => {
                     world.header(m, f, d)?;
-                    let (function, evidence) = Lower::compile(&world, m, f, at)?;
-                    policy.add(&m.name, d.public, f, evidence);
+                    let (function, evidence) = Lower::compile(&world, m, f, d.public, at)?;
+                    policy.add(&function, evidence);
                     program.functions.push(function);
                 }
-                Kind::Capability(..) => {}
+                Kind::Capability(_, _, output) => {
+                    use crate::ir::Capability;
+                    program.capabilities.push(if *output {
+                        Capability::Output(name.clone())
+                    } else {
+                        Capability::Query(name.clone(), providers.get(name).cloned())
+                    });
+                }
             }
             world.symbols.insert(name, (m, d));
         }
@@ -359,6 +366,7 @@ impl<'a> Lower<'a> {
         world: &'a World<'a>,
         module: &'a Module,
         decl: &'a FnDecl,
+        public: bool,
         at: &str,
     ) -> Checked<(Function, Evidence)> {
         let mut cx = Self {
@@ -373,8 +381,10 @@ impl<'a> Lower<'a> {
             code: vec![],
         };
         let mut params = vec![];
+        let mut grants = vec![];
         for (mode, name, ty) in &decl.params {
             if mode == "using" {
+                grants.push(ty.clone());
                 cx.grants.insert(name.clone(), ty.clone());
                 continue;
             }
@@ -387,6 +397,10 @@ impl<'a> Lower<'a> {
         Ok((
             Function {
                 name: decl.name.clone(),
+                module: module.name.clone(),
+                public,
+                no_panic: decl.safe,
+                grants,
                 params,
                 result: decl.result.clone(),
                 locals: cx.locals,

@@ -153,7 +153,7 @@ impl Lower<'_> {
         }
         self.held = prior;
         self.evidence.calls.push((name.to_owned(), grants));
-        Ok(self.temp(&callee.result, |d| Op::Call(d, name.into(), operands)))
+        Ok(self.temp(&callee.result, |d| Op::Call(d, name.into(), operands, None)))
     }
 
     fn service(&mut self, receiver: &Expr, method: &str, arg: &Expr, at: &str) -> Checked<Value> {
@@ -172,8 +172,10 @@ impl Lower<'_> {
         require!(!self.decl.safe || target.safe, at, "provider may panic");
         let id = self.number(arg)?;
         self.evidence.calls.push((target.name.clone(), vec![]));
-        self.evidence.outputs.push(cap);
-        Ok(self.temp("u64", |d| Op::Call(d, target.name.clone(), vec![id])))
+        self.evidence.outputs.push(cap.clone());
+        Ok(self.temp("u64", |d| {
+            Op::Call(d, target.name.clone(), vec![id], Some(cap))
+        }))
     }
 
     fn field(&mut self, source: &Expr, name: &str, at: &str) -> Checked<Value> {

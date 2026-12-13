@@ -137,10 +137,13 @@ def instruction (schema : Schema) (locals : Json) (child : Json → Decode (List
   | #[.str "bin", .str d, .str k, .str x, .str y] => return .bin d (← op k) x y
   | #[.str "call", .str d, .str name, .arr args] =>
     return .call d name (← args.toList.mapM Json.getStr?)
+  | #[.str "call", .str d, .str name, .arr args, .str cap] =>
+    return .call d name (← args.toList.mapM Json.getStr?) (some cap)
   | #[.str "set", .str x, .str y] => return .assign x y
   | #[.str "push", .str x, .str y] => return .push x y
   | #[.str "put", .str x, .str i, .str y] => return .put x i y
-  | #[.str "out", .str x] => return .out x
+  | #[.str "out", .str x, .str cap] => return .out x cap
+  | #[.str "out", .str x] => return .out x ""
   | #[.str "drop", .str x] => return .drop x
   | #[.str "scope", body] => return .scope (← child body)
   | #[.str "if", .str x, yes, no] => return .branch x (← child yes) (← child no)

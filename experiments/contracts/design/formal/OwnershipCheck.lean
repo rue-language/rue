@@ -299,7 +299,7 @@ def instruction (c : Context) (child : Child) (s : Scope) : Instr → Check Piec
     s.scalar c x
     s.scalar c y
     return actions (← s.bindScalar c d)
-  | .call d f args => call c s d f args
+  | .call d f args _ => call c s d f args
   | .assign x y => do
     s.scalar c x
     s.scalar c y
@@ -309,7 +309,7 @@ def instruction (c : Context) (child : Child) (s : Scope) : Instr → Check Piec
   | .put x i y => do
     s.index c i
     insertElement c s x y
-  | .out x => do
+  | .out x _ => do
     s.scalar c x
     return actions s
   | .drop x => do

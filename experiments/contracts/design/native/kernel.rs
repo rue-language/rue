@@ -2,7 +2,6 @@
 //! Re-encode from the *actual program's* IR before accepting any bytes.
 //! No instruction, argument, extra effect or unreachable trailer is ignored.
 //! Lean separately validates the canonical source and the function bytes.
-use crate::ast::{Kind, Module};
 use crate::ir::{Local, Op, Program};
 use std::fs;
 
@@ -52,22 +51,15 @@ fn encode(ops: &[Op], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-pub fn bind<'a>(
-    spec: &'a str,
-    modules: &[Module],
-    program: &Program,
-) -> Result<Kernel<'a>, String> {
+pub fn bind<'a>(spec: &'a str, program: &Program) -> Result<Kernel<'a>, String> {
     let (name, path) = spec.split_once('=').ok_or("expected --kernel NAME=FILE")?;
     let f = program
         .functions
         .iter()
         .find(|f| f.name == name)
         .ok_or_else(|| format!("unknown kernel {name}"))?;
-    let safe = modules
-        .iter()
-        .flat_map(|m| &m.decls)
-        .any(|d| matches!(&d.kind,Kind::Fn(decl) if decl.name==name && decl.safe && !decl.bang));
-    if !safe
+    if !f.no_panic
+        || !f.grants.is_empty()
         || f.params.len() != 4
         || f.params
             .iter()

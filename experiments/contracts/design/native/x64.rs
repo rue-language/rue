@@ -332,7 +332,7 @@ impl Frame<'_> {
                     code.binary(operator)?;
                     code.store(self.offset(d)?, Rax);
                 }
-                Op::Call(d, ref name, ref args) => self.call(code, d, name, args)?,
+                Op::Call(d, ref name, ref args, _) => self.call(code, d, name, args)?,
                 Op::Push(x, y) => {
                     code.load(Rdi, self.offset(x)?);
                     code.addr(Rsi, self.offset(y)?);
@@ -344,7 +344,7 @@ impl Frame<'_> {
                     code.addr(Rdx, self.offset(y)?);
                     code.helper("put");
                 }
-                Op::Out(x) => {
+                Op::Out(x, _) => {
                     code.load(Rdi, self.offset(x)?);
                     code.helper("out");
                 }
@@ -487,6 +487,10 @@ mod tests {
         }
         let f = Function {
             name: "inner".into(),
+            module: "Test".into(),
+            public: false,
+            no_panic: false,
+            grants: vec![],
             params: vec![("value".into(), 0, ty.clone())],
             locals: vec![ty, "u64".into()],
             result: "u64".into(),
@@ -509,7 +513,7 @@ mod tests {
         );
         let g = Function {
             name: "outer".into(),
-            body: vec![Op::Call(1, "inner".into(), vec![0]), Op::Ret(1)],
+            body: vec![Op::Call(1, "inner".into(), vec![0], None), Op::Ret(1)],
             ..f
         };
         let err = compile(&mut code, &layout, &targets, &g).unwrap_err();

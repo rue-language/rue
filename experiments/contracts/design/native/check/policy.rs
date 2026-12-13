@@ -1,7 +1,7 @@
-//! Policy replay is independent of the plan. Report every obligation and
-//! every call, including sites on arms that a given input might never take.
-use super::{Bounds, FnDecl, Rel};
-use crate::json::quote;
+//! Report frontend evidence for comparison with the plan, including
+//! sites on arms that a given input might never take.
+use super::{Bounds, Function, Rel};
+use crate::json::{header, quote};
 
 fn list(xs: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", xs.into_iter().collect::<Vec<_>>().join(","))
@@ -36,22 +36,16 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub fn add(&mut self, module: &str, public: bool, f: &FnDecl, evidence: Evidence) {
+    pub fn add(&mut self, f: &Function, evidence: Evidence) {
         self.obligations.extend(evidence.obligations);
-        let grants = list(
-            f.params
-                .iter()
-                .filter(|(m, _, _)| m == "using")
-                .map(|(_, _, t)| quote(t)),
-        );
         let outputs = list(evidence.outputs.iter().map(|t| quote(t)));
         let calls = list(evidence.calls.iter().map(|(name, granted)| {
             let args = list(granted.iter().map(|t| quote(t)));
             format!("[{},{args}]", quote(name))
         }));
         self.functions.push(format!(
-            r#"{{"name":{},"module":{},"public":{public},"using":{grants},"calls":{calls},"outputs":{outputs}}}"#,
-            quote(&f.name), quote(module)
+            r#"{{{},"calls":{calls},"outputs":{outputs}}}"#,
+            header(f)
         ));
     }
 

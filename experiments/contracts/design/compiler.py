@@ -46,7 +46,7 @@ class Workspace:
         self.symbols, self.interfaces, self.reused = {}, {}, []
         self.types, self.owners = {}, set()
         self.ranges = {"u64": (0, MAX)}
-        plan = {"types": [], "ranges": [], "functions": [], "entry": "main"}
+        plan = {"types": [], "ranges": [], "capabilities": [], "functions": [], "entry": "main"}
         policy = {"obligations": [], "functions": []}
         self.modules = {}
         for file, text in sources:
@@ -81,6 +81,9 @@ class Workspace:
                     check(lo <= hi, at, "empty range")
                     self.ranges[name] = (lo, hi)
                     plan["ranges"].append([name, lo, hi])
+                elif kind == "capability":
+                    mode = "output" if d["output"] else "query"
+                    plan["capabilities"].append([name, mode, self.providers.get(name)])
                 elif kind == "struct":
                     fields = dict(d["fields"])
                     check(0 < len(fields) == len(d["fields"]), at, "need distinct fields")
@@ -252,7 +255,7 @@ class Function:
         self.live, self.held, self.facts, self.narrow = {}, set(), {}, {}
         self.claims, self.code = [], []
         self.effects = {k: fn[k] for k in ("name", "module", "public")}
-        self.effects.update(using=[], calls=[], outputs=[])
+        self.effects.update(no_panic=fn["safe"], using=[], calls=[], outputs=[])
         self.at = fn["at"]
 
     def temp(self, ty, op=None, *args, bounds=None, root="", path=None):
@@ -284,6 +287,10 @@ class Function:
         check(self.block(self.fn["body"]), self.at, "missing return")
         plan = {
             "name": self.fn["name"],
+            "module": self.mod,
+            "public": self.fn["public"],
+            "no_panic": self.fn["safe"],
+            "using": self.effects["using"].copy(),
             "params": params,
             "result": self.fn["result"],
             "locals": self.locals,
@@ -459,7 +466,7 @@ class Function:
             value = self.number(self.eval(arg))
             self.effects["calls"].append([provider["name"], []])
             self.effects["outputs"].append(cap)
-            return self.temp("u64", "call", provider["name"], [value.id])
+            return self.temp("u64", "call", provider["name"], [value.id], cap)
         if op == "field":
             base, name = args
             v = self.eval(base)
@@ -546,7 +553,7 @@ class Function:
                 self.at,
                 f"operation not granted by {grant}",
             )
-            self.code.append(["out", self.number(self.eval(args[0])).id])
+            self.code.append(["out", self.number(self.eval(args[0])).id, grant])
             self.effects["outputs"].append(grant)
             return
         v = self.writer(name)

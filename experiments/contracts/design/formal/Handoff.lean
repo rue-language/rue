@@ -11,8 +11,10 @@ open RueMachine
 def encoded (i : Nat) : Lean.Json := json% {
   "types":[{"name":"Track","fields":[["events","Buffer<u64>"]],"invariants":[]}],
   "ranges":[],
+  "capabilities":[],
   "functions":[
-    {"name":"handoff","params":[["value","v0","u64"],["value","v1","u64"]],"result":"u64",
+    {"name":"handoff","module":"Handoff","public":false,"no_panic":false,"using":[],
+     "params":[["value","v0","u64"],["value","v1","u64"]],"result":"u64",
      "locals":{"v0":"u64","v1":"u64","v2":"Buffer<Track>","v3":"Buffer<Track>",
                "v4":"Buffer<u64>","v5":"Track","v6":"Buffer<u64>","v7":"Track",
                "v8":"u64","v9":"Track","v10":"u64","v11":"Track","v12":"Buffer<u64>",
@@ -23,7 +25,8 @@ def encoded (i : Nat) : Lean.Json := json% {
              ["lit","v8",$(i)],["remove","v9","v2","v8"],["push","v3","v9"],
              ["lit","v10",0],["at","v11","v3","v10"],["get","v12","v11","events"],
              ["lit","v13",0],["at","v14","v12","v13"],["drop","v3"],["drop","v2"],["ret","v14"]]},
-    {"name":"main","params":[],"result":"u64","locals":{"v0":"u64","v1":"u64","v2":"u64"},
+    {"name":"main","module":"Handoff","public":true,"no_panic":false,"using":[],
+     "params":[],"result":"u64","locals":{"v0":"u64","v1":"u64","v2":"u64"},
      "body":[["lit","v0",60],["lit","v1",67],["call","v2","handoff",["v0","v1"]],["ret","v2"]]}
   ],
   "entry":"main"

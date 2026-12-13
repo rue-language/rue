@@ -90,7 +90,7 @@ fn compile() -> Result<(), String> {
         "build" => {
             let bound = binding
                 .as_deref()
-                .map(|spec| kernel::bind(spec, &modules, &program))
+                .map(|spec| kernel::bind(spec, &program))
                 .transpose()?;
             let entry = bound.as_ref().map_or(0, |k| k.bytes.len());
             let bytes = elf::image(&x64::emit(&program, bound.as_ref())?, entry)?;

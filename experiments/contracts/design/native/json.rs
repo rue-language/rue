@@ -1,5 +1,5 @@
 //! Emit the review format directly. Never parse an externally supplied plan.
-use crate::ir::{Block, Data, Local, Op, Program};
+use crate::ir::{Block, Capability, Data, Local, Op, Program};
 use std::fmt::Write;
 
 pub fn quote(text: &str) -> String {
@@ -54,14 +54,17 @@ fn block(body: &Block) -> String {
             At(d, x, i) => ("at", vec![local(d), local(x), local(i)]),
             Remove(d, x, i) => ("remove", vec![local(d), local(x), local(i)]),
             Bin(d, k, x, y) => ("bin", vec![local(d), quote(k), local(x), local(y)]),
-            Call(d, k, xs) => (
-                "call",
-                vec![local(d), quote(k), array(xs.iter().map(local))],
-            ),
+            Call(d, k, xs, cap) => {
+                let mut args = vec![local(d), quote(k), array(xs.iter().map(local))];
+                if let Some(name) = cap {
+                    args.push(quote(name));
+                }
+                ("call", args)
+            }
             Set(x, y) => ("set", vec![local(x), local(y)]),
             Push(x, y) => ("push", vec![local(x), local(y)]),
             Put(x, i, y) => ("put", vec![local(x), local(i), local(y)]),
-            Out(x) => ("out", vec![local(x)]),
+            Out(x, cap) => ("out", vec![local(x), quote(cap)]),
             Drop(x) => ("drop", vec![local(x)]),
             Ret(x) => ("ret", vec![local(x)]),
             If(x, a, b) => ("if", vec![local(x), block(a), block(b)]),
@@ -70,6 +73,18 @@ fn block(body: &Block) -> String {
         };
         format!("[\"{tag}\",{}]", args.join(","))
     }))
+}
+
+/// Keep source contracts in both the executable plan and the policy report.
+pub fn header(f: &crate::ir::Function) -> String {
+    let grants = array(f.grants.iter().map(|t| quote(t)));
+    format!(
+        r#""name":{},"module":{},"public":{},"no_panic":{},"using":{grants}"#,
+        quote(&f.name),
+        quote(&f.module),
+        f.public,
+        f.no_panic
+    )
 }
 
 pub fn plan(program: &Program) -> String {
@@ -109,6 +124,16 @@ pub fn plan(program: &Program) -> String {
             .iter()
             .map(|(k, a, b)| format!("[{},{a},{b}]", quote(k))),
     );
+    let capabilities = array(program.capabilities.iter().map(|cap| match cap {
+        Capability::Output(name) => format!(r#"[{},"output",null]"#, quote(name)),
+        Capability::Query(name, provider) => {
+            let target = provider
+                .as_deref()
+                .map(quote)
+                .unwrap_or_else(|| "null".into());
+            format!(r#"[{},"query",{target}]"#, quote(name))
+        }
+    }));
     let functions = array(program.functions.iter().map(|f| {
         let params = array(
             f.params
@@ -123,13 +148,43 @@ pub fn plan(program: &Program) -> String {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"name":{},"params":{},"result":{},"locals":{{{}}},"body":{}}}"#,
-            quote(&f.name),
+            r#"{{{},"params":{},"result":{},"locals":{{{}}},"body":{}}}"#,
+            header(f),
             params,
             quote(&f.result),
             locals,
             block(&f.body)
         )
     }));
-    format!(r#"{{"types":{types},"ranges":{ranges},"functions":{functions},"entry":"main"}}"#)
+    format!(
+        r#"{{"types":{types},"ranges":{ranges},"capabilities":{capabilities},"functions":{functions},"entry":"main"}}"#
+    )
+}
+
+#[test]
+fn retain_capabilities_only_at_uses() {
+    let module = crate::parse::parse(
+        "test",
+        r#"
+        module App;
+        capability Fees { fn price(t:u64)->u64 }
+        capability Logs { fn emit!(t:u64) }
+        capability Unused { fn price(t:u64)->u64 }
+        pub fn identity(t:u64)->u64 { return t; }
+        pub fn main!(using fees:Fees, using log:Logs)->u64 {
+            log.emit!(fees.price(identity(7)));
+            return 0;
+        }
+        "#,
+    )
+    .unwrap();
+    let providers = std::collections::BTreeMap::from([("Fees".into(), "identity".into())]);
+    let (program, _) = crate::check::lower_with_policy(&[module], &providers, true).unwrap();
+    let text = plan(&program);
+    assert!(text.contains(
+        r#""capabilities":[["Fees","query","identity"],["Logs","output",null],["Unused","query",null]]"#
+    ));
+    assert!(text.contains(
+        r#"["call","v1","identity",["v0"]],["call","v2","identity",["v1"],"Fees"],["out","v2","Logs"]"#
+    ));
 }

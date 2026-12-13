@@ -81,7 +81,7 @@ class Source(unittest.TestCase):
             "return 0;", "panic", "fn f()->u64 {return 1;} fn g()->u64 no_panic {return f();}"
         )
         self.reject("return 0;", "panic", "fn f(borrow x:[u64])->u64 no_panic {return x[0];}")
-        compile_text(
+        plan, _ = compile_text(
             "return 0;",
             """type Digit = u64 where 1 <= self <= 9;
             fn f(a: Digit, b: Digit)->u64 no_panic {
@@ -89,6 +89,9 @@ class Source(unittest.TestCase):
                 return a - b;
             }""",
         )
+        helper, main = plan["functions"]
+        self.assertIs(helper["no_panic"], True)
+        self.assertIs(main["no_panic"], False)
 
     def test_range_storage(self):
         alias = "type Digit = u64 where 1 <= self <= 9;"
@@ -143,7 +146,7 @@ class Source(unittest.TestCase):
                     ]
                 )
         for name in ("stamp", "len"):
-            Workspace(providers={"Clock": "test"}).build(
+            plan, policy = Workspace(providers={"Clock": "test"}).build(
                 [
                     (
                         "A",
@@ -154,6 +157,14 @@ class Source(unittest.TestCase):
                     )
                 ]
             )
+            main = plan["functions"][-1]
+            self.assertEqual(main["using"], ["Clock"])
+            self.assertEqual(main["module"], "A")
+            self.assertIs(main["public"], True)
+            for key in ("name", "module", "public", "using", "no_panic"):
+                self.assertEqual(main[key], policy["functions"][-1][key])
+            main["using"].clear()
+            self.assertEqual(policy["functions"][-1]["using"], ["Clock"])
 
     def test_representation_change(self):
         scalar = "module A; pub struct X { n: u64 }"
