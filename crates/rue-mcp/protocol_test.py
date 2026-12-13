@@ -343,6 +343,16 @@ def protocol_and_real_producer_tests():
     assert index["errors"][0]["code"] == "E0201"
     assert all(item["error_code"] == "E0201" for item in index["error_spec_relationships"])
 
+    # Without a filter the answer is a short index, not the complete one.
+    send(process, tool_call("spec-index", "spec", {}))
+    short = assert_tool_views(receive_id(process, "spec-index"))
+    assert short["sections"] and short["errors"] and "usage" in short
+    assert len(json.dumps(short)) < 64 * 1024
+    send(process, tool_call("spec-section", "spec", {"section": "4.2"}))
+    section = assert_tool_views(receive_id(process, "spec-section"))
+    assert section["spec_rules"]
+    assert all(rule["id"].startswith("4.2:") for rule in section["spec_rules"])
+
     process.stdin.write(" " * (1024 * 1024 + 1) + "\n")
     process.stdin.flush()
     assert_rpc_error(receive(process), -32600)
