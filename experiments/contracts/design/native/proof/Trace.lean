@@ -1,3 +1,4 @@
+import Release
 import CheckMemory
 
 /-! A comparison with live addresses in the Rust hardware probe. The
@@ -31,7 +32,24 @@ def same (after : Snapshot) (n : Memory) (r : Region) : Bool :=
 def expected (i : Nat) : Score.Attack :=
   ⟨Fin.ofNat (2^64) (2^64-1-i), Fin.ofNat 128 (127-i), Fin.ofNat 128 (97*i)⟩
 
-def check (image : Bytes) (before after : Snapshot) : Option Unit := do
+def dropAndCheck (image : Bytes) (m : Memory) (d : Desc) (xs : List Track)
+    (out : Nat) (stderr : String) : Option Memory := do
+  -- Root and nine children each own two mappings. The empty spare
+  -- queue owns one descriptor outside the captured regions.
+  let (n,left,es) ← Release.destroy image m d.ptr xs.length 21
+  guard (left == 3 && es.length == 9)
+  let saved ← Release.leaf n out
+  let (done,spare) ← Pages.run image n left saved.requests
+  guard (spare == 1 && saved.id == 5)
+  for r in es.flatMap Release.Event.requests ++ saved.requests do
+    guard ((done r.1).isNone)
+  let log := Release.log (es ++ [saved]) ++ [1]
+  let lines := String.join (log.map (fun id => s!"drop {id}\n"))
+  guard (stderr == lines ++ "created 11\nresult 0\n")
+  return n
+
+def check (image : Bytes) (before after : Snapshot) (stderr : Option String := none) :
+    Option Unit := do
   guard (before.size == frameSize && after.size == frameSize)
   guard (checks image && Score.matchesScore image && Call.matchesMidi image)
   let p ← word before 0
@@ -57,7 +75,9 @@ def check (image : Bytes) (before after : Snapshot) : Option Unit := do
   -- Compare every captured byte, including slack, metadata and stale tail.
   guard (regions.all (same after n))
   guard (decide (Queue n root.shorter (xs.eraseIdx 3)))
-  let retired := discard n root.shorter (xs.eraseIdx 3)
+  let retired ← match stderr with
+    | none => some (discard n root.shorter (xs.eraseIdx 3))
+    | some log => dropAndCheck image n root.shorter (xs.eraseIdx 3) out log
   let velocity := (expected 3).velocity.val
   for score in [velocity-1,velocity,velocity+1] do
     let f : Call.Frame := fun k => Fin.ofNat (2^64) (if k == 48 then 1 else score)
@@ -75,17 +95,34 @@ def edits (image : Bytes) : IO Unit := do
         count := count+1
   IO.println s!"PASS rejected all {count} one-bit changes in lookup, take and its caller"
 
+def dropEdits (image : Bytes) : IO Unit := do
+  let mut count := 0
+  for (base,size) in [(Release.trackPC,18),(Release.pc,122),(Pages.pc,32),(0x3fdc,5)] do
+    for i in [base:base+size] do
+      for bit in [:8] do
+        let changed := image.set i (image[i]! ^^^ (1 <<< bit))
+        if Release.checks changed then throw (IO.userError s!"accepted changed byte {i}, bit {bit}")
+        count := count+1
+  IO.println s!"PASS rejected all {count} one-bit changes in the callback, drop, unmap and log prefix"
+
 end Trace
 
 def main (args : List String) : IO UInt32 := do
-  let [exe, trace] := args | return 2
+  let (exe,trace,log) ← match args with
+    | [exe,trace] => pure (exe,trace,none)
+    | ["--release",exe,trace,file] => do pure (exe,trace,some (← IO.FS.readFile file))
+    | _ => return 2
   let image := (← IO.FS.readBinFile exe).data.toList.map UInt8.toNat
   let data := (← IO.FS.readBinFile trace).data
   let before := data.extract 0 Trace.frameSize
   let after := data.extract Trace.frameSize data.size
-  if (Trace.check image before after).isNone then
+  if (Trace.check image before after log).isNone then
     IO.eprintln "invalid runtime image, ownership precondition or native memory transition"
     return 1
+  if log.isSome then
+    IO.println "PASS native drop trace matches Lean after removal, source destruction and survivor release"
+    Trace.dropEdits image
+    return 0
   IO.println "PASS native snapshot matches the Lean memory transition, including all 2704 output bytes"
   IO.println "PASS rescored the transferred record after invalidating the original queue and siblings"
   -- An old owner pointer, a damaged length, a stale slot, a lost output
