@@ -424,7 +424,8 @@ recorded together under
 relaxed by this ADR.
 
 Section 10 requires a feature-admission statement. For P1, from the
-[RUE-2676 measurement note](../notes/rue-2676-lossless-syntax-tree-measurement.md):
+[RUE-2676 measurement
+note](../notes/rue-2676-lossless-syntax-tree-measurement.md):
 
 - **Input dimensions:** source bytes (trivia classification and the tree's
   copy of the text), tokens (token entries and child references), and
@@ -450,8 +451,9 @@ Section 10 requires a feature-admission statement. For P1, from the
   compiler's parse work counts `syntax_tree_failures`.
 - **Effects:** cold compile and peak memory as measured in the note. Warm
   edits pay the edited file's share. Daemon residency raises retained bytes
-  by the tree's charge, which was not measured. Codegen: none; output
-  executables are byte-identical.
+  by the tree's charge, which was not measured. Codegen: none; the local
+  runs recorded identical output SHA-256 for trunk and the tree on every
+  workload and sample.
 
 P2 and P8 need the same statement before their phases start; their main
 cost is retained state per fork and per handle table.
@@ -479,7 +481,7 @@ together.
 
 | What was decided | Measured cost | What it buys | Measured benefit |
 | --- | --- | --- | --- |
-| The parser builds the full lossless tree on every parse (P1). Decided by a maintainer on 2026-12-13, for now and revisitable. | Parser time on Lattice 5.0 → 9.4 ms (+4.4 ms, of which 4.1 ms builds the tree); source-and-parse step +5.8 ms (+7.4%) at one worker, +6.6 ms (+8.8%) at automatic workers. Peak memory +12.1 MiB (+2.7%) at one worker and +12.4 MiB (+2.8%) at automatic workers by `time -l`; the scaling runner reads up to +16.5 MiB (+3.6%) at one worker. Output byte-identical. The recording hooks are part of this cost; nothing consumes the tree yet. Local Apple M1 Max, paired against trunk; see the [RUE-2676 note](../notes/rue-2676-lossless-syntax-tree-measurement.md). | Every byte of every file is reachable from a typed tree with comments and layout attached, so a tool can find a node from a position, rewrite it, and write the file back without losing anything it did not touch. P2 to P8 build on it: handles, facts, patterns, edits, and forks all start from a node. | Pending. The agent-effectiveness evals are in progress. They will record task success, tokens, tool calls, and wall time for the same tasks with and without the tools. |
+| The parser builds the full lossless tree on every parse (P1). Decided by a maintainer on 2026-12-13, for now and revisitable. | Parser time on Lattice 5.0 → 9.4 ms (+4.4 ms, of which 4.1 ms builds the tree); source-and-parse step +5.8 ms (+7.4%) at one worker, +6.6 ms (+8.8%) at automatic workers. Peak memory +12.1 MiB (+2.7%) at one worker and +12.4 MiB (+2.8%) at automatic workers by `time -l`; the scaling runner reads up to +16.5 MiB (+3.6%) at one worker. Output byte-identical to trunk's (SHA-256 recorded for every sample). Accepted at these shipped numbers (first ruled on the prototype's ~2.5%, then re-confirmed at 2.7% to 3.6%). Two known memory cuts (share the source text, one-byte token tag; about 3 MiB) are a planned follow-up after the first tools. The recording hooks are part of this cost; nothing consumes the tree yet. Local Apple M1 Max, paired against trunk; see the [RUE-2676 note](../notes/rue-2676-lossless-syntax-tree-measurement.md). | Every byte of every file is reachable from a typed tree with comments and layout attached, so a tool can find a node from a position, rewrite it, and write the file back without losing anything it did not touch. P2 to P8 build on it: handles, facts, patterns, edits, and forks all start from a node. | Pending. The agent-effectiveness evals are in progress. They will record task success, tokens, tool calls, and wall time for the same tasks with and without the tools. |
 
 The cost column is a local reading on an Apple M1 Max, not the ADR-0071
 reference regime (x86-64 Linux on GitHub-hosted runners). Reference-regime
@@ -576,7 +578,14 @@ Each phase ends in a gate the existing test machinery can check. Phases 2 and
 
 1. **The lossless tree and the ADR-0071 gate.** *Resolved for now
    (2026-12-13).* The full tree does not fit inside the gate without a
-   ruling: locally it adds about 4.4 ms of parser time and 12 to 16 MiB of peak memory on Lattice (numbers in [Costs and what they buy](#costs-and-what-they-buy)). A maintainer accepted those costs for now.
+   ruling: locally it adds about 4.4 ms of parser time and 12 to 16 MiB of
+   peak memory on Lattice (numbers in
+   [Costs and what they buy](#costs-and-what-they-buy)). A maintainer
+   accepted those costs for now, first on the prototype's reading of about
+   2.5% more peak memory and then, on the same day, at the shipped tree's
+   2.7% to 3.6%. Two known memory cuts, sharing the source text and storing a
+   one-byte token tag (about 3 MiB together), are planned as a follow-up
+   after the first tools.
    The compact tree, the token side table, and the trivia-only table were
    measured and remain the fallbacks if the benefit measured under
    [Costs and what they buy](#costs-and-what-they-buy) does not justify the

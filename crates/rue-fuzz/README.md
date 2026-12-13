@@ -24,6 +24,7 @@ Fuzz testing infrastructure for the Rue compiler. This crate helps find edge cas
 |--------|-------------|-------|
 | `lexer` | Tokenization only | ~27,000 exec/s |
 | `parser` | Lexing + parsing | ~6,500 exec/s |
+| `syntax_tree` | Recovering lex + parse with the lossless syntax tree; asserts a tree is retained and writes back the input byte for byte | not yet measured |
 | `sema` | Semantic analysis (type checking, inference) | ~4,000-8,000 exec/s |
 | `compiler` | Full frontend (through sema) | ~4,000-8,000 exec/s |
 | `warm_session` | Bounded retained-session edit sequences with warm/fresh parity | bounded |

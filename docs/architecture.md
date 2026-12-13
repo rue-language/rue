@@ -53,6 +53,11 @@ reported offsets are unchanged.
 
 - **`rue-lexer`** tokenizes source and records byte spans and interned names.
 - **`rue-parser`** constructs a syntax tree without resolving names or types.
+  Beside each file's AST it builds a lossless syntax tree in which every
+  source byte, comments and layout included, belongs to exactly one token or
+  trivia piece (ADR-0099 Phase 2). The AST retains it; nothing in the
+  compile pipeline reads it, and it exists for tools that read and rewrite
+  source. Its read API in `rue_parser::syntax` is unstable.
 - **`rue-rir`** lowers syntax into a dense, index-addressed, untyped IR. Each
   source file is parsed into a self-contained `ParsedModule`. A canonical
   `ParsedProgram` orders those modules by stable identity, and
