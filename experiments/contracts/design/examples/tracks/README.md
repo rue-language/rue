@@ -6,7 +6,7 @@ This is an application policy. The MIDI format itself assigns no meaning to the 
 
 ## Check the native ranking decision
 
-Run `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` on x86-64 Linux with Rust, binutils and Lean 4.33.1. The [standalone compiler](../../native/README.md) builds both modules. A [separate proof](../../native/proof/README.md) connects [the ranking source](../../native/examples/rank.ruex) to its installed instructions and the call in `best`. It assumes control reaches the call with four scores in the reviewed slots. Input decoding and the rest of track selection are covered by tests.
+Run `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` on x86-64 Linux with Rust, binutils and Lean 4.33.1. The [standalone compiler](../../native/README.md) builds both modules. A [separate proof](../../native/proof/README.md) connects [the ranking source](../../native/examples/rank.ruex) to its installed instructions and the call in `best`. It also checks the native score loop from a valid borrowed list and two incumbent scores. [Try summing keys instead of velocities](../../native/proof/README.md#reproduce-the-scoring-error). Input decoding, runtime indexing and the rest of track selection are covered by tests.
 
 ## Run the reference example
 

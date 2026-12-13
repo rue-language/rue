@@ -16,7 +16,9 @@ Work lives on `experiment/panic-contracts`. Each decision below applies only to 
 
 Keep the [Rust implementation](design/native/README.md) of the ownership dialect independent of the Python frontend and C backend. Use [a compiler in Rue](design/native/producer/README.md) to produce native code for a restricted sublanguage. A successful safety check on this compiler still permits it to emit the wrong conditional jump. [An independent validator](design/native/proof/README.md) caught that mutation. When the compiler and specification change together, only a separate statement of intent can detect a policy mistake. The MIDI example pins the earlier-channel tie rule.
 
-A second test changed where the caller loaded its operands. The leaf proof still passed. Checking the actual load, relative call and store sequence catches this class of mistakes for one reviewed call. An independent review then zeroed the file headers without touching either sequence. Replay now checks the ELF layout and file length too. The next useful test is to change how a score is **computed** before it reaches the stack. The current proof starts too late to notice that edit.
+A second test changed where the caller loaded its operands. The leaf proof still passed. Checking the actual load, relative call and store sequence catches this class of mistakes for one reviewed call. An independent review then zeroed the file headers without touching either sequence. Replay now checks the ELF layout and file length too. Changing the input to the score from velocity to key changed a single instruction byte and picked the wrong track while passing all of those checks.
+
+The [scoring proof](design/native/proof/Score.lean) now starts from a borrowed list of attacks, computes the sum and feeds it to the comparison. [Try the one-byte mistake](design/native/proof/README.md#reproduce-the-scoring-error). The next boundary is the representation of that list in memory, including the runtime helper used to find a record.
 
 ## Findings from agent trials
 

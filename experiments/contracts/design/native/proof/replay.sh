@@ -29,6 +29,8 @@ if [ "$#" = 3 ]; then
     if [ "$midi" = yes ]; then
         "$here/.lake/build/bin/rue-validate" --midi "$tmp/source.ruex" "$tmp/code.bin" "$tmp/image"
         dd if="$tmp/image" of="$tmp/caller.bin" bs=1 skip=13270 count=40 status=none
+        dd if="$tmp/image" of="$tmp/energy.bin" bs=1 skip=12604 count=278 status=none
+        dd if="$tmp/image" of="$tmp/prepare.bin" bs=1 skip=13167 count=103 status=none
         cat "$here/Midi.lean.in" >> "$tmp/Replay.lean"
     else
         "$here/.lake/build/bin/rue-validate" "$tmp/source.ruex" "$tmp/code.bin" "$tmp/image"

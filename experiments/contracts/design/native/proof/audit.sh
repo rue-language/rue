@@ -4,15 +4,16 @@ set -eu
 cd "$(dirname "$0")"
 lake build
 lake env lean -DwarningAsError=true ./Examples.lean
-lake env leanchecker -v Literals Source X86 Correct Validate Layout Examples Call
+lake env leanchecker -v Literals Source X86 Correct Validate Layout Examples Call Score
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 set -- extend safe_total lower executes accepted validation_sound unique_bytes installed image_sound Layout.mapped \
   Examples.checked_distance Examples.checked_rank Examples.checked_pairs Examples.distance_rule \
   Examples.ranking_rule Examples.pairs_rule Examples.native_gap Examples.native_ranking \
-  Examples.native_pairs Examples.tie_counterexample Call.compose Call.store_exact Call.audition
+  Examples.native_pairs Examples.tie_counterexample Call.compose Call.store_exact Call.audition \
+  Score.offsets Score.reduce_body Score.sum_loop Score.energy_sum Score.sum_bound Score.linked Score.prepares Score.decision
 {
-  echo "import Call"
+  echo "import Score"
   echo "import Layout"
   for name do echo "#print axioms Kernel.$name"; done
 } > "$tmp/Check.lean"

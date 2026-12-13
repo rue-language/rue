@@ -1,4 +1,4 @@
-import Call
+import Score
 import Layout
 
 open Kernel
@@ -26,7 +26,9 @@ def check (src bin : String) (image : Option String) (midi := false) : IO UInt32
     if midi then
       if text != Examples.rankText || code != Examples.rankBytes || !Call.matchesMidi bytes then
         throw (IO.userError "MIDI policy or calling sequence differs from reviewed layout")
-      IO.println "Matched the ranking function at 4096 and caller at 13270. All other code is unchecked."
+      if !Score.matchesScore bytes then
+        throw (IO.userError "MIDI score loop or preparation differs from reviewed layout")
+      IO.println "Matched energy at 12604, preparation at 13167, caller at 13270 and ranking at 4096. Other code is unchecked."
     else
       IO.println "Matched the embedded function at offset 4096. All other code is unchecked."
   IO.println s!"Validator accepted choose ({code.length} x86-64 bytes, all four-word inputs)."

@@ -181,6 +181,26 @@ def nesting(compiler, producer, work):
     return {"accepted": 64, "rejected": 65}
 
 
+def wrong_field(compiler, work, src, raw, linked):
+    # Key and velocity have the same type. This edit preserves the policy,
+    # its caller, the frame layout and the total executable length.
+    files = changed(TRACKS, "total + note.velocity", "total + note.key")
+    job = Job(compiler, work, Source("wrong-score", files))
+    plan = job.check()
+    candidate = install(job, raw)
+    orig = linked.read_bytes()
+    wrong = candidate.read_bytes()
+    diff = [pos for pos, (a, b) in enumerate(zip(orig, wrong)) if a != b]
+    require(len(orig) == len(wrong) and diff == [12797], diff)
+    require((orig[12797], wrong[12797]) == (0xC0, 0xB8), "unexpected field offset")
+    verify(src, raw, candidate)
+    verify(src, raw, candidate, check_call=True, reject=True)
+    (trace,) = bridge.model(plan, [midi.EXAMPLE])
+    require(trace["result"] == 2 and trace["output"][2::7] == [3, 4], trace)
+    compare_native(candidate, midi.EXAMPLE, trace)
+    return {"changed_file_offset": diff[0], "tracks": trace["output"][2::7]}
+
+
 def ranking(compiler, work):
     src = HERE / "examples/rank.ruex"
     raw = work / "rank/candidate.bin"
@@ -206,7 +226,8 @@ def ranking(compiler, work):
         install(mutated, raw, reject=True)
     linked = install(job, raw)
     verify(src, raw, linked, check_call=True)
-    # None of the following edits touch either checked instruction range.
+    bad_score = wrong_field(compiler, work, src, raw, linked)
+    # None of the following edits touch a checked instruction range.
     # Verify the file header, entry, RX flags, load size, RW mapping,
     # non-executable stack and length independently of the CPU model.
     damaged = work / "corrupt-elf"
@@ -224,6 +245,27 @@ def ranking(compiler, work):
         image[13270 + pos] ^= 8
         corrupt.write_bytes(image)
         verify(src, raw, corrupt)
+        verify(src, raw, corrupt, check_call=True, reject=True)
+    # Prologue, zeroing, guard, lookup, stride, addition, carry, increment,
+    # backward branch, result, argument setup and the call to energy.
+    faults = (
+        0x3143,
+        0x3163,
+        0x31D0,
+        0x31E4,
+        0x31F3,
+        0x3217,
+        0x321A,
+        0x3237,
+        0x323C,
+        0x324A,
+        0x33AD,
+        0x33C4,
+    )
+    for pos in faults:
+        image = bytearray(linked.read_bytes())
+        image[pos] ^= 1
+        corrupt.write_bytes(image)
         verify(src, raw, corrupt, check_call=True, reject=True)
     base = midi.EXAMPLE
     rows = list(midi.cases())
@@ -243,6 +285,8 @@ def ranking(compiler, work):
     sample = traces[rows.index(base)]
     return {
         "rejected_caller_mutations": 6,
+        "rejected_score_mutations": len(faults),
+        "rejected_wrong_field": bad_score,
         "rejected_layout_mutations": 7,
         "corpus": count,
         "one_bit_edits": len(rows) - count,

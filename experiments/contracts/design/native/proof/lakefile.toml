@@ -3,7 +3,7 @@ defaultTargets = ["Certificate", "rue-validate", "rue-challenge"]
 
 [[lean_lib]]
 name = "Certificate"
-roots = ["Literals", "Source", "X86", "Correct", "Validate", "Layout", "Examples", "Call"]
+roots = ["Literals", "Source", "X86", "Correct", "Validate", "Layout", "Examples", "Call", "Score"]
 
 [[lean_exe]]
 name = "rue-validate"

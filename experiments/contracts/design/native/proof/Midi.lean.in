@@ -22,3 +22,34 @@ theorem checked_call (f : Frame) (s : State) {image : Bytes}
 
 #print axioms checked_call
 end Replay
+
+namespace Replay
+open Kernel Kernel.X86
+
+set_option maxRecDepth 16384
+set_option maxHeartbeats 4000000
+
+def energyBytes := fileBytes% "energy.bin"
+def setupBytes := fileBytes% "prepare.bin"
+theorem known_energy : energyBytes = Score.code := by rfl'
+theorem known_setup : setupBytes = Score.caller := by rfl'
+
+/-- Same sampled image, now including the loop over borrowed attacks. -/
+theorem checked_score (h : Score.Heap) (f : Call.Frame) (scratch : Score.Slots)
+    (s : State) {image : Bytes}
+    (body : (image.drop 4096).take code.length = code)
+    (site : (image.drop Call.midiPC).take 40 = caller)
+    (energy : (image.drop Score.start).take Score.code.length = energyBytes)
+    (prep : (image.drop Score.site).take Score.caller.length = setupBytes)
+    (limit : (h (f 112).val).length ≤ 8192) :
+    ∃ out, Score.runAt h f scratch s image = some (Call.midiPC + 40, out) ∧
+      (out 184).val = Examples.wins (h (f 112).val).length
+        (Score.total (h (f 112).val)) (f 48).val (f 64).val ∧
+      out 48 = f 48 ∧ out 64 = f 64 := by
+  rw [known_code] at body
+  apply Score.decision _ _ _ _ _ _ limit
+  · simp [Score.matchesScore, energy, prep, known_energy, known_setup]
+  · simp [Call.matchesMidi, site, known_site, body]
+
+#print axioms checked_score
+end Replay
