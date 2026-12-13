@@ -2015,10 +2015,12 @@ assignment to it or a move of it is caught by the "loaned in `Λ`" premises of
 through the result is rejected against an exclusive result, in either order.
 Such a use is a `borrow` argument or `borrow self` receiver, a plain read
 (`two(p.d.v, p.cm().get())`), a compare, or an address formation
-(`@raw`/`@raw_mut`/`@field_ptr`). The calculus states the `borrow`-argument and
-receiver cases as entries. It does not yet state the read case in core:5.4:2,
-which forbids moving and (under a shared loan) mutating but says nothing about
-reading under an exclusive loan (RUE-2662). A conflict between a result's
+(`@raw`/`@raw_mut`/`@field_ptr`). The calculus states the `borrow`-argument,
+receiver, and compare cases as loans; the compare loan (core:5.4:7) is scoped
+to the compare itself. Two cases are unstated. Reads are unstated because
+core:5.4:2 forbids moving and (under a shared loan) mutating, but says nothing
+about reading under an exclusive loan (RUE-2662). Address formation is unstated
+because it is not yet in the core. A conflict between a result's
 attributed use and another argument of the same call, as in
 `use(borrow v.get_ref(i), inout v)`, is still rejected: the result's entry in
 `Λ_expr` and the call's `(root(v), exclusive)` entry are inconsistent. The
