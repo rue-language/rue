@@ -2,7 +2,7 @@
 // including for unmarked functions. No instruction may be trusted until
 // a separate proof establishes safety and checks the exact encoding.
 
-// The core validator admits only arithmetic and comparison operators.
+// Infix expressions admit only arithmetic and comparison operators.
 fn plan_opcode(op:u64)->u64 no_panic ensures result <= 37 {
     if op == 43 { return 16; } // +
     if op == 45 { return 17; } // -
@@ -17,8 +17,25 @@ fn plan_opcode(op:u64)->u64 no_panic ensures result <= 37 {
     37 // >=
 }
 
+// The call consumes argument values in source order. Each argument has
+// the caller's original lexical environment, including nested calls.
+fn plan_args!(borrow out:Console, borrow db:[Node], first:u64, scope:u64, arg:u64)->u64 {
+    if arg == 0 { return 0; }
+    let a = db[arg];
+    let value = plan_expr!(borrow out, borrow db, first, scope, a.x);
+    plan_args!(borrow out, borrow db, first, scope, a.y)
+}
+
+fn plan_call!(borrow out:Console, borrow db:[Node], first:u64, scope:u64, e:Node)->u64 {
+    let args = plan_args!(borrow out, borrow db, first, scope, e.y);
+    out.write!(5);
+    let ordinal = elf_le!(borrow out, core_ordinal(borrow db, e.x, 1), 8);
+    elf_le!(borrow out, db[e.x].y, 8)
+}
+
 fn plan_expr!(borrow out:Console, borrow db:[Node], first:u64, scope:u64, id:u64)->u64 {
     let e = db[id];
+    if e.op == 15 { return plan_call!(borrow out, borrow db, first, scope, e); }
     if e.op <= 11 {
         let value = if e.op == 10 {
             out.write!(1);

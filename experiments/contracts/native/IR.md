@@ -94,6 +94,14 @@ The [plan emitter](plan.ruex) runs after the same validation as `core`. Its stdo
 
 The encoding of a branch is the opcode followed by the full yes block, the full no block and the enclosing continuation. The program starts with the parameter slots in declaration order and an empty operand stack. The contract travels separately from the bytes. See [Plan.lean](../formal/RueGold/Plan.lean) for the executable decoder, machine and round-trip theorem.
 
+## Calls in word code
+
+`call-core FILE NAME` extends the scalar export with `["call", target, [arg, …]]`. Number the production functions from zero in declaration order, counting unexported functions too. Type declarations and definitions inside `spec` blocks do not count. Forward references and repeated edges use the same index. The selected function and referenced signatures must be pure `no_panic` scalar functions. The command stops at each callee's signature.
+
+`call-plan FILE NAME` emits the arguments left to right followed by byte 5, the target index and argument count, each operand an eight-byte little-endian unsigned integer. A call consumes exactly those operands from the stack, preserving earlier values. It runs the callee with fresh parameter slots in declaration order and an empty operand stack, then pushes its single result. No arguments means no pops. The [machine proof](../formal/link/RueLink/Machine.lean) covers the encoding, decoding and execution of these bytes.
+
+A single export cannot establish that dependencies are safe or that there is no cycle. [Linking](../formal/link/README.md) checks the entire reachable graph, including edges in dead branches. The existing `core` and `plan` modes still reject calls.
+
 ## Pass entry points
 
 Each checking pass returns 1 for success and 0 after recording the first error via `invalid!(inout db, at, code)`. [Diagnostic messages](diagnostic.ruex) group errors by pass. Codes 100–199 cover declarations, 200–299 parsing, 300–399 types and effects, 400–499 contracts, 500 specialization limits and 600–699 specifications.

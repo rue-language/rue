@@ -1,24 +1,46 @@
 // Export only the checked scalar fragment. Find the first unsupported
 // expression before writing any JSON or plan bytes, including in dead branches.
-fn core_unsupported_pair(borrow db:[Node], left:u64, right:u64)->u64 {
-    let bad = core_unsupported(borrow db, left);
+fn core_unsupported_pair(borrow db:[Node], calls:u64, left:u64, right:u64)->u64 {
+    let bad = core_unsupported(borrow db, calls, left);
     if bad != 0 { return bad; }
-    core_unsupported(borrow db, right)
+    core_unsupported(borrow db, calls, right)
 }
 
-fn core_unsupported(borrow db:[Node], id:u64)->u64 {
+fn core_unsupported(borrow db:[Node], calls:u64, id:u64)->u64 {
     let e = db[id];
     if e.ty != 0 { return id; }
     if e.op == 10 { return 0; }
     if e.op == 11 { return 0; }
-    if e.op == 20 { return core_unsupported_pair(borrow db, e.y, e.z); }
-    if parse_precedence(e.op) != 0 { return core_unsupported_pair(borrow db, e.x, e.y); }
+    if e.op == 15 {
+        return if calls == 0 { id } else {
+            if core_signature(borrow db, e.x, 1) == 0 { id }
+            else { core_unsupported_args(borrow db, e.y) }
+        };
+    }
+    if e.op == 20 { return core_unsupported_pair(borrow db, calls, e.y, e.z); }
+    if parse_precedence(e.op) != 0 { return core_unsupported_pair(borrow db, calls, e.x, e.y); }
     if e.op != 17 { return id; }
     let test = db[e.x];
     if parse_comparison(test.op) == 0 { return e.x; }
-    let bad = core_unsupported_pair(borrow db, test.x, test.y);
+    let bad = core_unsupported_pair(borrow db, calls, test.x, test.y);
     if bad != 0 { return bad; }
-    core_unsupported_pair(borrow db, e.y, e.z)
+    core_unsupported_pair(borrow db, calls, e.y, e.z)
+}
+
+// Check the argument expressions but stop at the callee interface.
+// Linking checks the bodies of all reachable functions separately.
+fn core_unsupported_args(borrow db:[Node], arg:u64)->u64 {
+    if arg == 0 { return 0; }
+    let bad = core_unsupported(borrow db, 1, db[arg].x);
+    if bad != 0 { return bad; }
+    core_unsupported_args(borrow db, db[arg].y)
+}
+
+// The declaration directory contains the types followed by the production
+// functions. Name resolution has already established that target is a function.
+fn core_ordinal(borrow db:[Node], target:u64, i:u64)->u64 {
+    if db[i].op == 3 { return target - i; }
+    core_ordinal(borrow db, target, i + 1)
 }
 
 // Locals form a stack on top of the parameters in declaration order.
@@ -27,6 +49,26 @@ fn core_slot(borrow db:[Node], first:u64, scope:u64, slot:u64)->u64 {
     if db[scope].op != 7 { return slot - first; }
     if scope == slot { return 0; }
     1 + core_slot(borrow db, first, db[scope].x, slot)
+}
+
+fn core_args!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], first:u64, scope:u64, arg:u64)->u64 {
+    if arg == 0 { return 0; }
+    let a = db[arg];
+    let value = core_expr!(borrow out, borrow source, borrow tokens, borrow db, first, scope, a.x);
+    if a.y == 0 { return 0; }
+    out.write!(",");
+    core_args!(borrow out, borrow source, borrow tokens, borrow db, first, scope, a.y)
+}
+
+fn core_call!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], first:u64, scope:u64, e:Node)->u64 {
+    out.write!("[\"call\",");
+    let ordinal = asm_num!(borrow out, core_ordinal(borrow db, e.x, 1));
+    out.write!(",[");
+    let args = core_args!(borrow out, borrow source, borrow tokens, borrow db, first, scope, e.y);
+    out.write!("]]");
+    0
 }
 
 // Both arithmetic and guards start with an operator and two operands.
@@ -55,6 +97,9 @@ fn core_infix!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
 fn core_expr!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
               borrow db:[Node], first:u64, scope:u64, id:u64)->u64 {
     let e = db[id];
+    if e.op == 15 {
+        return core_call!(borrow out, borrow source, borrow tokens, borrow db, first, scope, e);
+    }
     let emitted = if e.op <= 11 {
         let value = if e.op == 10 {
             out.write!("[\"lit\",");
@@ -78,11 +123,12 @@ fn core_expr!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     0
 }
 
-fn core_signature(borrow db:[Node], id:u64)->u64 {
-    // The only permitted flag is no_panic.
+fn core_signature(borrow db:[Node], id:u64, calls:u64)->u64 {
+    // The only permitted flag is no_panic. It is required for linked code.
     let flags = db[id].aux;
-    if flags >= 4 { return 0; }
-    if flags % 2 != 0 { return 0; }
+    if flags == 2 { return pure_signature(borrow db, id); }
+    if flags != 0 { return 0; }
+    if calls != 0 { return 0; }
     pure_signature(borrow db, id)
 }
 
@@ -90,12 +136,14 @@ fn core!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow 
     let id = find_export(borrow source, borrow tokens, borrow db, 1);
     if id == 0 { return report!(borrow out, borrow source, borrow tokens, 0, 222); }
     let f = db[id];
-    if core_signature(borrow db, id) == 0 {
+    let mode = request_mode(borrow source);
+    let calls = if mode >= 10 { 1 } else { 0 };
+    if core_signature(borrow db, id, calls) == 0 {
         return report!(borrow out, borrow source, borrow tokens, f.at, 107);
     }
-    let bad = core_unsupported(borrow db, f.z);
+    let bad = core_unsupported(borrow db, calls, f.z);
     if bad != 0 { return report!(borrow out, borrow source, borrow tokens, db[bad].at, 108); }
-    if request_mode(borrow source) == 9 { return plan!(borrow out, borrow db, f); }
+    if mode % 2 == 1 { return plan!(borrow out, borrow db, f); }
     out.write!("{\"function\":");
     let name = json_name!(borrow out, borrow source, tokens[f.at]);
     out.write!(",\"no_panic\":");

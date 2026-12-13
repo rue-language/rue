@@ -246,6 +246,79 @@ fn f(a:u64, b:u64)->u64 no_panic {
             plan = subprocess.run([self.stage, "plan", self.input, "f"], capture_output=True, timeout=5)
             self.assertEqual((plan.returncode, plan.stdout, plan.stderr), (1, run.stdout, b""))
 
+    def test_call_exports_preserve_ordinals_slots_and_evaluation_order(self):
+        self.input.write_text("""
+struct Info { x:u64 }
+enum E { Empty }
+fn origin()->u64 no_panic {37}
+fn selected(a:u64,b:u64)->u64 no_panic {
+    let x = b;
+    let y = forward(origin(), x, a);
+    forward(y, forward(x,b,origin()), a)
+}
+fn generic<T>(v:T)->T no_panic {v}
+fn skip()->u64 {0}
+fn forward(i:u64,j:u64,k:u64)->u64 no_panic {j}
+spec selected { fn selected(x:u64,y:u64)->u64 no_panic {y} }
+""")
+        # Structs and enums do not count. Generic and unmarked functions
+        # still occupy ordinals even though they cannot be called here.
+        v = lambda i: ["var", i]
+        origin = ["call", 0, []]
+        forward = lambda *args: ["call", 4, list(args)]
+        core = json.loads(self.compiler.request("call-core", self.input, "selected"))
+        self.assertEqual(core["body"], ["let", v(1), ["let", forward(origin, v(0), v(1)),
+                         forward(v(0), forward(v(1), v(3), origin), v(2))]])
+
+        load = lambda i: b"\x02" + i.to_bytes(8, "little")
+        nullary = b"\x05" + bytes(16)
+        ternary = b"\x05" + (4).to_bytes(8, "little") + (3).to_bytes(8, "little")
+        expected = (load(1) + b"\x03" + nullary + load(0) + load(1) + ternary + b"\x03"
+                    + load(0) + load(1) + load(3) + nullary + ternary + load(2) + ternary
+                    + bytes([4, 4, 0]))
+        plan = subprocess.check_output([self.stage, "call-plan", self.input, "selected"], timeout=5)
+        self.assertEqual(plan, expected)
+        for mode in ("core", "plan"):
+            old = subprocess.run([self.stage, mode, self.input, "selected"], capture_output=True, timeout=5)
+            self.assertEqual(old.returncode, 1)
+            self.assertRegex(old.stdout, rb"^error 108 ")
+            for name in ("origin", "forward"):
+                normal, linked = (subprocess.check_output([self.stage, command, self.input, name], timeout=5)
+                                  for command in (mode, "call-" + mode))
+                self.assertEqual(normal, linked)
+
+    def test_call_exports_stop_at_the_callee_interface(self):
+        self.input.write_text("""
+fn f()->u64 no_panic { g() }
+fn g()->u64 no_panic { let a:[u64] = [42]; a[0] }
+""")
+        core = json.loads(self.compiler.request("call-core", self.input, "f"))
+        self.assertEqual(core["body"], ["call", 1, []])
+        for mode in ("call-core", "call-plan"):
+            run = subprocess.run([self.stage, mode, self.input, "g"], capture_output=True, timeout=5)
+            self.assertEqual(run.returncode, 1)
+            self.assertRegex(run.stdout, rb"^error 108 ")
+
+    def test_call_exports_reject_unsupported_signatures_and_dead_arguments(self):
+        for code, src in [
+            (107, "fn f()->u64 {0}"),
+            (107, "fn f<T>(x:T)->T no_panic {x}"),
+            (107, "fn f!(borrow o:Console)->u64 no_panic {o.print!(0);0}"),
+            (108, "fn f()->u64 no_panic {if 0==1 {g()} else {0}} fn g()->u64 {0}"),
+            (108, "fn f()->u64 no_panic {if 0==1 {g(id(0))} else {0}} "
+                  "fn g(x:u64)->u64 no_panic {x} fn id<T>(x:T)->T no_panic {x}"),
+            (108, "struct R {x:u64} fn f()->u64 no_panic {if 0==1 {g(R{x:1})} else {0}} "
+                  "fn g(r:R)->u64 no_panic {r.x}"),
+            (108, "struct R {x:u64} fn f()->u64 no_panic {if 0==1 {g(R{x:1}.x)} else {0}} "
+                  "fn g(x:u64)->u64 no_panic {x}"),
+        ]:
+            self.input.write_text(src)
+            for mode in ("call-core", "call-plan"):
+                run = subprocess.run([self.stage, mode, self.input, "f"], capture_output=True, timeout=5)
+                self.assertEqual(run.returncode, 1)
+                self.assertRegex(run.stdout, rb"^error %d at byte [0-9]+, .+\n$" % code)
+                self.assertEqual(run.stderr, b"")
+
     def test_build_refuses_symlinks_and_input_collisions(self):
         out = self.work / "unsafe"
         out.mkdir()
