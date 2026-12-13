@@ -1877,6 +1877,42 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         }
     }
 
+    /// The root variable of a by-ref call argument's place: a variable or a
+    /// field/index chain over one, or an accessor-call place chain
+    /// (ADR-0062), which borrows the accessor receiver's root. The single
+    /// classification shared by the plain `borrow`/`inout` path and the
+    /// `str`/slice view-coercion paths (RUE-2664).
+    fn byref_arg_place_root(&self, arg: &RirCallArg, ctx: &AnalysisContext) -> CompileResult<Spur> {
+        match root_variable_of(self.body_rir_ref(), arg.value) {
+            Some(root) => Ok(root),
+            None => self
+                .place_root_with_accessors(arg.value, ctx)
+                .ok_or_else(|| {
+                    require_byref_place_arg(self.body_rir_ref(), arg)
+                        .expect_err("argument without a place root fails the byref check")
+                }),
+        }
+    }
+
+    /// Trace a by-ref argument's place with its root and borrow-place
+    /// identity published, so an accessor loan on the argument's own spine
+    /// is the enclosing use of that result and not a sibling shared access
+    /// (spec 6.6:10, RUE-2661, RUE-2664).
+    fn trace_borrow_arg_place(
+        &mut self,
+        air: &mut Air,
+        arg: &RirCallArg,
+        root: Spur,
+        ctx: &mut AnalysisContext,
+    ) -> CompileResult<Option<PlaceTrace>> {
+        let prev_byref_root = ctx.ownership.byref_arg_root.replace(root);
+        let prev_borrow_place = ctx.ownership.borrow_arg_place.replace(arg.value);
+        let trace = self.try_trace_place(arg.value, air, ctx);
+        ctx.ownership.byref_arg_root = prev_byref_root;
+        ctx.ownership.borrow_arg_place = prev_borrow_place;
+        trace
+    }
+
     /// Whether `accessor` is an accessor call on the place spine of
     /// `place`: `place` itself, or reached from it through field, index and
     /// accessor-receiver links. Index operands and accessor arguments are not
@@ -8930,21 +8966,7 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
             let byref_root = if !elaborates_borrow && (arg.is_inout() || arg.is_borrow()) {
                 // A `borrow` argument may be an accessor-call place chain
                 // (ADR-0062): it borrows the accessor receiver's root.
-                let root = match root_variable_of(self.body_rir_ref(), arg.value) {
-                    Some(root) => root,
-                    None => match self
-                        .place_root_with_accessors(arg.value, ctx)
-                        .filter(|_| arg.is_borrow() || arg.is_inout())
-                    {
-                        Some(root) => root,
-                        None => {
-                            return Err(require_byref_place_arg(self.body_rir_ref(), &arg)
-                                .expect_err(
-                                    "argument without a place root fails the byref check",
-                                ));
-                        }
-                    },
-                };
+                let root = self.byref_arg_place_root(&arg, ctx)?;
                 if arg.is_inout()
                     && !ctx.locals.contains_key(&root)
                     && ctx
@@ -9162,10 +9184,8 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         if !arg.is_borrow() {
             return Err(CompileError::new(ErrorKind::BorrowKeywordMissing, span));
         }
-        let root = require_byref_place_arg(self.body_rir_ref(), arg)?;
-        let prev_byref_root = ctx.ownership.byref_arg_root.replace(root);
-        let trace = self.try_trace_place(arg.value, air, ctx);
-        ctx.ownership.byref_arg_root = prev_byref_root;
+        let root = self.byref_arg_place_root(arg, ctx)?;
+        let trace = self.trace_borrow_arg_place(air, arg, root, ctx);
         let trace = trace?.ok_or_else(|| CompileError::new(ErrorKind::BorrowNonLvalue, span))?;
 
         let arr_ty = trace.result_type();
@@ -9309,10 +9329,8 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         if !self.borrow_operand_names_place(arg.value, ctx) {
             return self.elaborate_borrow_str_operand(air, arg, str_ty, ctx);
         }
-        let root = require_byref_place_arg(self.body_rir_ref(), arg)?;
-        let prev_byref_root = ctx.ownership.byref_arg_root.replace(root);
-        let trace = self.try_trace_place(arg.value, air, ctx);
-        ctx.ownership.byref_arg_root = prev_byref_root;
+        let root = self.byref_arg_place_root(arg, ctx)?;
+        let trace = self.trace_borrow_arg_place(air, arg, root, ctx);
         let trace = trace?.ok_or_else(|| CompileError::new(ErrorKind::BorrowNonLvalue, span))?;
 
         let src_ty = trace.result_type();
