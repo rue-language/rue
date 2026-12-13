@@ -1321,7 +1321,7 @@ fn select_target(
             "no-resolved-name",
             format!("the compiler records no resolved name at {path}:{offset} (token `{token}`)"),
         )
-        .with(json!({"hint": "type names, named constants, module bindings and match-pattern variants are not yet resolved by these tools; unanalysed bodies (not reached from main or a test) have no resolution"})));
+        .with(json!({"hint": "named constants (inlined by analysis) and members of structs built by type functions are not resolved by these tools, and bodies no root reaches (not called from main or a test) have no resolution"})));
     }
     let name = arguments
         .get("name")

@@ -619,7 +619,44 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         .get("limit")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_LIMIT, |limit| limit as usize);
+    for key in ["paths", "exclude"] {
+        let entries = arguments
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        if entries
+            .clone()
+            .any(|entry| entry.as_str().is_none_or(str::is_empty))
+        {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!("{key} entries must be non-empty paths"),
+            ));
+        }
+    }
     with_program(root, |program, analysis, timing| {
+        // An entry that selects no file is a mistake, not an empty filter.
+        for key in ["paths", "exclude"] {
+            for entry in arguments
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !analysis
+                    .files
+                    .iter()
+                    .any(|info| info.editable && std::path::Path::new(&info.path).ends_with(entry))
+                {
+                    return Err(Refusal::new(
+                        "no-such-path",
+                        format!("{key} entry `{entry}` matches no file of the program"),
+                    ));
+                }
+            }
+        }
         let mut matches: Vec<Match> = Vec::new();
         for info in analysis.files.iter().filter(|info| info.editable) {
             if !path_selected(&info.path, arguments) {
