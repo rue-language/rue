@@ -67,9 +67,15 @@ pub(crate) struct DurableComptimeHost<'a, A: DurableComptimeHostAuthority + ?Siz
     /// to, by canonical identity (RUE-2589). Presentation only.
     anonymous_bindings: std::collections::BTreeMap<crate::AnonymousNominalKey, Arc<str>>,
     /// Anonymous structs whose `Self` this host has issued and whose fields
-    /// are still resolving. A bounded constructor applied to one of them
-    /// would have to decide whether a type conforms before its declaration
-    /// is complete, which the language does not yet define (RUE-2620).
+    /// are still resolving. A bounded constructor applied directly to one of
+    /// them is not supported yet: what `Self` means for a bound there is an
+    /// open language question (RUE-2620).
+    ///
+    /// An entry is removed only when the struct completes. It is
+    /// intentionally left in place on error and `NotReady` paths: the host
+    /// is built per durable root evaluation (`evaluate_durable_comptime_root`),
+    /// so a root that fails or is not ready drops the whole set, and a retry
+    /// starts from a fresh host.
     anonymous_self_under_construction: std::collections::BTreeSet<crate::AnonymousNominalKey>,
 }
 
@@ -685,9 +691,11 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
 
     /// Reject a bounded constructor parameter whose argument is an anonymous
     /// struct still being declared (`n: Opt(Self)` inside
-    /// `const I = struct { ... }`). Whether such a type satisfies an
-    /// interface bound before its declaration completes is not yet defined
-    /// (RUE-2620), so the call is reported instead of reduced.
+    /// `const I = struct { ... }`). This is not supported yet (RUE-2620),
+    /// so the call is reported instead of reduced. Only a direct argument is
+    /// caught; a bound reached through an unbounded forwarding constructor
+    /// (`W(Self)` with `fn W(comptime T: type) -> type { Opt(T) }`) is
+    /// checked as an ordinary requirement.
     fn bounded_self_under_construction(
         &self,
         admission: &super::lifecycle::DurableComptimeCallableAdmission,
@@ -731,7 +739,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
                     &site,
                     rue_error::ErrorKind::ComptimeEvaluationFailed {
                         reason: format!(
-                            "`Self` cannot be an argument to `{callee}` here: parameter `{}` is bounded by `{bounds}`, and `Self` names the anonymous struct still being declared, whose conformance cannot be checked until its declaration is complete",
+                            "`Self` cannot be an argument to `{callee}` here: parameter `{}` is bounded by `{bounds}`, and passing it the anonymous struct still being declared (`Self`) directly is not supported yet",
                             parameter.name
                         ),
                     },
