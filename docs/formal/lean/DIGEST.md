@@ -27457,8 +27457,8 @@ Val.ints [] = some []
 
 `@dbg`'s operand domain: the values §6.12's rendering is defined on —
 an integer, a float or a `bool` (§5.8's (Dbg) types the operand
-`Ty.observable`; the compiler accepts integer, `bool` and `String` and nothing
-else) (helper).
+`Ty.observable`; the compiler accepts integer, float, `bool` and string
+operands and nothing else) (helper).
 
 ```lean
 def RueCore.Val.observable : Val → Bool
