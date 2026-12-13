@@ -659,11 +659,71 @@ def std_copy_tests(directory):
         close(process)
 
 
+UNRESOLVED_SOURCE = """fn trace(a: i32, b: i32) -> i32 {
+    a * 10 + b
+}
+
+fn run(comptime k: i32, v: i32) -> i32 {
+    if k == 1 { trace(v, 1) } else { trace(1, v) }
+}
+
+fn mix(comptime a: i32, comptime b: i32) -> i32 {
+    a - b
+}
+
+fn inc(comptime n: i32) -> i32 {
+    n + 1
+}
+
+struct R { a: i32, b: i32 }
+
+fn main() -> i32 {
+    let c = comptime { mix(10, 4) };
+    let xs: [i32; inc(2)] = [1, 2, 3];
+    let mut r = R { a: 0, b: 0 };
+    r.b = 2;
+    run(1, 5) + c + xs[0] + r.b
+}
+"""
+
+
+def unverified_reasons(result):
+    return [row[-1] for rows in result.get("unverified", {}).get("sites", {}).values() for row in rows]
+
+
+def unresolved_position_tests(process, directory):
+    """Same-named tokens analysis never resolved, even inside an analysed body, are unverified."""
+    root = str(write_program(directory, "unresolved", {"main.rue": UNRESOLVED_SOURCE}) / "main.rue")
+    # The pruned `else` branch of `run` (instantiated only with k = 1), a
+    # `comptime` block, an array length, and a parameter in the pruned branch.
+    for request_id, selector, sites in [
+        ("pruned-branch", {"name": "trace"}, 1),
+        ("comptime-block", {"name": "mix"}, 0),
+        ("array-length", {"name": "inc"}, 0),
+        ("pruned-param", {"path": root, "line": 5, "column": 25}, 1),
+    ]:
+        result = program_call(process, request_id, "references", dict(root=root, **selector))
+        assert result["count"] == sites and unverified_reasons(result) == ["unresolved"], result
+    result = program_call(process, "pruned-rename", "rename", {"root": root, "name": "trace", "newName": "trace2"})
+    assert result["refused"] == "unverified-sites", result
+    result = program_call(process, "comptime-signature", "change-signature", {
+        "root": root, "changes": [{"name": "mix", "params": ["b", "a"]}], "commit": True,
+    })
+    assert result["refused"] == "unverified-sites", result
+    assert pathlib.Path(root).read_text(encoding="utf-8") == UNRESOLVED_SOURCE
+    # A field assignment is a resolved write of the field's own name token.
+    result = program_call(process, "field-write", "references", {"root": root, "name": "R.b"})
+    assert unverified_reasons(result) == [], result
+    rows = next(iter(result["sites"].values()))
+    assert [row[:2] + row[-1:] for row in rows] == [[22, 27, "init"], [23, 7, "write"], [24, 31, "read"]], rows
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         rename_capture_tests(process, directory)
         foreign_file_tests(process, directory)
+        unresolved_position_tests(process, directory)
         std_copy_tests(directory)
     close(process)
 

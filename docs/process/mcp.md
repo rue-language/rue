@@ -104,7 +104,9 @@ Every fact comes from the compiler:
 Uses the compiler does not record are never reported as references. Same-named
 identifier tokens in positions where a use of the target could be written, but
 that the compiler did not resolve (bodies no root reaches, named constants,
-casts), are listed separately as `unverified`. Strings and comments are never
+casts, and inside analysed bodies, branches a comptime condition pruned,
+`comptime` blocks, array lengths and type positions), are listed separately
+as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse when any unverified site
 exists unless the caller passes `unverified: "include"` or `"skip"`.
 
