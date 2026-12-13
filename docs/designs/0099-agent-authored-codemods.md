@@ -31,12 +31,14 @@ ADR-0085, and needs ADR-0071's feature-admission statement; these are set
 out under
 [Relationship to accepted decisions](#relationship-to-accepted-decisions).
 
-At a maintainer's request, a measurement prototype of Phase 2 (the
-parser-built lossless tree) is being built ahead of acceptance under
-RUE-2676, so that its performance impact is measured rather than estimated.
-The prototype exists to produce numbers. It does not merge to trunk unless
-this ADR is accepted and either the ADR-0071 gate holds or the maintainers
-have ruled on open question 1.
+At a maintainer's request, Phase 2 (the parser-built lossless tree) was
+measured ahead of acceptance under RUE-2676 and then landed. On 2026-12-13 a
+maintainer ruled on open question 1 for now: the parser builds the full tree
+on every parse, and its parse-time and peak-memory costs are accepted. The
+measurements and the cost of the shipped tree are in
+[Costs and what they buy](#costs-and-what-they-buy). The tree is an unstable
+internal surface; nothing in the compile pipeline reads it. Acceptance of the
+rest of this ADR is still open.
 
 Tracked by the Linear project **Agent-authored codemods** under the RUE-2673
 epic. It would ratify the direction captured in RUE-505.
@@ -383,7 +385,7 @@ Check layer.
 | Authoring language | Rue first; a protocol underneath serves other languages |
 | How a codemod executes | A native program that is a typed client of the daemon protocol. Codemods need the daemon, which is opt-in today |
 | Interface priority | MCP first. The language server becomes another client of the same facts later |
-| Syntax tree | Prototype the parser building the full lossless tree on every parse, and measure it in the ADR-0071 regime. Trivia in a side table keyed by token, with the full tree materialized on demand, is the fallback. Which one ships is decided on the numbers (open question 1) |
+| Syntax tree | The parser builds the full lossless tree on every parse (decided 2026-12-13, for now; see [Costs and what they buy](#costs-and-what-they-buy)). A compact tree, a token side table, and a trivia-only table were measured and remain the fallbacks |
 | Query power | Patterns plus loops in Rue. Recursive, Datalog-style queries only when a library entry needs them |
 | Patterns | Run-time strings. Compile-time checking is wanted but open (question 3) |
 | Behaviour | Codemods may change behaviour, through declared deltas and output that leads with the change. Which checks gate a commit by default is open (question 2) |
@@ -414,19 +416,45 @@ trusted in a new revision without resolution, and resolution can answer
 **ADR-0071 (performance contract).** Section 5 says a clock regression is
 not acceptable and the limit is never relaxed automatically. P1 puts more
 work in parsing, which shares a 25 ms planning budget with source
-discovery, loading, and lexing. Open question 1 is
-therefore whether the lossless tree fits inside the existing gate, and if it
-does not, whether the side table does, or whether the maintainers want to
-grant an explicit exception. This proposal does not assume an exception.
-Section 10 requires a feature-admission statement. For P1 the expected
-shape is: cost driven by source bytes and token count; linear time and
-space; owned by the existing parse query, with per-file invalidation; no
-whole-program scan and no peer path; adversarial shapes are comment-heavy
-and trivia-heavy files. Counters and the cold, warm-edit, and memory effects
-are what the RUE-2676 prototype measures, and this section is completed from
-its report before acceptance. P2 and P8 need the same statement before their
-phases start; their main cost is retained state per fork and per handle
-table.
+discovery, loading, and lexing. Open question 1 asked whether the lossless
+tree fits inside the existing gate. A maintainer ruled on 2026-12-13 that its
+cost is accepted for now; the ruling, the measured cost, and what it buys are
+recorded together under
+[Costs and what they buy](#costs-and-what-they-buy). The limit itself was not
+relaxed by this ADR.
+
+Section 10 requires a feature-admission statement. For P1, from the
+[RUE-2676 measurement note](../notes/rue-2676-lossless-syntax-tree-measurement.md):
+
+- **Input dimensions:** source bytes (trivia classification and the tree's
+  copy of the text), tokens (token entries and child references), and
+  recorded productions (nodes). Lattice has 0.95 MB of source, 172,971
+  tokens, 95,824 nodes and 89,035 trivia pieces.
+- **Time:** linear. Each production record is pushed and popped once in the
+  fold, each gap byte is scanned once, span validation is one pass over the
+  tokens, and the parent pass visits each element once.
+- **Space:** a token is 36 bytes (its entry plus a child reference), a
+  node 24 bytes, a trivia piece 12 bytes, and the text is copied once; about
+  10.1 MiB retained for Lattice. The worst case is a file of one-byte tokens
+  with no trivia: about 37× the file, or about 61× if every token were also
+  a node.
+- **Canonical owner and invalidation:** the existing parse query
+  (`compiler.parse-module`, through the shared parse kernel). The tree lives
+  as long as the parsed module and is invalidated per file with it. There is
+  no new query, no whole-program scan, and no peer path.
+- **Adversarial shapes:** comment-heavy and whitespace-heavy files, and long
+  operator chains (one node per operator, bounded by the parser's nesting
+  limit).
+- **Counters:** each parser completion event carries `syntax_nodes`,
+  `syntax_trivia`, `syntax_retained_bytes`, and `syntax_tree_failures`; the
+  compiler's parse work counts `syntax_tree_failures`.
+- **Effects:** cold compile and peak memory as measured in the note. Warm
+  edits pay the edited file's share. Daemon residency raises retained bytes
+  by the tree's charge, which was not measured. Codegen: none; output
+  executables are byte-identical.
+
+P2 and P8 need the same statement before their phases start; their main
+cost is retained state per fork and per handle table.
 
 **ADR-0085 (daemon).** The daemon captures inputs from the filesystem at
 the client boundary, leaves publication to the client, and lists virtual
@@ -441,6 +469,29 @@ not be, since it would inspect syntax and search declarations, so that
 option is not proposed. Compile-time-checked patterns touch ADR-0086 and are
 open question 3.
 
+### Costs and what they buy
+
+Every primitive in this ADR that adds work to the compile path is admitted
+on its benefit to agents, not only on its cost. Each one gets a row here.
+Its cost is measured the way the RUE-2676 note measures the tree, and its
+benefit is measured by the agent-effectiveness evals, so the two are read
+together.
+
+| What was decided | Measured cost | What it buys | Measured benefit |
+| --- | --- | --- | --- |
+| The parser builds the full lossless tree on every parse (P1). Decided by a maintainer on 2026-12-13, for now and revisitable. | Parser time on Lattice 5.0 → 9.4 ms (+4.4 ms, of which 4.1 ms builds the tree); source-and-parse step +5.8 ms (+7.4%) at one worker, +6.6 ms (+8.8%) at automatic workers. Peak memory +12.1 MiB (+2.7%) at one worker and +12.4 MiB (+2.8%) at automatic workers by `time -l`; the scaling runner reads up to +16.5 MiB (+3.6%) at one worker. Output byte-identical. The recording hooks are part of this cost; nothing consumes the tree yet. Local Apple M1 Max, paired against trunk; see the [RUE-2676 note](../notes/rue-2676-lossless-syntax-tree-measurement.md). | Every byte of every file is reachable from a typed tree with comments and layout attached, so a tool can find a node from a position, rewrite it, and write the file back without losing anything it did not touch. P2 to P8 build on it: handles, facts, patterns, edits, and forks all start from a node. | Pending. The agent-effectiveness evals are in progress. They will record task success, tokens, tool calls, and wall time for the same tasks with and without the tools. |
+
+The cost column is a local reading on an Apple M1 Max, not the ADR-0071
+reference regime (x86-64 Linux on GitHub-hosted runners). Reference-regime
+numbers are added here when CI collects them.
+
+If the benefit does not justify a cost, the cheaper alternatives already
+measured are the fallbacks: a compact tree (about the same time, under half
+the memory), a token-and-trivia side table (about two thirds of the build
+time, nodes built on demand), and a trivia-only table (the cheapest to
+build, but every consumer re-lexes and re-parses). Their numbers are in the
+note.
+
 ## Implementation Phases
 
 Each phase ends in a gate the existing test machinery can check. Phases 2 and
@@ -452,12 +503,13 @@ Each phase ends in a gate the existing test machinery can check. Phases 2 and
   check is to apply the suggestions to a copy, recompile, and write only if
   no new diagnostics appear. Gate: `rue fix` is idempotent on every `.rue`
   file in the repository that compiles.
-- [ ] **Phase 2: Parser-built lossless tree (P1)** - RUE-2676. Gate: parsing
+- [x] **Phase 2: Parser-built lossless tree (P1)** - RUE-2676. Gate: parsing
   a file and writing the tree back out reproduces every `.rue` file in the
   repository that lexes, byte for byte, including the fixtures that
   deliberately fail to parse, and the ADR-0071 gate holds or the maintainers
   have ruled on open question 1. This is not the formatter; the canonical
-  printer is RUE-2118.
+  printer is RUE-2118. Landed with the maintainers' ruling on open question 1;
+  the round trip runs as `//crates/rue-parser:syntax-round-trip-test`.
 - [ ] **Phase 3: Handles, facts, and patterns, read-only (P2 to P4, P10)** -
   RUE-2677. Exposed through the Rue module and `rue-mcp`. Gate: a Rue program
   and an agent over MCP can each answer "who calls this", "where is this
@@ -496,8 +548,9 @@ Each phase ends in a gate the existing test machinery can check. Phases 2 and
 ### Negative
 
 - **Parser performance.** The lossless tree sits on the compile path that the
-  ADR-0071 gate measures, and that gate does not allow a clock regression.
-  The side-table fallback exists for this reason.
+  ADR-0071 gate measures. Its cost was accepted by a maintainer for now and
+  is recorded under [Costs and what they buy](#costs-and-what-they-buy); the
+  measured fallbacks exist in case it has to come back down.
 - **Retention cost.** Forks and identity below declarations add retained
   state to a daemon whose memory budget is carefully managed. Fork lifetime
   and count need explicit bounds.
@@ -521,9 +574,13 @@ Each phase ends in a gate the existing test machinery can check. Phases 2 and
 
 ## Open Questions
 
-1. **The lossless tree and the ADR-0071 gate.** Whether the full tree fits
-   inside the existing gate. If not, whether the side table does, or whether
-   an explicit exception is granted and at what number.
+1. **The lossless tree and the ADR-0071 gate.** *Resolved for now
+   (2026-12-13).* The full tree does not fit inside the gate without a
+   ruling: locally it adds about 4.4 ms of parser time and 12 to 16 MiB of peak memory on Lattice (numbers in [Costs and what they buy](#costs-and-what-they-buy)). A maintainer accepted those costs for now.
+   The compact tree, the token side table, and the trivia-only table were
+   measured and remain the fallbacks if the benefit measured under
+   [Costs and what they buy](#costs-and-what-they-buy) does not justify the
+   cost, or if the reference regime reads differently.
 2. **The default check tier.** Which checks gate a behaviour-preserving
    commit by default: static facts and fingerprints only, or affected tests
    as well. Where oracle runs fit, and what a behaviour-changing commit must
