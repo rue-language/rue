@@ -100,9 +100,24 @@ shows why no choice of private invariant rescues the three broken variants.
 
 ## Rerun
 
-`lake exe study` checks 28 + 36 projection-preserving schedules, 6,168 packet
-inputs and 2,048 counter cases, then displays the construction traces.
+`lake exe study` checks 28 + 36 projection-preserving schedules, 18,504 packet
+cases and 2,048 counter cases, then displays the construction traces.
 The packet cases vary stop flag, all 256 replies plus absence, four initial
-head bytes and counts 0, 1 and 3. Other inputs are fixed. The executable
+head bytes, counts 0, 1 and 3 and three left-device inputs. The first
+version used only late writes, which hid changes in initial bytes on
+positive rounds. The review prompted the addition of absent replies and
+partial writes that alternate by sample and offset. Other inputs are fixed. The executable
 compares the monitored requested program, erased version and parity tree
 against the independent spec. General claims above rely on proofs.
+
+## Final review of the claims
+
+An additional fresh reviewer compared the decision and review documents with
+the proofs. They flagged a distinction between handling a query and having
+permission to read a flag. The follow-up [Poll](../PhaseZero/Poll.lean)
+experiment preserves the counterexample. Installing a masking handler and
+asking a question passes the closed-program checker even if no answer affects
+the result. The added authority gate rejects this example without a grant.
+Every program it admits without a grant expands to code that completes with
+the polling primitive replaced by unconditional refusal. The reviewer also
+flagged the fixed late reply, which led to the broader packet sweep above.

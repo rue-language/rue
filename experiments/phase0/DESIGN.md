@@ -1,5 +1,8 @@
 # Choosing a core by trying to break it
 
+This note records the initial one-cell experiment. The [Phase Zero decision](DECISION.md)
+covers the later experiments and supersedes its work plan.
+
 ## Starting hypothesis
 
 Perhaps possession of a single kind of token explains memory, capabilities,
@@ -170,7 +173,10 @@ reentry, interleaving, infinite sessions and cross-thread transfer. One-shot
 use alone cannot establish cleanup if a caller can abandon an operation
 without a protocol for relinquishing its outstanding obligations.
 
-## What to admit next
+## Follow-up tests from this experiment
+
+These questions led to the [region trials](trials/regions.md) and the
+[call-boundary trials](trials/composition-results.md).
 
 Try a single allocation split into two exclusive subranges. Lend one to an
 operation that can suspend. Allow mutation of the other. Make it impossible
