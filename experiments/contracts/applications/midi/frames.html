@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inside one note · Experimental Rue</title>
+<style>
+:root{color-scheme:light;--ink:#102d37;--muted:#405760;--line:#c9d5d4;--teal:#006553}
+*{box-sizing:border-box}
+body{background:#f6f6f0;color:var(--ink);margin:0;font:16px/1.52 system-ui,sans-serif}
+main{max-width:866px;margin:auto;padding:0 clamp(16px,4vw,34px) 48px}
+header,.row,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{margin:28px 0 34px;padding-bottom:20px;border-bottom:1px solid var(--line)}
+header strong{font:bold 26px Georgia,serif;letter-spacing:-1px}
+small,.label,code,pre,.byte,header span{font-family:ui-monospace,Consolas,monospace}
+small,.label,header span{font-size:12px;font-weight:600;letter-spacing:.04em}
+.label,header span{color:var(--teal);text-transform:uppercase}
+h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.06;letter-spacing:-.04em;margin:0 0 14px}
+h1{font-size:clamp(44px,8vw,76px)}
+h2{font-size:clamp(29px,5vw,42px)}
+p{max-width:68ch;margin:9px 0 18px}
+button{font:600 15px system-ui;cursor:pointer;background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:12px;min-height:44px;touch-action:manipulation}
+button:hover{border-color:var(--teal)}
+:focus-visible{outline:3px solid #b73f1c;outline-offset:3px}
+#play{background:var(--teal);color:#fff;border:0;border-radius:24px;padding:11px 19px}
+#play:disabled{opacity:.75}
+.timeline{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:15px 0 12px}
+.timeline button{text-align:left;min-width:0}
+.timeline small{display:block;font-weight:400;margin-top:5px}
+.timeline button[aria-pressed=true]{color:white;background:var(--ink);border-color:var(--ink)}
+.panel{padding:clamp(14px,3vw,24px);border-radius:14px;background:#fff;border:1px solid var(--line)}
+.detail{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+code{font-size:.93em}
+pre{margin:5px 0 0;white-space:pre-wrap;font-size:14px;line-height:1.38;overflow-wrap:anywhere}
+.notes{margin:15px 0;color:var(--muted);font-size:15px}
+#explanation{min-height:50px}
+hr{margin:20px 0;border:0;border-top:1px solid var(--line)}
+.bytes{display:grid;grid-template-columns:repeat(13,1fr);gap:4px;margin:16px 0 12px}
+.byte{display:block;text-align:center;padding:8px 0;font-size:16px;font-weight:600;border-radius:5px}
+.byte small{display:block;color:inherit;font-size:10px;opacity:.75;font-weight:400}
+.tag{background:#dcdefc;color:#343374}
+.event{background:#c1efe2;color:#00483b}
+.position{background:#f9e5bb;color:#634007}
+.null{background:#edf0f1;color:#525a61}
+.key{display:flex;gap:7px;flex-wrap:wrap;font-size:13px}
+.key span{border-radius:5px;padding:3px 7px}
+#fields{margin:17px 0 0;padding-top:14px;border-top:1px solid var(--line)}
+#fields div{display:flex;gap:12px;padding:3px 0;align-items:baseline}
+#fields dt{font:13px ui-monospace,monospace;color:var(--muted);min-width:54px}
+#fields dd{margin:0;font-size:15px}
+section{margin:36px 0 22px}
+a,summary{color:var(--teal);font-weight:600;text-underline-offset:3px;cursor:pointer}
+footer{border-top:1px solid var(--line);padding-top:20px;font-size:14px}
+#size{font:600 15px ui-monospace,monospace}
+@media(max-width:600px){
+ header{margin:20px 0 24px;padding-bottom:14px}
+ .timeline{grid-template-columns:repeat(2,1fr);gap:6px}
+ .timeline button{display:flex;align-items:center;justify-content:space-between;padding:10px}
+ .timeline small{margin-top:0;font-size:11px}
+ .detail{grid-template-columns:1fr;gap:9px}
+ .bytes{gap:3px;grid-template-columns:repeat(7,1fr)}
+ .byte{padding:5px 0;font-size:14px}
+ .panel .row{gap:3px}
+ .label{font-size:11px}
+ pre{font-size:13px}
+}
+</style>
+<main>
+<header><strong>Rue</strong><span>Compiler experiment · MIDI</span></header>
+<h1>Inside one note</h1>
+<p>A 41-byte MIDI file plays middle C for half a second. Rue turns it into four events. Pick one to trace the input bytes through a nested enum into a growable buffer.</p>
+<div class="row"><span class="label">Track 01 · 120 BPM</span><button id="play">▶ Play middle C</button></div>
+<nav class="timeline" aria-label="MIDI events">
+<button>Tempo<small>tick 0</small></button>
+<button>Note on<small>tick 0</small></button>
+<button>Note off<small>tick 480</small></button>
+<button>End<small>tick 480</small></button>
+</nav>
+<article class="panel" aria-live="polite">
+<div class="detail">
+<div><span class="label" id="inputLabel"></span><pre id="input"></pre></div>
+<div><span class="label">Decoded value</span><pre id="value"></pre></div>
+</div>
+<p id="explanation" class="notes"></p>
+<hr>
+<div class="row"><span class="label">Frame in memory</span><span id="size"></span></div>
+<div id="bytes" class="bytes"></div>
+<div class="key"><span class="tag">Enum tags</span><span class="event">Payload</span><span class="null">Unused slots</span><span class="position">Position</span></div>
+<dl id="fields"></dl>
+</article>
+<section>
+<h2>Why 26 bytes?</h2>
+<p>Each frame has nine logical slots. The calling convention uses nine 64-bit words, or 72 bytes. In a buffer, Rue stores the same information in <strong>26 bytes</strong>. The four events use 104 bytes of the initial 208-byte allocation.</p>
+<p>The slot starting at byte 2 can hold a four-byte tempo. A note uses the same slot for its one-byte key, so the upper three bytes are zero. No extra pointer or per-event allocation is needed.</p>
+<details><summary>See the complete CSV result</summary><pre id="csv"></pre></details>
+</section>
+<section>
+<h2>Check the evidence</h2>
+<p>The bytes above come from a recorded run. The audit compares them with Lean, Python and the released buffer from both native backends. The play button synthesizes the recorded note in your browser. It uses no external services.</p>
+<p>Lean proves the layout rules and a pitch-bend helper. Tests cover the full MIDI decoder. To reproduce the comparison in a checkout on x86-64 Linux, run this from <code>experiments/contracts</code>.</p>
+<pre>python3 review.py --full</pre>
+</section>
+<footer>
+<a href="https://github.com/rue-language/rue/blob/experiment/panic-contracts/experiments/contracts/applications/midi/events.ruex">Rue program</a>
+<a href="https://github.com/rue-language/rue/blob/experiment/panic-contracts/experiments/contracts/formal/data/README.md">Lean model</a>
+<a href="https://github.com/rue-language/rue/blob/experiment/panic-contracts/experiments/contracts/REVIEW.md">Review guide</a>
+</footer>
+</main>
+<script>
+const recording = {"input":"4d546864000000060000000101e04d54726b0000001300ff510307a12000903c6483603c0000ff2f00","output":["tick,channel,event,number,value","0,0,ppqn,0,480","0,0,tempo,0,500000","0,1,on,60,100","480,1,off,60,0","480,0,end,0,0"],"frames":["010020a1070000000000000000000000001d0000000000000000","00003c0000006401000000000000000000210000000000000090","00003c000000000000e001000000000000250000000000000090","010200000000000000e001000000000000290000000000000000"]};
+const byId = id => document.getElementById(id);
+const decode = hex => hex.match(/../g).map(b => parseInt(b, 16));
+const frames = recording.frames.map(decode);
+const fmt = v => v.toString(16).padStart(2, "0").toUpperCase();
+const little = (bytes, i, size) => bytes.slice(i,i+size).reduceRight((n,b) => n*256+b, 0);
+const buttons = [...document.querySelectorAll("nav button")];
+function show(index) {
+  buttons.forEach((b,i) => b.setAttribute("aria-pressed", i === index));
+  const bytes = frames[index];
+  const start = index ? little(frames[index-1],17,8) : 22;
+  const stop = little(bytes,17,8);
+  const event = bytes[0], kind = bytes[1], x = little(bytes,2,4);
+  const note = event === 0, tempo = event === 1 && kind === 0;
+  const running = bytes[25];
+  byId("inputLabel").textContent = "File bytes " + start + "–" + (stop-1);
+  byId("input").textContent = decode(recording.input).slice(start, stop).map(fmt).join(" ");
+  byId("value").textContent = note
+    ? "Event.Channel → Command.Key\nNote { key: "+x+", velocity: "+bytes[6]+", down: "+Boolean(bytes[7])+" }"
+    : "Event.Info → Meta." + (tempo ? "Tempo("+x+")" : "End");
+  byId("explanation").textContent = [
+    "After a zero delta, FF 51 introduces a tempo. The next three data bytes encode 500,000 microseconds per quarter note in big-endian order.",
+    "Status 90 selects channel 1. Key 3C is middle C. Velocity 64 hex is 100 in decimal. The clock still reads zero.",
+    "83 60 advances the clock by 480 ticks. Running status reuses 90. Key 3C with zero velocity means release. Ignoring that rule would turn the note on again.",
+    "FF 2F 00 marks the end of the track. The enum tag identifies the variant. It has no payload, and the unused slots are zero."
+  ][index];
+  byId("size").textContent = "72 → " + bytes.length + " bytes";
+  const cells = byId("bytes");
+  cells.replaceChildren();
+  bytes.forEach((v,i) => {
+    const span = document.createElement("span");
+    span.className = "byte " + (i<2 ? "tag" : i>=9 ? "position" : note || (tempo && i<6) ? "event" : "null");
+    span.textContent = fmt(v);
+    const offset = document.createElement("small");
+    offset.textContent = i;
+    span.append(offset);
+    cells.append(span);
+  });
+  const fields = [["0",note?"Channel":"Info"],["1",note?"Key":tempo?"Tempo":"End"]];
+  if(note) fields.push(["2–5","Key "+x],["6–8","Velocity "+bytes[6]+", down "+Boolean(bytes[7])+", channel "+(bytes[8]+1)]);
+  if(tempo) fields.push(["2–5","Tempo "+x+" µs per quarter note"]);
+  fields.push(["9–16","Absolute tick "+little(bytes,9,8)],["17–24","Next file position "+stop],["25",running?"Running status 0x"+fmt(running):"Running status cleared"]);
+  const list = byId("fields");
+  list.replaceChildren();
+  for(const [key,value] of fields) {
+    const row = document.createElement("div");
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = key;
+    dd.textContent = value;
+    row.append(dt,dd);
+    list.append(row);
+  }
+}
+buttons.forEach((b,i) => b.addEventListener("click", () => show(i)));
+byId("csv").textContent = recording.output.join("\n");
+show(2);
+byId("play").onclick = async function() {
+  let audio;
+  try {
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    await audio.resume();
+    const pitch = frames[1][2];
+    const seconds = little(frames[0],2,4) / 1000000 * little(frames[2],9,8) / 480;
+    const osc = audio.createOscillator(), env = audio.createGain();
+    osc.frequency.value = 440 * Math.pow(2,(pitch-69)/12);
+    const now = audio.currentTime;
+    env.gain.setValueAtTime(0,now);
+    env.gain.linearRampToValueAtTime(0.16,now+0.015);
+    env.gain.linearRampToValueAtTime(0.09,now+seconds-0.05);
+    env.gain.linearRampToValueAtTime(0,now+seconds);
+    osc.connect(env).connect(audio.destination);
+    this.disabled = true;
+    this.textContent = "Playing…";
+    osc.onended = () => {
+      this.disabled = false;
+      this.textContent = "▶ Play middle C";
+      audio.close();
+    };
+    osc.start(now);
+    osc.stop(now+seconds);
+  } catch (_) {
+    if(audio) audio.close();
+    this.textContent = "Audio unavailable";
+  }
+};
+</script>
+</html>

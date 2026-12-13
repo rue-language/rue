@@ -1,0 +1,281 @@
+// Convert one format-0 Standard MIDI File to a CSV timeline in absolute
+// ticks. Parse the entire track before emitting anything.
+struct Note { key: u8 < 128, velocity: u8 < 128, down: bool }
+struct Pair { number: u8 < 128, value: u8 < 128 }
+enum Command {
+    Key(Note), Pressure(Pair), Control(Pair), Program(u8 < 128),
+    Touch(u8 < 128), Bend(u16 < 16384)
+}
+struct Voice { command: Command, channel: u8 < 16 }
+enum Meta { Tempo(u32 <= 16777215), Other(u8 < 128), End }
+struct Packet { escaped: bool, bytes: u32 }
+enum Event { Channel(Voice), Info(Meta), System(Packet), Invalid }
+struct Position { tick: u64, next: u64, running: u8 }
+struct Frame { event: Event, position: Position }
+struct Number { value: u32 <= 268435455, next: u64 }
+enum Length { Good(Number), Bad }
+
+// 256 stands for a missing octet. No read can run past the end.
+fn at(borrow data: [u64], i: u64) -> u64 no_panic ensures result <= 256 {
+    if i >= data.len() { return 256; }
+    let x = data[i];
+    if x > 255 { 256 } else { x }
+}
+
+fn header(borrow data: [u64]) -> u16 no_panic {
+    if data.len() < 22 { return u16(0); }
+    // MThd, length 6, format 0, one track.
+    let prefix: [u8] = [u8(77), u8(84), u8(104), u8(100), u8(0), u8(0),
+                        u8(0), u8(6), u8(0), u8(0), u8(0), u8(1)];
+    let mut valid: bool = true;
+    for i in 0..prefix.len() {
+        valid = valid && at(borrow data, i) == u64(prefix[i]);
+    }
+    let track: [u8] = "MTrk";
+    for i in 0..track.len() {
+        valid = valid && at(borrow data, 14 + i) == u64(track[i]);
+    }
+    if !valid { return u16(0); }
+    let size = at(borrow data, 18) * 16777216 + at(borrow data, 19) * 65536
+             + at(borrow data, 20) * 256 + at(borrow data, 21);
+    if size + 22 != data.len() { return u16(0); }
+    let division = at(borrow data, 12) * 256 + at(borrow data, 13);
+    if division >= 32768 { return u16(0); }
+    u16(division)
+}
+
+// A delta or payload length uses one to four big-endian groups of seven
+// bits. A non-final group has its top bit set. Reject redundant leading zeroes.
+fn quantity(borrow data: [u64], pos: u64) -> Length no_panic
+    requires pos <= 16777218
+{
+    let a = at(borrow data, pos);
+    if a < 128 { return Length.Good(Number { value: u32(a), next: pos + 1 }); }
+    if a == 128 || a == 256 { return Length.Bad; }
+    let b = at(borrow data, pos + 1);
+    if b == 256 { return Length.Bad; }
+    let two = (a % 128) * 128 + b % 128;
+    if b < 128 { return Length.Good(Number { value: u32(two), next: pos + 2 }); }
+    let c = at(borrow data, pos + 2);
+    if c == 256 { return Length.Bad; }
+    let three = two * 128 + c % 128;
+    if c < 128 { return Length.Good(Number { value: u32(three), next: pos + 3 }); }
+    let d = at(borrow data, pos + 3);
+    if d >= 128 { return Length.Bad; }
+    Length.Good(Number { value: u32(three * 128 + d), next: pos + 4 })
+}
+
+fn invalid() -> Frame no_panic {
+    Frame { event: Event.Invalid, position: Position { tick: 0, next: 0, running: u8(0) } }
+}
+
+// Pitch wheel data is a 14-bit unsigned value, least significant group first.
+fn bend(a: u8, b: u8) -> Command no_panic
+    requires a < 128 requires b < 128
+{
+    Command.Bend(u16(a) + u16(b) * u16(128))
+}
+
+fn command(kind: u64, a: u8, b: u8) -> Command no_panic
+    requires a < 128 requires b < 128
+{
+    if kind == 8 || kind == 9 {
+        return Command.Key(Note { key: a, velocity: b, down: kind == 9 && b != u8(0) });
+    }
+    if kind == 10 { return Command.Pressure(Pair { number: a, value: b }); }
+    if kind == 11 { return Command.Control(Pair { number: a, value: b }); }
+    if kind == 12 { return Command.Program(a); }
+    if kind == 13 { return Command.Touch(a); }
+    bend(a, b)
+}
+
+fn voice(borrow data: [u64], pos: u64, tick: u64, status: u8) -> Frame no_panic
+    requires pos <= 16777216
+{
+    let kind = u64(status) / 16;
+    if kind < 8 || kind > 14 { return invalid(); }
+    let short = kind == 12 || kind == 13;
+    let a = at(borrow data, pos);
+    if a >= 128 { return invalid(); }
+    let b = if short { 0 } else { at(borrow data, pos + 1) };
+    if b >= 128 { return invalid(); }
+    let message = command(kind, u8(a), u8(b));
+    let count = if short { 1 } else { 2 };
+    Frame {
+        event: Event.Channel(Voice { command: message, channel: status % u8(16) }),
+        position: Position { tick: tick, next: pos + count, running: status }
+    }
+}
+
+fn packet(borrow data: [u64], tick: u64, tag: u64, length: Number) -> Frame no_panic {
+    let pos = length.next;
+    if pos > 16777216 { return invalid(); }
+    let end = pos + u64(length.value);
+    if end > data.len() { return invalid(); }
+    // Meta and system-exclusive events cancel running status.
+    let state = Position { tick: tick, next: end, running: u8(0) };
+    if tag == 240 || tag == 247 {
+        return Frame {
+            event: Event.System(Packet { escaped: tag == 247, bytes: length.value }),
+            position: state
+        };
+    }
+    if tag >= 128 { return invalid(); }
+    if tag == 47 {
+        return if length.value == u32(0) && end == data.len() {
+            Frame { event: Event.Info(Meta.End), position: state }
+        } else { invalid() };
+    }
+    if tag == 81 {
+        return tempo(borrow data, pos, length.value, state);
+    }
+    Frame { event: Event.Info(Meta.Other(u8(tag))), position: state }
+}
+
+fn tempo(borrow data: [u64], pos: u64, bytes: u32, state: Position) -> Frame no_panic
+    requires pos <= 16777216
+{
+    if bytes != u32(3) { return invalid(); }
+    let us = at(borrow data, pos) * 65536 + at(borrow data, pos + 1) * 256
+             + at(borrow data, pos + 2);
+    if us == 0 { return invalid(); }
+    if us > 16777215 { return invalid(); }
+    Frame { event: Event.Info(Meta.Tempo(u32(us))), position: state }
+}
+
+fn decode(borrow data: [u64], clock: Position, delta: Number) -> Frame no_panic {
+    let pos = delta.next;
+    if pos >= 16777216 { return invalid(); }
+    let dt = u64(delta.value);
+    if clock.tick > 18446744073709551615 - dt { return invalid(); }
+    let tick = clock.tick + dt;
+    let status = at(borrow data, pos);
+    if status < 128 { return voice(borrow data, pos, tick, clock.running); }
+    if status < 240 { return voice(borrow data, pos + 1, tick, u8(status)); }
+    if status != 255 && status != 240 && status != 247 { return invalid(); }
+    let meta = status == 255;
+    let tag = if meta { at(borrow data, pos + 1) } else { status };
+    if meta && tag >= 128 { return invalid(); }
+    let start = if meta { pos + 2 } else { pos + 1 };
+    match quantity(borrow data, start) {
+        Length.Bad => { invalid() },
+        Length.Good(count) => { packet(borrow data, tick, tag, count) }
+    }
+}
+
+fn step(borrow data: [u64], state: Position) -> Frame no_panic {
+    if state.next >= 16777216 { return invalid(); }
+    match quantity(borrow data, state.next) {
+        Length.Good(delta) => { decode(borrow data, state, delta) },
+        Length.Bad => { invalid() }
+    }
+}
+
+fn complete(borrow frames: [Frame]) -> bool no_panic {
+    let n = frames.len();
+    if n == 0 { return false; }
+    match frames[n - 1].event {
+        Event.Channel(c) => { false },
+        Event.System(packet) => { false },
+        Event.Invalid => { false },
+        Event.Info(meta) => {
+            match meta {
+                Meta.Tempo(t) => { false },
+                Meta.Other(tag) => { false },
+                Meta.End => { true }
+            }
+        }
+    }
+}
+
+// Emit an unsigned decimal column, followed by a comma.
+fn column!(borrow out: Console, n: u64) -> u64 no_panic {
+    let mut place: u64 >= 1 = 10000000000000000000;
+    for i in 0..20 {
+        let shown = if n >= place || place == 1 {
+            out.write!(48 + n / place % 10);
+            1
+        } else { 0 };
+        place = if place >= 10 { place / 10 } else { 1 };
+    }
+    out.write!(",");
+    0
+}
+
+fn channel_row!(borrow out: Console, voice: Voice) -> u64 no_panic {
+    let number = column!(borrow out, u64(voice.channel) + 1);
+    match voice.command {
+        Command.Key(n) => {
+            let action = if n.down { out.write!("on,"); 1 } else { out.write!("off,"); 0 };
+            let key = column!(borrow out, u64(n.key));
+            out.print!(n.velocity);
+            0
+        },
+        Command.Pressure(p) => {
+            out.write!("pressure,");
+            let key = column!(borrow out, u64(p.number));
+            out.print!(p.value);
+            0
+        },
+        Command.Control(p) => {
+            out.write!("control,");
+            let controller = column!(borrow out, u64(p.number));
+            out.print!(p.value);
+            0
+        },
+        Command.Program(p) => { out.write!("program,0,"); out.print!(p); 0 },
+        Command.Touch(p) => { out.write!("touch,0,"); out.print!(p); 0 },
+        Command.Bend(b) => { out.write!("bend,0,"); out.print!(b); 0 }
+    }
+}
+
+fn row!(borrow out: Console, frame: Frame) -> u64 no_panic {
+    let time = column!(borrow out, frame.position.tick);
+    match frame.event {
+        Event.Channel(v) => { channel_row!(borrow out, v) },
+        Event.System(s) => {
+            let marker = if s.escaped { out.write!("0,escape,0,"); 1 } else { out.write!("0,sysex,0,"); 0 };
+            out.print!(s.bytes);
+            0
+        },
+        Event.Info(meta) => {
+            match meta {
+                Meta.End => { out.write!("0,end,0,0\n"); 0 },
+                Meta.Tempo(us) => { out.write!("0,tempo,0,"); out.print!(us); 0 },
+                Meta.Other(tag) => { out.write!("0,meta,0,"); out.print!(tag); 0 }
+            }
+        },
+        Event.Invalid => { 0 }
+    }
+}
+
+fn timeline!(borrow out: Console, borrow frames: [Frame], division: u16) -> u64 no_panic ensures result == 0 {
+    out.write!("tick,channel,event,number,value\n0,0,ppqn,0,");
+    out.print!(division);
+    for i in 0..frames.len() {
+        let line = row!(borrow out, frames[i]);
+    }
+    0
+}
+
+fn main!(borrow out: Console, borrow data: [u64]) -> u64 no_panic ensures result <= 3 {
+    let division = header(borrow data);
+    if division == u16(0) { return 2; }
+    let mut frames: Buffer<Frame> = [];
+    let mut cursor: u64 = 22;
+    let mut tick: u64 = 0;
+    let mut status: u8 = u8(0);
+    for i in 22..data.len() {
+        let before = Position { tick: tick, next: cursor, running: status };
+        let after = if cursor == i {
+            let frame = step(borrow data, before);
+            frames.push!(frame);
+            frame.position
+        } else { before };
+        cursor = after.next;
+        tick = after.tick;
+        status = after.running;
+    }
+    if !complete(borrow frames) { return 3; }
+    timeline!(borrow out, borrow frames, division)
+}
