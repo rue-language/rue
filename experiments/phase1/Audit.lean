@@ -7,6 +7,11 @@ open Lean
 
 run_cmd do
   let env ← getEnv
+  for file in ← System.FilePath.readDir "PhaseOne" do
+    if file.path.extension == some "lean" then
+      let some stem := file.path.fileStem | throwError "missing file stem"
+      let mod := Name.str `PhaseOne stem
+      unless env.header.moduleNames.contains mod do throwError "module omitted from audit {mod}"
   let mut count : Nat := 0
   for (name, info) in env.constants do
     let some idx := env.getModuleIdxFor? name | continue
