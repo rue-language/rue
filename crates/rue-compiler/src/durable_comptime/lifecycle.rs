@@ -27,6 +27,49 @@ pub(crate) struct DurableComptimeCallContext {
     child_producer: crate::StableDefinitionKey,
     program: crate::body_query::DurableComptimeProgramKey,
     application_policy: DurableComptimeApplicationPolicy,
+    forwarded_bounds: Option<Arc<ForwardedBoundSite>>,
+}
+
+/// Where a call's forwarded interface bounds are reported (RUE-2667).
+///
+/// A bounded callee that passes its own type parameter on to an inner bounded
+/// call (`fn W(comptime T: Show) -> type { Opt(T) }`) observes the inner bound
+/// for the caller's argument too. That bound holds because the argument was
+/// supplied at this call, so it is reported at the call, as the callee's own
+/// bound is, rather than inside the callee's body. Without this, which of the
+/// two failing bounds surfaced depended on the digest order of their callables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForwardedBoundSite {
+    type_arguments: Vec<DurableType>,
+    source: Arc<crate::semantic_query_nucleus::DeferredRequirementSource>,
+}
+
+impl ForwardedBoundSite {
+    fn new(
+        type_arguments: &[(Arc<str>, DurableType)],
+        declaration: &crate::declaration_candidate::DeclarationCandidateKey,
+        start: u32,
+        end: u32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            type_arguments: type_arguments.iter().map(|(_, ty)| ty.clone()).collect(),
+            source: Arc::new(crate::semantic_query_nucleus::DeferredRequirementSource {
+                declaration: declaration.clone(),
+                start,
+                end,
+            }),
+        })
+    }
+
+    pub(crate) fn relocate(&self, gate: &mut DeferredRequirement) {
+        if matches!(
+            gate.kind,
+            crate::semantic_query_nucleus::DeferredRequirementKind::InterfaceBound { .. }
+        ) && self.type_arguments.contains(&gate.ty)
+        {
+            gate.source = self.source.clone();
+        }
+    }
 }
 
 /// Failure while turning the ordered durable call arguments into a stable
@@ -183,6 +226,7 @@ impl DurableComptimeCallContext {
                 configuration,
             },
             application_policy,
+            forwarded_bounds: None,
         })
     }
 
@@ -247,6 +291,7 @@ impl DurableComptimeCallContext {
                 configuration,
             },
             application_policy,
+            forwarded_bounds: None,
         }
     }
 }
@@ -267,10 +312,26 @@ pub(crate) struct DurableComptimeCallEdge {
     parent_producer: crate::StableDefinitionKey,
     parent_declaration: crate::declaration_candidate::DeclarationCandidateKey,
     application_policy: DurableComptimeApplicationPolicy,
+    forwarded_bounds: Option<Arc<ForwardedBoundSite>>,
     consumed: bool,
 }
 
 impl DurableComptimeCallEdge {
+    /// Report the callee's forwarded interface bounds at this call's site.
+    pub(crate) fn forward_bounds_to(
+        &mut self,
+        type_arguments: &[(Arc<str>, DurableType)],
+        start: u32,
+        end: u32,
+    ) {
+        self.forwarded_bounds = Some(ForwardedBoundSite::new(
+            type_arguments,
+            &self.parent_declaration,
+            start,
+            end,
+        ));
+    }
+
     /// The exact declaration source captured when this edge was issued.
     ///
     /// Future hosts use this opaque identity for lookup visibility and
@@ -818,6 +879,12 @@ impl DurableComptimeSession {
             // bound the callee forwards to an inner bounded call still
             // surfaces at that inner call first (RUE-2667).
             &edge.parent_declaration,
+            request.call_span.start,
+            request.call_span.end,
+        );
+        let mut edge = edge;
+        edge.forward_bounds_to(
+            &request.type_arguments,
             request.call_span.start,
             request.call_span.end,
         );
@@ -1399,10 +1466,11 @@ impl DurableComptimeSession {
             call_span.start,
             call_span.end,
         );
+        let mut edge = edge;
+        edge.forward_bounds_to(&bound.type_arguments, call_span.start, call_span.end);
         match lookup {
             ForeignComptimeCallLookup::Ready(projection) => {
                 let expected_result = bound.expected_result.clone();
-                let mut edge = edge;
                 let result = self
                     .lifecycle
                     .merge_ready_projection_owned(&mut edge, projection)
@@ -1669,6 +1737,7 @@ impl DurableComptimeCallLifecycle {
             parent_producer,
             parent_declaration,
             application_policy,
+            forwarded_bounds: None,
             consumed: false,
         })
     }
@@ -1760,12 +1829,13 @@ impl DurableComptimeCallLifecycle {
         if self.active.last().copied() != edge.expected_parent {
             return Err(DurableComptimeLifecycleError::InvalidContext);
         }
-        let context = DurableComptimeCallContext::from_admitted_with_policy(
+        let mut context = DurableComptimeCallContext::from_admitted_with_policy(
             admitted,
             edge.parent_producer.clone(),
             edge.parent_declaration.clone(),
             edge.application_policy.clone(),
         )?;
+        context.forwarded_bounds = edge.forwarded_bounds.clone();
         Ok(DurableComptimeCallTicket {
             owner: edge.owner,
             serial: edge.serial,
@@ -1826,6 +1896,7 @@ impl DurableComptimeCallLifecycle {
             &preserve,
         );
         edge.consumed = true;
+        ready.relocate_forwarded_bounds(edge.forwarded_bounds.as_deref());
         self.current_effects_mut()
             .merge_child(ready, &edge.application_policy);
         Ok(())
@@ -1916,6 +1987,8 @@ impl DurableComptimeCallLifecycle {
             .remove(&key)
             .expect("entered ticket must retain its effect scope");
         if matches!(outcome, rue_air::ComptimeOutcome::Known(_)) {
+            let mut scope = scope;
+            scope.relocate_forwarded_bounds(context.forwarded_bounds.as_deref());
             // First retain all direct observations alongside effects from
             // completed nested calls. The current call's policy is applied
             // only when this complete scope crosses into its parent/root.

@@ -351,3 +351,80 @@ error: [E0206]: type mismatch: expected i32, found bool
   |
 error: aborting due to 4 previous errors
 """
+
+name = "forwarded_bound_reported_at_the_caller_const_call"
+description = "A `const` initializer applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Zpt(T) }
+struct N { v: i64 }
+const O = W(N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = [
+    "[E0305]: type `N` does not conform to interface `Show`",
+    "--> test.rue:5:11",
+    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
+]
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_struct_field"
+description = "A struct field type applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Zpt(T) }
+struct N { v: i64 }
+struct Q { n: W(N) }
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = [
+    "[E0305]: type `N` does not conform to interface `Show`",
+    "--> test.rue:5:1",
+    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
+]
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_const_anonymous_struct"
+description = "A `const` anonymous struct field applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Zpt(T) }
+struct N { v: i64 }
+const I = struct { v: i64, n: W(N) };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = [
+    "[E0305]: type `N` does not conform to interface `Show`",
+    "--> test.rue:5:11",
+    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
+]
+
+[[case]]
+name = "forwarded_bound_reported_at_the_caller_constructor_built_struct"
+description = "A struct built inside a type constructor applying a bounded constructor that forwards its parameter to another bounded constructor reports the failed bound at the user's call, not inside the forwarding constructor's body (RUE-2667)."
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Zpt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn W(comptime T: Show) -> type { Zpt(T) }
+struct N { v: i64 }
+fn Mk() -> type { struct { v: i64, n: W(N) } }
+const J = Mk();
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = [
+    "[E0305]: type `N` does not conform to interface `Show`",
+    "--> test.rue:5:19",
+    "= help: add `N is Show;` to assert the conformance, or a `struct N is Show` header",
+]
+

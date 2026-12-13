@@ -2568,6 +2568,7 @@ impl rue_air::SemanticTypeSyntaxProvider<ModuleId, ModuleId, StableDefinitionKey
                 crate::durable_comptime::durable_value_at_parameter_type(value.clone(), &expected),
             ));
         }
+        let constructor_key = declaration.clone();
         let query = K::ComptimeCall(ComptimeCallQueryKey {
             declaration: DeclarationSemanticQueryKey {
                 declaration,
@@ -2606,6 +2607,22 @@ impl rue_air::SemanticTypeSyntaxProvider<ModuleId, ModuleId, StableDefinitionKey
                             &gate.ty,
                             &concrete_type_arguments,
                         );
+                        // A bound the constructor forwarded for this call's own
+                        // argument is reported where the constructor's own bound
+                        // is, not inside its body (RUE-2667).
+                        if matches!(
+                            gate.kind,
+                            crate::semantic_query_nucleus::DeferredRequirementKind::InterfaceBound { .. }
+                        ) && concrete_type_arguments.contains(&gate.ty)
+                        {
+                            gate.source = Arc::new(
+                                crate::semantic_query_nucleus::DeferredRequirementSource {
+                                    declaration: constructor_key.clone(),
+                                    start: 0,
+                                    end: 0,
+                                },
+                            );
+                        }
                         gate
                     })
                     .collect::<Vec<_>>();

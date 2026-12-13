@@ -67,6 +67,22 @@ impl DurableComptimeEffects {
         self.deferred_requirements.insert(gate);
     }
 
+    /// Re-site the interface bounds a callee forwarded for the caller's own
+    /// arguments at the caller's call (RUE-2667).
+    pub(crate) fn relocate_forwarded_bounds(
+        &mut self,
+        site: Option<&super::lifecycle::ForwardedBoundSite>,
+    ) {
+        let Some(site) = site else { return };
+        self.deferred_requirements = std::mem::take(&mut self.deferred_requirements)
+            .into_iter()
+            .map(|mut gate| {
+                site.relocate(&mut gate);
+                gate
+            })
+            .collect();
+    }
+
     pub(crate) fn merge_child(
         &mut self,
         child: DurableComptimeEffects,
