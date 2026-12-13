@@ -734,20 +734,13 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
                 .durable_session()
                 .diagnostic_site(program, span)
                 .expect("structured type call must reference a registered declaration program");
+            let (kind, help) = rue_air::declaration_validation::bounded_self_under_construction(
+                callee,
+                &parameter.name,
+                &bounds,
+            );
             Some(durable_host_error(
-                DurableComptimeFailure::kind_at_site_with_metadata(
-                    &site,
-                    rue_error::ErrorKind::ComptimeEvaluationFailed {
-                        reason: format!(
-                            "`Self` cannot be an argument to `{callee}` here: parameter `{}` is bounded by `{bounds}`, and passing it the anonymous struct still being declared (`Self`) directly is not supported yet",
-                            parameter.name
-                        ),
-                    },
-                    Some(format!(
-                        "declare the type as a named struct that states its conformance, e.g. `struct Name is {bounds} {{ ... }}`"
-                    )),
-                    None,
-                ),
+                DurableComptimeFailure::kind_at_site_with_metadata(&site, kind, Some(help), None),
             ))
         })
     }

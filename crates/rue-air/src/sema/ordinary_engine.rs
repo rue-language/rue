@@ -1389,8 +1389,10 @@ impl<'h, H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'h, H> {
     /// struct field or enum payload) under explicit type substitutions and
     /// the body's lexical scope at this point. A length or constructor
     /// argument naming a runtime binding keeps its own diagnostic (E0481,
-    /// E1201); any other failure is the declaration's unknown type, as
-    /// before (RUE-2446).
+    /// E1201), as does a constructor's interface-bound check, which the
+    /// declaration path reports in the same words (E0302-E0305, and its
+    /// E1200 refusals; RUE-2665). Any other failure is the declaration's
+    /// unknown type, as before (RUE-2446).
     pub(crate) fn resolve_body_declaration_type(
         &mut self,
         syntax: RirTypeSyntaxRef,
@@ -1408,9 +1410,13 @@ impl<'h, H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'h, H> {
                 runtime_bindings.as_ref(),
             )
             .map_err(|error| match error.kind {
-                ErrorKind::InvalidArrayLength { .. } | ErrorKind::ComptimeArgNotConst { .. } => {
-                    error
-                }
+                ErrorKind::InvalidArrayLength { .. }
+                | ErrorKind::ComptimeArgNotConst { .. }
+                | ErrorKind::InterfaceBoundNotSatisfied { .. }
+                | ErrorKind::InterfaceMemberMissing(_)
+                | ErrorKind::InterfaceSignatureMismatch(_)
+                | ErrorKind::MissingAssociatedType(_)
+                | ErrorKind::ComptimeEvaluationFailed { .. } => error,
                 _ => CompileError::new(ErrorKind::UnknownType(self.render_rir_type(syntax)), span),
             })
     }

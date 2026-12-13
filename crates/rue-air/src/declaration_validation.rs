@@ -118,6 +118,29 @@ pub fn fn_type_value() -> ErrorKind {
     }
 }
 
+/// The E1200 and its help for a type constructor whose interface-bounded
+/// parameter is passed the anonymous struct still being declared (`n:
+/// Opt(Self)` inside `struct { .. }`). Whether such a type can satisfy a
+/// bound before its declaration completes is not decided yet (RUE-2620), so
+/// the declaration path and a body's `let`-bound literal report this one
+/// wording (RUE-2665). `bounds` is the parameter's bound, joined with ` + `.
+pub fn bounded_self_under_construction(
+    callee: &str,
+    parameter: &str,
+    bounds: &str,
+) -> (ErrorKind, String) {
+    (
+        ErrorKind::ComptimeEvaluationFailed {
+            reason: format!(
+                "`Self` cannot be an argument to `{callee}` here: parameter `{parameter}` is bounded by `{bounds}`, and passing it the anonymous struct still being declared (`Self`) directly is not supported yet"
+            ),
+        },
+        format!(
+            "declare the type as a named struct that states its conformance, e.g. `struct Name is {bounds} {{ ... }}`"
+        ),
+    )
+}
+
 pub fn linear_copy_struct(struct_name: &str, is_linear: bool, is_copy: bool) -> Option<ErrorKind> {
     (is_linear && is_copy).then(|| ErrorKind::LinearStructCopy(struct_name.to_owned()))
 }

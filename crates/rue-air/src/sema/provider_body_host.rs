@@ -5169,8 +5169,32 @@ where
                 else {
                     continue;
                 };
-                if DeclarationFacts::comptime_parameter_bounds(self, &function, index).is_empty() {
+                let bounds = DeclarationFacts::comptime_parameter_bounds(self, &function, index);
+                if bounds.is_empty() {
                     continue;
+                }
+                // `Self` of a local still being declared (`let I = struct {
+                // n: Opt(Self) }`) is refused with the declaration path's
+                // wording: whether it can satisfy a bound before its
+                // declaration completes is not decided (RUE-2620, RUE-2665).
+                if self.is_local_anonymous(*argument)
+                    && !self.canonical_anonymous_types.contains_key(argument)
+                {
+                    let bounds = {
+                        let mut engine = OrdinaryBodyEngine::new(self);
+                        bounds
+                            .into_iter()
+                            .map(|bound| engine.interface_display_name(bound))
+                            .collect::<Vec<_>>()
+                            .join(" + ")
+                    };
+                    let (kind, help) =
+                        crate::declaration_validation::bounded_self_under_construction(
+                            constructor,
+                            self.interner.resolve(&parameter.name),
+                            &bounds,
+                        );
+                    return Err(CompileError::new(kind, span).with_help(help));
                 }
                 // The application is reported at `span`; the bound it fails
                 // is labeled at the constructor that declares it.
