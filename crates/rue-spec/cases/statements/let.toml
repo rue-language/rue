@@ -729,7 +729,7 @@ exit_code = 42
 
 [[case]]
 name = "struct_pattern_consumes_an_empty_linear_struct"
-spec = ["5.1:21", "3.8:74"]
+spec = ["5.1:23", "5.1:21", "3.8:74"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "A struct pattern over a field-less linear struct consumes it (RUE-2540)"
@@ -749,7 +749,7 @@ exit_code = 42
 
 [[case]]
 name = "struct_pattern_takes_a_linear_struct_apart_whole"
-spec = ["5.1:21", "3.8:33"]
+spec = ["5.1:23", "5.1:21", "3.8:22"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "Every field of a linear struct binds, rather than the first field read consuming the temporary (RUE-2540)"
@@ -767,7 +767,7 @@ exit_code = 42
 
 [[case]]
 name = "struct_pattern_drops_the_move_fields_of_a_linear_struct_once"
-spec = ["5.1:21", "3.9:4"]
+spec = ["5.1:23", "5.1:21", "3.9:4"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "A discarded move field of a linear struct drops at its let; a bound one drops with its binding; nothing drops twice"
@@ -794,7 +794,7 @@ exit_code = 0
 
 [[case]]
 name = "struct_pattern_bound_linear_field_must_still_be_consumed"
-spec = ["5.1:21", "3.8:32"]
+spec = ["5.1:23", "3.8:32"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "Taking a linear struct apart moves its linear field into the binding, which carries the obligation from there"
@@ -811,7 +811,7 @@ error_contains = ["E0406", "linear value 't' must be consumed"]
 
 [[case]]
 name = "struct_pattern_over_one_linear_value_leaves_another_unconsumed"
-spec = ["5.1:21", "3.8:32"]
+spec = ["5.1:23", "3.8:32"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "Destructuring one empty linear value consumes that value only"
@@ -829,7 +829,7 @@ error_contains = ["E0406", "linear value 'e' must be consumed"]
 
 [[case]]
 name = "struct_pattern_over_an_empty_linear_struct_on_one_path_rejected"
-spec = ["5.1:21", "3.8:32"]
+spec = ["5.1:23", "3.8:32"]
 preview = "struct_patterns"
 preview_should_pass = true
 source = """
@@ -846,7 +846,7 @@ error_contains = ["E0443", "linear value 'd' is not consumed on all paths"]
 
 [[case]]
 name = "struct_pattern_consumed_empty_linear_value_cannot_be_used_again"
-spec = ["5.1:21", "3.8:5"]
+spec = ["5.1:23", "3.8:5"]
 preview = "struct_patterns"
 preview_should_pass = true
 source = """
@@ -863,7 +863,7 @@ error_contains = ["E0205", "use of moved value 'd'"]
 
 [[case]]
 name = "struct_pattern_does_not_consume_a_linear_struct_with_a_destructor"
-spec = ["5.1:21"]
+spec = ["5.1:24"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "A linear struct with its own destructor is not discharged by a pattern, which would hand it to the destructor implicitly"
@@ -877,7 +877,86 @@ fn main() -> i32 {
 }
 """
 compile_fail = true
-error_contains = "E0406"
+error_contains = ["E0406", "struct pattern does not consume linear value of type 'Done', which has a destructor"]
+
+[[case]]
+name = "struct_pattern_cannot_take_apart_a_linear_struct_with_a_destructor"
+spec = ["5.1:24", "3.9:34"]
+preview = "struct_patterns"
+preview_should_pass = true
+description = "A field named by a pattern over a linear struct with a destructor would move out of it"
+source = """
+linear struct Ticket { n: i32 }
+drop fn Ticket(self) { @dbg(1); }
+fn main() -> i32 {
+    let k = Ticket { n: 2 };
+    let Ticket { n } = k;
+    n
+}
+"""
+compile_fail = true
+error_contains = "E0456"
+
+[[case]]
+name = "struct_pattern_cannot_discard_a_linear_field_of_a_linear_struct"
+spec = ["5.1:23", "5.1:16"]
+preview = "struct_patterns"
+preview_should_pass = true
+description = "Taking a linear struct apart does not let its linear field be dropped"
+source = """
+linear struct Token { id: i32 }
+linear struct Ticket { t: Token, n: i32 }
+fn main() -> i32 {
+    let Ticket { t: _, n } = Ticket { t: Token { id: 1 }, n: 2 };
+    n
+}
+"""
+compile_fail = true
+error_contains = "E0478"
+
+[[case]]
+name = "struct_pattern_cannot_omit_a_linear_field_of_a_linear_struct"
+spec = ["5.1:23", "5.1:20"]
+preview = "struct_patterns"
+preview_should_pass = true
+source = """
+linear struct Token { id: i32 }
+linear struct Ticket { t: Token, n: i32 }
+fn main() -> i32 {
+    let Ticket { n } = Ticket { t: Token { id: 1 }, n: 2 };
+    n
+}
+"""
+compile_fail = true
+error_contains = ["E0400", "missing field 't' in struct 'Ticket'"]
+
+[[case]]
+name = "struct_pattern_over_a_linear_struct_drops_discards_in_source_order"
+spec = ["5.1:23", "5.1:21", "5.1:16"]
+preview = "struct_patterns"
+preview_should_pass = true
+description = "Discarded fields of a linear struct drop at their own lets in the pattern's source order, not the struct's declaration order"
+source = """
+struct Tag { id: i32 }
+drop fn Tag(self) { @dbg(self.id); }
+linear struct Trio { a: Tag, b: Tag, c: Tag }
+fn main() -> i32 {
+    {
+        let Trio { c: _, a: _, b } = Trio { a: Tag { id: 1 }, b: Tag { id: 2 }, c: Tag { id: 3 } };
+        @dbg(b.id + 10);
+    }
+    @dbg(4);
+    0
+}
+"""
+expected_stdout = """
+3
+1
+12
+2
+4
+"""
+exit_code = 0
 
 [[case]]
 name = "struct_pattern_drops_an_empty_destructor_struct_once"

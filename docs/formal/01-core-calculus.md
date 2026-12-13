@@ -193,6 +193,18 @@ than an accessor's** (the one surviving case, just above), `Self`,
   by a partial payload binding, and a linear discarded payload silently
   drop-glued rather than rejected — is resolved in the core's favor, so no
   divergence remains in this area;
+- **struct patterns** (`5.1:18`–`5.1:24`, `4.7:42`–`4.7:44`, preview) → the
+  sequence of `let`s `5.1:21` states: the initializer bound once to an
+  unnameable temporary, then one field-read `let` per field in source order.
+  That elaboration is the pattern's whole meaning except over a struct declared
+  `linear`. With no destructor, `5.1:23` makes the pattern a complete consuming
+  destructure of the temporary: its field reads are partial moves and the
+  pattern itself discharges the temporary's obligation. The core has no rule
+  for that, since (Use-Declared-Linear-Destructure) §5.1 consumes the whole
+  place at the first field read, so **a struct pattern over a declared-`linear`
+  head is excluded from the mechanized fragment, pending RUE-2557**, which
+  either adds a matching core rule or makes the exclusion permanent. With a
+  destructor, `5.1:24` rejects the pattern, so no core image is needed;
 - **no-argument `@panic()`** → the message form (§6.12, D-Panic) with the
   fixed message `panic` (verified: the compiler emits the bare word and exits
   101);

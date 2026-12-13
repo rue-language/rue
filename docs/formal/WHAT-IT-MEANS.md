@@ -31,8 +31,9 @@ called by value, `return`, `@panic` and `@dbg`.
 
 It does **not** have borrows or `inout` parameters,
 heap storage behind growable containers, strings, methods, equality
-comparisons, `&&`/`||`, `while`/`for`/`continue`, generics, `comptime`, or
-most of the standard library. Borrows and the heap are planned (RUE-2238, RUE-2240).
+comparisons, `&&`/`||`, `while`/`for`/`continue`, generics, `comptime`, a
+struct pattern over a `linear` struct (spec 5.1:23; RUE-2557), or most of the
+standard library. Borrows and the heap are planned (RUE-2238, RUE-2240).
 
 ## What is proved
 

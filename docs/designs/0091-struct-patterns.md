@@ -7,9 +7,9 @@ feature-flag: struct_patterns
 created: 2026-09-11
 accepted: 2026-09-10
 implemented:
-spec-sections: ["5.1:2", "5.1:18", "5.1:19", "5.1:20", "5.1:21"]
+spec-sections: ["5.1:2", "5.1:18", "5.1:19", "5.1:20", "5.1:21", "5.1:23", "5.1:24"]
 superseded-by:
-relates: ["RUE-1884", "RUE-2175", "RUE-613", "RUE-246", "ADR-0005", "ADR-0037", "ADR-0038"]
+relates: ["RUE-1884", "RUE-2175", "RUE-2540", "RUE-2557", "RUE-613", "RUE-246", "ADR-0005", "ADR-0037", "ADR-0038"]
 ---
 
 # ADR-0091: Struct patterns: exhaustive field destructuring with no rest form
@@ -20,10 +20,9 @@ Accepted on 2026-09-10 by Steve (the RUE-1884 ruling). Phase 1, `let`
 patterns, is implemented behind the `struct_patterns` preview feature.
 
 Amended on 2026-12-12 (RUE-2540): a struct pattern over a declared-linear
-struct with no destructor is a complete consuming destructure, a new
-ownership rule stated in Decision item 3. It ships under the same preview
-gate. The core calculus has no matching rule yet; RUE-2557 decides whether to
-add one or keep these heads out of the verified fragment.
+struct with no destructor is a complete consuming destructure, the one
+exception to Decision item 3's "no new ownership rule". The Decision section's
+"Amendment (2026-12-12)" states the rule. It ships under the same preview gate.
 
 ## Summary
 
@@ -68,15 +67,9 @@ enum payload patterns (4.7:30), but no struct pattern in `let` or `match`.
    shadowing and scope (5.1:10, 5.1:12), the wildcard discard (5.1:16), Copy
    versus move of a field read, the linear must-consume obligation (E0478 on a
    discarded linear field), and the destructor-prefix rule (E0456 on a move
-   field of a struct with a destructor). For every head except one, no new
-   ownership rule is introduced. The exception (RUE-2540) is a struct declared
-   `linear` with no destructor: there the desugaring is *not* the semantics,
-   since under 3.8:33 its second field read would be a use after move and an
-   empty pattern would leave the obligation unmet. The pattern is instead a
-   new rule: a complete consuming destructure of the temporary (3.8:33's
-   phrase), in which each field read is a partial move (3.8:22) and a linear
-   field moved into a binding keeps its obligation there. The core calculus
-   has no matching destructure rule yet (RUE-2557).
+   field of a struct with a destructor). No new ownership rule is introduced,
+   with one exception added by the 2026-12-12 amendment below: a head declared
+   `linear` (spec 5.1:23, 5.1:24).
 4. **Head checks.** The head must name a struct type (E0213, a new code) and
    the initializer must have exactly that type (E0206).
 5. **Preview gate.** The feature ships behind `--preview struct_patterns`
@@ -116,6 +109,45 @@ variant group's pattern matrix, so nested variant patterns beside it still
 decide exhaustiveness. A match over a struct scrutinee emits no AIR `Match`
 at all: its first arm always runs, so that arm's block is the match's value.
 
+### Amendment (2026-12-12): declared-linear heads
+
+Adopted on PR #3337 (RUE-2540), following the review recommendation.
+
+**Why.** Item 3 makes the pattern exactly its desugaring. For a struct
+declared `linear` that desugaring fails. Under 3.8:33 a field read out of a
+declared-linear value consumes the whole value. So the second field read of
+`let L { a, b } = l;` is a use after move (E0205). And `let L {} = l;` reads no
+field at all, so `l` is never consumed (E0406). A pattern over a linear struct
+was usable only with exactly one field. That is not a property anyone chose; it
+fell out of the desugaring.
+
+**Rule.** For a head declared `linear` with no destructor (spec 5.1:23):
+
+- the pattern consumes the head as a complete consuming destructure: the
+  temporary's must-consume obligation is discharged by the pattern itself, so
+  `let L {} = l;` consumes `l`;
+- each field read is an ordinary partial move (3.8:22), not a one-field
+  destructure, so every field can be bound;
+- a bound linear field keeps its obligation in its binding;
+- a linear field still cannot be discarded (E0478) or omitted (E0400).
+
+For a head declared `linear` with a destructor (spec 5.1:24), the pattern stays
+rejected. A struct pattern never runs a destructor implicitly, so it cannot
+consume the value: a named field is E0456 (3.9:34), and an empty pattern is
+E0406 at the pattern. Such a value is consumed whole, by passing it on or by
+`@drop`.
+
+Only the ownership effect is 3.8:33's. Evaluation and drop order stay item 3's:
+field reads run in source order, a discarded field drops at its own
+`let _ = t.f;`, and a bound field drops with its binding. 3.8:33's
+declaration-order destruction of residue does not apply. A pattern names every
+field, so no residue is left for it to destroy.
+
+**Formal core.** The core calculus has no matching rule. A struct pattern over a
+declared-linear head is therefore excluded from the mechanized fragment
+(`docs/formal/01-core-calculus.md` §2, `docs/formal/WHAT-IT-MEANS.md`) until
+RUE-2557 either adds a core destructure rule or makes the exclusion permanent.
+
 ## Implementation Phases
 
 - [x] **Phase 1: `let` struct patterns** - RUE-1884 (this ADR's initial
@@ -135,7 +167,8 @@ at all: its first arm always runs, so that arm's block is the match's value.
 
 - A field added to a struct fails every pattern that does not bind it, at the
   use site, with the missing fields named.
-- No new ownership rules: the desugaring inherits the let statement's.
+- No new ownership rules except for declared-linear heads: the desugaring
+  inherits the let statement's.
 - Renames and per-binding `mut` cover the usual reasons to write a pattern
   instead of a sequence of field reads.
 

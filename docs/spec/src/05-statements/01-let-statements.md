@@ -194,14 +194,36 @@ earlier fields (5.1:12), shadows as any let binding does (5.1:10), and takes
 its field's value by the rules of field access in value context (4.12): a Copy
 field is copied, a move field is moved out of the temporary, a field whose type
 carries a linear value cannot be discarded (E0478, 3.8), and a move field of a
-struct that has a destructor cannot be moved out (E0456, 3.9). When the
-struct is declared `linear` (3.8:74) and has no destructor, the pattern, which
-names every field, consumes the temporary as a whole: it is a complete
-consuming destructure (3.8:33), each field read is an ordinary partial move out
-of the temporary (3.8:22), and a linear field moved into a binding keeps its
-obligation there. A pattern over a linear struct with no fields therefore
-consumes it outright. Whatever the temporary still owns when the
-enclosing block ends is dropped then (3.9:4).
+struct that has a destructor cannot be moved out (E0456, 3.9). Whatever the
+temporary still owns when the enclosing block ends is dropped then (3.9:4). A
+struct declared `linear` (3.8:30) is the one head for which this desugaring is
+not the whole of the pattern's ownership semantics: 5.1:23 and 5.1:24 state its
+rule.
+
+{{ rule(id="5.1:23", cat="normative") }}
+
+When the struct is declared `linear` (3.8:30) and has no destructor, the
+pattern consumes the temporary as a whole. Its ownership effect is that of a
+complete consuming destructure (3.8:33): the temporary's must-consume
+obligation (3.8:32, 3.8:74) is discharged by the pattern itself, so a pattern
+over a linear struct with no fields consumes the value outright. Each field
+read is an ordinary partial move out of the temporary (3.8:22), not a one-field
+destructure of it, so every field can be bound. A linear field moved into a
+binding keeps its obligation there (3.8:32), and a field whose type carries a
+linear value still cannot be discarded (E0478) or omitted (E0400, 5.1:20).
+Evaluation and drop order are 5.1:21's, not 3.8:33's declaration order: the
+field reads run in the pattern's source order, a discarded field is dropped at
+its own `let _ = t.f;` (5.1:16), and a bound field is dropped with its binding.
+
+{{ rule(id="5.1:24", cat="legality-rule") }}
+
+When the struct is declared `linear` and has a destructor (3.9), the pattern
+does not consume the temporary, because a struct pattern never runs a
+destructor implicitly. Such a pattern is therefore a compile-time error: a
+field it names would be moved out of a value with a destructor (E0456, 3.9:34),
+and a pattern with no fields leaves the temporary's obligation unmet (E0406).
+A value of such a type is consumed whole instead, by passing it on or by
+`@drop` (3.9).
 
 {{ rule(id="5.1:22") }}
 
