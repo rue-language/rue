@@ -261,4 +261,5 @@ The table is generated from ADR frontmatter. Run
 | [0096](0096-second-class-function-parameters.md) | Second-class function parameters: callbacks that are passed, called, and forwarded, never stored | Implemented | language, syntax, semantics, types, abi, ownership |
 | [0097](0097-mechanized-formal-core.md) | Mechanized formal core: a Lean 4 fourth view of the language, grown as a non-blocking experiment | Accepted | process, formal, testing, documentation |
 | [0098](0098-structured-concurrency.md) | Structured concurrency and thread transfer | Accepted | language, concurrency, runtime, ownership, abi |
+| [0099](0099-agent-authored-codemods.md) | Agent-authored codemods: compiler primitives, Rue-first authoring, and a refactoring library | Proposal | tooling, compiler, architecture, agents, refactoring |
 <!-- ADR-INDEX:END -->
