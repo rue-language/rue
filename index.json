@@ -48801,6 +48801,14 @@
       "platform": "x86_64-linux",
       "report": "8b7e487ee88f5fb98f9827d471283a5994f02a41451362111a5c86dc1e3681f1",
       "suite_revision": 6
+    },
+    {
+      "commit": "bc3e4b8c19e72e2b9286a9e6953dbaec3a88309f",
+      "epoch": 6,
+      "finished_at": "2026-12-13T22:12:33Z",
+      "platform": "aarch64-macos",
+      "report": "03bd0baf2f76918c84ab3599cb818d0e0d12cb5b185e2fb739f9f8d7bc1bd12d",
+      "suite_revision": 6
     }
   ],
   "schema_version": 1
