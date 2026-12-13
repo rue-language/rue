@@ -47,6 +47,7 @@ mod import_discovery_owner;
 mod metrics;
 mod metrics_attempts;
 mod program_artifacts;
+mod resolved_uses;
 mod revision_lifecycle;
 mod rooted_artifacts;
 mod rooted_projections;
@@ -56,6 +57,10 @@ pub(crate) use frontend_queries::*;
 use import_discovery_owner::ImportDiscoveryOwner;
 pub use metrics::*;
 use program_artifacts::no_published_program;
+pub use resolved_uses::{
+    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedUse,
+    ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+};
 pub use rooted_artifacts::*;
 #[cfg(test)]
 pub(crate) use rooted_projections::{RootedCancellationSite, set_rooted_cancellation_tripwire};
@@ -78,6 +83,7 @@ pub(crate) const SESSION_PRODUCTION_SOURCE: &str = concat!(
     include_str!("session/metrics_attempts.rs"),
     include_str!("session/program_artifacts.rs"),
     include_str!("session/rooted_projections.rs"),
+    include_str!("session/resolved_uses.rs"),
     include_str!("session.rs"),
 );
 
@@ -94,6 +100,7 @@ pub(crate) const SESSION_SOURCE: &str = concat!(
     include_str!("session/metrics_attempts.rs"),
     include_str!("session/program_artifacts.rs"),
     include_str!("session/rooted_projections.rs"),
+    include_str!("session/resolved_uses.rs"),
     include_str!("session.rs"),
     include_str!("session/import_discovery_owner/tests.rs"),
     include_str!("session/program_artifacts/tests.rs"),

@@ -513,6 +513,24 @@ impl FilesystemCompilerHost {
         unimported_test_files(&mut self.state.session, candidates)
     }
 
+    /// The syntax of the committed closure, for hosts that read source rather
+    /// than compile it.
+    pub fn syntax(&self) -> Option<rue_compiler::SyntaxView> {
+        self.state.session.published()
+    }
+
+    /// Resolved name uses of the analyses `selections` root over this
+    /// revision, for tools (ADR-0099 P3). Unstable.
+    #[doc(hidden)]
+    pub fn unstable_resolved_uses(
+        &mut self,
+        options: &CompileOptions,
+        selections: &[rue_compiler::RootSelection],
+    ) -> MultiErrorResult<rue_compiler::unstable::ResolvedUses> {
+        self.closed_discovery()?;
+        rue_compiler::unstable::resolved_uses(&mut self.state.session, options, selections)
+    }
+
     /// How many caller-authored modules the published closure holds (RUE-1959).
     pub fn published_user_module_count(&self) -> usize {
         rue_compiler::unstable::published_user_module_count(&self.state.session)

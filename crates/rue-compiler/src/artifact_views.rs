@@ -401,6 +401,10 @@ pub struct SyntaxModuleView {
 }
 
 impl SyntaxModuleView {
+    pub(crate) fn owner(&self) -> &Arc<crate::parsed_modules::ParsedModule> {
+        &self.owner
+    }
+
     pub fn file_id(&self) -> crate::FileId {
         self.owner.file_id()
     }

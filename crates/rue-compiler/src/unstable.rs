@@ -23,6 +23,10 @@ pub use crate::import_discovery::{
 pub use crate::test_candidates::{
     TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
 };
+pub use crate::session::{
+    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedUse,
+    ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+};
 pub use crate::warm_fresh_parity::ParityObservation;
 
 /// Decode one manifest binding reference into its typed origin and escaped
@@ -1494,6 +1498,24 @@ fn write_abi_presentation(text: &mut String, rooted: &RootedCfgOutput, target: c
     for report in imports.into_values() {
         writeln!(text, "{report}").expect("write to String");
     }
+}
+
+/// Resolved name uses of the rooted analyses `selections` name, merged, for
+/// tools (ADR-0099 P3). A projection of the canonical rooted body graph: it
+/// reports only what semantic analysis already resolved, and says which
+/// bodies were analysed. See [`ResolvedUses`] for what it cannot report.
+pub fn resolved_uses(
+    session: &mut crate::CompilerSession,
+    options: &crate::CompileOptions,
+    selections: &[crate::RootSelection],
+) -> Result<ResolvedUses, crate::CompileErrors> {
+    session.resolved_uses(options, selections)
+}
+
+/// The lossless syntax tree of one published module, when its parse built
+/// one (ADR-0099 Phase 2). Unstable, like the tree's read API.
+pub fn syntax_tree(module: &crate::SyntaxModuleView) -> Option<&rue_parser::syntax::SyntaxTree> {
+    module.owner().ast().syntax.tree()
 }
 
 /// Query the canonical reached-body/CFG artifact used by codegen.
