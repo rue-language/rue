@@ -877,7 +877,52 @@ struct StableRead {
     fingerprint: FileMetadataFingerprint,
 }
 
+thread_local! {
+    /// In-memory text that replaces files, by canonical path, for reads made
+    /// on this thread while [`with_source_overrides`] runs. Empty in every
+    /// ordinary load; a tool sets it to check an edit without writing it.
+    static SOURCE_OVERRIDES: std::cell::RefCell<AHashMap<PathBuf, String>> =
+        std::cell::RefCell::new(AHashMap::new());
+    /// Canonical paths whose cached text must not be reused, so a load that
+    /// follows an override re-reads them from disk.
+    static FORCED_REREADS: std::cell::RefCell<AHashSet<PathBuf>> =
+        std::cell::RefCell::new(AHashSet::new());
+}
+
+/// Run `load` with `overrides` replacing those files' text and with `rereads`
+/// read afresh instead of from the retained ledger. Both are cleared when
+/// `load` returns, including by unwinding.
+pub(crate) fn with_source_overrides<T>(
+    overrides: AHashMap<PathBuf, String>,
+    rereads: AHashSet<PathBuf>,
+    load: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SOURCE_OVERRIDES.with(|overrides| overrides.borrow_mut().clear());
+            FORCED_REREADS.with(|rereads| rereads.borrow_mut().clear());
+        }
+    }
+    SOURCE_OVERRIDES.with(|cell| *cell.borrow_mut() = overrides);
+    FORCED_REREADS.with(|cell| *cell.borrow_mut() = rereads);
+    let _clear = Clear;
+    load()
+}
+
+fn forced_reread(path: &Path) -> bool {
+    FORCED_REREADS.with(|rereads| rereads.borrow().contains(path))
+}
+
 fn stable_read_to_string(path: &Path) -> Result<StableRead, StableReadError> {
+    if let Some(source) = SOURCE_OVERRIDES.with(|overrides| overrides.borrow().get(path).cloned()) {
+        let metadata = fs::metadata(path).map_err(StableReadError::Io)?;
+        return Ok(StableRead {
+            source,
+            identity: physical_file_identity(&metadata),
+            fingerprint: file_metadata_fingerprint(&metadata),
+        });
+    }
     let before = fs::metadata(path).map_err(StableReadError::Io)?;
     let mut file = fs::File::open(path).map_err(StableReadError::Io)?;
     let opened = file.metadata().map_err(StableReadError::Io)?;
@@ -1131,6 +1176,7 @@ fn reobserve_accepted_reads(
             }
         };
         let accepted = if canonical_unchanged
+            && !forced_reread(&canonical_path)
             && !metadata_requires_content_hash(
                 entry.metadata_identity(),
                 entry.metadata_fingerprint(),

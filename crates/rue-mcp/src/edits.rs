@@ -1,12 +1,12 @@
-//! Checked multi-file edits: apply in a private overlay, analyse, and write
+//! Checked multi-file edits: apply in memory, analyse, and write
 //! the caller's files only when no new diagnostics appear (ADR-0099 P5, P8).
 //!
-//! The overlay is a mirror of the program's own (non-standard-library) files
-//! under a temporary directory, with its own retained compiler host, so a
-//! second check of the same program is incremental. The caller's files are
-//! never touched by a dry run.
+//! The check publishes the edited text to the program's retained compiler
+//! session and restores the committed snapshot afterwards, so only changed
+//! modules and their dependents are re-analysed. The caller's files are never
+//! touched by a dry run.
 
-use crate::semantic::{Analysis, Overlay, Program, Refusal, TextEdit, analyse, open_host};
+use crate::semantic::{Analysis, Program, Refusal, TextEdit, render_errors};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 /// One file's edits: its physical path, display path, the text the edits were
 /// computed against, and the edits.
-pub(crate) type FileChange = (PathBuf, String, String, Vec<TextEdit>);
+pub(crate) type FileChange = (u32, PathBuf, String, String, Vec<TextEdit>);
 
 /// Apply sorted, non-overlapping `edits` to `text`.
 pub(crate) fn apply(text: &str, edits: &[TextEdit]) -> Result<String, Refusal> {
@@ -130,16 +130,6 @@ fn diagnostic_keys(analysis_rejected: &[(&'static str, Vec<String>)]) -> BTreeMa
     keys
 }
 
-fn common_base(paths: &[PathBuf]) -> Option<PathBuf> {
-    let mut base = paths.first()?.parent()?.to_path_buf();
-    for path in paths {
-        while !path.starts_with(&base) {
-            base = base.parent()?.to_path_buf();
-        }
-    }
-    Some(base)
-}
-
 /// Write `contents` to `path` through a temporary file in the same directory
 /// and a rename, so a reader never sees a partial file.
 fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
@@ -168,7 +158,7 @@ pub(crate) fn check_and_apply(
     let mut diffs = Vec::new();
     let mut changed_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut edit_count = 0;
-    for (physical, path, original, edits) in &changes {
+    for (_, physical, path, original, edits) in &changes {
         let mut edits = edits.clone();
         edits.sort_by_key(|edit| (edit.start, edit.end));
         let new_text = apply(original, &edits)?;
@@ -183,96 +173,46 @@ pub(crate) fn check_and_apply(
         edited.push((physical.clone(), original.clone(), new_text));
     }
 
-    // Mirror the program's own files into the overlay, with the edits.
-    let user_files = analysis
-        .files
-        .iter()
-        .filter(|info| !info.is_std)
-        .map(|info| std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone()))
-        .collect::<Vec<_>>();
-    let root = std::fs::canonicalize(program.host.root_path())
-        .unwrap_or_else(|_| program.host.root_path().to_path_buf());
-    let mut all = user_files.clone();
-    all.push(root.clone());
-    let base = common_base(&all)
-        .ok_or_else(|| Refusal::new("io", "no common directory for the program's files"))?;
-    if program
-        .overlay
-        .as_ref()
-        .is_some_and(|overlay| overlay.source_base != base)
-    {
-        program.overlay = None;
-    }
-    if program.overlay.is_none() {
-        program.overlay = Some(Overlay {
-            dir: tempfile::tempdir().map_err(|error| Refusal::new("io", error.to_string()))?,
-            source_base: base.clone(),
-            host: None,
-        });
-    }
-    let overlay = program.overlay.as_mut().expect("overlay");
-    let edited_by_path = edited
+    // Check the edited text inside the retained session: only the changed
+    // modules and their dependents are re-analysed, and the committed
+    // snapshot is restored afterwards. The caller's files are not touched.
+    let replacements = edited
         .iter()
         .map(|(physical, _, text)| {
             (
                 std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
-                text.as_str(),
+                text.clone(),
             )
         })
-        .collect::<BTreeMap<_, _>>();
-    for (info, canonical) in analysis
-        .files
-        .iter()
-        .filter(|info| !info.is_std)
-        .zip(&user_files)
-    {
-        let relative = canonical.strip_prefix(&base).unwrap_or(canonical);
-        let target = overlay.dir.path().join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| Refusal::new("io", error.to_string()))?;
-        }
-        let text = edited_by_path
-            .get(canonical)
-            .copied()
-            .unwrap_or(info.text());
-        let current = std::fs::read_to_string(&target).ok();
-        if current.as_deref() != Some(text) {
-            std::fs::write(&target, text).map_err(|error| Refusal::new("io", error.to_string()))?;
-        }
-    }
-    let overlay_root = overlay
-        .dir
-        .path()
-        .join(root.strip_prefix(&base).unwrap_or(&root));
-    let check = match overlay.host.as_mut() {
-        Some(host) => host
-            .reobserve()
-            .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))
-            .and_then(|()| analyse(host)),
-        None => {
-            let root_text = overlay_root.to_string_lossy().into_owned();
-            let mut host = open_host(&root_text)?;
-            let result = analyse(&mut host);
-            overlay.host = Some(host);
+        .collect::<Vec<_>>();
+    let names = ["executable", "tests"];
+    let checked = program
+        .host
+        .unstable_resolved_uses_with_sources(
+            &replacements,
+            &rue_compiler::CompileOptions::default(),
+            &[
+                rue_compiler::RootSelection::Executable,
+                rue_compiler::RootSelection::Tests,
+            ],
+        )
+        .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))?;
+    let after_rejected = names
+        .into_iter()
+        .zip(checked)
+        .filter_map(|(name, result)| {
             result
-        }
-    };
-    let after = match check {
-        Ok(after) => diagnostic_keys(&after.rejected),
-        Err(refusal) => {
-            let mut keys = BTreeMap::new();
-            keys.insert(refusal.into_value().to_string(), 1);
-            keys
-        }
-    };
+                .err()
+                .map(|errors| (name, render_errors(&errors, &analysis.files)))
+        })
+        .collect::<Vec<_>>();
+    let after = diagnostic_keys(&after_rejected);
     let before = diagnostic_keys(&analysis.rejected);
-    let overlay_prefix = overlay.dir.path().to_string_lossy().into_owned();
     let new_diagnostics = after
         .iter()
         .flat_map(|(key, count)| {
             let extra = count.saturating_sub(before.get(key).copied().unwrap_or(0));
-            std::iter::repeat_n(key.replace(&overlay_prefix, ""), extra)
+            std::iter::repeat_n(key.clone(), extra)
         })
         .collect::<Vec<_>>();
     let check_ms = started.elapsed().as_millis();

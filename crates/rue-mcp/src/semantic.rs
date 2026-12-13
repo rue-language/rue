@@ -42,16 +42,6 @@ fn programs() -> &'static Mutex<HashMap<PathBuf, Program>> {
 pub(crate) struct Program {
     pub(crate) host: FilesystemCompilerHost,
     analysis: Option<Arc<Analysis>>,
-    /// A private mirror of the program's own files, used to check edits
-    /// without touching the caller's files, with its own retained host.
-    pub(crate) overlay: Option<Overlay>,
-}
-
-pub(crate) struct Overlay {
-    pub(crate) dir: tempfile::TempDir,
-    /// The program directory this overlay mirrors.
-    pub(crate) source_base: PathBuf,
-    pub(crate) host: Option<FilesystemCompilerHost>,
 }
 
 /// Structured refusal: a stable reason code and a human message.
@@ -1349,7 +1339,6 @@ fn with_program<T>(
             Program {
                 host,
                 analysis: None,
-                overlay: None,
             },
         );
         cold = true;
@@ -1629,6 +1618,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 list.dedup_by_key(|edit| edit.start);
                 let info = analysis.file(file).expect("file of a site");
                 (
+                    file,
                     info.physical.clone(),
                     info.path.clone(),
                     info.text().to_owned(),

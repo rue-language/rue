@@ -531,6 +531,50 @@ impl FilesystemCompilerHost {
         rue_compiler::unstable::resolved_uses(&mut self.state.session, options, selections)
     }
 
+    /// [`Self::unstable_resolved_uses`] with some files' text replaced, for
+    /// checking an edit without writing it (ADR-0099 P8).
+    ///
+    /// The host re-observes with the replacement text, so import discovery,
+    /// the retained session and its memoized work are shared and only the
+    /// changed modules and their dependents are re-analysed; it then
+    /// re-observes the files from disk. `replacements` are keyed by
+    /// canonical path. Unstable.
+    #[doc(hidden)]
+    ///
+    /// Each selection is analysed on its own, so the result says which root
+    /// set a diagnostic belongs to.
+    pub fn unstable_resolved_uses_with_sources(
+        &mut self,
+        replacements: &[(PathBuf, String)],
+        options: &CompileOptions,
+        selections: &[rue_compiler::RootSelection],
+    ) -> Result<Vec<MultiErrorResult<rue_compiler::unstable::ResolvedUses>>, SourceLoadError> {
+        let paths = replacements
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<ahash::AHashSet<_>>();
+        let overrides = replacements.iter().cloned().collect();
+        let observed =
+            crate::source_loader::with_source_overrides(overrides, paths.clone(), || {
+                self.reobserve()
+            });
+        let result = observed.map(|()| {
+            selections
+                .iter()
+                .map(|selection| {
+                    self.unstable_resolved_uses(options, std::slice::from_ref(selection))
+                })
+                .collect::<Vec<_>>()
+        });
+        let restored =
+            crate::source_loader::with_source_overrides(ahash::AHashMap::new(), paths, || {
+                self.reobserve()
+            });
+        let result = result?;
+        restored?;
+        Ok(result)
+    }
+
     /// How many caller-authored modules the published closure holds (RUE-1959).
     pub fn published_user_module_count(&self) -> usize {
         rue_compiler::unstable::published_user_module_count(&self.state.session)
