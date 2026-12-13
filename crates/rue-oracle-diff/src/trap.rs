@@ -28,6 +28,7 @@ pub(crate) fn native_runtime_trap_kind(stderr: &str) -> Option<TrapKind> {
         "error: division by zero\n" => Some(TrapKind::DivisionByZero),
         "error: index out of bounds\n" => Some(TrapKind::IndexOutOfBounds),
         "error: invalid UTF-8\n" => Some(TrapKind::InvalidUtf8),
+        "error: read of uninhabited type\n" => Some(TrapKind::UninhabitedRead),
         "panic\n" => Some(TrapKind::UserPanic),
         "assertion failed\n" => Some(TrapKind::AssertionFailure),
         stderr if stderr.starts_with("panic: ") && stderr.ends_with('\n') => {
@@ -44,6 +45,7 @@ fn expected_trap_kind(fragment: &str) -> Option<TrapKind> {
         "integer cast overflow" => Some(TrapKind::IntegerCastOverflow),
         "index out of bounds" => Some(TrapKind::IndexOutOfBounds),
         "invalid UTF-8" => Some(TrapKind::InvalidUtf8),
+        "read of uninhabited type" => Some(TrapKind::UninhabitedRead),
         _ => None,
     }
 }
@@ -132,6 +134,10 @@ mod tests {
             Some(TrapKind::InvalidUtf8)
         );
         assert_eq!(
+            native_runtime_trap_kind("error: read of uninhabited type\n"),
+            Some(TrapKind::UninhabitedRead)
+        );
+        assert_eq!(
             native_runtime_trap_kind("panic\n"),
             Some(TrapKind::UserPanic)
         );
@@ -174,6 +180,7 @@ mod tests {
             ("integer cast overflow", TrapKind::IntegerCastOverflow),
             ("index out of bounds", TrapKind::IndexOutOfBounds),
             ("invalid UTF-8", TrapKind::InvalidUtf8),
+            ("read of uninhabited type", TrapKind::UninhabitedRead),
         ];
         for (fragment, kind) in cases {
             assert_eq!(trap_expectation([fragment]), TrapExpectation::Modeled(kind));

@@ -1173,9 +1173,9 @@ fn check_spec_case_with_known_gap_and_configuration(
     }
     // An `unreachable_trap` case pins the death of the process by the signal
     // its target's trap instruction raises (SIGTRAP or SIGILL). This harness
-    // does not compare native signal deaths, and the reads such cases pin (a
-    // `ptr mut !` read) are not modelled by the oracle either: it stops at a
-    // PointerRead model gap before any `TrapKind::Unreachable` it could raise.
+    // does not compare native signal deaths. (A read through a pointer to an
+    // uninhabited type, which once died this way, is now a runtime panic
+    // that both sides model as `TrapKind::UninhabitedRead`; spec 9.2:6f.)
     if case.unreachable_trap {
         return CaseOutcome::Ineligible(IneligibleReason::UnreachableTrap);
     }
@@ -1527,8 +1527,7 @@ fn unsupported_corpus_field(case: &Case) -> Option<IneligibleReason> {
         return Some(IneligibleReason::TargetPinned);
     }
     // The case pins the process's death by its target's trap signal. This
-    // harness does not compare native signal deaths, and the oracle does not
-    // model the read such a case pins (a PointerRead model gap).
+    // harness does not compare native signal deaths.
     if *unreachable_trap {
         return Some(IneligibleReason::UnreachableTrap);
     }

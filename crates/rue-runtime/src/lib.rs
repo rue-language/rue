@@ -238,6 +238,7 @@ macro_rules! call_runtime_helper_implementation {
     (__rue_random_u32($($argument:expr),*)) => { crate::random::__rue_random_u32($($argument),*) };
     (__rue_random_u64($($argument:expr),*)) => { crate::random::__rue_random_u64($($argument),*) };
     (__rue_invalid_utf8($($argument:expr),*)) => { crate::error::__rue_invalid_utf8($($argument),*) };
+    (__rue_uninhabited_read($($argument:expr),*)) => { crate::error::__rue_uninhabited_read($($argument),*) };
     (__rue_arg_count($($argument:expr),*)) => { crate::process::__rue_arg_count($($argument),*) };
     (__rue_arg_ptr($($argument:expr),*)) => { crate::process::__rue_arg_ptr($($argument),*) };
     (__rue_arg_len($($argument:expr),*)) => { crate::process::__rue_arg_len($($argument),*) };

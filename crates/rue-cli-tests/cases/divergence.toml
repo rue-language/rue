@@ -216,16 +216,14 @@ exit_code = 1
 
 # ── (c) a read at an uninhabited pointee (RUE-2556) ──────────────────────────
 
-# A `ptr mut !` read is undefined behaviour under Appendix B (B.3:2): no
-# pointer addresses valid, live storage for `!`. This case pins the compiler's
-# current behaviour, not a language guarantee: the read types as `!`, so the
-# statements after it never run, and it ends in `Terminator::Unreachable`,
-# whose trap kills the process (SIGTRAP from `brk #1` on AArch64, SIGILL from
-# `ud2` on x86-64). Whether the specification should define this read instead
-# is an open question on RUE-2548.
+# A read through a pointer to an uninhabited type such as `!` has no value to
+# produce. Spec 9.2:6f (with B.2:6) defines it as a runtime panic for any
+# pointer value, resolving RUE-2548: once the operand is evaluated, the read
+# accesses no memory, prints `error: read of uninhabited type`, and exits 101,
+# so the statements after it never run.
 [[case]]
-name = "ptr_read_never_pointee_traps"
-description = "A ptr mut ! read (undefined behaviour under Appendix B) currently prints nothing after it and dies by its target's trap signal rather than exiting."
+name = "ptr_read_never_pointee_panics"
+description = "A ptr mut ! read is a runtime panic (spec 9.2:6f): it prints nothing after the output before it and exits 101 with the uninhabited-read message, at every optimization level."
 files = [{ path = "main.rue", source = """
 fn main() -> i32 {
     let mut x: i32 = 7;
@@ -238,5 +236,7 @@ fn main() -> i32 {
     0
 }
 """ }]
+differential_opt = true
 stdout = "7\n"
-unreachable_trap = true
+exit_code = 101
+runtime_error_contains = ["read of uninhabited type"]

@@ -1188,6 +1188,16 @@ macro_rules! for_each_runtime_helper {
             safety: CALLBACK,
             returns: RETURNS,
             requirement: HostedThreads
+        },
+        // A read through a pointer to an uninhabited type (spec 9.2:6f): the
+        // read has no value to produce, so the compiler emits this panic in
+        // place of the memory access, after the read's operand is evaluated.
+        UninhabitedRead => safe __rue_uninhabited_read() -> ! {
+            symbol: "__rue_uninhabited_read",
+            parameters: params![],
+            result: VOID,
+            safety: TERMINATES,
+            returns: NEVER
         }
             }
     };
@@ -1635,7 +1645,7 @@ mod tests {
     #[test]
     fn manifest_is_const_valid_and_exhaustive() {
         assert_eq!(validate_manifest(), Ok(()));
-        assert_eq!(RuntimeHelperId::ALL.len(), 57);
+        assert_eq!(RuntimeHelperId::ALL.len(), 58);
         assert_eq!(RuntimeHelperId::ALL.len(), RUNTIME_HELPERS.len());
         for (index, id) in RuntimeHelperId::ALL.iter().copied().enumerate() {
             assert_eq!(id as usize, index);
@@ -1714,6 +1724,7 @@ mod tests {
             "__rue_test_fail_assert",
             "__rue_test_usage_error",
             "__rue_join_inout",
+            "__rue_uninhabited_read",
         ];
         assert_eq!(
             RUNTIME_HELPERS.map(|helper| helper.symbol),
@@ -1725,7 +1736,7 @@ mod tests {
     #[test]
     fn every_helper_has_the_exact_accepted_signature_and_contract() {
         fn check(
-            visited: &mut [bool; 57],
+            visited: &mut [bool; 58],
             ids: &[RuntimeHelperId],
             parameters: &[AbiParameter],
             result: AbiResult,
@@ -1746,7 +1757,7 @@ mod tests {
             }
         }
 
-        let mut visited = [false; 57];
+        let mut visited = [false; 58];
         check(
             &mut visited,
             &[RuntimeHelperId::Exit],
@@ -1796,6 +1807,7 @@ mod tests {
                 RuntimeHelperId::BoundsCheck,
                 RuntimeHelperId::AssertFailed,
                 RuntimeHelperId::InvalidUtf8,
+                RuntimeHelperId::UninhabitedRead,
             ],
             &[],
             VOID,

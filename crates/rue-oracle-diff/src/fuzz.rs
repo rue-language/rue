@@ -1054,6 +1054,7 @@ mod tests {
             TrapKind::IntegerCastOverflow => "error: integer cast overflow\n",
             TrapKind::IndexOutOfBounds => "error: index out of bounds\n",
             TrapKind::InvalidUtf8 => "error: invalid UTF-8\n",
+            TrapKind::UninhabitedRead => "error: read of uninhabited type\n",
             TrapKind::UserPanic => "panic: user message\n",
             TrapKind::AssertionFailure => "assertion failed\n",
             TrapKind::Unreachable => "",

@@ -102,7 +102,8 @@ neighbouring byte, and `@align_of(u8)` is `1` so every address is aligned for
 it. Combined with the one-byte `@ptr_offset` stride of 9.2:7, that is how an
 arbitrary byte of an allocation is addressed; Rue has no separate byte-read or
 byte-write intrinsic (ADR-0059). A read whose pointee type is uninhabited is
-the exception: it accesses no memory and traps whatever `p` holds (9.2:6f).
+the exception: it accesses no memory and is a runtime panic whatever `p` holds
+(9.2:6f).
 
 {{ rule(id="9.2:6c", cat="dynamic-semantics") }}
 
@@ -150,19 +151,24 @@ fn main() -> i32 {
 {{ rule(id="9.2:6f", cat="dynamic-semantics") }}
 
 A read through a pointer whose pointee type `T` is **uninhabited** —
-`@ptr_read(p)` or `@ptr_read_unaligned(p)` (9.2:14k) — does not complete:
-no value of `T` exists to be read, so evaluation of the read traps once its
-operand has been evaluated, and accesses no memory. A type is uninhabited when
-it is `!` (3.4:9); an array `[T; n]` with `n > 0` and `T` uninhabited; a
-struct with an uninhabited field; or an enum each of whose variants carries an
-uninhabited payload type, which includes the zero-variant enum (6.3:12). The
-read keeps its type `T` (9.2:6d): a `checked` block licenses the address, not
-the existence of a value of a type that has none. Because the read touches no
-memory, the trap does not depend on the address: it is defined behavior for any
-pointer `p` holds, null, misaligned and dangling ones included, and the storage
-obligations of 9.2:6b and 9.2:14k do not apply to it. `[T; 0]` has exactly one
-value whatever `T` is, so a read of it completes, as does a read of a struct
-whose only `!`-mentioning field is such an array.
+`@ptr_read(p)` or `@ptr_read_unaligned(p)` (9.2:14k) — does not complete: no
+value of `T` exists to be read, so once the read's operand has been evaluated,
+evaluation of the read is a **runtime panic** (8.0:1): it accesses no memory
+and terminates the program with exit code 101 — the panic exit code of
+Appendix B — after printing an error message identifying the read of an
+uninhabited type. A type is uninhabited when it is `!` (3.4:9); an
+array `[U; n]` with `n > 0` and `U` uninhabited; a struct at least one of
+whose fields has an uninhabited type; or an enum each of whose variants has at
+least one payload field of uninhabited type, which includes the zero-variant
+enum (6.3:12). The read keeps its type `T` (9.2:6d): a `checked` block
+licenses the address, not the existence of a value of a type that has none.
+Because the read touches no memory, the panic does not depend on the address:
+it is defined behavior for every pointer value `p` holds — a null pointer
+(9.2:6c), a misaligned address and a dangling pointer included — and the
+storage obligations of 9.2:6b and 9.2:14k do not apply to it. `[U; 0]` has
+exactly one value whatever `U` is, so a read of it completes, as does a read
+of a struct none of whose fields has an uninhabited type, such as one whose
+only field mentioning `!` is a `[!; 0]`.
 
 ## Pointer Arithmetic Intrinsic
 
@@ -382,8 +388,8 @@ the read returns `T` and the write returns `()` — except that the caller does
 not promise the address satisfies `@align_of(T)`. Reading or writing an
 underaligned address is well defined for these two intrinsics and undefined
 behavior (§9.1, ADR-0028) for the aligned pair. As for `@ptr_read`, a read
-whose pointee type is uninhabited accesses no memory and traps whatever `p`
-holds (9.2:6f). They exist to access packed and parsed data (integers embedded
+whose pointee type is uninhabited accesses no memory and is a runtime panic
+whatever `p` holds (9.2:6f). They exist to access packed and parsed data (integers embedded
 in a byte buffer) without a per-byte assembly.
 
 {{ rule(id="9.2:14l", cat="legality-rule") }}

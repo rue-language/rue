@@ -508,3 +508,34 @@ fn main() -> i32 {
 """
 exit_code = 3
 no_warnings = true
+
+# A projection out of a diverging operand is the rest of the same expression,
+# not code after it: only the statement that follows is reported (RUE-2548).
+[[case]]
+name = "projection_out_of_uninhabited_read_warns_once"
+source = """
+struct S { a: i32, b: ! }
+fn main() -> i32 {
+    let p: ptr mut S = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    let x = checked { @ptr_read(p) }.a;
+    @dbg(2);
+    x
+}
+"""
+compile_only = true
+warning_contains = ["unreachable code"]
+expected_warning_count = 1
+
+[[case]]
+name = "index_out_of_uninhabited_read_warns_once"
+source = """
+fn main() -> i32 {
+    let p: ptr mut [!; 3] = checked { @int_to_ptr(@ptr_to_int(@alloc(16, 8))) };
+    let n: i32 = checked { @ptr_read_unaligned(p) }[1];
+    @dbg(2);
+    n
+}
+"""
+compile_only = true
+warning_contains = ["unreachable code"]
+expected_warning_count = 1

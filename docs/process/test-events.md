@@ -589,8 +589,8 @@ failure evidence.
 | `compile_error` | `compile_error` | The test's closure failed to analyze, so it was excluded from the image and no process ran. See below. |
 
 `trap:<class>` classes are `panic`, `div_by_zero`, `overflow`,
-`intcast_overflow`, `bounds_check`, `invalid_utf8`, `stack_overflow`, and
-`segfault`. The messages they match are the ones
+`intcast_overflow`, `bounds_check`, `invalid_utf8`, `uninhabited_read`,
+`stack_overflow`, and `segfault`. The messages they match are the ones
 `crates/rue-runtime/src/error.rs` and `entry.rs` write before `exit(101)`;
 `crates/rue-cli-tests/cases/rue_test.toml` runs real programs down those paths,
 so a reworded runtime message fails a case rather than silently reclassifying a

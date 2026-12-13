@@ -21,10 +21,12 @@ fixes five trap categories — `overflow` (arithmetic, negation, and `min_T / -1
 (core calculus `docs/formal/01-core-calculus.md` §6.12, and the `(Panic-Lift)`
 rule of §6.2 by which a trap in any subexpression aborts the whole evaluation).
 
-Two further operations trap under the same discipline but are not yet carried by
-the core's taxonomy: decoding a byte sequence that is not well-formed UTF-8
-(4.8:28) and an out-of-range `@intCast` (4.13:28). The core records this gap
-itself. The set above is therefore the core's, not an exhaustive enumeration of
+Three further operations trap under the same discipline but are not yet carried
+by the core's taxonomy: decoding a byte sequence that is not well-formed UTF-8
+(4.8:28), an out-of-range `@intCast` (4.13:28), and a read through a pointer to
+an uninhabited type (9.2:6f), a runtime panic that accesses no memory whatever
+pointer the read is given. The core records the first two of these gaps itself;
+the third lies in `checked` code, outside the core's fragment. The set above is therefore the core's, not an exhaustive enumeration of
 every operation in this language that can trap; a rule needing the complete set
 must state it rather than cite this paragraph as closed.
 Each is total, deterministic, and observable, so a conforming compiler reproduces

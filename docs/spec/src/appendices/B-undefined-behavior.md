@@ -141,11 +141,30 @@ Accessing an array element with an index outside the valid range `[0, length)`
 | Integer overflow (incl. signed `MIN / -1`) | 101 |
 | Division by zero | 101 |
 | Array out of bounds | 101 |
+| Read through a pointer to an uninhabited type | 101 |
 
 {{ rule(id="B.2:5", cat="dynamic-semantics") }}
 
 All runtime panics produce exit code 101, matching Rust's convention for
 unwinding panics.
+
+### Read of an Uninhabited Pointee
+
+{{ rule(id="B.2:6", cat="dynamic-semantics") }}
+
+Reading through a pointer whose pointee type is uninhabited **MUST** cause a
+runtime panic once the read's operand has been evaluated (§9.2, 9.2:6f). The
+read accesses no memory, so the panic is defined for every pointer value,
+including a null pointer, a misaligned address, and a dangling pointer; it is
+not undefined behavior (B.3).
+
+**Operations affected:**
+- `@ptr_read(p)` and `@ptr_read_unaligned(p)` where the pointee type of `p` is
+  `!`, an array `[U; n]` with `n > 0` and `U` uninhabited, a struct with a field
+  of uninhabited type, or an enum each of whose variants has a payload field of
+  uninhabited type (including the zero-variant enum)
+
+**Runtime behavior:** Panic with exit code 101.
 
 ## Undefined Behavior
 
@@ -167,8 +186,8 @@ defines it.
 
 | Undefined operation | Normative rule |
 |---------------------|----------------|
-| Reading (`@ptr_read`) or writing (`@ptr_write`) through a pointer that does not address valid, live storage for the pointee type — including a null pointer, a misaligned address, or memory that was never allocated. A read whose pointee type is uninhabited is not undefined: it accesses no memory and traps for any pointer. | §9.2 (9.2:6b, 9.2:6f), §9.1, ADR-0028 |
-| Reading (`@ptr_read_unaligned`) or writing (`@ptr_write_unaligned`) through a pointer that does not address valid, live storage for the pointee type. Only the alignment obligation is lifted for this pair; every other requirement of the aligned pair still applies, and a read of an uninhabited pointee traps as it does there. | §9.2 (9.2:14k, 9.2:6f) |
+| Reading (`@ptr_read`) or writing (`@ptr_write`) through a pointer that does not address valid, live storage for the pointee type — including a null pointer, a misaligned address, or memory that was never allocated. A read whose pointee type is uninhabited is not undefined: it accesses no memory and is a runtime panic for any pointer, null included (B.2:6). | §9.2 (9.2:6b, 9.2:6f), §9.1, ADR-0028 |
+| Reading (`@ptr_read_unaligned`) or writing (`@ptr_write_unaligned`) through a pointer that does not address valid, live storage for the pointee type. Only the alignment obligation is lifted for this pair; every other requirement of the aligned pair still applies, and a read of an uninhabited pointee is a runtime panic as it is there (B.2:6). | §9.2 (9.2:14k, 9.2:6f) |
 | Offsetting a pointer (`@ptr_offset`) outside the bounds of the allocation it addresses (a one-past-the-end pointer may be formed but not dereferenced). | §9.2 (9.2:7) |
 | Using a pointer after the block it addressed has been released with `@free` (use-after-free), or freeing a block that was not returned by `@alloc`/`@alloc_zeroed`/`@realloc`, or freeing one twice. | §9.2 (9.2:11) |
 | Accessing storage through a pointer produced by `@int_to_ptr` from an address that does not name valid, correctly typed, correctly aligned storage. | §9.2 (9.2:6c), ADR-0028 |

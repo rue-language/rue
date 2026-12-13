@@ -188,6 +188,11 @@ pub enum RuntimeCallKind {
     TestFailAssert,
     /// Write the pinned malformed-selector diagnostic and return.
     TestUsageError,
+    /// The runtime panic that replaces a read through a pointer to an
+    /// uninhabited type (spec 9.2:6f). CFG construction emits it in place of
+    /// the `@ptr_read`/`@ptr_read_unaligned` memory access once the read's
+    /// operand has been evaluated; no source spelling selects it directly.
+    UninhabitedRead,
 }
 
 const STR_BYTE_AT: &[RuntimeOperandOrigin] = &[
@@ -406,7 +411,7 @@ const TEST_FAIL_ASSERT: &[RuntimeOperandOrigin] = &[
 ];
 
 impl RuntimeCallKind {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::StrByteAt,
         Self::StrCharScalar,
         Self::StrCharNext,
@@ -460,6 +465,7 @@ impl RuntimeCallKind {
         Self::TestFailComparison,
         Self::TestFailAssert,
         Self::TestUsageError,
+        Self::UninhabitedRead,
     ];
 
     pub const fn helper(self) -> RuntimeHelperId {
@@ -513,6 +519,7 @@ impl RuntimeCallKind {
             Self::TestFailComparison => RuntimeHelperId::TestFailComparison,
             Self::TestFailAssert => RuntimeHelperId::TestFailAssert,
             Self::TestUsageError => RuntimeHelperId::TestUsageError,
+            Self::UninhabitedRead => RuntimeHelperId::UninhabitedRead,
         }
     }
 
@@ -550,7 +557,8 @@ impl RuntimeCallKind {
             | Self::EnvCount
             | Self::TestNormalizeProcess
             | Self::TestComplete
-            | Self::TestUsageError => NONE,
+            | Self::TestUsageError
+            | Self::UninhabitedRead => NONE,
             Self::ArgPtr | Self::ArgLen | Self::EnvPtr | Self::EnvLen => PROCESS_INDEX,
             Self::ReadLine => READ_LINE,
             Self::ParseI32 | Self::ParseI64 | Self::ParseU32 | Self::ParseU64 => PARSE,

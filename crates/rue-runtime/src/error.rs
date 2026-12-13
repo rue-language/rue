@@ -5,6 +5,7 @@
 //! - Integer overflow
 //! - Integer cast overflow
 //! - Array bounds check failure
+//! - A read through a pointer to an uninhabited type
 //!
 //! All errors exit with code 101 after writing an error message to stderr.
 
@@ -312,6 +313,67 @@ crate::define_runtime_implementation! {
     }
 }
 
+crate::define_runtime_implementation! {
+    /// Runtime error: a read through a pointer to an uninhabited type.
+    ///
+    /// Called by code generated for `@ptr_read(p)` or `@ptr_read_unaligned(p)`
+    /// whose pointee type has no values (`!`, `[!; 2]`, a struct with an
+    /// uninhabited field, an enum none of whose variants can be built). Such a
+    /// read has no value to produce, so the compiler emits this call in place
+    /// of the memory access once the read's operand has been evaluated, for
+    /// any pointer value (spec 9.2:6f).
+    ///
+    /// # Behavior
+    ///
+    /// 1. Writes `"error: read of uninhabited type\n"` to stderr (best-effort)
+    /// 2. Exits with code 101
+    ///
+    /// # ABI
+    ///
+    /// ```text
+    /// extern "C" fn __rue_uninhabited_read() -> !
+    /// ```
+    ///
+    /// No arguments. Never returns.
+    pub extern "C" fn __rue_uninhabited_read() -> ! {
+        // Build error message byte-by-byte to avoid macOS linker bug with byte strings
+        let mut msg = [0u8; 32];
+        msg[0] = b'e';
+        msg[1] = b'r';
+        msg[2] = b'r';
+        msg[3] = b'o';
+        msg[4] = b'r';
+        msg[5] = b':';
+        msg[6] = b' ';
+        msg[7] = b'r';
+        msg[8] = b'e';
+        msg[9] = b'a';
+        msg[10] = b'd';
+        msg[11] = b' ';
+        msg[12] = b'o';
+        msg[13] = b'f';
+        msg[14] = b' ';
+        msg[15] = b'u';
+        msg[16] = b'n';
+        msg[17] = b'i';
+        msg[18] = b'n';
+        msg[19] = b'h';
+        msg[20] = b'a';
+        msg[21] = b'b';
+        msg[22] = b'i';
+        msg[23] = b't';
+        msg[24] = b'e';
+        msg[25] = b'd';
+        msg[26] = b' ';
+        msg[27] = b't';
+        msg[28] = b'y';
+        msg[29] = b'p';
+        msg[30] = b'e';
+        msg[31] = b'\n';
+        crate::test_channel::terminal_stderr(&msg)
+    }
+}
+
 /// Write the pinned `panic: {message}` line to stderr and exit 101.
 ///
 /// This is [`__rue_panic`]'s stderr half without the ADR-0083 §5.1 channel
@@ -513,6 +575,7 @@ mod tests {
         assert_eq!(b"error: integer overflow\n".len(), 24);
         assert_eq!(b"error: integer cast overflow\n".len(), 29);
         assert_eq!(b"error: index out of bounds\n".len(), 27);
+        assert_eq!(b"error: read of uninhabited type\n".len(), 32);
         assert_eq!(b"panic: ".len(), 7);
         assert_eq!(b"panic\n".len(), 6);
         assert_eq!(b"assertion failed\n".len(), 17);

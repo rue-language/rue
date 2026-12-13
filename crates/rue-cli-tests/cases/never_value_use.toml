@@ -13,9 +13,9 @@
 # exists), so the first cases only compile such functions, reachable from
 # `main`, and run a program that never enters them. The `@ptr_read` cases
 # read through a pointer to an uninhabited type. Such a read accesses no
-# memory and traps (9.2:6f), so the program ends in the Unreachable trap
-# (SIGTRAP on AArch64, SIGILL on x86-64) at the read, after the output that
-# precedes it.
+# memory and is a runtime panic (spec 9.2:6f, B.2:6): the program prints
+# `error: read of uninhabited type` and exits 101 at the read, after the
+# output that precedes it, so the use of the read value is never reached.
 
 [section]
 id = "cli.never_value_use"
@@ -108,8 +108,8 @@ exit_code = 4
 # ── (b) a `!` value read through a pointer to an uninhabited type ────────────
 
 [[case]]
-name = "never_array_read_element_traps"
-description = "An element of a [!; 1] read through a pointer (a read of an uninhabited pointee, which traps by 9.2:6f) used as an i32 ends in the target's trap after the preceding output."
+name = "never_array_read_element_panics"
+description = "An element of a [!; 1] read through a pointer (a read of an uninhabited pointee, a runtime panic by 9.2:6f) used as an i32 panics with exit 101 after the preceding output, at every optimization level."
 files = [{ path = "main.rue", source = """
 fn main() -> i32 {
     let mut x: i32 = 7;
@@ -121,12 +121,14 @@ fn main() -> i32 {
     n
 }
 """ }]
+differential_opt = true
 stdout = "7\n"
-unreachable_trap = true
+exit_code = 101
+runtime_error_contains = ["read of uninhabited type"]
 
 [[case]]
-name = "never_array_read_comparison_traps"
-description = "A [!; 1] element read through a pointer (a read of an uninhabited pointee, which traps by 9.2:6f) compared with an integer ends in the target's trap at -O1 rather than taking a branch."
+name = "never_array_read_comparison_panics"
+description = "A [!; 1] element read through a pointer (a read of an uninhabited pointee, a runtime panic by 9.2:6f) compared with an integer panics with exit 101 at every optimization level rather than taking a branch."
 files = [{ path = "main.rue", source = """
 fn main() -> i32 {
     let mut x: i32 = 7;
@@ -136,13 +138,14 @@ fn main() -> i32 {
     if a[0] == 3 { 1 } else { 2 }
 }
 """ }]
-args = ["-O1", "main.rue", "-o", "prog"]
+differential_opt = true
 stdout = "7\n"
-unreachable_trap = true
+exit_code = 101
+runtime_error_contains = ["read of uninhabited type"]
 
 [[case]]
-name = "never_field_read_arithmetic_traps"
-description = "A ! field of a struct read through a pointer (a read of an uninhabited pointee, which traps by 9.2:6f) used as an arithmetic operand ends in the target's trap rather than producing a value."
+name = "never_field_read_arithmetic_panics"
+description = "A ! field of a struct read through a pointer (a read of an uninhabited pointee, a runtime panic by 9.2:6f) used as an arithmetic operand panics with exit 101 rather than producing a value, at every optimization level."
 files = [{ path = "main.rue", source = """
 struct S { f: ! }
 
@@ -156,8 +159,10 @@ fn main() -> i32 {
     0
 }
 """ }]
+differential_opt = true
 stdout = "7\n"
-unreachable_trap = true
+exit_code = 101
+runtime_error_contains = ["read of uninhabited type"]
 
 # ── (c) a `!` binding still runs its diverging initializer ──────────────────
 
