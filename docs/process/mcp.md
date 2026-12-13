@@ -354,7 +354,8 @@ comments and whitespace) before and after, and `may-change` otherwise.
 `layout-only`. `behaviour` is judged on every touched file: its declarations'
 tokens are compared before and after, so a token lost or merged anywhere (a
 neighbour swallowed by a trailing comment, say) is never `unchanged`, and
-unreported neighbours that changed appear in `changes`. Any refused result of a
+unreported neighbours that changed appear in `changes`. `unchanged` ignores
+source locations, so line numbers in diagnostics can still shift. Any refused result of a
 check carries the same receipt in `detail`.
 
 The compiler type-checks only functions a root reaches (`main`, exports,

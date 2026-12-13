@@ -1431,6 +1431,11 @@ pub(crate) fn select_by_name(
     let mut candidates = Vec::new();
     for declaration in &analysis.resolved.declarations {
         let id = &declaration.id;
+        // Tests are named by strings, not addressed like declarations: a test
+        // called `h` must not make function `h` ambiguous.
+        if id.kind == "test" {
+            continue;
+        }
         if module.as_deref().is_some_and(|module| {
             if exact_module {
                 &*id.module != module
