@@ -27,7 +27,9 @@ use crate::{CompileErrors, CompileOptions, CompilerSession};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResolvedDefinitionId {
     pub module: Arc<str>,
-    pub kind: crate::StableDefinitionKind,
+    /// One of `function`, `struct`, `enum`, `const`, `module`, `destructor`,
+    /// `method`, `associated-function` or `test`.
+    pub kind: &'static str,
     pub owner: Option<Arc<str>>,
     pub name: Arc<str>,
 }
@@ -36,7 +38,17 @@ impl ResolvedDefinitionId {
     fn from_key(key: &crate::StableDefinitionKey) -> Self {
         Self {
             module: Arc::from(key.module().logical_path()),
-            kind: key.kind(),
+            kind: match key.kind() {
+                crate::StableDefinitionKind::Function => "function",
+                crate::StableDefinitionKind::Struct => "struct",
+                crate::StableDefinitionKind::Enum => "enum",
+                crate::StableDefinitionKind::ValueConst => "const",
+                crate::StableDefinitionKind::ModuleBinding => "module",
+                crate::StableDefinitionKind::Destructor => "destructor",
+                crate::StableDefinitionKind::Method => "method",
+                crate::StableDefinitionKind::AssociatedFunction => "associated-function",
+                crate::StableDefinitionKind::Test => "test",
+            },
             owner: key.owner().map(|owner| Arc::from(owner.name())),
             name: Arc::from(key.name()),
         }
@@ -77,6 +89,11 @@ pub enum ResolvedUseRole {
         position: u32,
     },
     FieldWrite {
+        position: u32,
+    },
+    /// The `position`-th field initializer of a struct literal, in source
+    /// order.
+    FieldInit {
         position: u32,
     },
     VariantConstruction,
@@ -177,7 +194,10 @@ impl CompilerSession {
         Ok(ResolvedUses {
             modules: collector.modules.into_values().collect(),
             declarations: collector.declarations.into_values().collect(),
-            bodies: bodies.into_iter().map(|body| body.expect("dense")).collect(),
+            bodies: bodies
+                .into_iter()
+                .map(|body| body.expect("dense"))
+                .collect(),
             uses: collector.uses.into_iter().collect(),
         })
     }
@@ -192,6 +212,11 @@ impl CompilerSession {
             .modules
             .iter()
             .map(|module| (module.module_id().clone(), module))
+            .collect::<BTreeMap<_, _>>();
+        let modules_by_file = graph
+            .modules
+            .iter()
+            .map(|module| (module.file_id().0, module))
             .collect::<BTreeMap<_, _>>();
         for module in graph.modules.iter() {
             out.modules
@@ -283,7 +308,15 @@ impl CompilerSession {
             {
                 declaration.analysed = true;
             }
-            let base = locator.body_start + anchor_base;
+            let origin = match body.as_ref() {
+                crate::body_query::CanonicalBody::Anonymous { .. } => locator.body_start,
+                _ => modules_by_file
+                    .get(&locator.file_id.0)
+                    .map_or(locator.body_start, |module| {
+                        semantic_anchor_origin(module, locator.body_start, locator.body_end)
+                    }),
+            };
+            let base = origin + anchor_base;
             let resolved_body = ResolvedBody {
                 owner: owner.as_ref().map(ResolvedDefinitionId::from_key),
                 file: locator.file_id.0,
@@ -303,6 +336,48 @@ impl CompilerSession {
     }
 }
 
+/// Where a body's instruction anchors are measured from.
+///
+/// Anchors are relative to the span of the body's RIR instruction, and AstGen
+/// lowers a block with no statements to its tail expression alone
+/// (`gen_block_contents`), so for `{ if c { a } else { b } }` the anchors
+/// start at `if`, not at the brace the body locator records. This mirrors
+/// that rule over the module's syntax tree.
+fn semantic_anchor_origin(
+    module: &crate::parsed_modules::ParsedModule,
+    body_start: u32,
+    body_end: u32,
+) -> u32 {
+    use rue_parser::syntax::{SyntaxElement, SyntaxKind};
+    let Some(tree) = module.ast().syntax.tree() else {
+        return body_start;
+    };
+    let Some(block) = tree.covering_node(body_start..body_end) else {
+        return body_start;
+    };
+    if block.kind() != SyntaxKind::Block || block.text_range() != (body_start..body_end) {
+        return body_start;
+    }
+    let mut children = block.children().filter_map(|child| match child {
+        SyntaxElement::Node(node) => Some(node),
+        SyntaxElement::Token(_) => None,
+    });
+    match (children.next(), children.next()) {
+        (Some(tail), None)
+            if !matches!(
+                tail.kind(),
+                SyntaxKind::Let
+                    | SyntaxKind::Assign
+                    | SyntaxKind::ExprStatement
+                    | SyntaxKind::ErrorStatement
+            ) =>
+        {
+            tail.text_range().start
+        }
+        _ => body_start,
+    }
+}
+
 fn collect_body_uses(
     body: &rue_air::SemanticBody<crate::StableDefinitionKey, crate::ModuleId>,
     file: u32,
@@ -311,17 +386,16 @@ fn collect_body_uses(
     out: &mut BTreeSet<ResolvedUse>,
 ) {
     use rue_air::SemanticBodyInstData as D;
-    let mut push = |anchor: rue_air::SemanticBodyAnchor,
-                    target: ResolvedUseTarget,
-                    role: ResolvedUseRole| {
-        out.insert(ResolvedUse {
-            file,
-            start: base + anchor.start,
-            end: base + anchor.end,
-            target,
-            role,
-        });
-    };
+    let mut push =
+        |anchor: rue_air::SemanticBodyAnchor, target: ResolvedUseTarget, role: ResolvedUseRole| {
+            out.insert(ResolvedUse {
+                file,
+                start: base + anchor.start,
+                end: base + anchor.end,
+                target,
+                role,
+            });
+        };
     let definition = |key: &crate::StableDefinitionKey| {
         ResolvedUseTarget::Definition(ResolvedDefinitionId::from_key(key))
     };
@@ -341,9 +415,27 @@ fn collect_body_uses(
                     push(anchor, definition(key), ResolvedUseRole::FunctionReference);
                 }
             }
-            D::StructInit { struct_key, .. } => {
+            D::StructInit {
+                struct_key,
+                source_order,
+                ..
+            } => {
                 if let rue_air::NominalInstanceKey::Named(key) = struct_key {
                     push(anchor, definition(key), ResolvedUseRole::StructLiteral);
+                    // `source_order[i]` is the field the literal's i-th
+                    // initializer names.
+                    for (position, field_index) in source_order.iter().enumerate() {
+                        push(
+                            anchor,
+                            ResolvedUseTarget::Field {
+                                owner: ResolvedDefinitionId::from_key(key),
+                                index: *field_index,
+                            },
+                            ResolvedUseRole::FieldInit {
+                                position: position as u32,
+                            },
+                        );
+                    }
                 }
             }
             D::EnumVariant {

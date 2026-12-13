@@ -4,7 +4,11 @@ load("//:test_defs.bzl", "rue_sh_test")
 rue_binary(
     name = "rue-mcp",
     deps = [
+        "//crates/rue:rue-driver",
+        "//crates/rue-compiler:rue-compiler",
         "//crates/rue-error:rue-error",
+        "//crates/rue-lexer:rue-lexer",
+        "//crates/rue-parser:rue-parser",
         "//third-party:libc",
         "//third-party:serde_json",
         "//third-party:tempfile",

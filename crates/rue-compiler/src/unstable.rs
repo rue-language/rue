@@ -20,12 +20,12 @@ pub use crate::import_discovery::{
     ImportDiscoveryWave, ImportInputRevision, ImportObservation, ImportObservationLedger,
     ImportObservationStatus, requested_path_for_module,
 };
-pub use crate::test_candidates::{
-    TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
-};
 pub use crate::session::{
     ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedUse,
     ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+};
+pub use crate::test_candidates::{
+    TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
 };
 pub use crate::warm_fresh_parity::ParityObservation;
 
