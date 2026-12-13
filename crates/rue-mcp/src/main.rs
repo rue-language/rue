@@ -794,6 +794,47 @@ fn tools_result() -> Value {
             "required": ["root", "changes"],
             "additionalProperties": false
         })),
+        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. Example: {root, module: \"routing.rue\", references: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "module": {"type": "string", "description": "Only this module: a path or path suffix."},
+                "references": {"type": "boolean", "description": "Add a use count per row."},
+                "includeStd": {"type": "boolean", "description": "Include standard-library declarations."},
+                "limit": {"type": "integer", "description": "Rows returned. Default 2000."}
+            },
+            "required": ["root"],
+            "additionalProperties": false
+        })),
+        tool("show", "Read declarations by handle: exact source, or form: \"dense\" for comment-free tokens, with the use count and the declarations a function calls. Use instead of reading files. Example: {root, handles: [\"Router::route\", \"Scenario\"]}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "handles": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Handles from outline: f, Type::method, Type.field, Enum::Variant or file.rue::f."},
+                "form": {"enum": ["source", "dense"], "description": "Default source."},
+                "includeStd": {"type": "boolean", "description": "Allow standard-library declarations."}
+            },
+            "required": ["root", "handles"],
+            "additionalProperties": false
+        })),
+        tool("edit", "Change the program by declaration handle, no paths or line numbers: replace, replace-body, insert and delete in one transaction. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. Example: {root, ops: [{op: \"replace-body\", handle: \"Router::route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router::route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "ops": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
+                    "op": {"enum": ["replace", "replace-body", "insert", "delete"]},
+                    "handle": {"type": "string", "description": "replace, replace-body, delete: the declaration."},
+                    "source": {"type": "string", "description": "replace: one declaration of the same kind and name. insert: one or more declarations."},
+                    "body": {"type": "string", "description": "replace-body: the block, braces included."},
+                    "after": {"type": "string", "description": "insert: the handle of the declaration to follow (a method stays in its type)."},
+                    "module": {"type": "string", "description": "insert: append to this module instead."}
+                }, "required": ["op"], "additionalProperties": false}},
+                "commit": {"type": "boolean"},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "ops"],
+            "additionalProperties": false
+        })),
         tool("find", "Structural search: find every expression matching a Rue pattern with $holes, ignoring strings, comments and layout. Example: {root, rules: [{pattern: \"$s.locations.get_or($i, model.empty_location())\"}]}.", json!({
             "type": "object",
             "properties": {
@@ -889,13 +930,13 @@ fn program_tool(
 }
 
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
-    let edits_source = matches!(name, "rename" | "change-signature" | "rewrite");
+    let edits_source = matches!(name, "rename" | "change-signature" | "rewrite" | "edit");
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "edit"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -968,6 +1009,9 @@ fn call_tool(
         "change-signature" => program_tool(&id, name, arguments, semantic::change_signature_tool),
         "find" => program_tool(&id, name, arguments, pattern::find_tool),
         "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
+        "outline" => program_tool(&id, name, arguments, semantic::outline_tool),
+        "show" => program_tool(&id, name, arguments, semantic::show_tool),
+        "edit" => program_tool(&id, name, arguments, semantic::edit_tool),
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
         _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
@@ -2024,6 +2068,9 @@ mod tests {
                 "references",
                 "rename",
                 "change-signature",
+                "outline",
+                "show",
+                "edit",
                 "find",
                 "rewrite",
                 "error-metadata",

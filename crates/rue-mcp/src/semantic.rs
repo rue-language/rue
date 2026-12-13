@@ -1,4 +1,5 @@
 //! Program-aware tools: definition, references, rename (ADR-0099 P1 to P5).
+//! The handle-addressed `outline`, `show` and `edit` tools live in `db`.
 //!
 //! These tools hold one retained compiler host per root, so a call after the
 //! first re-observes the files and reuses the session's memoized work instead
@@ -16,6 +17,9 @@
 //! names, named constants, module bindings, match patterns, unanalysed
 //! bodies) are reported separately as unverified textual matches of the
 //! name's identifier tokens, never as references.
+
+mod db;
+pub(crate) use db::{edit_tool, outline_tool, show_tool};
 
 use rue_compiler::unstable::{
     ResolvedDefinitionId, ResolvedUseRole, ResolvedUseTarget, ResolvedUses, syntax_tree,
@@ -1386,8 +1390,15 @@ fn select_target(
                 "give path with offset or line/column, or name",
             )
         })?;
-    // `Owner::member`, `Type.field`, or a plain name; `module.rue::name`
-    // narrows the module.
+    select_by_name(name, analysis)
+}
+
+/// Resolve a declaration name (a handle) to one target: `Owner::member`,
+/// `Type.field`, or a plain name; `module.rue::name` narrows the module.
+pub(crate) fn select_by_name(
+    name: &str,
+    analysis: &Analysis,
+) -> Result<ResolvedUseTarget, Refusal> {
     let (module, rest) = match name.rsplit_once(".rue::") {
         Some((module, rest)) => (Some(format!("{module}.rue")), rest),
         None => (None, name),
@@ -1396,13 +1407,25 @@ fn select_target(
         Some((owner, member)) => (Some(owner), member),
         None => (None, rest),
     };
+    // A module written exactly as a logical path wins over modules that
+    // merely end with it (`main.rue` against `sub/main.rue`).
+    let exact_module = module.as_deref().is_some_and(|module| {
+        analysis
+            .resolved
+            .declarations
+            .iter()
+            .any(|declaration| &*declaration.id.module == module)
+    });
     let mut candidates = Vec::new();
     for declaration in &analysis.resolved.declarations {
         let id = &declaration.id;
-        if module
-            .as_deref()
-            .is_some_and(|module| !id.module.ends_with(module))
-        {
+        if module.as_deref().is_some_and(|module| {
+            if exact_module {
+                &*id.module != module
+            } else {
+                !id.module.ends_with(module)
+            }
+        }) {
             continue;
         }
         if id.name.as_ref() == member && id.owner.as_deref() == owner {
