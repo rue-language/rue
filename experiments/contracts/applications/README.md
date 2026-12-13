@@ -1,5 +1,7 @@
 # CSV to JSON Lines in experimental Rue
 
+The [MIDI decoder](midi/README.md) uses nested structs and enums to turn a binary track into a CSV timeline. Its proof covers all pitch-bend positions.
+
 Other applications include the [grayscale converter](ppm/README.md) using checked integers and iteration and the [Gregorian calendar](calendar/README.md) using verified calls.
 
 [**csvjson.ruex**](csvjson.ruex) turns the first record into JSON keys and each following record into one compact object. All fields stay strings, including empty values, identifiers with leading zeros and text that looks like a number or boolean.

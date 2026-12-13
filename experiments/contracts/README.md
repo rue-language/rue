@@ -2,7 +2,9 @@
 
 **Start here.** Read [the language reference](LANGUAGE.md) for five complete programs and a compact grammar. Follow [the guided review](REVIEW.md) to check the claims yourself. From this directory `python3 review.py` runs the examples and mutation tests with only Python. Add `--lean` to replay the proofs without building Rue.
 
-**New in the self-hosted language.** Write a [byte scanner](formal/flow/examples/contains_zero.ruex) or [convert a color image to grayscale](applications/ppm/README.md). `bool`, short-circuit logic, checked `u8`, `u16` and `u32` operations, byte literals, mutable scalars and `for` loops all have [executable Lean rules](formal/flow/README.md). Two proofs connect actual function bodies to their intended answers. Start with these commands from `experiments/contracts` in a full checkout on x86-64 Linux.
+**Nested values in the self-hosted compiler.** [Read a MIDI track](applications/midi/README.md) into a `Buffer<Frame>`. A frame holds a timestamp, cursor, running status and one of several kinds of event. It takes nine words across a call and 26 bytes in the buffer. [Follow a seven-byte example](formal/data/README.md) from a struct inside an enum to the Lean proofs and the test that inspects actual native allocations.
+
+**Scalars and loops.** Write a [byte scanner](formal/flow/examples/contains_zero.ruex) or [convert a color image to grayscale](applications/ppm/README.md). `bool`, short-circuit logic, checked `u8`, `u16` and `u32` operations, byte literals, mutable scalars and `for` loops all have [executable Lean rules](formal/flow/README.md). Two proofs connect actual function bodies to their intended answers. Start with these commands from `experiments/contracts` in a full checkout on x86-64 Linux.
 
 ```sh
 python3 ruex.py run formal/flow/examples/lines8.ruex
@@ -90,9 +92,9 @@ fn pixel_index(point: CanvasPoint) -> u64 no_panic ensures result < 480000 {
 
 Every live construction must establish the field bounds. This includes construction in functions that have no panic guarantee. A caller with a `CanvasPoint` already has the evidence that `pixel_index` needs. Fields of different values are tracked separately. A check on one point's row cannot establish a fact about another point.
 
-Declare records before functions. Each has one to sixteen ordered u64 fields with an optional comparison to a decimal constant. Construct a value with `CanvasPoint { column: 42, row: 0 }`. Write fields in declaration order. Values are immutable and copyable. A second declaration with identical fields describes a distinct type. Functions may take or return records. Numeric `requires` and `ensures` remain scalar. A projection uses the declared field bounds, so it can forget more precise facts about a particular initializer.
+Declare records before functions. Each has one to sixteen ordered fields. The self-hosted compiler accepts any scalar or earlier struct or enum as a field. An unsigned field may have one comparison to a decimal constant. Construct a value with `CanvasPoint { column: 42, row: 0 }`. Write fields in declaration order. Values are immutable and copyable. A second declaration with identical fields describes a distinct type. Functions may take or return records. Numeric `requires` and `ensures` remain scalar. A projection uses the declared field bounds, so it can forget more precise facts about a particular initializer.
 
-[typing.rue](typing.rue) resolves field indices, types and slot layouts once. The host lowering uses ordinary copyable Rue structs. Native code passes fields by value in declaration order and reserves space in the caller's frame for a returned record. The checker and both backends consume the same typed tree.
+The self-hosted compiler [resolves types](native/resolve.ruex) and [computes the layout](native/layout.ruex) once per declaration. Both native paths pass values in logical slot order and reserve space in the caller's frame for a returned record. The earlier [seed compiler](typing.rue) supports records with `u64` fields and a smaller choice of payloads.
 
 The [canvas program](samples/records.ruex) clamps a cursor, computes its index and reconstructs a point from the index. The independent specification of that round trip is the identity function.
 
@@ -124,9 +126,9 @@ fn double_digit(b: u64) -> u64 no_panic ensures result <= 18 {
 
 The constructor must establish the payload bound. In the first arm the binding `n` inherits that bound, so doubling is safe. The second arm chooses a recovery policy. A `match` evaluates the subject once, runs one arm and returns its value. Each pattern names the enum and variant. The compiler requires exactly one arm per variant and a common result type. Adding a case points callers to the missing pattern. There are no wildcards, implicit propagation, exceptions or handlers. A function can still bind and ignore a result.
 
-Enums have one to sixteen variants. Each holds either nothing, a u64 with an optional bound, or one previously declared record. Bind the entire payload to a fresh name in its arm. Use braced expressions for the arms, separated by commas. Return guards are limited to the surrounding function block. The checker visits every arm, even for a known tag. Enums are copyable values usable with generics, slices and buffers. Recursive payloads and generic enum declarations are outside this trial.
+Enums have one to sixteen variants. Each carries zero or one value of any permitted field type. Bind the entire payload to a fresh name in its arm. Use braced expressions for the arms, separated by commas. Return guards are limited to the surrounding function block. The checker visits every arm, even for a known tag. Enums are copyable values usable with generics, slices and buffers. Recursive payloads and generic enum declarations are outside this trial.
 
-The native layout is one tag word and enough space for the widest variant. Unused words are zero. Host code uses ordinary Rue enums and `ArrayBuf` for arrays of enums because the seed compiler cannot borrow some fixed enum arrays as slices.
+At calls the native layout has one tag word plus enough words for the widest variant. Arrays and buffers pack the tag into one byte and use the maximum byte width at each payload position. Unused slots are zero. Values are limited to 17 logical slots and 32 levels of named types. Use `python3 ruex.py layout applications/midi/events.ruex` to inspect widths in declaration order.
 
 The [division command](samples/divide.ruex) parses two unsigned decimal integers with a literal slash between them. Each parse returns a value and end position, an empty operand or an overflow position. The outer function handles all three and checks the divisor. Only `main!` decides how to display a failure. No function in this program needs a panic effect.
 
@@ -191,7 +193,7 @@ fn main() -> u64 no_panic ensures result <= 3 {
 }
 ```
 
-The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be a scalar, a concrete record or an enum. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
+The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be a scalar, a concrete record or an enum. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. For exclusive access to a buffer see [`inout`](#growable-storage-and-exclusive-access).
 
 `count_where` visits every element once in order. Its scoped binding is visible only in the Boolean predicate. The predicate may capture surrounding values and call functions under the usual effect and panic rules. The count never exceeds the length. Indexing `xs[i]` checks the bound at runtime and aborts with status 101 on failure. In a `no_panic` function, use a guard such as `if i >= xs.len() { return 0; }` or an index known to fit a local array. A guard for a different view does not suffice.
 

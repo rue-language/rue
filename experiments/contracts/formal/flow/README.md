@@ -1,5 +1,7 @@
 # Executable semantics for typed values and loops
 
+The [data model](../data/README.md) adds named values, matches and packed storage. It also relates the zero scanner below to an 11-byte loop with a checked jump target.
+
 What should happen when a loop assigns to a variable used in its own range? Both endpoints are read once. A loop over `0..end` with `end` initially 3 and `end = end + 1;` as its body finishes with 6. The [evaluator](RueFlow/Eval.lean) defines this behavior, and the [audit](audit_flow.py) executes it through two independent parses and both native code generators.
 
 ## Read a program and its theorem

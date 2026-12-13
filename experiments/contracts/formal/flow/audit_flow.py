@@ -8,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 
-from check import (Compiler, HERE, LUMA, ROOT, Different, Program, build, compare, definitions,
-                   digest, encode, native_main, run_lean, spec_digest)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from formal.flow.check import (Compiler, HERE, LUMA, ROOT, Different, Program, build, compare,
+                               definitions, digest, encode, native_main, run_lean, spec_digest)
 from applications.ppm import sweep as ppm
 
 EXAMPLES = HERE/"examples"

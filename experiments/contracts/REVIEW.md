@@ -2,6 +2,16 @@
 
 Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
 
+## Check the data model
+
+Start with [eleven lines of Rue](formal/data/examples/sample.ruex). Decide what `latest` should do if the second entry is a reading. [The model and reproduction steps](formal/data/README.md) show how Lean checks the result for every valid input. The audit also changes the lookup to index 0. Both indexes are safe. Only one gives the intended answer.
+
+* `python3 review.py` runs the examples with Python. In the [MIDI decoder](applications/midi/README.md), it checks a note release at tick 480 and catches a change that turns the note back on.
+* `python3 review.py --lean` replays the proofs, rejects a modified loop jump, checks 12 malformed terms and compares 500 generated values, 256 packet inputs and 108 MIDI files with Lean.
+* `python3 review.py --full` also rebuilds the compiler, inspects bytes in real native allocations and runs 11,191 MIDI cases per backend. Use `--seed /absolute/path/to/ruex` to supply an existing compiler. See [the native requirements](#4-rebuild-from-the-repository).
+
+Proofs cover the model's layout and selected functions. The full decoder and generated machine code are tested. A MIDI file can still have the wrong meaning even when every bounds check succeeds.
+
 ## Try the new language in two minutes
 
 Read [the zero scanner](formal/flow/examples/contains_zero.ruex). Its entire claim is that a Boolean result tells you whether a slice contains a zero. The key step in the [proof](formal/flow/RueFlow/Zero.lean) is `progress_step`. After one iteration the flag describes one more byte of the input. The proof allows any word-sized length given enough interpreter steps. A separate theorem covers up to 19,999 bytes in the default interpreter budget.

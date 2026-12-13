@@ -26,6 +26,14 @@ For [verified calls](../formal/link/README.md), use `call-core FILE NAME` for th
 
 With no arguments the compiler reads stdin and writes assembly. File modes include `check`, `contracts`, `specs`, `instances`, `asm` and `obj`. The modes `export FILE NAME` and `export-obj FILE NAME` export a checked scalar signature for the verification harness. Use `core FILE NAME` to export a checked, call-free [scalar expression](IR.md#checked-scalar-export) for [Lean replay](../formal/README.md). The `plan FILE NAME` mode emits a raw [candidate word program](IR.md#word-code) for [independent proof replay](../formal/CARRY.md). Treat these bytes as untrusted until replay succeeds. The adapter supplies file bytes in the stream ABI, with a mode word above 255, an export-name length and optional name bytes before the source. The input limit is 16 MiB. The adapter contains no language parser, verifier or code generator.
 
+### Nested data and layout inspection
+
+Run `stage3 layout FILE` for a checked table of declarations and packed byte widths. `stage3 data FILE` also exports the body of each function in the [executable data subset](../formal/data/README.md). `stage3 scan-plan FILE NAME` emits the checked shape of a byte search for validation in Lean. Each command first checks the source.
+
+[Layout](layout.ruex) caches two sizes per type. Calls copy logical words. Arrays, slices and buffers use the packed byte stride. [The IR guide](IR.md#physical-storage) describes the address calculation. A whole value may have up to 17 logical slots across 32 levels of named types.
+
+In `contracts` output, a `u64` field keeps the original `[name,lo,hi]` representation. Other fields use `[name,type,lo,hi]`. A repeated nested declaration can use `{"ref":"Name"}` after the definition has appeared in that function's contract. This bounds output growth for shared payload trees. Standalone types and direct enum-to-record edges retain their seed-compatible forms.
+
 ### Direct objects
 
 The [object driver](object.ruex) shares the checked tree, specialization planner and frame layout calculations with the assembly printer. The two paths implement expression lowering separately. The direct path never parses assembly. [Instructions](obj_code.ruex) become fragments of up to eight bytes. Forward branches retain the index of a displacement to fill when the destination becomes known. A second pass resolves calls against private labels and collects relocations. All fixups finish before the first byte of the ELF header is written.

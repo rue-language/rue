@@ -1,5 +1,7 @@
 # An executable specification for scalar Rue
 
+For nested structs, enums, typed matches and packed storage, see the [data model](data/README.md). It includes a proof for a complete match, a MIDI pitch-bend law and a separate bytecode proof for a short-circuit loop.
+
 For `bool`, narrow integers, mutable state and loops, see the [typed executable semantics](flow/README.md). That project proves two program properties in the interpreter and compares the model to native execution. The word-code proof below retains its original scope.
 
 For a guided first run, see [how to review Rue](../REVIEW.md). The [proof-carrying compiler](CARRY.md) now proves the behavior of the exact unchecked word bytes as well as the scalar expression. You can verify a [complete example](examples/clock-plan/claim.json) without a Rue compiler.

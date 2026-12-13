@@ -91,9 +91,40 @@ def quick():
         require(status == 0 and output == b"P5\n1 1\n255\n" + bytes([answer]), "half-way pixel")
     print("PASS  RGB (0, 0, 250) gives gray 29. The wrong rounding rule gives 28.", flush=True)
 
+    from applications.midi import sweep as midi
+    from formal.data import check_data as data
+    source = (ROOT / "applications/midi/events.ruex").read_text()
+    program = Program(source)
+    layout = data.layout_table(program)["Frame"]
+    require(len(layout) == 9 and sum(layout) == 26, "frame layout changed")
+    changed = Program(source.replace("kind == 9 && b != u8(0)", "kind == 9"))
+    for variant, want in [(program, midi.EXPECTED),
+                          (changed, midi.EXPECTED.replace(b",off,", b",on,"))]:
+        out = bytearray()
+        code = variant.run(input_bytes=midi.DEMO, write=out.extend,
+                           emit=lambda n: out.extend(f"{n}\n".encode()), fuel=200000)
+        require(code == 0 and bytes(out) == want, "MIDI velocity check")
+    print("PASS  A 26-byte MIDI frame. Middle C ends at tick 480. The deliberate bug turns it on again.")
+
+
+def data_review(work, native):
+    from formal.data import audit_data
+    cases = work / "data-cases"
+    cases.mkdir()
+    r = audit_data.audit(cases, native.frontend if native else None)
+    print(f"PASS  {r['audited_theorems']} theorem dependency checks. Lean checked the 11-byte scan,"
+          " rejected an edited back edge and proved all 16,384 pitch bend positions.", flush=True)
+    print(f"PASS  {r['generated']} generated values, {r['malformed']} malformed programs,"
+          f" {r['midi']['cases']} MIDI files and all 256 packet inputs.")
+    if native:
+        m = r["native_midi"]
+        print(f"PASS  Each backend matched {r['packets']['heap_bytes']} raw heap bytes across growth"
+              f" and replacement, plus {m['framed_cases']+m['cli_cases']:,} MIDI cases.")
+    print("The proofs cover selected modeled functions, layouts and bytecode. Native execution is tested.")
+
 
 def flow_review(work, native=None):
-    import audit_flow as audit
+    from formal.flow import audit_flow as audit
     audit.build()
     count = audit.axiom_check()
     print(f"PASS  Lean replayed the loop and pixel proofs. Audited {count} theorem dependencies.")
@@ -113,7 +144,7 @@ def flow_review(work, native=None):
         files = report["framed_cases"] + report["cli_cases"]
         print(f"PASS  ELF and assembly matched the reference on {files:,} file cases and"
               f" all {report['all_rgb8']['colors']:,} 8-bit RGB colors.", flush=True)
-    print("The new proofs cover two functions in the Lean interpreter. Native execution is tested.")
+    data_review(work, native)
 
 
 def proof(work, build_object):
@@ -229,8 +260,7 @@ def main():
         sys.path.insert(0, str(ROOT / "formal"))
         sys.path.insert(0, str(ROOT / "formal/link"))
         from bridge import Mismatch
-        sys.path.insert(0, str(ROOT / "formal/flow"))
-        from check import Different
+        from formal.flow.check import Different
         try:
             proof(work, args.full)
             if args.full:

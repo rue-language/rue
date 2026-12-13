@@ -2,7 +2,9 @@
 
 **Draft for `.ruex` programs on the experimental branch.** Start by asking what a caller can learn without reading a function body. Rue separates which inputs are legal, what a successful return promises, which resources the function may change, and whether it may panic. A separate specification can say **which answer is right**.
 
-**New in the self-hosted compiler.** Try [bounded iteration](#local-state-and-bounded-iteration) and [the executable Lean rules](formal/flow/README.md) for scalar types, local state and loops. On x86-64 Linux run `python3 ruex.py run formal/flow/examples/lines8.ruex` from this directory. Expect `2`. The original bootstrap seed accepts the earlier subset.
+**Nested structs and enums.** Follow [one complete match](formal/data/README.md) through its type rules, packed bytes and proof. See the [MIDI decoder](applications/midi/events.ruex) for a complete program using them together.
+
+**Iteration.** Try [bounded iteration](#local-state-and-bounded-iteration) and [the executable Lean rules](formal/flow/README.md) for scalar types, local state and loops. On x86-64 Linux run `python3 ruex.py run formal/flow/examples/lines8.ruex` from this directory. Expect `2`. The original bootstrap seed accepts the earlier subset.
 
 ## Read one whole program
 
@@ -102,9 +104,13 @@ fn main() -> u64 no_panic {
 
 This prints 1439. The call `read_time(24, 0)` would instead yield `Reading.Invalid`. Bad input is represented by an ordinary value. The caller chooses what to do with it.
 
-A `struct` is a named, immutable, copyable value with 1–16 ordered `u64` fields. A field may have one bound. Construction must supply every field in declaration order and establish every bound, even without `no_panic`. Projection gives the declared guarantee. Different names define distinct types even with identical fields.
+A `struct` is a named, immutable, copyable value with 1–16 ordered fields. Each field holds a scalar, an earlier struct or an earlier enum. Only unsigned fields may have a bound, with at most one per field. Construction must supply every field in declaration order and establish every bound, even without `no_panic`. Projection gives the declared guarantee. Different names define distinct types even with identical fields.
 
-An `enum` has 1–16 named variants. Each carries nothing, one optionally bounded `u64`, or one earlier record. Construction checks the payload. `match` evaluates its subject once and runs the arm for its tag. Write each variant exactly once, bind any payload to a fresh name, and return the same type in every arm. An added variant therefore exposes missing cases. A program can still bind and ignore an enum value.
+An `enum` has 1–16 named variants. Each carries nothing or one value of any legal field type, including another enum. Construction checks the payload. `match` evaluates its subject once and runs the arm for its tag. Write each variant exactly once, bind any payload to a fresh name, and return the same type in every arm. An added variant therefore exposes missing cases. A program can still bind and ignore an enum value.
+
+Declarations are ordered, so a type cannot include itself, directly or indirectly. Declare a struct to group multiple values in one payload. A type can nest at most 32 named declarations and use at most 17 logical slots. A scalar takes one slot. A struct adds its field counts. An enum takes one tag slot and the maximum payload slot count. The compiler rejects larger values at the declaration.
+
+Native locals and calls use one word per slot. Collections pack a scalar to its byte width, with one byte for a Boolean. A struct concatenates layouts. An enum uses a one-byte tag, then the widest choice at each payload position. There is no implicit conversion between scalar types. Indexing, projection and matching produce copies. The [layout guide](formal/data/README.md#follow-the-bytes) gives exact examples. These details describe the current implementation and may change.
 
 ## One generic parameter
 
@@ -183,8 +189,9 @@ An executable needs `main` returning `u64`. With only the optional console param
 
 ```text
 file       = (record | enum)* function+ spec*
-record     = "struct" name "{" list(name ":" "u64" bound?) "}"
-enum       = "enum" name "{" list(name ("(" ("u64" bound? | recordName) ")")?) "}"
+record     = "struct" name "{" list(name ":" fieldType) "}"
+enum       = "enum" name "{" list(name ("(" fieldType ")")?) "}"
+fieldType  = unsigned bound? | "bool" | recordName | enumName
 function   = "fn" name "!"? ("<" name ">")? "(" list(param)? ")" "->" valueType
              "no_panic"? ("requires" name bound)*
              ("ensures" "result" (bound | "<=" name ".len()"))* body
@@ -244,6 +251,7 @@ For scalar comparisons the target has only `u64` inputs and result, with no cons
 | Can a function use that resource? | [Type and access checks](native/resolve.ruex), [console tests](test_effects.py) and [borrow tests](test_buffers.py) | Authority to write does not guarantee successful I/O. |
 | Does the program agree with the reference? | [Finite verification](README.md#executable-specifications-in-source) and [mutation tests](test_specs.py) | The reference or chosen domain can be wrong. Inspect the domain, especially the stream alphabet. |
 | Do checked arithmetic, local state and loops have the expected behavior? | [Typed interpreter and loop laws](formal/flow/README.md), [compiler regressions](test_flow.py) and [pixel proof](applications/ppm/README.md) | Two selected functions have universal semantic proofs. An ordinary differential run covers the supplied inputs. |
+| Does a value survive storage? | [Layout laws, interpreter and heap checks](formal/data/README.md), [compiler regressions](test_data.py) | Lean proves reads after successful packing in the model. Actual machine loads, copies, growth and replacement have differential tests. |
 | Does a mathematical law hold for all allowed inputs? | [Lean proofs and replay](formal/README.md) for extracted pure scalar expressions and [acyclic calls](formal/link/README.md) | The parser, native code generation, full type system and resource behavior remain outside the proof. |
 
 To review the clock, start with [its source](samples/seconds.ruex), [mathematical law](formal/RueGold/Laws.lean) and [compiled bytecode proof](formal/examples/clock-plan/Proof.lean). Decide first whether the formula and domain capture the behavior you want. That decision is the part a successful verification run cannot make for you.

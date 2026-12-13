@@ -285,4 +285,20 @@ Can an executable specification keep up as the language grows? The [typed Lean p
 | Image conversion | 114 files through the formal model and Python. Both native backends matched the [independent reference](applications/ppm/sweep.py) on 12,370 framed cases, seven CLI cases and all 16,777,216 8-bit colors. |
 | Cost on one shared x86-64 Linux machine | Median 3.2 ms to check and 3.4 ms to emit an object for the converter. For each command, discard one warmup and time 31 fresh `stage3 check` or `stage3 obj` processes with stdout discarded. Includes process startup. Excludes linking, rebuilding the compiler and optional proof replay. |
 
-These measurements characterize this workload. No large-project compile-time claim follows from a single-file converter. Narrow values still take one word in memory. The [linked word-code proofs](formal/link/README.md) still cover the original pure `u64` fragment. A useful next experiment would carry a range loop and its invariant through checked word code and test that replay rejects a modified back edge.
+These measurements characterize this workload. No large-project compile-time claim follows from a single-file converter. At this stage narrow values still took a word in collections. The [linked word-code proofs](formal/link/README.md) still cover the original pure `u64` fragment. The next experiment takes one range loop through a checked bytecode plan.
+
+
+## Nested values, packed collections and one checked loop
+
+Can a program carry a nested event across functions, through a growing buffer and out through a borrowed slice? [The MIDI decoder](applications/midi/README.md) does this with a 26-byte frame. Calling code uses nine logical words. Fixed slot positions permit copying without branching on the tag. [The tradeoff](formal/data/README.md#follow-the-bytes) is wasted space when the largest fields occur at different positions in different variants.
+
+| Check | Observed result |
+| --- | --- |
+| Bootstrap | The original seed and a native compiler reached the same binary. 227 of 580 functions carry `no_panic`. |
+| [Regression suite](test_data.py) | 239 tests and 14 word-code tests passed. The common seed corpus still has 430 accepts and 411 rejections. Its hash changed because legal nested members were replaced in the rejection tests by invalid forward references or bounds. |
+| [Data audit](formal/data/audit_data.py) | 29 theorem dependency checks, 12 malformed terms, 500 generated values, all 256 packet inputs and 108 binary files. Both backends matched all 840 bytes from three packet allocations and 208 from the note example. |
+| [MIDI sweep](applications/midi/sweep.py) | 11,187 framed inputs plus four CLI cases per backend. The altered decoder passed safety checking and still got the release of middle C wrong. |
+| [Bytecode proof](formal/data/RueData/Scan.lean) | Changing byte 9 from 0 to 10 makes the loop skip the second byte in `[1,0]`. The kernel checks both the rejection and the resulting wrong answer. |
+| Local compile time | On one shared Linux x86-64 machine, median 3.1 ms to check the MIDI program and 3.6 ms to emit an object. One warmup followed by 31 fresh `stage3` processes per command, stdout discarded. Includes startup and excludes linking, rebuilding and Lean. |
+
+**Next question.** How much of a value must actually cross a call? Compare whole-value copying with borrowing a single element, including what happens to that borrow when a buffer grows. The test must distinguish a saved snapshot from a live reference and reject any use after relocation.
