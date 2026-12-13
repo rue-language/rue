@@ -1,18 +1,19 @@
 // Fill the declaration directory before resolving types. An ordinary
 // declaration's ID is its zero-based position plus one. Specs come last.
-fn production_count(borrow source:[u64], borrow tokens:[Token], borrow defs:[Declaration], i:u64)->u64 {
+fn production_count(borrow source:[u64], borrow tokens:[Token], borrow defs:[Declaration], i:u64)->u64 no_panic {
     if i >= defs.len() { return i; }
     if word(borrow source, borrow tokens, defs[i].first) == 1936745827 { return i; }
     production_count(borrow source, borrow tokens, borrow defs, i + 1)
 }
 
-fn reserve_names!(borrow defs:[Declaration], inout db:Buffer<Node>, i:u64, count:u64)->u64 {
+fn reserve_names!(borrow defs:[Declaration], inout db:Buffer<Node>, i:u64, count:u64)->u64 no_panic {
     if i >= count { return 1; }
+    if i >= defs.len() { return invalid!(inout db, 0, 399); }
     db.push!(node(0, defs[i].name, 0, 0, 0, 0));
     reserve_names!(borrow defs, inout db, i + 1, count)
 }
 
-fn reserve_buckets!(inout db:Buffer<Node>, n:u64)->u64 {
+fn reserve_buckets!(inout db:Buffer<Node>, n:u64)->u64 no_panic {
     if n == 0 { return 1; }
     db.push!(node(8, 0, 0, 0, 0, 0));
     reserve_buckets!(inout db, n - 1)
@@ -20,39 +21,49 @@ fn reserve_buckets!(inout db:Buffer<Node>, n:u64)->u64 {
 
 // One bucket and one next link per declaration. They can share a node
 // because a bucket head and an item's next link are independent fields.
-fn insert_name!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>, id:u64)->u64 {
+fn insert_name!(borrow source:[u64], borrow tokens:[Token], inout db:Buffer<Node>,
+                n:u64, id:u64)->u64 no_panic {
+    if id >= db.len() { return invalid!(inout db, 0, 399); }
     let at = db[id].at;
+    if at >= tokens.len() { return invalid!(inout db, at, 101); }
     if identifier(borrow source, borrow tokens, at) == 0 { return invalid!(inout db, at, 101); }
-    let n = db[0].x;
     let bucket = arena_bucket(borrow source, tokens[at], n);
+    if bucket == 0 { return invalid!(inout db, at, 399); }
+    if bucket >= db.len() { return invalid!(inout db, at, 399); }
+    if n > 18446744073709551615 - id { return invalid!(inout db, at, 399); }
+    let link = n + id;
+    if link >= db.len() { return invalid!(inout db, at, 399); }
     let old = db[bucket];
-    if arena_chain(borrow source, borrow tokens, borrow db, at, old.x) != 0 {
+    if arena_chain(borrow source, borrow tokens, borrow db, at, n, old.x) != 0 {
         return invalid!(inout db, at, 102);
     }
     db.set!(bucket, linked(old, id, old.y, 0));
-    let next = db[n + id];
-    db.set!(n + id, linked(next, next.x, old.x, 0));
+    let next = db[link];
+    db.set!(link, linked(next, next.x, old.x, 0));
     1
 }
 
 fn collect_names!(borrow source:[u64], borrow tokens:[Token], borrow defs:[Declaration],
-                  inout db:Buffer<Node>, id:u64, entry:u64, functions:u64)->u64 {
+                  inout db:Buffer<Node>, pos:u64, entry:u64, saw_fn:u64)->u64 no_panic {
+    if db.len() == 0 { return invalid!(inout db, 0, 399); }
     let count = db[0].x;
-    if id > count {
-        return if functions == 0 { invalid!(inout db, 0, 103) } else {
+    if pos >= count {
+        return if saw_fn == 0 { invalid!(inout db, 0, 103) } else {
             db.set!(0, full_node(0, 0, count, entry, 0, 0, 0, 0, 1, 0, 0, 0));
             1
         };
     }
-    if insert_name!(borrow source, borrow tokens, inout db, id) == 0 { return 0; }
-    let d = defs[id - 1];
+    if pos >= defs.len() { return invalid!(inout db, 0, 399); }
+    let id = pos + 1;
+    if insert_name!(borrow source, borrow tokens, inout db, count, id) == 0 { return 0; }
+    let d = defs[pos];
     if d.params == 0 {
-        if functions == 0 {
-            collect_names!(borrow source, borrow tokens, borrow defs, inout db, id + 1, entry, 0)
+        if saw_fn == 0 {
+            collect_names!(borrow source, borrow tokens, borrow defs, inout db, pos + 1, entry, 0)
         } else { invalid!(inout db, d.first, 104) }
     } else {
         let next = if word(borrow source, borrow tokens, d.name) == 1835100526 { id } else { entry };
-        collect_names!(borrow source, borrow tokens, borrow defs, inout db, id + 1, next, functions + 1)
+        collect_names!(borrow source, borrow tokens, borrow defs, inout db, pos + 1, next, 1)
     }
 }
 
@@ -86,14 +97,19 @@ fn bodies!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], borro
     bodies!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db, id + 1)
 }
 
-fn module!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], borrow defs:[Declaration],
-           inout db:Buffer<Node>)->u64 {
+fn name_index!(borrow source:[u64], borrow tokens:[Token], borrow defs:[Declaration],
+               inout db:Buffer<Node>)->u64 no_panic {
     let count = production_count(borrow source, borrow tokens, borrow defs, 0);
     db.push!(node(0, 0, count, 0, 0, 0));
     if count == 0 { return invalid!(inout db, 0, 103); }
-    let names = reserve_names!(borrow defs, inout db, 0, count);
+    if reserve_names!(borrow defs, inout db, 0, count) == 0 { return 0; }
     let buckets = reserve_buckets!(inout db, count);
-    if collect_names!(borrow source, borrow tokens, borrow defs, inout db, 1, 0, 0) == 0 { return 0; }
+    collect_names!(borrow source, borrow tokens, borrow defs, inout db, 0, 0, 0)
+}
+
+fn module!(borrow source:[u64], borrow tokens:[Token], borrow pairs:[u64], borrow defs:[Declaration],
+           inout db:Buffer<Node>)->u64 {
+    if name_index!(borrow source, borrow tokens, borrow defs, inout db) == 0 { return 0; }
     if headers!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db, 1) == 0 { return 0; }
     bodies!(borrow source, borrow tokens, borrow pairs, borrow defs, inout db, 1)
 }

@@ -1,30 +1,30 @@
 // Inclusive u64 intervals. Reversed endpoints denote an unreachable path.
 // Arithmetic reports the source token and keeps the full interval when
 // safety is unknown. A caller can then enforce or waive the no_panic check.
-fn proof_span(lo: u64, hi: u64) -> ProofRange {
+fn proof_span(lo: u64, hi: u64) -> ProofRange no_panic {
     ProofRange { lo: lo, hi: hi, error: 0, at: 0 }
 }
 
-fn proof_error(at: u64, code: u64) -> ProofRange {
+fn proof_error(at: u64, code: u64) -> ProofRange no_panic {
     ProofRange { lo: 0, hi: 18446744073709551615, error: code, at: at }
 }
 
-fn proof_none() -> ProofRange { proof_span(1, 0) }
-fn proof_full() -> ProofRange { proof_span(0, 18446744073709551615) }
-fn proof_exact(n: u64) -> ProofRange { proof_span(n, n) }
-fn proof_decl(n: Node) -> ProofRange { proof_span(n.lo, n.hi) }
+fn proof_none() -> ProofRange no_panic { proof_span(1, 0) }
+fn proof_full() -> ProofRange no_panic { proof_span(0, 18446744073709551615) }
+fn proof_exact(n: u64) -> ProofRange no_panic { proof_span(n, n) }
+fn proof_decl(n: Node) -> ProofRange no_panic { proof_span(n.lo, n.hi) }
 
-fn proof_min(x: u64, y: u64) -> u64 { if x < y { x } else { y } }
-fn proof_max(x: u64, y: u64) -> u64 { if x > y { x } else { y } }
-fn proof_empty(a: ProofRange) -> u64 { if a.lo > a.hi { 1 } else { 0 } }
+fn proof_min(x: u64, y: u64) -> u64 no_panic { if x < y { x } else { y } }
+fn proof_max(x: u64, y: u64) -> u64 no_panic { if x > y { x } else { y } }
+fn proof_empty(a: ProofRange) -> u64 no_panic { if a.lo > a.hi { 1 } else { 0 } }
 
-fn proof_within(a: ProofRange, b: ProofRange) -> u64 {
+fn proof_within(a: ProofRange, b: ProofRange) -> u64 no_panic {
     if proof_empty(a) == 1 { return 1; }
     if a.lo < b.lo { return 0; }
     if a.hi > b.hi { 0 } else { 1 }
 }
 
-fn proof_join(a: ProofRange, b: ProofRange) -> ProofRange {
+fn proof_join(a: ProofRange, b: ProofRange) -> ProofRange no_panic {
     if a.error != 0 { return a; }
     if b.error != 0 { return b; }
     if proof_empty(a) == 1 { return b; }
@@ -33,7 +33,7 @@ fn proof_join(a: ProofRange, b: ProofRange) -> ProofRange {
 }
 
 // Negation selects the false branch, reversal exchanges the operands.
-fn proof_negate(op: u64) -> u64 {
+fn proof_negate(op: u64) -> u64 no_panic {
     if op == 60 { return 263; }
     if op == 263 { return 60; }
     if op == 62 { return 262; }
@@ -41,19 +41,19 @@ fn proof_negate(op: u64) -> u64 {
     if op == 260 { 261 } else { 260 }
 }
 
-fn proof_reverse(op: u64) -> u64 {
+fn proof_reverse(op: u64) -> u64 no_panic {
     if op == 60 { return 62; }
     if op == 62 { return 60; }
     if op == 262 { return 263; }
     if op == 263 { 262 } else { op }
 }
 
-fn proof_below(a: ProofRange, n: u64) -> ProofRange {
+fn proof_below(a: ProofRange, n: u64) -> ProofRange no_panic {
     if n == 0 { return proof_none(); }
     proof_span(a.lo, proof_min(a.hi, n - 1))
 }
 
-fn proof_above(a: ProofRange, n: u64) -> ProofRange {
+fn proof_above(a: ProofRange, n: u64) -> ProofRange no_panic {
     if n == 18446744073709551615 { return proof_none(); }
     proof_span(proof_max(a.lo, n + 1), a.hi)
 }
@@ -61,7 +61,7 @@ fn proof_above(a: ProofRange, n: u64) -> ProofRange {
 // Retain the left values for which some choice on the right could
 // satisfy the comparison. A single interval cannot exclude an interior
 // value, so != narrows only when a singleton excludes an endpoint.
-fn proof_restrict(a: ProofRange, op: u64, b: ProofRange) -> ProofRange {
+fn proof_restrict(a: ProofRange, op: u64, b: ProofRange) -> ProofRange no_panic {
     if proof_empty(a) == 1 { return proof_none(); }
     if proof_empty(b) == 1 { return proof_none(); }
     if op == 260 { return proof_span(proof_max(a.lo, b.lo), proof_min(a.hi, b.hi)); }
@@ -77,29 +77,41 @@ fn proof_restrict(a: ProofRange, op: u64, b: ProofRange) -> ProofRange {
 
 // 400 possible overflow, 401 possible underflow, 402 possible zero divisor.
 // Test each boundary before evaluating the corresponding u64 operation.
-fn proof_add(a: ProofRange, b: ProofRange, at: u64) -> ProofRange {
+fn proof_add(a: ProofRange, b: ProofRange, at: u64) -> ProofRange no_panic {
     if a.hi > 18446744073709551615 - b.hi { return proof_error(at, 400); }
+    if a.lo > 18446744073709551615 - b.lo { return proof_error(at, 400); }
     proof_span(a.lo + b.lo, a.hi + b.hi)
 }
 
-fn proof_subtract(a: ProofRange, b: ProofRange, at: u64) -> ProofRange {
+fn proof_subtract(a: ProofRange, b: ProofRange, at: u64) -> ProofRange no_panic {
     if a.lo < b.hi { return proof_error(at, 401); }
+    if a.hi < b.lo { return proof_error(at, 401); }
     proof_span(a.lo - b.hi, a.hi - b.lo)
 }
 
-fn proof_multiply(a: ProofRange, b: ProofRange, at: u64) -> ProofRange {
-    if b.hi == 0 { return proof_exact(0); }
-    if a.hi > 18446744073709551615 / b.hi { return proof_error(at, 400); }
-    proof_span(a.lo * b.lo, a.hi * b.hi)
+// The verifier itself uses the same guard as a checked Rue program.
+fn proof_product(x: u64, y: u64, at: u64) -> ProofRange no_panic {
+    if y == 0 { return proof_exact(0); }
+    if x > 18446744073709551615 / y { return proof_error(at, 400); }
+    proof_exact(x * y)
 }
 
-fn proof_arith(a: ProofRange, op: u64, b: ProofRange, at: u64) -> ProofRange {
+fn proof_multiply(a: ProofRange, b: ProofRange, at: u64) -> ProofRange no_panic {
+    let high = proof_product(a.hi, b.hi, at);
+    if high.error != 0 { return high; }
+    let low = proof_product(a.lo, b.lo, at);
+    if low.error != 0 { return low; }
+    proof_span(low.lo, high.hi)
+}
+
+fn proof_arith(a: ProofRange, op: u64, b: ProofRange, at: u64) -> ProofRange no_panic {
     if proof_empty(a) == 1 { return proof_none(); }
     if proof_empty(b) == 1 { return proof_none(); }
     if op == 43 { return proof_add(a, b, at); }
     if op == 45 { return proof_subtract(a, b, at); }
     if op == 42 { return proof_multiply(a, b, at); }
     if b.lo == 0 { return proof_error(at, 402); }
+    if b.hi == 0 { return proof_error(at, 402); }
     if op == 47 { return proof_span(a.lo / b.hi, a.hi / b.lo); }
     // The remaining arithmetic operator is remainder (%).
     proof_span(0, proof_min(a.hi, b.hi - 1))

@@ -60,13 +60,17 @@ fn same(borrow p: s.Program, x: s.Node, y: s.Node) -> bool {
 
 fn less_equal(op: u64) -> bool { op == t.LT || op == t.LTEQ || op == t.EQEQ }
 
-// A <= MAX - B proves both A+B and B+A safe in the dominated arm.
-fn sum_guard(borrow p: s.Program, lhs: s.Node, rhs: s.Node, a: s.Node, other: s.Node) -> bool {
-    if rhs.kind != t.MINUS { return false; }
+// A <= MAX - B and A <= MAX / B establish the corresponding
+// commutative operation. The division is checked in the condition.
+fn capacity_guard(borrow p: s.Program, lhs: s.Node, rhs: s.Node, op: u64,
+                  a: s.Node, other: s.Node) -> bool {
+    if op == t.PLUS && rhs.kind != t.MINUS { return false; }
+    if op == t.STAR && rhs.kind != t.SLASH { return false; }
     let cap = p.node(rhs.left);
     if cap.kind != t.INT || cap.left != b.MAX { return false; }
-    let sub = p.node(rhs.right);
-    (same(borrow p, lhs, a) && same(borrow p, sub, other)) || (same(borrow p, lhs, other) && same(borrow p, sub, a))
+    let factor = p.node(rhs.right);
+    (same(borrow p, lhs, a) && same(borrow p, factor, other)) ||
+    (same(borrow p, lhs, other) && same(borrow p, factor, a))
 }
 
 struct Checker {
@@ -243,7 +247,7 @@ struct Checker {
     }
 
     fn guarded(borrow self, borrow p: s.Program, e: s.Node) -> bool {
-        if e.kind != t.MINUS && e.kind != t.PLUS { return false; }
+        if e.kind != t.MINUS && e.kind != t.PLUS && e.kind != t.STAR { return false; }
         if self.has_room(borrow p, e, s.MISSING) { return true; }
         let x = p.node(e.left);
         let y = p.node(e.right);
@@ -258,8 +262,7 @@ struct Checker {
                 if e.kind == t.MINUS {
                     if same(borrow p, hi, x) && same(borrow p, lo, y) { return true; }
                     if pred.op == t.EQEQ && same(borrow p, lo, x) && same(borrow p, hi, y) { return true; }
-                }
-                if e.kind == t.PLUS && sum_guard(borrow p, lo, hi, x, y) { return true; }
+                } else if capacity_guard(borrow p, lo, hi, e.kind, x, y) { return true; }
             }
         }
         false
@@ -297,6 +300,16 @@ struct Checker {
         }
         let extent = p.extent(slot);
         if extent != s.MISSING && index.hi < extent { return true; }
+        // The subtraction was checked at its evaluation site. Subtracting
+        // a positive literal puts the result below the captured length,
+        // which remains a lower bound even after an inout call.
+        let diff = self.origin(borrow p, id);
+        if diff.kind == t.MINUS {
+            let length = self.origin(borrow p, diff.left);
+            let distance = p.node(diff.right);
+            if length.kind == s.LEN && length.left == slot &&
+               distance.kind == t.INT && distance.left > 0 { return true; }
+        }
         if self.has_room(borrow p, p.node(id), slot) { return true; }
         let mut i = self.path.len();
         while i > 0 {
@@ -304,8 +317,12 @@ struct Checker {
             let pred = self.path.get_or(i, Predicate { lhs: 0, op: 0, rhs: 0 });
             let a = p.node(pred.lhs);
             let bside = p.node(pred.rhs);
-            let flip = a.kind == s.LEN && a.left == slot;
-            let length = if flip { a } else { bside };
+            // Prefer a direct length when comparing a snapshot to the
+            // current length. Preserve the identity of the other operand.
+            let left = self.origin(borrow p, pred.lhs);
+            let flip = left.kind == s.LEN && left.left == slot &&
+                       !(bside.kind == s.LEN && bside.left == slot);
+            let length = if flip { left } else { self.origin(borrow p, pred.rhs) };
             if length.kind != s.LEN || length.left != slot { continue; }
             let bound = if flip { bside } else { a };
             let op = if flip { b.reverse(pred.op) } else { pred.op };
@@ -469,6 +486,8 @@ struct Checker {
                 if a.hi < rhs.lo { return b.none(); }
                 return b.Range { lo: 0, hi: a.hi - rhs.lo };
             }
+            // The product can be zero even with a large nonzero operand.
+            if e.kind == t.STAR { return b.full(); }
             if a.lo > b.MAX - rhs.lo { return b.none(); }
             return b.Range { lo: a.lo + rhs.lo, hi: b.MAX };
         }

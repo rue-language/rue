@@ -60,6 +60,41 @@ class LengthContracts(unittest.TestCase):
         self.check(COUNT.replace("xs.count_where(|x| x != 0)", "1"), "cannot establish")
         self.check(COUNT.replace("xs.count_where(|x| x != 0)", "0"))
 
+    def test_snapshot_proves_a_lower_bound_only_for_its_owner(self):
+        saved = """fn f(borrow xs:[u64], borrow ys:[u64], i:u64)->u64 no_panic {
+            let n = xs.len();
+            let length = n;
+            if i >= length { return 0; }
+            xs[i]
+        }"""
+        self.check(saved)
+        self.check(saved.replace("i >= length", "length <= i"))
+        self.check(saved.replace("xs[i]", "ys[i]"), "index may be out of bounds")
+        self.check(saved.replace("i >= length", "i > length"), "index may be out of bounds")
+        from_end = saved.replace("i >= length", "length < 2").replace(
+            "xs[i]", "let offset = length - 2; let copy = offset; xs[copy]")
+        self.check(from_end)
+        self.check(from_end.replace("length - 2", "length - 3"), "subtraction may underflow")
+        self.check(from_end.replace("length - 2", "length - 0"), "index may be out of bounds")
+        self.check(from_end.replace("xs[copy]", "ys[copy]"), "index may be out of bounds")
+        self.check(from_end.replace("length - 2", "4 - 2"), "index may be out of bounds")
+
+    def test_snapshot_remains_safe_after_growth(self):
+        source = """
+fn append!(inout xs:Buffer<u64>)->u64 no_panic { xs.push!(7); 0 }
+fn edit!(inout xs:Buffer<u64>)->u64 no_panic {
+    let n = xs.len();
+    if n == 0 { return 0; }
+    let last = n - 1;
+    let status = append!(inout xs);
+    xs.set!(last, 42);
+    xs[last]
+}"""
+        self.check(source)
+        self.check(source.replace("xs.set!(last", "xs.set!(n"), "index may be out of bounds")
+        self.check(source.replace("xs[last]", "xs[xs.len()]"), "index may be out of bounds")
+        self.check(source.replace("xs[last]", "if n < xs.len() { xs[n] } else { 0 }"))
+
     def test_contract_syntax_and_identity(self):
         self.check(COUNT.replace("xs.len()", "xs.len() ensures result <= xs.len()"),
                    "only one length bound")

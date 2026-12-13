@@ -1,6 +1,6 @@
 // Numeric codes remain stable when wording changes. Dispatch by pass
 // and keep each group inside the ordinary syntax budget.
-fn explain!(borrow out:Console, code:u64)->u64 {
+fn explain!(borrow out:Console, code:u64)->u64 no_panic {
     if code / 20 == 0 { return diagnostic_0!(borrow out, code); }
     if code / 20 == 5 { return diagnostic_100!(borrow out, code); }
     if code / 20 == 6 { return diagnostic_120!(borrow out, code); }
@@ -17,7 +17,7 @@ fn explain!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_0!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_0!(borrow out:Console, code:u64)->u64 no_panic {
     let e1 = if code == 1 { out.write!("invalid source byte"); 1 } else { 0 };
     let e2 = if code == 2 { out.write!("invalid escape"); 1 } else { 0 };
     let e3 = if code == 3 { out.write!("unterminated string"); 1 } else { 0 };
@@ -26,7 +26,7 @@ fn diagnostic_0!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_100!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_100!(borrow out:Console, code:u64)->u64 no_panic {
     let e101 = if code == 101 { out.write!("expected a declaration name"); 1 } else { 0 };
     let e102 = if code == 102 { out.write!("duplicate declaration"); 1 } else { 0 };
     let e103 = if code == 103 { out.write!("expected at least one function"); 1 } else { 0 };
@@ -46,7 +46,7 @@ fn diagnostic_100!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_120!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_120!(borrow out:Console, code:u64)->u64 no_panic {
     let e120 = if code == 120 { out.write!("expected comparison"); 1 } else { 0 };
     let e121 = if code == 121 { out.write!("expected decimal u64 in range"); 1 } else { 0 };
     let e122 = if code == 122 { out.write!("!= needs zero or u64 maximum"); 1 } else { 0 };
@@ -70,7 +70,7 @@ fn diagnostic_120!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_140!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_140!(borrow out:Console, code:u64)->u64 no_panic {
     let e140 = if code == 140 { out.write!("expected result after ensures"); 1 } else { 0 };
     let e141 = if code == 141 { out.write!("expected a borrowed slice"); 1 } else { 0 };
     let e142 = if code == 142 { out.write!("duplicate length guarantee"); 1 } else { 0 };
@@ -78,7 +78,7 @@ fn diagnostic_140!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_200!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_200!(borrow out:Console, code:u64)->u64 no_panic {
     let e200 = if code == 200 { out.write!("unexpected token after body"); 1 } else { 0 };
     let e201 = if code == 201 { out.write!("expression nesting limit"); 1 } else { 0 };
     let e202 = if code == 202 { out.write!("more than 256 syntax nodes"); 1 } else { 0 };
@@ -102,7 +102,7 @@ fn diagnostic_200!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_220!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_220!(borrow out:Console, code:u64)->u64 no_panic {
     let e220 = if code == 220 { out.write!("expected else"); 1 } else { 0 };
     let e221 = if code == 221 { out.write!("expected '('"); 1 } else { 0 };
     let e222 = if code == 222 { out.write!("unknown function"); 1 } else { 0 };
@@ -126,7 +126,7 @@ fn diagnostic_220!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_240!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_240!(borrow out:Console, code:u64)->u64 no_panic {
     let e240 = if code == 240 { out.write!("expected array declaration"); 1 } else { 0 };
     let e241 = if code == 241 { out.write!("invalid collection element"); 1 } else { 0 };
     let e242 = if code == 242 { out.write!("expected Buffer<T>"); 1 } else { 0 };
@@ -136,7 +136,7 @@ fn diagnostic_240!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_300!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_300!(borrow out:Console, code:u64)->u64 no_panic {
     let e300 = if code == 300 { out.write!("expected u64"); 1 } else { 0 };
     let e301 = if code == 301 { out.write!("unexpected function result type"); 1 } else { 0 };
     let e302 = if code == 302 { out.write!("inconsistent branch results"); 1 } else { 0 };
@@ -158,7 +158,7 @@ fn diagnostic_300!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_320!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_320!(borrow out:Console, code:u64)->u64 no_panic {
     let e320 = if code == 320 { out.write!("expected function"); 1 } else { 0 };
     let e321 = if code == 321 { out.write!("wrong arity"); 1 } else { 0 };
     let e322 = if code == 322 { out.write!("argument type mismatch"); 1 } else { 0 };
@@ -172,12 +172,12 @@ fn diagnostic_320!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_380!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_380!(borrow out:Console, code:u64)->u64 no_panic {
     let e399 = if code == 399 { out.write!("unexpected IR operation"); 1 } else { 0 };
     0
 }
 
-fn diagnostic_400!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_400!(borrow out:Console, code:u64)->u64 no_panic {
     let e400 = if code == 400 { out.write!("arithmetic may overflow"); 1 } else { 0 };
     let e401 = if code == 401 { out.write!("subtraction may underflow"); 1 } else { 0 };
     let e402 = if code == 402 { out.write!("divisor may be zero"); 1 } else { 0 };
@@ -192,7 +192,7 @@ fn diagnostic_400!(borrow out:Console, code:u64)->u64 {
     0
 }
 
-fn diagnostic_600!(borrow out:Console, code:u64)->u64 {
+fn diagnostic_600!(borrow out:Console, code:u64)->u64 no_panic {
     let e600 = if code == 600 { out.write!("at most eight specifications per file"); 1 } else { 0 };
     let e601 = if code == 601 { out.write!("place specs after all functions"); 1 } else { 0 };
     let e602 = if code == 602 { out.write!("unknown spec target"); 1 } else { 0 };

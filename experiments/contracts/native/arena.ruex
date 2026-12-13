@@ -1,121 +1,156 @@
 fn full_node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64,
-             aux:u64, extra:u64, other:u64, prev:u64)->Node {
+             aux:u64, extra:u64, other:u64, prev:u64)->Node no_panic {
     Node { op:op, at:at, x:x, y:y, z:z, ty:ty, lo:lo, hi:hi,
            aux:aux, extra:extra, other:other, prev:prev }
 }
 
-fn node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64)->Node {
+fn node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64)->Node no_panic {
     full_node(op, at, x, y, z, ty, 0, 18446744073709551615, 0, 0, 0, 0)
 }
 
-fn typed(n:Node, ty:u64)->Node {
+fn typed(n:Node, ty:u64)->Node no_panic {
     full_node(n.op, n.at, n.x, n.y, n.z, ty, n.lo, n.hi, n.aux, n.extra, n.other, n.prev)
 }
 
-fn linked(n:Node, x:u64, y:u64, z:u64)->Node {
+fn linked(n:Node, x:u64, y:u64, z:u64)->Node no_panic {
     full_node(n.op, n.at, x, y, z, n.ty, n.lo, n.hi, n.aux, n.extra, n.other, n.prev)
 }
 
-fn append!(inout db:Buffer<Node>, n:Node)->u64 {
+fn append!(inout db:Buffer<Node>, n:Node)->u64 no_panic {
     let index = db.len();
     db.push!(n);
     index
 }
 
-fn invalid!(inout db:Buffer<Node>, at:u64, code:u64)->u64 {
+fn invalid!(inout db:Buffer<Node>, at:u64, code:u64)->u64 no_panic {
+    // If called before initialization, install the error at slot zero.
+    if db.len() == 0 { return append!(inout db, node(code, at, 0, 0, 0, 0)); }
     let h = db[0];
     if h.op != 0 { return 0; }
     db.set!(0, full_node(code, at, h.x, h.y, h.z, 0, 0, 0, h.aux, 0, 0, 0));
     0
 }
 
-fn width(borrow db:[Node], ty:u64)->u64 {
+fn width(borrow db:[Node], ty:u64)->u64 no_panic {
     if ty == 0 { return 1; }
     if ty == 10000000 { return 1; }
     if ty == 10000001 { return 0; }
     if ty >= 200000000 { return 1; }
     if ty >= 100000000 { return 2; }
+    if ty >= db.len() { return 0; }
     db[ty].z
 }
 
-fn arena_equal(borrow source:[u64], a:u64, b:u64, end:u64)->u64 {
+fn arena_equal(borrow source:[u64], a:u64, b:u64, end:u64)->u64 no_panic {
     if a >= end { return 1; }
+    if a >= source.len() { return 0; }
+    if b >= source.len() { return 0; }
     if source[a] != source[b] { return 0; }
     arena_equal(borrow source, a + 1, b + 1, end)
 }
 
-fn identical(borrow source:[u64], borrow tokens:[Token], a:u64, b:u64)->u64 {
+fn identical(borrow source:[u64], borrow tokens:[Token], a:u64, b:u64)->u64 no_panic {
     if a >= tokens.len() { return 0; }
     if b >= tokens.len() { return 0; }
     if a == b { return 1; }
     let x = tokens[a];
     let y = tokens[b];
+    if x.end < x.start { return 0; }
+    if y.end < y.start { return 0; }
     if x.end - x.start != y.end - y.start { return 0; }
     arena_equal(borrow source, x.start, y.start, x.end)
 }
 
 fn arena_find(borrow source:[u64], borrow tokens:[Token], borrow db:[Node],
-              first:u64, end:u64, at:u64)->u64 {
+              first:u64, end:u64, at:u64)->u64 no_panic {
     if first >= end { return 0; }
+    if first >= db.len() { return 0; }
     if identical(borrow source, borrow tokens, db[first].at, at) == 1 { return first; }
     arena_find(borrow source, borrow tokens, borrow db, first + 1, end, at)
 }
 
 // Hashes only choose a bucket. Always compare the entire name.
-fn arena_hash(borrow source:[u64], i:u64, end:u64, h:u64)->u64 {
+fn arena_hash(borrow source:[u64], i:u64, end:u64, h:u64)->u64 no_panic
+    requires h < 4294967291 ensures result < 4294967291 {
     if i >= end { return h; }
-    arena_hash(borrow source, i + 1, end, (h * 257 + source[i]) % 4294967291)
+    if i >= source.len() { return 0; }
+    let byte = source[i];
+    if byte > 255 { return 0; }
+    arena_hash(borrow source, i + 1, end, (h * 257 + byte) % 4294967291)
 }
 
-fn arena_bucket(borrow source:[u64], name:Token, count:u64)->u64 {
+// The directory occupies 1 + 2 * count nodes. Zero is never a bucket.
+fn arena_bucket(borrow source:[u64], name:Token, count:u64)->u64 no_panic {
+    if count == 0 { return 0; }
+    if count > 9223372036854775807 { return 0; }
     count + 1 + arena_hash(borrow source, name.start, name.end, 0) % count
 }
 
-fn arena_chain(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], at:u64, id:u64)->u64 {
+fn arena_chain(borrow source:[u64], borrow tokens:[Token], borrow db:[Node],
+               at:u64, count:u64, id:u64)->u64 no_panic {
     if id == 0 { return 0; }
+    if id >= db.len() { return 0; }
     if identical(borrow source, borrow tokens, db[id].at, at) == 1 { return id; }
-    arena_chain(borrow source, borrow tokens, borrow db, at, db[db[0].x + id].y)
+    if count > 18446744073709551615 - id { return 0; }
+    let link = count + id;
+    if link >= db.len() { return 0; }
+    arena_chain(borrow source, borrow tokens, borrow db, at, count, db[link].y)
 }
 
-fn lookup(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], at:u64)->u64 {
+fn lookup(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], at:u64)->u64 no_panic {
     if at >= tokens.len() { return 0; }
+    if db.len() == 0 { return 0; }
     let h = db[0];
+    if h.x >= db.len() { return 0; }
     if h.aux == 0 { return arena_find(borrow source, borrow tokens, borrow db, 1, h.x + 1, at); }
     let bucket = arena_bucket(borrow source, tokens[at], h.x);
-    arena_chain(borrow source, borrow tokens, borrow db, at, db[bucket].x)
+    if bucket == 0 { return 0; }
+    if bucket >= db.len() { return 0; }
+    arena_chain(borrow source, borrow tokens, borrow db, at, h.x, db[bucket].x)
 }
 
-fn member(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], ty:u64, at:u64)->u64 {
+fn member(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], ty:u64, at:u64)->u64 no_panic {
     if ty == 0 { return 0; }
+    if db.len() == 0 { return 0; }
     if ty > db[0].x { return 0; }
+    if ty >= db.len() { return 0; }
     let r = db[ty];
     if r.op < 1 { return 0; }
     if r.op > 2 { return 0; }
+    if r.x > 18446744073709551615 - r.y { return 0; }
     arena_find(borrow source, borrow tokens, borrow db, r.x, r.x + r.y, at)
 }
 
-fn binding(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], scope:u64, at:u64)->u64 {
+fn binding(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], scope:u64, at:u64)->u64 no_panic {
     if scope == 0 { return 0; }
+    if scope >= db.len() { return 0; }
     if identical(borrow source, borrow tokens, db[scope].at, at) == 1 { return scope; }
     binding(borrow source, borrow tokens, borrow db, db[scope].x, at)
 }
 
-fn decimal_more(borrow source:[u64], i:u64, end:u64, n:u64)->DecimalValue {
+fn decimal_more(borrow source:[u64], i:u64, end:u64, n:u64)->DecimalValue no_panic {
     if i >= end { return DecimalValue { ok:1, value:n }; }
-    let d = source[i] - 48;
-    if n > (18446744073709551615 - d) / 10 { return DecimalValue { ok:0, value:0 }; }
-    decimal_more(borrow source, i + 1, end, n * 10 + d)
+    if i >= source.len() { return DecimalValue { ok:0, value:0 }; }
+    let byte = source[i];
+    if byte < 48 { return DecimalValue { ok:0, value:0 }; }
+    if byte > 57 { return DecimalValue { ok:0, value:0 }; }
+    if n > 18446744073709551615 / 10 { return DecimalValue { ok:0, value:0 }; }
+    let tens = n * 10;
+    let d = byte - 48;
+    if tens > 18446744073709551615 - d { return DecimalValue { ok:0, value:0 }; }
+    decimal_more(borrow source, i + 1, end, tens + d)
 }
 
-fn decimal(borrow source:[u64], borrow tokens:[Token], at:u64)->DecimalValue {
-    if kind(borrow tokens, at) != 257 { return DecimalValue { ok:0, value:0 }; }
+fn decimal(borrow source:[u64], borrow tokens:[Token], at:u64)->DecimalValue no_panic {
+    if at >= tokens.len() { return DecimalValue { ok:0, value:0 }; }
     let t = tokens[at];
+    if t.kind != 257 { return DecimalValue { ok:0, value:0 }; }
     decimal_more(borrow source, t.start, t.end, 0)
 }
 
 // Reserved seed keywords in big-endian ASCII. Longer ordinary names
 // have no short spelling. Two reserved words are nine bytes long.
-fn arena_reserved(a:u64)->u64 {
+fn arena_reserved(a:u64)->u64 no_panic ensures result <= 1 {
     if a == 95 { return 1; } // _
     if a == 108230800994167 { return 1; } // borrow
     if a == 26222 { return 1; } // fn
@@ -136,7 +171,7 @@ fn arena_reserved(a:u64)->u64 {
     arena_reserved17(a)
 }
 
-fn arena_reserved17(a:u64)->u64 {
+fn arena_reserved17(a:u64)->u64 no_panic ensures result <= 1 {
     if a == 7165065861926579557 { return 1; } // comptime
     if a == 7165066978433856869 { return 1; } // continue
     if a == 1953658213 { return 1; } // true
@@ -158,7 +193,7 @@ fn arena_reserved17(a:u64)->u64 {
     arena_reserved35(a)
 }
 
-fn arena_reserved35(a:u64)->u64 {
+fn arena_reserved35(a:u64)->u64 no_panic ensures result <= 1 {
     if a == 30008 { return 1; } // u8
     if a == 7680310 { return 1; } // u16
     if a == 7680818 { return 1; } // u32
@@ -170,12 +205,15 @@ fn arena_reserved35(a:u64)->u64 {
     0
 }
 
-fn identifier(borrow source:[u64], borrow tokens:[Token], at:u64)->u64 {
-    if kind(borrow tokens, at) != 256 { return 0; }
+fn identifier(borrow source:[u64], borrow tokens:[Token], at:u64)->u64 no_panic {
+    if at >= tokens.len() { return 0; }
     let t = tokens[at];
+    if t.kind != 256 { return 0; }
+    if t.end <= t.start { return 0; }
     let size = t.end - t.start;
     if size <= 8 { return 1 - arena_reserved(word(borrow source, borrow tokens, at)); }
     if size != 9 { return 1; }
+    if t.start >= source.len() { return 0; }
     let tail = pack_word(borrow source, t.start + 1, t.end, 0);
     if tail == 7959097983488844645 { return if source[t.start] == 105 { 0 } else { 1 }; } // interface
     if tail == 7954316151535396196 { return if source[t.start] == 117 { 0 } else { 1 }; } // unchecked

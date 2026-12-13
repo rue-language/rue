@@ -4,9 +4,11 @@
 
 // A named remaining length may be a chain of immutable scalar lets.
 // Stop at parameters, match payloads, and count_where bindings.
-fn guard_origin(borrow db:[Node], id:u64)->u64 {
+fn guard_origin(borrow db:[Node], id:u64)->u64 no_panic {
+    if id >= db.len() { return 0; }
     let e = db[id];
     if e.op != 11 { return id; }
+    if e.x >= db.len() { return 0; }
     let slot = db[e.x];
     if slot.op != 7 { return id; }
     if slot.aux != 0 { return id; }
@@ -14,24 +16,28 @@ fn guard_origin(borrow db:[Node], id:u64)->u64 {
     guard_origin(borrow db, slot.z)
 }
 
-// A <= MAX - B implies both A + B and B + A fit in a u64.
-fn guard_sum(borrow db:[Node], low:u64, high:u64, sum:Node)->u64 {
-    let diff = db[high];
-    if diff.op != 45 { return 0; }
-    let cap = db[diff.x];
+// The guard has already passed its own safety checks. Match the same
+// two stable operands in either order, with the correct inverse operation.
+fn guard_capacity(borrow db:[Node], low:u64, high:u64, e:Node)->u64 no_panic {
+    if high >= db.len() { return 0; }
+    let limit = db[high];
+    let inverse = if e.op == 43 { 45 } else { 47 };
+    if limit.op != inverse { return 0; }
+    if limit.x >= db.len() { return 0; }
+    let cap = db[limit.x];
     if cap.op != 10 { return 0; }
     if cap.x != 18446744073709551615 { return 0; }
-    if proof_same(borrow db, low, sum.x) == 1 { return proof_same(borrow db, diff.y, sum.y); }
-    if proof_same(borrow db, low, sum.y) == 1 { return proof_same(borrow db, diff.y, sum.x); }
+    if proof_same(borrow db, low, e.x) == 1 { return proof_same(borrow db, limit.y, e.y); }
+    if proof_same(borrow db, low, e.y) == 1 { return proof_same(borrow db, limit.y, e.x); }
     0
 }
 
-fn guard_order(borrow db:[Node], p:ProofFact, e:Node)->u64 {
+fn guard_order(borrow db:[Node], p:ProofFact, e:Node)->u64 no_panic {
     if p.op == 261 { return 0; }
     let flip = if p.op == 62 { 1 } else { if p.op == 263 { 1 } else { 0 } };
     let low = if flip == 1 { p.rhs } else { p.lhs };
     let high = if flip == 1 { p.lhs } else { p.rhs };
-    if e.op == 43 { return guard_sum(borrow db, low, high, e); }
+    if e.op != 45 { return guard_capacity(borrow db, low, high, e); }
     if proof_same(borrow db, high, e.x) == 1 { return proof_same(borrow db, low, e.y); }
     if p.op != 260 { return 0; }
     if proof_same(borrow db, low, e.x) == 1 { return proof_same(borrow db, high, e.y); }
@@ -42,18 +48,26 @@ fn guard_order(borrow db:[Node], p:ProofFact, e:Node)->u64 {
 // requires strictly more remaining space in the very same collection.
 // Slot zero asks only for arithmetic safety. The subtraction that produced
 // the remaining length has already been checked on its own path.
-fn guard_room(borrow db:[Node], p:ProofFact, sum:Node, slot:u64)->u64 {
+fn guard_room(borrow db:[Node], p:ProofFact, sum:Node, slot:u64)->u64 no_panic {
     if sum.op != 43 { return 0; }
+    if sum.x >= db.len() { return 0; }
+    if sum.y >= db.len() { return 0; }
     let first = if db[sum.x].op == 10 { 1 } else { 0 };
     let delta = if first == 1 { db[sum.x] } else { db[sum.y] };
     if delta.op != 10 { return 0; }
     let cursor = if first == 1 { sum.y } else { sum.x };
+    if p.lhs >= db.len() { return 0; }
+    if p.rhs >= db.len() { return 0; }
     let flip = if db[p.lhs].op == 10 { 1 } else { 0 };
     let bound = if flip == 1 { db[p.lhs] } else { db[p.rhs] };
     if bound.op != 10 { return 0; }
     let remaining = if flip == 1 { p.rhs } else { p.lhs };
-    let diff = db[guard_origin(borrow db, remaining)];
+    let origin = guard_origin(borrow db, remaining);
+    if origin == 0 { return 0; }
+    if origin >= db.len() { return 0; }
+    let diff = db[origin];
     if diff.op != 45 { return 0; }
+    if diff.x >= db.len() { return 0; }
     let length = db[diff.x];
     if length.op != 27 { return 0; }
     if proof_same(borrow db, cursor, diff.y) == 0 { return 0; }
@@ -66,10 +80,13 @@ fn guard_room(borrow db:[Node], p:ProofFact, sum:Node, slot:u64)->u64 {
     if delta.x < room.lo { 1 } else { 0 }
 }
 
-fn proof_guarded(borrow db:[Node], borrow facts:[ProofFact], head:u64, e:Node)->u64 {
+fn proof_guarded(borrow db:[Node], borrow facts:[ProofFact], head:u64, e:Node)->u64 no_panic {
     if head == 0 { return 0; }
-    let arithmetic = if e.op == 43 { 1 } else { if e.op == 45 { 1 } else { 0 } };
+    let arithmetic = if e.op != 45 {
+        if e.op == 42 { 1 } else { if e.op == 43 { 1 } else { 0 } }
+    } else { 1 };
     if arithmetic == 0 { return 0; }
+    if head >= facts.len() { return 0; }
     let p = facts[head];
     if p.op == 0 { return proof_guarded(borrow db, borrow facts, p.prev, e); }
     if guard_order(borrow db, p, e) == 1 { return 1; }
@@ -77,7 +94,8 @@ fn proof_guarded(borrow db:[Node], borrow facts:[ProofFact], head:u64, e:Node)->
     proof_guarded(borrow db, borrow facts, p.prev, e)
 }
 
-fn guard_length(borrow db:[Node], id:u64, slot:u64)->u64 {
+fn guard_length(borrow db:[Node], id:u64, slot:u64)->u64 no_panic {
+    if id >= db.len() { return 0; }
     let e = db[id];
     if e.op != 27 { return 0; }
     if e.x == slot { 1 } else { 0 }
@@ -86,14 +104,20 @@ fn guard_length(borrow db:[Node], id:u64, slot:u64)->u64 {
 // Orient the comparison as bound OP length. Only lower bounds on the
 // length survive a push. A strict comparison may also witness the exact
 // stable index expression even if its interval spans every u64.
-fn guard_bound(borrow db:[Node], p:ProofFact, slot:u64, id:u64, hi:u64)->u64 {
-    let flip = guard_length(borrow db, p.lhs, slot);
-    let length = if flip == 1 { p.lhs } else { p.rhs };
+fn guard_bound(borrow db:[Node], p:ProofFact, slot:u64, id:u64, hi:u64)->u64 no_panic {
+    // Prefer the current length if the other side is a saved length.
+    // Only use the origin on the length side of the comparison.
+    let left = guard_origin(borrow db, p.lhs);
+    let flip = if guard_length(borrow db, p.rhs, slot) == 1 { 0 } else {
+        guard_length(borrow db, left, slot)
+    };
+    let length = if flip == 1 { left } else { guard_origin(borrow db, p.rhs) };
     if guard_length(borrow db, length, slot) == 0 { return 0; }
     let bound = if flip == 1 { p.rhs } else { p.lhs };
     let op = if flip == 1 { proof_reverse(p.op) } else { p.op };
     let strict = if op == 60 { proof_same(borrow db, id, bound) } else { 0 };
     if strict == 1 { return 1; }
+    if bound >= db.len() { return 0; }
     let literal = db[bound];
     if literal.op != 10 { return 0; }
     if op == 60 { return if hi <= literal.x { 1 } else { 0 }; }
@@ -104,8 +128,10 @@ fn guard_bound(borrow db:[Node], p:ProofFact, slot:u64, id:u64, hi:u64)->u64 {
 }
 
 fn guard_index_path(borrow db:[Node], borrow facts:[ProofFact], head:u64,
-                    slot:u64, id:u64, hi:u64)->u64 {
+                    slot:u64, id:u64, hi:u64)->u64 no_panic {
     if head == 0 { return 0; }
+    if head >= facts.len() { return 0; }
+    if id >= db.len() { return 0; }
     let p = facts[head];
     if p.op == 0 { return guard_index_path(borrow db, borrow facts, p.prev, slot, id, hi); }
     if guard_bound(borrow db, p, slot, id, hi) == 1 { return 1; }
@@ -113,8 +139,24 @@ fn guard_index_path(borrow db:[Node], borrow facts:[ProofFact], head:u64,
     guard_index_path(borrow db, borrow facts, p.prev, slot, id, hi)
 }
 
+// A checked subtraction by a positive constant is strictly below
+// the captured length. Both immutable lengths and growing owners keep
+// that lower bound. Requiring the very same slot excludes other arrays.
+fn guard_from_end(borrow db:[Node], slot:u64, id:u64)->u64 no_panic {
+    let origin = guard_origin(borrow db, id);
+    if origin >= db.len() { return 0; }
+    let diff = db[origin];
+    if diff.op != 45 { return 0; }
+    if diff.y >= db.len() { return 0; }
+    let step = db[diff.y];
+    if step.op != 10 { return 0; }
+    if step.x == 0 { return 0; }
+    guard_length(borrow db, guard_origin(borrow db, diff.x), slot)
+}
+
 fn proof_index(borrow db:[Node], borrow facts:[ProofFact], head:u64,
-               slot:u64, id:u64, index:ProofRange)->u64 {
+               slot:u64, id:u64, index:ProofRange)->u64 no_panic {
     if index.hi < proof_min_len(borrow db, borrow facts, head, slot) { return 1; }
+    if guard_from_end(borrow db, slot, id) == 1 { return 1; }
     guard_index_path(borrow db, borrow facts, head, slot, id, index.hi)
 }

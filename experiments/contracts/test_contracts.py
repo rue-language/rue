@@ -91,6 +91,27 @@ class Contracts(unittest.TestCase):
         self.reject(head + "{ if a <= b { a + b } else { 0 } }", "overflow")
         self.reject(head + "{ a / a }", "divisor")
 
+    def test_product_guard(self):
+        head = "fn f(a:u64,b:u64,c:u64)->u64 no_panic "
+        zero = "{ if b == 0 { return 0; } "
+        for guard in [f"a <= {MAX} / b", f"{MAX} / b >= a", f"a < {MAX} / b", f"a == {MAX} / b"]:
+            self.request(head + zero + f"if {guard} {{ b * a }} else {{ 0 }} }}")
+            self.reject(head + zero + f"if {guard} {{ 0 }} else {{ a * b }} }}", "overflow")
+        self.request(head + zero + f"if b > {MAX} / b {{ return 0; }} b * b }}")
+        checked = head + zero + f"if a > {MAX} / b {{ return 0; }} a * b }}"
+        self.request(checked)
+        self.reject(checked.replace("a * b", "a * c"), "overflow")
+        self.reject(checked.replace("a * b", "a + b"), "overflow")
+        self.reject(checked.replace(" / b", " - b"), "overflow")
+        self.reject(checked.replace("if b == 0 { return 0; }", ""), "divisor")
+        # Guarded multiplication proves safety. Taking the sum's lower
+        # bound here would accept a false postcondition when a is zero.
+        self.reject(head + "requires b >= 1 ensures result >= 1 " +
+                    f"{{ if a > {MAX} / b {{ return 1; }} a * b }}", "cannot establish ensures")
+        self.reject("fn f!(inout xs:Buffer<u64>, a:u64)->u64 no_panic { "
+                    f"if a == 0 {{ return 0; }} if xs.len() > {MAX} / a {{ return 0; }} "
+                    "xs.push!(0); xs.len() * a }", "overflow")
+
     def test_immutable_recalculation(self):
         source = (HERE / "evals" / "line_total.ruex").read_text()
         self.request(source.replace("247500", "210375"))
