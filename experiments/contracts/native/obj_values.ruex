@@ -51,6 +51,80 @@ fn obj_literal!(inout code:Buffer<Piece>, n:u64)->u64 no_panic {
     }
 }
 
+// A loan is either a packed byte address or a complemented slot-0
+// address. Since ~(address - n) == ~address + n we can add a positive
+// offset in both cases. Forward an unchanged handle for field zero.
+fn obj_subloan!(inout code:Buffer<Piece>, place:AsmPlace, packed:u64, unpacked:u64)->u64 {
+    if unpacked == 0 { return obj_load!(inout code, place, 0, 1); }
+    let rex = x1!(inout code, 72);
+    let handle = obj_mem!(inout code, 139, 13, place, 0); // movq slot,%rcx
+    let adjust = if packed == unpacked {
+        obj_adjust!(inout code, 193, packed) // addq $offset,%rcx
+    } else {
+        let eax = x1!(inout code, 184); // movl $packed,%eax
+        let bytes = obj_raw!(inout code, packed, 4);
+        let edx = x1!(inout code, 186); // movl $unpacked,%edx
+        let words = obj_raw!(inout code, unpacked, 4);
+        let choose = x6!(inout code, 72, 133, 201, 15, 72, 194); // testq %rcx,%rcx, cmovs %edx,%eax
+        x3!(inout code, 72, 1, 193) // addq %rax,%rcx
+    };
+    x1!(inout code, 81) // pushq %rcx
+}
+
+fn obj_loan!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, first:u64)->u64 {
+    if e.op == 12 {
+        let offset = layout_field(borrow db, db[e.x].ty, e.y);
+        obj_loan!(inout code, borrow db, frame, db[e.x], first + offset)
+    } else {
+        if e.op == 28 {
+            let index = obj_index!(inout code, borrow db, frame, e);
+            let lea = x2!(inout code, 72, 141); // leaq offset(%rcx),%rcx
+            let element = obj_element_addr!(inout code, borrow db, e.ty, first, 9);
+            x1!(inout code, 81) // pushq %rcx
+        } else {
+            let place = asm_place(borrow db, frame, e.x);
+            if asm_loaned(db[e.x]) == 1 {
+                obj_subloan!(inout code, place, layout_offset(borrow db, e.ty, first), first * 8)
+            } else {
+                let rex = x1!(inout code, 72);
+                let slot = obj_mem!(inout code, 141, 13, place, first); // leaq slot,%rcx
+                x4!(inout code, 72, 247, 209, 81) // notq %rcx, pushq %rcx
+            }
+        }
+    }
+}
+
+fn obj_loan_words!(inout code:Buffer<Piece>, i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    let slot = obj_down!(inout code, 255, 49, i * 8); // pushq -offset(%rcx)
+    obj_loan_words!(inout code, i + 1, end)
+}
+
+// Load just the selected slots. On the packed path normalize the byte
+// address to end minus eight to reuse the exact same loads as indexing.
+fn obj_read!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64, first:u64, end:u64)->u64 {
+    let place = asm_place(borrow db, frame, slot);
+    if asm_loaned(db[slot]) == 0 { return obj_load!(inout code, place, first, end); }
+    let ty = db[slot].ty;
+    let rex = x1!(inout code, 72);
+    let handle = obj_mem!(inout code, 139, 13, place, 0); // movq slot,%rcx
+    let sign = x5!(inout code, 72, 133, 201, 15, 136); // testq %rcx,%rcx, js
+    let to_words = obj_hole!(inout code);
+    let stride = layout_bytes(borrow db, ty);
+    let adjust = if stride < 8 {
+        obj_adjust!(inout code, 233, 8 - stride) // subq $offset,%rcx
+    } else {
+        obj_adjust!(inout code, 193, stride - 8) // addq $offset,%rcx
+    };
+    let bytes = obj_element_load!(inout code, borrow db, ty, first, end);
+    let jump = x1!(inout code, 233); // jmp
+    let done = obj_hole!(inout code);
+    let unpacked = obj_patch!(inout code, to_words);
+    let invert = x3!(inout code, 72, 247, 209); // notq %rcx
+    let words = obj_loan_words!(inout code, first, end);
+    obj_patch!(inout code, done)
+}
+
 // Copy a temporary's selected slots towards higher addresses before
 // releasing the rest of the value. Visit the highest address first
 // so a write never clobbers a slot we still need to read.
@@ -67,7 +141,7 @@ fn obj_project!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:No
     let first = layout_field(borrow db, base.ty, e.y) + offset;
     if base.op == 12 { return obj_project!(inout code, borrow db, frame, base, first, words); }
     if base.op == 11 {
-        return obj_load!(inout code, asm_place(borrow db, frame, base.x), first, first + words);
+        return obj_read!(inout code, borrow db, frame, base.x, first, first + words);
     }
     if base.op == 28 {
         let address = obj_index!(inout code, borrow db, frame, base);
@@ -98,7 +172,7 @@ fn obj_tagged!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Nod
 fn obj_value!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
     if e.op == 10 { return obj_literal!(inout code, e.x); }
     if e.op == 11 {
-        return obj_load!(inout code, asm_place(borrow db, frame, e.x), 0, asm_width(borrow db, e.ty, frame.shape));
+        return obj_read!(inout code, borrow db, frame, e.x, 0, asm_width(borrow db, e.ty, frame.shape));
     }
     if e.op == 12 { return obj_project!(inout code, borrow db, frame, e, 0, width(borrow db, e.ty)); }
     if e.op == 13 { return obj_arguments!(inout code, borrow db, frame, e.y); }

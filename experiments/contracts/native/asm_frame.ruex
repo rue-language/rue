@@ -40,9 +40,28 @@ fn asm_width(borrow db:[Node], ty:u64, shape:u64)->u64 {
     if shape == 0 { 1 } else { shape }
 }
 
+// A value loan always occupies one argument word. Its underlying type
+// still determines the width of an ordinary value read from it.
+fn asm_loaned(slot:Node)->u64 no_panic {
+    if slot.op != 6 { return 0; }
+    if slot.aux == 1 { 1 } else { 0 }
+}
+
+// Host adapters never supply private loan handles. Main has already
+// been restricted to zero arguments or a single input slice.
+fn asm_public(borrow db:[Node], target:u64)->u64 {
+    if target != 0 { return pure_signature(borrow db, target); }
+    let entry = db[db[0].y];
+    if entry.y == 0 { return 1; }
+    if entry.y != 1 { return 0; }
+    if db[entry.x].ty != 100000000 { return 0; }
+    1 - asm_loaned(db[entry.x])
+}
+
 fn asm_parameters(borrow db:[Node], first:u64, end:u64, shape:u64, words:u64)->u64 {
     if first >= end { return words; }
-    let size = asm_width(borrow db, db[first].ty, shape);
+    let slot = db[first];
+    let size = if asm_loaned(slot) == 1 { 1 } else { asm_width(borrow db, slot.ty, shape) };
     asm_parameters(borrow db, first + 1, end, shape, words + size)
 }
 

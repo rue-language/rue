@@ -139,8 +139,9 @@ fn sig_members!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<N
     sig_members!(borrow source, borrow tokens, inout db, id, stop + 1, end)
 }
 
-// A parameter either binds one value or borrows a view. Console is
-// erased before constructing the contiguous parameter list.
+// Console is erased before constructing the contiguous parameter list.
+// A value loan is a parameter mode. Inside the function the name has
+// the concrete value type, including its usual unsigned refinements.
 fn sig_mode(prefix: u64) -> u64 {
     if prefix == 108230800994167 { return 1; } // borrow
     if prefix == 452824364404 { 2 } else { 0 } // inout
@@ -149,6 +150,8 @@ fn sig_mode(prefix: u64) -> u64 {
 fn sig_param_type(borrow source: [u64], borrow tokens: [Token], borrow db: [Node],
                   at: u64, mode: u64, generic: u64) -> u64 {
     if mode == 0 { return sig_value(borrow source, borrow tokens, borrow db, at, generic); }
+    let loan = if mode == 1 { kind(borrow tokens, at) } else { 0 };
+    if loan == 256 { return sig_value(borrow source, borrow tokens, borrow db, at, 0); }
     let left = if mode == 1 { 91 } else { 60 };
     let right = if mode == 1 { 93 } else { 62 };
     let open = if mode == 1 { at } else { at + 1 };
@@ -173,8 +176,9 @@ fn sig_add_param(f: Node, ty: u64) -> Node {
     full_node(3, f.at, f.x, f.y + 1, 0, f.ty, f.lo, f.hi, flags, f.extra, f.other, 0)
 }
 
-fn sig_param(f: Node, name: u64, ty: u64) -> Node {
-    full_node(6, name, sig_last(f), 0, 0, ty, 0, scalar_max(ty), 0, 0, 0, 0)
+fn sig_param(f: Node, name: u64, ty: u64, mode: u64) -> Node {
+    let loan = if ty < 100000000 { mode } else { 0 };
+    full_node(6, name, sig_last(f), 0, 0, ty, 0, scalar_max(ty), loan, 0, 0, 0)
 }
 
 fn sig_params!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
@@ -192,10 +196,10 @@ fn sig_params!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<No
     if kind(borrow tokens, name + 1) != 58 { return invalid!(inout db, name + 1, 128); }
     let ty = sig_param_type(borrow source, borrow tokens, borrow db, name + 2, mode, f.other);
     if ty == 10000001 { return invalid!(inout db, name + 2, 130); }
-    let stop = name + if mode == 0 { 3 } else { if mode == 1 { 5 } else { 6 } };
+    let stop = name + if ty < 100000000 { 3 } else { if mode == 1 { 5 } else { 6 } };
     let next = if stop == end { end } else { if kind(borrow tokens, stop) == 44 { stop + 1 } else { 0 } };
     if next == 0 { return invalid!(inout db, stop, 129); }
-    db.push!(sig_param(f, name, ty));
+    db.push!(sig_param(f, name, ty, mode));
     db.set!(id, sig_add_param(f, ty));
     let remaining = if ty == 10000000 { 0 } else { needs_generic };
     sig_params!(borrow source, borrow tokens, inout db, id, next, end, remaining)

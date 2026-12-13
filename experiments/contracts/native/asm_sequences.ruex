@@ -51,6 +51,8 @@ fn asm_base!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64)->u6
 }
 
 fn asm_view!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let loan = if e.op == 25 { e.y } else { 0 };
+    if loan != 0 { return asm_loan!(borrow out, borrow db, frame, db[loan], 0); }
     let argument = if e.op == 26 {
         asm_descriptor!(borrow out, borrow db, frame, e.x)
     } else {

@@ -300,14 +300,33 @@ fn parse_value!(inout db: Buffer<Node>, c: ParseScope, i: u64, slot: u64, ty: u6
     parse_add!(inout db, c, i + 1, node(11, i, slot, 0, 0, 0))
 }
 
+// The root of a loan is always a slot. Admit an optional index and
+// then field projections, never an arbitrary expression or temporary.
+// Reuse the expression nodes so the index is evaluated exactly once.
+fn parse_loan!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+               c: ParseScope, name: u64, slot: u64, ty: u64) -> Parsed {
+    let base = if kind(borrow tokens, name + 1) == 91 {
+        parse_index!(borrow source, borrow tokens, inout db, c, name, slot)
+    } else {
+        parse_value!(inout db, c, name, slot, ty)
+    };
+    let place = parse_fields!(borrow source, borrow tokens, inout db, c, base);
+    if place.next == 0 { return place; }
+    parse_add!(inout db, c, place.next, node(25, name, slot, place.id, 0, 0))
+}
+
 fn parse_view!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                c: ParseScope, name: u64, mode: u64) -> Parsed {
     let slot = binding(borrow source, borrow tokens, borrow db, c.top, name);
     if slot == 0 { return parse_fail!(inout db, name, 208); }
-    let minimum = if mode == 26 { 200000000 } else { 100000000 };
-    if db[slot].ty < minimum {
-        return parse_fail!(inout db, name, if mode == 26 { 226 } else { 210 });
+    let ty = db[slot].ty;
+    let indexed = if kind(borrow tokens, name + 1) == 91 { 1 } else { 0 };
+    let loan = if mode == 25 { if ty < 100000000 { 1 } else { indexed } } else { 0 };
+    if loan == 1 {
+        return parse_loan!(borrow source, borrow tokens, inout db, parse_child(c), name, slot, ty);
     }
+    let invalid = if mode == 26 { if ty < 200000000 { 1 } else { 0 } } else { 0 };
+    if invalid == 1 { return parse_fail!(inout db, name, 226); }
     parse_add!(inout db, c, name + 1, node(mode, name, slot, 0, 0, 0))
 }
 

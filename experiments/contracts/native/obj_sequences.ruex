@@ -47,6 +47,8 @@ fn obj_base!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u6
 }
 
 fn obj_view!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let loan = if e.op == 25 { e.y } else { 0 };
+    if loan != 0 { return obj_loan!(inout code, borrow db, frame, db[loan], 0); }
     let argument = if e.op == 26 {
         obj_descriptor!(inout code, borrow db, frame, e.x)
     } else {

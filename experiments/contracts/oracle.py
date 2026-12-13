@@ -112,6 +112,13 @@ class Variant:
 
 
 @dataclass(frozen=True)
+class Opaque:
+    # Preserve the generic boundary through copies and forwarding. Even a
+    # concrete runtime instantiation cannot be used as a typed loan of T.
+    value: object
+
+
+@dataclass(frozen=True)
 class ScalarInput:
     """Keep a snapshot of external words. Box narrow values only when read."""
     element: str
@@ -157,6 +164,8 @@ def value_type(value):
         return "bool"
     if isinstance(value, Narrow):
         return value.ty
+    if isinstance(value, Opaque):
+        return "<opaque>"
     if isinstance(value, Buffer):
         return f"Buffer<{value.element_type}>"
     if isinstance(value, Slice):
@@ -423,8 +432,14 @@ class Parser:
                     params[param] = self.type_name(type_parameter)
                 elif not params and self.console is None and self.accept("Console"):
                     self.console = param
-                else:
+                elif self.current == "[":
                     params[param] = f"[{self.element_type()}]"
+                else:
+                    # The loan is a parameter mode, never a first-class type.
+                    # Only concrete types (not an opaque T) can be borrowed.
+                    if name == "main":
+                        raise SourceError("main cannot accept a borrowed value parameter")
+                    params[param] = "&" + self.type_name(None)
                 if not self.accept(","):
                     break
             self.expect(")")
@@ -440,14 +455,16 @@ class Parser:
                 param = self.name()
                 if param not in params:
                     raise SourceError(f"unknown parameter {param!r}")
-                if params[param] not in UNSIGNED:
+                ty = params[param].removeprefix("&")
+                if ty not in UNSIGNED:
                     raise SourceError("requires needs an unsigned parameter")
-                bound = self.scalar_bound(params[param])
+                bound = self.scalar_bound(ty)
                 if bound is None:
                     raise SourceError("expected a comparison after parameter")
                 requires.append((param, *bound))
             for param in {p for p, _, _ in requires}:
-                self.interval(params[param], [(op, n) for p, op, n in requires if p == param])
+                self.interval(params[param].removeprefix("&"),
+                              [(op, n) for p, op, n in requires if p == param])
             ensures = self.postconditions(params, result_type)
             self.expect("{")
             self.scope = set(params)
@@ -709,6 +726,24 @@ class Parser:
                 raise SourceError(f"non-exhaustive match, missing {name}.{tag}")
         return ("match", subject, name, arms)
 
+    def argument(self):
+        if self.accept("inout"):
+            return ("inout", self.name())
+        if not self.accept("borrow"):
+            return self.expression()
+        # Only named places can be borrowed. One optional subscript at the
+        # root may be followed by any number of record projections.
+        name = self.name()
+        if self.current not in ("[", "."):
+            return ("borrow", name)
+        place = ("name", name)
+        if self.accept("["):
+            place = ("index", place, self.expression())
+            self.expect("]")
+        while self.accept("."):
+            place = ("field", place, self.name())
+        return ("loan", place)
+
     def atom(self, tail=False):
         if self.accept("match"):
             return self.match_expression()
@@ -781,10 +816,7 @@ class Parser:
                 self.expect(",")
         args = []
         while not self.accept(")"):
-            if self.current in ("borrow", "inout"):
-                args.append((self.take(), self.name()))
-            else:
-                args.append(self.expression())
+            args.append(self.argument())
             if not self.accept(","):
                 self.expect(")")
                 break
@@ -848,6 +880,7 @@ class Program:
 
     def entry_arg(self, ty, arg):
         """Decode external values only at the boundary. Internal calls never coerce."""
+        ty = ty.removeprefix("&")
         if ty == "bool" and type(arg) in (int, bool) and arg in (0, 1):
             return bool(arg)
         if ty in UNSIGNED and (type(arg) is int or isinstance(arg, Narrow) and arg.ty == ty):
@@ -922,6 +955,7 @@ class Program:
         if fn is None or len(fn.params) != len(args):
             raise SourceError(f"unknown function or wrong argument count for {name!r}")
         substitution = None
+        env = {}
         for (param, expected), arg in zip(fn.params.items(), args):
             actual = value_type(arg)
             if expected == fn.type_parameter:
@@ -930,13 +964,19 @@ class Program:
                 if substitution is not None and actual != substitution:
                     raise SourceError(f"{name} inferred both {substitution} and {actual} for {expected}")
                 substitution = actual
-            elif actual != expected:
+                arg = Opaque(arg)
+            elif actual != expected.removeprefix("&"):
                 raise SourceError(f"{name} expected an argument of type {expected} for {param}, got {actual}")
-        env = dict(zip(fn.params, args))
+            env[param] = arg
         for param, op, number in fn.requires:
             if not RELATION[op](env[param], number):
                 raise ContractViolation(f"{name} requires {param} {op} {number}")
         result = self.value(fn.body, env, execution)
+        if fn.result_type == fn.type_parameter:
+            if not isinstance(result, Opaque):
+                raise SourceError(f"{name} returned {value_type(result)}, expected {substitution} "
+                                  f"from a {fn.type_parameter} argument")
+            result = result.value
         expected = substitution if fn.result_type == fn.type_parameter else fn.result_type
         actual = value_type(result)
         if actual != expected:
@@ -958,23 +998,36 @@ class Program:
         return view
 
     def arguments(self, args, env, execution):
-        # A loan covers the whole call. Resolve direct loans first, so
-        # sibling expressions have the same rights in either argument order.
-        # Buffers cannot be copied or bound by value, so names identify owners.
+        # Reserve roots without evaluating indices. Every sibling (including
+        # another loan's index) then sees the same rights, in either order.
+        # Owners cannot alias, so names identify the storage being reserved.
         loans = {}
         for arg in args:
-            if arg[0] not in ("borrow", "inout"):
+            kind = arg[0]
+            if kind == "loan":
+                root = arg[1]
+                while root[0] in ("field", "index"):
+                    root = root[1]
+                name = root[1]
+            elif kind in ("borrow", "inout"):
+                name = arg[1]
+            else:
                 continue
-            kind, name = arg
-            view = self.slice(("name", name), env)
+            if name not in env:
+                raise SourceError(f"unknown binding {name!r}")
+            view = env[name]
             if name in loans and (kind == "inout" or isinstance(loans[name], Buffer)):
                 raise SourceError(f"conflicting loans of {name!r}")
             if kind == "inout":
                 if not isinstance(view, Buffer):
                     raise SourceError(f"inout requires a mutable buffer, found {name!r}")
-                loans[name] = view
-            else:
-                loans[name] = view.view() if isinstance(view, Buffer) else view
+            elif isinstance(view, Buffer):
+                view = view.view()
+            elif isinstance(view, Local):
+                view = view.value
+            elif isinstance(view, Opaque):
+                raise SourceError(f"cannot borrow opaque value {name!r}")
+            loans[name] = view
         if not loans:
             return [self.value(arg, env, execution) for arg in args]
         siblings = env.copy()
@@ -983,8 +1036,11 @@ class Program:
                 del siblings[name]
             else:
                 siblings[name] = view
+        # Evaluate projections as ordinary reads exactly once, in source
+        # order. The callee receives the immutable value, never a handle.
         return [loans[arg[1]] if arg[0] in ("borrow", "inout")
-                else self.value(arg, siblings, execution) for arg in args]
+                else self.value(arg[1] if arg[0] == "loan" else arg, siblings, execution)
+                for arg in args]
 
     def mutate(self, name, operands, env, execution):
         owner = env.get(name)
@@ -1051,6 +1107,13 @@ class Program:
                 raise SourceError(f"call must match the '!' marker on {name}")
             if target and target.console != console:
                 raise SourceError(f"call must match the Console parameter on {name}")
+            if target:
+                for (param, ty), arg in zip(target.params.items(), args):
+                    given = arg[0] in ("borrow", "loan")
+                    if given != ty.startswith(("&", "[")):
+                        if ty.startswith("["):
+                            raise SourceError("a slice must be borrowed at a call")
+                        raise SourceError(f"call must match the borrow mode of {name}.{param}")
             values = self.arguments(args, env, execution)
             return self.call(name, values, execution)
         if kind == "buffer":

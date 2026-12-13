@@ -16,7 +16,9 @@ fn flow_allowed(borrow source:[u64], borrow tokens:[Token], e:Node)->u64 {
         };
     }
     if e.op == 6 {
-        return if e.ty >= 200000000 { 0 } else { scalar_value(e.ty % 100000000) };
+        return if e.aux != 0 { 0 } else {
+            if e.ty >= 200000000 { 0 } else { scalar_value(e.ty % 100000000) }
+        };
     }
     if e.op == 7 { return scalar_value(e.ty % 100000000); }
     if e.op == 8 { return 1; } // declaration name bucket
@@ -63,7 +65,9 @@ fn flow_params!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     out.write!("[");
     let name = json_name!(borrow out, borrow source, tokens[p.at]);
     out.write!(",");
-    let ty = data_kind!(borrow out, borrow source, borrow tokens, borrow db, p.ty);
+    let ty = if p.aux == 1 {
+        data_loan_kind!(borrow out, borrow source, borrow tokens, borrow db, p.ty)
+    } else { data_kind!(borrow out, borrow source, borrow tokens, borrow db, p.ty) };
     out.write!("]");
     if i + 1 == end { return 0; }
     out.write!(",");
@@ -117,8 +121,20 @@ fn flow_choice!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     flow_block!(borrow out, borrow source, borrow tokens, borrow db, e.z)
 }
 
+fn flow_loan!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], place:u64)->u64 {
+    out.write!("\"loan\",");
+    flow_expr!(borrow out, borrow source, borrow tokens, borrow db, place)
+}
+
 fn flow_read!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
               borrow db:[Node], e:Node)->u64 {
+    let projected = if e.op == 25 {
+        if e.y == 0 { 0 } else { if db[e.y].op == 11 { 0 } else { 1 } }
+    } else { 0 };
+    if projected == 1 {
+        return flow_loan!(borrow out, borrow source, borrow tokens, borrow db, e.y);
+    }
     let kind_id = if e.op == 11 { out.write!("\"name\","); 0 } else {
         if e.op == 25 { out.write!("\"borrow\","); 0 } else {
             if e.op == 27 { out.write!("\"len\","); 0 } else {

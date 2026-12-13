@@ -16,7 +16,7 @@ from ruex import Compiler
 
 
 def spec_digest():
-    files = [HERE / 'examples/sample.json']
+    files = [HERE / 'examples/sample.json', HERE / 'examples/observe.json']
     for folder, library in [(HERE, "RueData"), (HERE.parent / "flow", "RueFlow")]:
         files.extend(folder / name for name in ("lean-toolchain", "lakefile.toml", "lake-manifest.json",
                                                 "Main.lean", library + ".lean"))
@@ -42,6 +42,8 @@ def normalize(node):
 
 
 def bounds(ty, predicates):
+    if ty is not None:
+        ty = ty.removeprefix("&")
     if ty in SCALARS:
         return Parser.interval(ty, predicates)
     if predicates:
@@ -123,6 +125,8 @@ def encode_value(value):
 def decode_value(program, ty, value):
     if ty is None and value is None:
         return None
+    if ty is not None:
+        ty = ty.removeprefix("&")
     if ty in SCALARS:
         if type(value) is not int or not 0 <= value <= SCALARS[ty]:
             raise ValueError(f"expected a number in the domain of {ty}")
@@ -226,7 +230,7 @@ def compare(program, entry, rows, *, compiler=None, source=None):
         args = []
         for value, (_, ty), (lo, hi) in zip(row, selected["params"], selected["requires"]):
             args.append(decode_value(program, ty, value))
-            if ty in SCALARS and not lo <= value <= hi:
+            if ty.removeprefix("&") in SCALARS and not lo <= value <= hi:
                 raise ValueError(f"input outside {ty} domain [{lo}, {hi}]")
         decoded.append(args)
     original = run_lean(direct, entry, rows)

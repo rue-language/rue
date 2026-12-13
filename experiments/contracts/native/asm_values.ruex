@@ -7,13 +7,22 @@ fn asm_arguments!(borrow out:Console, borrow db:[Node], frame:AsmFrame, arg:u64)
     asm_arguments!(borrow out, borrow db, frame, a.y)
 }
 
+// A tail jump overwrites by-value arguments as well as locals. Only a
+// forwarded loan or a view through a slice/inout parameter points into
+// storage that outlives this frame.
+fn asm_frame_view(borrow db:[Node], e:Node)->u64 {
+    let view = if e.op == 25 { 1 } else { if e.op == 26 { 1 } else { 0 } };
+    if view == 0 { return 0; }
+    let root = db[e.x];
+    if root.op != 6 { return 1; }
+    if root.ty >= 100000000 { return 0; }
+    1 - asm_loaned(root)
+}
+
 fn asm_reusable(borrow db:[Node], arg:u64)->u64 {
     if arg == 0 { return 1; }
     let a = db[arg];
-    let e = db[a.x];
-    let view = if e.op == 25 { 1 } else { if e.op == 26 { 1 } else { 0 } };
-    let local = if view == 1 { db[e.x].op } else { 0 };
-    if local == 7 { return 0; }
+    if asm_frame_view(borrow db, db[a.x]) == 1 { return 0; }
     asm_reusable(borrow db, a.y)
 }
 
@@ -58,6 +67,90 @@ fn asm_literal!(borrow out:Console, n:u64)->u64 {
     }
 }
 
+// Private Linux x86-64 ABI. The sign bit distinguishes a packed byte
+// address from the bitwise complement of a descending slot-0 address.
+// For a subloan the offset is positive in both representations:
+// ~(address - n) == ~address + n.
+fn asm_subloan!(borrow out:Console, place:AsmPlace, packed:u64, unpacked:u64)->u64 {
+    if unpacked == 0 { return asm_load!(borrow out, place, 0, 1); }
+    out.write!("movq ");
+    let handle = asm_address!(borrow out, place, 0);
+    out.write!(",%rcx\n");
+    if packed == unpacked {
+        out.write!("addq $");
+        let common = asm_num!(borrow out, packed);
+        out.write!(",%rcx\npushq %rcx\n");
+        0
+    } else {
+        out.write!("movl $");
+        let bytes = asm_num!(borrow out, packed);
+        out.write!(",%eax\nmovl $");
+        let words = asm_num!(borrow out, unpacked);
+        out.write!(",%edx\ntestq %rcx,%rcx\ncmovsl %edx,%eax\naddq %rax,%rcx\npushq %rcx\n");
+        0
+    }
+}
+
+// Walk the field chain without reading its value. An indexed root
+// evaluates its index and checks bounds exactly once.
+fn asm_loan!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, first:u64)->u64 {
+    if e.op == 12 {
+        let offset = layout_field(borrow db, db[e.x].ty, e.y);
+        asm_loan!(borrow out, borrow db, frame, db[e.x], first + offset)
+    } else {
+        if e.op == 28 {
+            let index = asm_index!(borrow out, borrow db, frame, e);
+            out.write!("leaq ");
+            let element = asm_element_addr!(borrow out, borrow db, e.ty, first);
+            out.write!(",%rcx\npushq %rcx\n");
+            0
+        } else {
+            let place = asm_place(borrow db, frame, e.x);
+            if asm_loaned(db[e.x]) == 1 {
+                asm_subloan!(borrow out, place, layout_offset(borrow db, e.ty, first), first * 8)
+            } else {
+                out.write!("leaq ");
+                let slot = asm_address!(borrow out, place, first);
+                out.write!(",%rcx\nnotq %rcx\npushq %rcx\n");
+                0
+            }
+        }
+    }
+}
+
+fn asm_loan_words!(borrow out:Console, i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    out.write!("pushq -");
+    let offset = asm_num!(borrow out, i * 8);
+    out.write!("(%rcx)\n");
+    asm_loan_words!(borrow out, i + 1, end)
+}
+
+// Select the representation once and load only [first, end). The
+// packed reader takes an address eight bytes below the element's end.
+fn asm_read!(borrow out:Console, borrow db:[Node], frame:AsmFrame, slot:u64, first:u64, end:u64)->u64 {
+    let place = asm_place(borrow db, frame, slot);
+    if asm_loaned(db[slot]) == 0 { return asm_load!(borrow out, place, first, end); }
+    let ty = db[slot].ty;
+    out.write!("movq ");
+    let handle = asm_address!(borrow out, place, 0);
+    out.write!(",%rcx\ntestq %rcx,%rcx\njs 1f\n");
+    let stride = layout_bytes(borrow db, ty);
+    let adjust = if stride == 8 { 0 } else {
+        let amount = if stride < 8 { out.write!("subq $"); 8 - stride } else {
+            out.write!("addq $"); stride - 8
+        };
+        let delta = asm_num!(borrow out, amount);
+        out.write!(",%rcx\n");
+        0
+    };
+    let bytes = asm_element_load!(borrow out, borrow db, ty, first, end);
+    out.write!("jmp 2f\n1:\nnotq %rcx\n");
+    let words = asm_loan_words!(borrow out, first, end);
+    out.write!("2:\n");
+    0
+}
+
 // The temporary base occupies N stack words, in descending address
 // order. Move the selected words to the high end, high first so even
 // overlapping ranges are safe. Release all other words together.
@@ -79,7 +172,7 @@ fn asm_project!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node,
     // evaluates i and checks bounds once, then loads only the slots of c.
     if base.op == 12 { return asm_project!(borrow out, borrow db, frame, base, first, words); }
     if base.op == 11 {
-        return asm_load!(borrow out, asm_place(borrow db, frame, base.x), first, first + words);
+        return asm_read!(borrow out, borrow db, frame, base.x, first, first + words);
     }
     if base.op == 28 {
         let address = asm_index!(borrow out, borrow db, frame, base);
@@ -110,7 +203,7 @@ fn asm_tagged!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u6
 fn asm_value!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
     if e.op == 10 { return asm_literal!(borrow out, e.x); }
     if e.op == 11 {
-        return asm_load!(borrow out, asm_place(borrow db, frame, e.x), 0, asm_width(borrow db, e.ty, frame.shape));
+        return asm_read!(borrow out, borrow db, frame, e.x, 0, asm_width(borrow db, e.ty, frame.shape));
     }
     if e.op == 12 { return asm_project!(borrow out, borrow db, frame, e, 0, width(borrow db, e.ty)); }
     if e.op == 13 { return asm_arguments!(borrow out, borrow db, frame, e.y); }

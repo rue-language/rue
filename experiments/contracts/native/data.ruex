@@ -15,6 +15,26 @@ fn data_kind!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     0
 }
 
+fn loan_scalar!(borrow out:Console, ty:u64)->u64 {
+    if ty == 0 { out.write!("\"&u64\""); 0 } else {
+        if ty == 10000002 { out.write!("\"&bool\""); 0 } else {
+            if ty == 10000003 { out.write!("\"&u8\""); 0 } else {
+                if ty == 10000004 { out.write!("\"&u16\""); 0 } else { out.write!("\"&u32\""); 0 }
+            }
+        }
+    }
+}
+
+fn data_loan_kind!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                   borrow db:[Node], ty:u64)->u64 {
+    if scalar_value(ty) == 1 { return loan_scalar!(borrow out, ty); }
+    let t = tokens[db[ty].at];
+    out.write!("\"&");
+    let name = json_spelling!(borrow out, borrow source, t.start, t.end);
+    out.write!("\"");
+    0
+}
+
 fn data_members!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
                  borrow db:[Node], i:u64, end:u64)->u64 {
     if i >= end { return 0; }

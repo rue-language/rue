@@ -188,6 +188,8 @@ fn diagnostic_320!(borrow out:Console, code:u64)->u64 no_panic {
     let e334 = if code == 334 { out.write!("value must match the type of the mutable local"); 1 } else { 0 };
     let e335 = if code == 335 { out.write!("range bounds must be u64"); 1 } else { 0 };
     let e336 = if code == 336 { out.write!("operands must have the same type"); 1 } else { 0 };
+    let e337 = if code == 337 { out.write!("borrow argument must match parameter mode"); 1 } else { 0 };
+    let e338 = if code == 338 { out.write!("value borrow requires a concrete type"); 1 } else { 0 };
     0
 }
 

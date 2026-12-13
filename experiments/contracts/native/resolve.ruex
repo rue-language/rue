@@ -14,6 +14,7 @@
 // instantiate with a view, 324 inconsistent substitution, 325 incorrect bang,
 // 326 Console argument mismatch, 327 Console output requires bang.
 // 330 conflict with inout argument, 331 mutation during shared access.
+// 337 wrong value borrowing mode, 338 opaque value loan.
 // 399 unexpected IR operation.
 
 fn resolve_type!(inout db:Buffer<Node>, i:u64, ty:u64)->u64 {
@@ -131,8 +132,11 @@ fn resolve_arguments!(inout db:Buffer<Node>, f:Node, at:u64, arg:u64, n:u64, sub
     }
     let a = db[arg];
     if n >= f.y { return invalid!(inout db, at, 321); }
-    let wanted = db[f.x + n].ty;
+    let param = db[f.x + n];
     let actual = db[a.x].ty;
+    let loan = if actual >= 300000000 { 1 } else { 0 };
+    if loan != param.aux { return invalid!(inout db, a.at, 337); }
+    let wanted = param.ty + 300000000 * loan;
     if wanted != 10000000 {
         return if wanted != actual { invalid!(inout db, a.at, 322) } else {
             resolve_arguments!(inout db, f, at, a.y, n + 1, sub)
@@ -206,11 +210,24 @@ fn resolve_statement!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
     resolve_type!(inout db, i, ty)
 }
 
+fn resolve_borrow!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    if e.y == 0 {
+        return if db[e.x].ty < 100000000 { invalid!(inout db, e.at, 304) } else {
+            let element = db[e.x].ty % 100000000;
+            resolve_type!(inout db, i, 100000000 + element)
+        };
+    }
+    let ty = db[e.y].ty;
+    if ty == 10000000 { return invalid!(inout db, e.at, 338); }
+    if ty >= 100000000 { return invalid!(inout db, e.at, 303); }
+    resolve_type!(inout db, i, 300000000 + ty)
+}
+
 fn resolve_collection!(inout db:Buffer<Node>, i:u64, e:Node)->u64 {
+    if e.op == 25 { return resolve_borrow!(inout db, i, e); }
     let ty = db[e.x].ty;
     if ty < 100000000 { return invalid!(inout db, e.at, 304); }
     let element = ty % 100000000;
-    if e.op == 25 { return resolve_type!(inout db, i, 100000000 + element); }
     if e.op == 26 {
         return if ty < 200000000 { invalid!(inout db, e.at, 305) } else { resolve_type!(inout db, i, ty) };
     }
@@ -313,7 +330,11 @@ fn resolve_conflict(borrow loans:[u64], size:u64, slot:u64, write:u64)->u64 {
 }
 
 fn resolve_lock!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, e:Node)->u64 {
-    if db[e.x].ty < 200000000 { return size; }
+    // Only mutable roots can be invalidated. A projected element locks
+    // its whole buffer, even if a sibling mentions a different index.
+    let root = db[e.x];
+    let writable = if root.ty >= 200000000 { 1 } else { if root.aux == 5 { 1 } else { 0 } };
+    if writable == 0 { return size; }
     let exclusive = if e.op == 26 { 1 } else { 0 };
     // Both push! and set! require permission to mutate. While evaluating
     // their operands, reads are legal and nested mutations are forbidden.
@@ -389,7 +410,10 @@ fn resolve_scope!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, id:u
 fn resolve_scope_tail!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64, e:Node)->u64 {
     if e.op == 33 { return resolve_scope!(inout db, inout loans, size, e.x); }
     if e.op == 35 { return resolve_loop!(inout db, inout loans, size, e); }
-    if e.op == 34 { return resolve_pair!(inout db, inout loans, size, linked(e, e.y, e.z, 0)); }
+    if e.op == 34 {
+        return if resolve_conflict(borrow loans, size, e.x, 1) != 0 { invalid!(inout db, e.at, 331) }
+               else { resolve_pair!(inout db, inout loans, size, linked(e, e.y, e.z, 0)) };
+    }
     if e.op == 20 {
         return if resolve_scope!(inout db, inout loans, size, e.y) == 0 { 0 } else {
             resolve_scope!(inout db, inout loans, size, e.z)
@@ -401,7 +425,9 @@ fn resolve_scope_tail!(inout db:Buffer<Node>, inout loans:Buffer<u64>, size:u64,
         };
     }
     if e.op == 22 { return resolve_scope!(inout db, inout loans, size, e.z); }
-    if e.op == 25 { return 1; }
+    // The root was reserved with all siblings. The index can itself
+    // contain calls or mutations, so still traverse the complete place.
+    if e.op == 25 { return resolve_scope!(inout db, inout loans, size, e.y); }
     if e.op == 26 { return 1; }
     if e.op == 32 { return resolve_scope!(inout db, inout loans, size, e.y); }
     if e.op >= 23 {

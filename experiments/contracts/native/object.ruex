@@ -112,6 +112,9 @@ fn obj_finish!(borrow out:Console, inout code:Buffer<Piece>, borrow strings:[Lit
 }
 
 fn object!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node], target:u64)->u64 {
+    if asm_public(borrow db, target) == 0 {
+        return report!(borrow out, borrow source, borrow tokens, 0, 106);
+    }
     let mut starts:Buffer<u64> = [];
     let mut plan:Buffer<AsmInstance> = [];
     let mut emitted:Buffer<u64> = [];

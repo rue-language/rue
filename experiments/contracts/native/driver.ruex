@@ -40,6 +40,9 @@ fn find_export(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], id:
 
 fn pure_words(borrow db:[Node], start:u64, count:u64)->u64 {
     if count == 0 { return 1; }
+    // Even a borrowed u64 needs a handle. Never expose it through the
+    // ordinary scalar wrapper or certify it as a plain word parameter.
+    if db[start].aux != 0 { return 0; }
     if db[start].ty != 0 { return 0; }
     pure_words(borrow db, start + 1, count - 1)
 }

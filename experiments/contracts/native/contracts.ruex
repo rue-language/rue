@@ -65,7 +65,11 @@ fn json_list!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
         json_field!(borrow out, borrow source, borrow tokens, borrow db, inout seen, item)
     } else {
         if r.op == 2 { json_variant!(borrow out, borrow source, borrow tokens, borrow db, inout seen, item) }
-        else { json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, 3, item.ty) }
+        else {
+            let wrapper = if item.aux == 1 { out.write!("{\"borrowed_value\":"); 1 } else { 0 };
+            let ty = json_type!(borrow out, borrow source, borrow tokens, borrow db, inout seen, 3, item.ty);
+            if wrapper == 1 { out.write!("}"); 0 } else { 0 }
+        }
     };
     json_list!(borrow out, borrow source, borrow tokens, borrow db, inout seen, r, i + 1)
 }

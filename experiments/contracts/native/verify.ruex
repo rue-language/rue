@@ -391,7 +391,15 @@ fn proof_mutate!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:No
 
 fn proof_collection!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
     requires strict <= 1 {
-    if e.op <= 26 { return proof_full(); }
+    // Taking the address still evaluates the place. This visits the
+    // index and any calls in it, then preserves the scalar's refinement
+    // for a requires clause on the borrowed parameter.
+    if e.op == 25 {
+        return if e.y == 0 { proof_full() } else {
+            proof_visit!(borrow db, inout facts, head, e.y, strict)
+        };
+    }
+    if e.op == 26 { return proof_full(); }
     if e.op == 28 {
         return proof_width(e, proof_check_index!(borrow db, inout facts, head, e.x, e.y, strict), 0);
     }
