@@ -704,7 +704,8 @@ fn tools_result() -> Value {
         ])),
         tool("rename", "Rename a declaration, field, variant, local or parameter everywhere the compiler resolves it. Dry run by default: returns the diff and only the diagnostics the change introduces, checked in a private copy. With commit: true, writes the files only if no new diagnostics appear and no file changed since analysis. Refuses with a reason when any same-named token is in a place the compiler does not resolve.", program_schema(&[
             ("newName", json!({"type": "string", "minLength": 1})),
-            ("commit", json!({"type": "boolean"})),
+            ("commit", json!({"type": "boolean", "description": "Write the files (default false: dry run)."})),
+            ("diff", json!({"type": "boolean", "description": "Return the full unified diff instead of only the changed line numbers."})),
         ])),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Query schema-v1 compiler/specification metadata produced by rue-spec.", json!({

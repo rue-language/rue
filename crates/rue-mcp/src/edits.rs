@@ -103,9 +103,14 @@ fn diff(path: &str, old: &str, edits: &[TextEdit]) -> String {
 
 /// Diagnostics without their positions, so moved but unchanged diagnostics
 /// do not count as new.
+/// Diagnostics without their positions, so moved but unchanged diagnostics
+/// do not count as new. The executable and test analyses share most bodies,
+/// so a diagnostic both report counts once: the count is the larger of the
+/// two, not their sum.
 fn diagnostic_keys(analysis_rejected: &[(&'static str, Vec<String>)]) -> BTreeMap<String, usize> {
-    let mut keys = BTreeMap::new();
+    let mut keys: BTreeMap<String, usize> = BTreeMap::new();
     for (_, errors) in analysis_rejected {
+        let mut selection: BTreeMap<String, usize> = BTreeMap::new();
         for error in errors {
             // `path:line:col: E0000: message` -> `path: E0000: message`.
             let key = match error.split_once(": ") {
@@ -115,7 +120,11 @@ fn diagnostic_keys(analysis_rejected: &[(&'static str, Vec<String>)]) -> BTreeMa
                 }
                 None => error.clone(),
             };
-            *keys.entry(key).or_insert(0) += 1;
+            *selection.entry(key).or_insert(0) += 1;
+        }
+        for (key, count) in selection {
+            let entry = keys.entry(key).or_insert(0);
+            *entry = (*entry).max(count);
         }
     }
     keys
@@ -152,10 +161,12 @@ pub(crate) fn check_and_apply(
     analysis: &Analysis,
     changes: Vec<FileChange>,
     commit: bool,
+    full_diff: bool,
 ) -> Result<Vec<(&'static str, Value)>, Refusal> {
     let started = Instant::now();
     let mut edited = Vec::new();
     let mut diffs = Vec::new();
+    let mut changed_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut edit_count = 0;
     for (physical, path, original, edits) in &changes {
         let mut edits = edits.clone();
@@ -163,6 +174,12 @@ pub(crate) fn check_and_apply(
         let new_text = apply(original, &edits)?;
         edit_count += edits.len();
         diffs.push(diff(path, original, &edits));
+        let mut lines = edits
+            .iter()
+            .map(|edit| original[..edit.start as usize].matches('\n').count() + 1)
+            .collect::<Vec<_>>();
+        lines.dedup();
+        changed_lines.insert(path.clone(), lines);
         edited.push((physical.clone(), original.clone(), new_text));
     }
 
@@ -293,7 +310,13 @@ pub(crate) fn check_and_apply(
         ("edits", json!(edit_count)),
         ("newDiagnostics", json!(new_diagnostics)),
         ("committed", json!(committed)),
-        ("diff", json!(diffs.concat())),
+        // The full diff costs tokens in proportion to the change; by default
+        // only the changed lines are listed, and `diff: true` adds the diff.
+        if full_diff {
+            ("diff", json!(diffs.concat()))
+        } else {
+            ("lines", json!(changed_lines))
+        },
         ("checkMs", json!(check_ms)),
     ])
 }
