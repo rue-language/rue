@@ -4408,7 +4408,7 @@ error_contains = ["E0259", "as an accessor receiver"]
 
 [[case]]
 name = "exclusive_result_as_inout_argument_conflicts_with_sibling_inout"
-spec = ["6.1:36", "6.6:10"]
+spec = ["6.1:20", "6.6:10"]
 description = "An exclusive result passed `inout` beside an `inout` place under the same root is two exclusive accesses of the root (E0426)."
 source = """
 struct C {
@@ -4431,7 +4431,7 @@ error_contains = ["E0426"]
 
 [[case]]
 name = "exclusive_result_as_inout_argument_conflicts_with_sibling_borrow"
-spec = ["6.1:36", "6.6:10"]
+spec = ["6.1:30", "6.6:10"]
 description = "An exclusive result passed `inout` beside a `borrow` of a place under the same root violates exclusivity (E0430)."
 source = """
 struct C {
