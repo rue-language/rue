@@ -21,8 +21,8 @@ pub use crate::import_discovery::{
     ImportObservationStatus, requested_path_for_module,
 };
 pub use crate::session::{
-    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedUse,
-    ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedTypeShape,
+    ResolvedTypeSlot, ResolvedUse, ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
 };
 pub use crate::test_candidates::{
     TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,

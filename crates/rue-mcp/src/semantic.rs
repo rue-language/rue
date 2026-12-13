@@ -318,6 +318,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
     };
     narrow_sites(&mut analysis);
     locate_declaration_names(&mut analysis);
+    add_type_sites(&mut analysis);
     add_module_qualifier_sites(&mut analysis);
     analysis.analysed_ms = started.elapsed().as_millis();
     Ok(analysis)
@@ -362,6 +363,11 @@ fn merge(into: &mut ResolvedUses, from: ResolvedUses) {
         uses.insert(resolved);
     }
     into.uses = uses.into_iter().collect();
+    for local in from.local_types {
+        if !into.local_types.contains(&local) {
+            into.local_types.push(local);
+        }
+    }
 }
 
 // --- Narrowing a use to its name token -------------------------------------
@@ -742,6 +748,134 @@ fn locate_declaration_names(analysis: &mut Analysis) {
     analysis.declaration_names = names;
 }
 
+/// Type-name uses in signatures, fields, payloads, constants and annotated
+/// locals. The compiler records the resolved type of each such slot; this
+/// walks the written type in step with it, so `m.T`, `[T; 4]`, `ptr const T`
+/// and `fn(T) -> U` name `T`'s declaration. A named slot counts only when the
+/// written name is the declaration's own name, so an alias is left to the
+/// unverified list rather than guessed.
+fn add_type_sites(analysis: &mut Analysis) {
+    use rue_compiler::unstable::{ResolvedTypeShape, ResolvedTypeSlot};
+    fn map_type(
+        tree: &SyntaxTree,
+        node: SyntaxNode<'_>,
+        shape: &ResolvedTypeShape,
+        file: u32,
+        out: &mut Vec<Site>,
+    ) {
+        match shape {
+            ResolvedTypeShape::Named(id) => {
+                let name = name_before(node, |child| {
+                    matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen)
+                        || matches!(child, SyntaxElement::Node(_))
+                });
+                if let Some((start, end)) = name
+                    && &tree.text()[start as usize..end as usize] == id.name.as_ref()
+                {
+                    out.push(Site {
+                        file,
+                        start,
+                        end,
+                        target: ResolvedUseTarget::Definition(id.clone()),
+                        role: "type",
+                        exact: true,
+                        shorthand: false,
+                    });
+                }
+            }
+            ResolvedTypeShape::Array(inner)
+            | ResolvedTypeShape::Pointer(inner)
+            | ResolvedTypeShape::Slice(inner) => {
+                if let Some(child) =
+                    child_nodes(node).find(|child| child.kind() == SyntaxKind::Type)
+                {
+                    map_type(tree, child, inner, file, out);
+                }
+            }
+            ResolvedTypeShape::Function(params, result) => {
+                let children = child_nodes(node)
+                    .filter(|child| child.kind() == SyntaxKind::Type)
+                    .collect::<Vec<_>>();
+                if children.len() == params.len() + 1 {
+                    for (child, param) in children.iter().zip(params) {
+                        map_type(tree, *child, param, file, out);
+                    }
+                    map_type(tree, children[params.len()], result, file, out);
+                }
+            }
+            ResolvedTypeShape::Other => {}
+        }
+    }
+    fn type_child(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+        child_nodes(node).find(|child| child.kind() == SyntaxKind::Type)
+    }
+    let mut sites = Vec::new();
+    for declaration in &analysis.resolved.declarations {
+        let Some((file, start, end)) = declaration.location else {
+            continue;
+        };
+        if declaration.types.is_empty() {
+            continue;
+        }
+        let Some(info) = analysis.file(file) else {
+            continue;
+        };
+        let Some(tree) = info.tree() else { continue };
+        let Some(node) = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))
+        else {
+            continue;
+        };
+        let of_kind = |kind| child_nodes(node).filter(move |child| child.kind() == kind);
+        for (slot, shape) in &declaration.types {
+            let written = match slot {
+                ResolvedTypeSlot::Parameter(index) => of_kind(SyntaxKind::Param)
+                    .nth(*index as usize)
+                    .and_then(type_child),
+                ResolvedTypeSlot::Result | ResolvedTypeSlot::Const => type_child(node),
+                ResolvedTypeSlot::Field(index) => of_kind(SyntaxKind::Field)
+                    .nth(*index as usize)
+                    .and_then(type_child),
+                ResolvedTypeSlot::VariantPayload { variant, position } => {
+                    of_kind(SyntaxKind::Variant)
+                        .nth(*variant as usize)
+                        .and_then(|variant| {
+                            child_nodes(variant)
+                                .filter(|child| child.kind() == SyntaxKind::Type)
+                                .nth(*position as usize)
+                        })
+                }
+            };
+            if let Some(written) = written {
+                map_type(tree, written, shape, file, &mut sites);
+            }
+        }
+    }
+    for (file, start, end, shape) in &analysis.resolved.local_types {
+        let Some(info) = analysis.file(*file) else {
+            continue;
+        };
+        let Some(tree) = info.tree() else { continue };
+        let Some(node) = node_at(tree, *start, *end) else {
+            continue;
+        };
+        let Some(statement) = find_kind(node, &[SyntaxKind::Let]) else {
+            continue;
+        };
+        if let Some(written) = type_child(statement) {
+            map_type(tree, written, shape, *file, &mut sites);
+        }
+    }
+    let known = analysis
+        .sites
+        .iter()
+        .map(|site| (site.file, site.start))
+        .collect::<BTreeSet<_>>();
+    sites.retain(|site| !known.contains(&(site.file, site.start)));
+    sites.sort_by_key(|site| (site.file, site.start));
+    sites.dedup_by_key(|site| (site.file, site.start));
+    analysis.sites.extend(sites);
+}
+
 /// The token just before `token`'s leading trivia.
 fn previous_token<'t>(
     tree: &'t SyntaxTree,
@@ -1068,7 +1202,9 @@ struct References<'a> {
 fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
     match target {
         ResolvedUseTarget::Definition(id) => match id.kind {
-            "struct" | "enum" => vec!["type names in signatures, annotations and casts"],
+            "struct" | "enum" => {
+                vec!["type names in casts, generic arguments, aliases and unannotated positions"]
+            }
             "const" => vec!["every use: named constants are inlined by analysis"],
             "module" => {
                 vec!["qualifiers outside analysed bodies, of constants, and in type positions"]
