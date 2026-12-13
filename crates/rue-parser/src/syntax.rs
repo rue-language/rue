@@ -943,30 +943,6 @@ mod tests {
     }
 
     #[test]
-    fn zz_debug_shapes() {
-        fn dump(node: SyntaxNode<'_>, depth: usize, out: &mut String) {
-            out.push_str(&format!(
-                "{}{:?} {:?} {:?}\n",
-                "  ".repeat(depth),
-                node.kind(),
-                node.text_range(),
-                node.text().trim()
-            ));
-            for child in node.children() {
-                if let SyntaxElement::Node(child) = child {
-                    dump(child, depth + 1, out);
-                }
-            }
-        }
-        let mut out = String::new();
-        let t = tree(
-            "fn f() { let x = if a { 1 } else { s.d.get_or(d, model.empty_demand()).deadline }; }",
-        );
-        dump(t.root(), 0, &mut out);
-        panic!("{out}");
-    }
-
-    #[test]
     fn trivia_layout_and_edge_sources_round_trip() {
         for source in [
             "",
