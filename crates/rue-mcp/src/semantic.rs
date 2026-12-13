@@ -101,7 +101,7 @@ pub(crate) struct FileInfo {
 }
 
 impl FileInfo {
-    fn tree(&self) -> Option<&SyntaxTree> {
+    pub(crate) fn tree(&self) -> Option<&SyntaxTree> {
         syntax_tree(&self.module)
     }
     pub(crate) fn text(&self) -> &str {
@@ -128,7 +128,7 @@ impl FileInfo {
         }
         (column as usize == rest.lines().next().unwrap_or("").chars().count() + 1).then_some(offset)
     }
-    fn line_text(&self, line: u32) -> &str {
+    pub(crate) fn line_text(&self, line: u32) -> &str {
         let start = self.line_starts[line as usize - 1] as usize;
         self.text()[start..].lines().next().unwrap_or("")
     }
@@ -165,7 +165,7 @@ pub(crate) struct Analysis {
 }
 
 impl Analysis {
-    fn file(&self, file: u32) -> Option<&FileInfo> {
+    pub(crate) fn file(&self, file: u32) -> Option<&FileInfo> {
         self.file_index.get(&file).map(|index| &self.files[*index])
     }
     fn file_by_path(&self, path: &str) -> Option<&FileInfo> {
@@ -1349,7 +1349,7 @@ fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
 
 /// Run `work` against the retained program for `root`, re-observing its files
 /// first and re-analysing only when they changed.
-fn with_program<T>(
+pub(crate) fn with_program<T>(
     root: &str,
     work: impl FnOnce(&mut Program, &Arc<Analysis>, Timing) -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
@@ -1403,19 +1403,22 @@ fn with_program<T>(
 }
 
 #[derive(Clone, Copy)]
-struct Timing {
+pub(crate) struct Timing {
     started: Instant,
     cold: bool,
     reused: bool,
 }
 
 impl Timing {
-    fn value(&self, analysis: &Analysis) -> Value {
+    pub(crate) fn value(&self, analysis: &Analysis) -> Value {
         json!({"ms": self.started.elapsed().as_millis(), "analysisMs": if self.reused { 0 } else { analysis.analysed_ms }, "cold": self.cold, "reusedAnalysis": self.reused})
     }
 }
 
-fn string_arg<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str, Refusal> {
+pub(crate) fn string_arg<'a>(
+    arguments: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, Refusal> {
     arguments
         .get(key)
         .and_then(Value::as_str)

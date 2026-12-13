@@ -7,6 +7,7 @@
 //! compiler-owned `rue-error` records directly.
 
 mod edits;
+mod pattern;
 mod semantic;
 
 use rue_error::{ErrorCode, VERSION, error_code_explanation, error_code_metadata};
@@ -723,6 +724,31 @@ fn tools_result() -> Value {
             "required": ["root", "changes"],
             "additionalProperties": false
         })),
+        tool("find", "Structural search: find every expression matching a Rue pattern with $holes, ignoring strings, comments and layout. Example: {root, rules: [{pattern: \"$s.locations.get_or($i, model.empty_location())\"}]}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these."},
+                "exclude": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "description": "Default 50."}
+            },
+            "required": ["root", "rules"],
+            "additionalProperties": false
+        })),
+        tool("rewrite", "Rewrite every match of one or more $hole patterns with a template in one call, e.g. migrate an API call shape across all modules. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, rules: [{pattern: \"$s.locations.get_or($i, model.empty_location())\", template: \"model.location_at(borrow $s, $i)\"}], exclude: [\"model.rue\"], commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}, "template": {"type": "string"}}, "required": ["pattern", "template"]}},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these."},
+                "exclude": {"type": "array", "items": {"type": "string"}},
+                "commit": {"type": "boolean"},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "rules"],
+            "additionalProperties": false
+        })),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId or errorCode for detail.", json!({
             "type": "object",
@@ -789,7 +815,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "name": name,
         "description": description,
         "inputSchema": input_schema,
-        "annotations": {"readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature"), "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        "annotations": {"readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite"), "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
     })
 }
 
@@ -869,6 +895,25 @@ fn call_tool(
                 return rpc_error(id, INVALID_PARAMS, message);
             }
             match semantic::change_signature_tool(&arguments) {
+                Ok(value) => tool_success(value),
+                Err(refusal) => tool_result(refusal.into_value(), false),
+            }
+        }
+        "find" | "rewrite" => {
+            let allowed: &[&str] = if name == "find" {
+                &["root", "rules", "paths", "exclude", "limit"]
+            } else {
+                &["root", "rules", "paths", "exclude", "commit", "diff"]
+            };
+            if let Err(message) = reject_unknown(&arguments, allowed) {
+                return rpc_error(id, INVALID_PARAMS, message);
+            }
+            let result = if name == "find" {
+                pattern::find_tool(&arguments)
+            } else {
+                pattern::rewrite_tool(&arguments)
+            };
+            match result {
                 Ok(value) => tool_success(value),
                 Err(refusal) => tool_result(refusal.into_value(), false),
             }
@@ -1816,6 +1861,8 @@ mod tests {
                 "references",
                 "rename",
                 "change-signature",
+                "find",
+                "rewrite",
                 "error-metadata",
                 "spec"
             ]
