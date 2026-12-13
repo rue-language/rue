@@ -1423,7 +1423,6 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         // `Unifier::unresolved_literal_joins`). Recorded before defaulting
         // resolves the class.
         let literal_joins = unifier.unresolved_literal_joins();
-        let int_literal_var_set: AHashSet<TypeVarId> = int_literal_vars.iter().copied().collect();
         let mut inference_diagnostic_facts = InferenceDiagnosticFacts::default();
         if !literal_joins.is_empty() {
             let float_literal_vars: AHashSet<TypeVarId> =
@@ -1443,35 +1442,6 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
                         self.unification_compile_error(join, string_literal_default),
                     );
                 }
-            }
-        }
-
-        // Preserve the canonical pre-default fact for integer literal
-        // expressions. Some compatibility checks intentionally run during
-        // semantic materialization, after literals have defaulted to i32; this
-        // lets those checks name an untyped literal without inferring it from
-        // source text or mistaking a typed variable for a literal.
-        for (inst_ref, infer_ty) in &expr_types {
-            let is_literal_form = match self.body_rir_ref().get(*inst_ref).data {
-                rue_rir::InstData::IntConst(_) => true,
-                rue_rir::InstData::Neg { operand } => matches!(
-                    self.body_rir_ref().get(operand).data,
-                    rue_rir::InstData::IntConst(_)
-                ),
-                _ => false,
-            };
-            if !is_literal_form
-                || !matches!(infer_ty, InferType::Var(var) if int_literal_var_set.contains(var))
-            {
-                continue;
-            }
-            if matches!(
-                unifier.substitution.apply(infer_ty),
-                InferType::Var(_) | InferType::IntLiteral
-            ) {
-                inference_diagnostic_facts
-                    .untyped_integer_literals
-                    .insert(*inst_ref);
             }
         }
 

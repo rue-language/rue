@@ -21,17 +21,12 @@ use crate::inst::{AirPlaceBase, AirProjection};
 use crate::scope::ScopedContext;
 use crate::types::{StructId, Type};
 
-/// Float literals keyed by RIR instruction, each with the diagnostic for the
-/// unresolved integer-literal join its class carries.
+/// Literal-class diagnostic facts inference captures before defaulting.
 #[derive(Debug, Default)]
 pub(crate) struct InferenceDiagnosticFacts {
     /// Diagnostics for unresolved joins between integer and float literal
     /// classes, keyed by the float literal that materializes the class.
     pub float_literal_joins: AHashMap<InstRef, CompileError>,
-    /// Integer literal expressions whose inference class was still untyped
-    /// immediately before the normal i32 default. Consumers can preserve the
-    /// literal name when a later semantic check rejects its value.
-    pub untyped_integer_literals: AHashSet<InstRef>,
 }
 
 /// What inference recovered from in a body analyzed under statement
@@ -341,9 +336,8 @@ pub(crate) struct AnalysisContext<'a> {
     /// as `resolved_types`. Semantic consumers use these facts rather than
     /// rediscovering divergence from a construct's surface result type.
     pub resolved_continues: &'a AHashMap<InstRef, bool>,
-    /// Canonical literal-class facts captured before normal defaulting: float
-    /// diagnostics for unresolved integer/float joins, and integer literals
-    /// that remain untyped so later semantic checks can preserve `{integer}`.
+    /// Canonical literal-class facts captured before normal defaulting: the
+    /// diagnostics for unresolved integer/float joins.
     pub inference_diagnostic_facts: &'a InferenceDiagnosticFacts,
     /// Inference failures that statement recovery reports at the body's
     /// top-level statements. Empty unless inference failed under recovery.
@@ -903,21 +897,6 @@ impl<'a> AnalysisContext<'a> {
         self.inference_diagnostic_facts
             .float_literal_joins
             .get(&inst_ref)
-    }
-
-    /// Whether this body-owned instruction is an integer literal that had not
-    /// acquired a type before inference defaulting. Instructions supplied by
-    /// an inline accessor overlay belong to another body's inference and must
-    /// not inherit a same-index fact from this body.
-    pub(crate) fn is_untyped_integer_literal(&self, inst_ref: InstRef) -> bool {
-        !self
-            .inline_resolved_types
-            .iter()
-            .any(|overlay| overlay.contains_key(&inst_ref))
-            && self
-                .inference_diagnostic_facts
-                .untyped_integer_literals
-                .contains(&inst_ref)
     }
 
     /// Return whether inference found a normal outgoing path for an

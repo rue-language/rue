@@ -897,6 +897,28 @@ impl<'a> ConstraintGenerator<'a> {
         false
     }
 
+    /// Constrain a value flowing into a declared slot. A `str` or slice `[T]`
+    /// slot admits a string literal or a borrowed array by coercion that
+    /// semantic analysis materializes, so it takes no equality. A `str` slot
+    /// still takes the [`Constraint::ViewSlot`] check, which rejects an
+    /// integer literal there as `{integer}`, as every other slot does
+    /// (RUE-2581). A slice slot takes nothing: semantic analysis rejects most
+    /// of them as second-class (E0489) before any value check. Every other
+    /// slot is an ordinary contextual equality.
+    fn constrain_slot(&mut self, value: InferType, slot: InferType, span: Span) {
+        if !self.is_slice_struct_type(slot.clone()) {
+            self.add_constraint(Constraint::contextual(value, slot, span));
+        } else if let InferType::Concrete(t) = slot
+            && let Some(id) = t.as_struct()
+            && matches!(
+                self.type_pool.text_view_kind(id),
+                Some(crate::types::TextViewKind::Str)
+            )
+        {
+            self.add_constraint(Constraint::view_slot(value, slot, span));
+        }
+    }
+
     /// Is this method call a view `len` — `s.len()` on a receiver whose type is
     /// the synthetic slice struct `[T]` (7.2:17), the `str` string type
     /// (3.7:45), or a fixed-capacity `Str(N)` (3.7:52)? All three rules give the
@@ -1608,6 +1630,9 @@ impl<'a> ConstraintGenerator<'a> {
             | Constraint::IsUnsigned(ty, _) => {
                 record_type(&mut self.fixed_string_types, self.type_pool, ty)
             }
+            // A view slot is `str`, never a fixed string, and it
+            // contextualizes no literal, so it publishes no identity.
+            Constraint::ViewSlot(..) => {}
         }
     }
 
@@ -2070,13 +2095,15 @@ impl<'a> ConstraintGenerator<'a> {
                         // sema anyway); in both cases skip strict equality and
                         // let sema materialize the value (mirrors the call-arg
                         // slice/`str` coercion below).
-                        if !self.is_slice_struct_type(annotated_ty.clone()) {
-                            self.add_constraint(Constraint::contextual(
-                                init_info.ty,
-                                annotated_ty.clone(),
-                                span,
-                            ));
-                        }
+                        // A `str` local's mismatch points at the initializer,
+                        // as semantic analysis reported it before inference
+                        // checked the slot (RUE-2626).
+                        let slot_span = if self.is_slice_struct_type(annotated_ty.clone()) {
+                            init_info.span
+                        } else {
+                            span
+                        };
+                        self.constrain_slot(init_info.ty, annotated_ty.clone(), slot_span);
                         annotated_ty
                     } else {
                         // Leave unresolved or position-invalid annotations
@@ -2166,23 +2193,18 @@ impl<'a> ConstraintGenerator<'a> {
                     // Skipping it here means sema owns the store's whole type
                     // check: `analyze_assign` rejects a buffer or a view with
                     // the escape diagnostic and any other incompatible value
-                    // with E0206 (RUE-2248).
+                    // with E0206 (RUE-2248); inference rejects only an
+                    // integer literal there (`constrain_slot`, RUE-2581).
                     //
                     // A value that does not continue is still typed at the
                     // target, as a `let` initializer is: in `x = [return 5,
                     // 2]` the literal `2` takes the target's element type
                     // (RUE-2538). Only a value typed `!` itself is skipped.
-                    if !self.is_slice_struct_type(target_ty.clone())
-                        && !Self::is_never_concrete(&value_info.ty)
-                    {
+                    if !Self::is_never_concrete(&value_info.ty) {
                         // Assignment stores the value with its semantic type.
                         // The error points at the value, as at a field or
                         // accessor-place assignment (RUE-2560).
-                        self.add_constraint(Constraint::contextual(
-                            value_info.ty,
-                            target_ty,
-                            value_info.span,
-                        ));
+                        self.constrain_slot(value_info.ty, target_ty, value_info.span);
                     }
                 }
                 // Assignment produces unit
@@ -2239,14 +2261,9 @@ impl<'a> ConstraintGenerator<'a> {
                     // A value that does not continue is still typed at the
                     // result, as a `let` initializer is (RUE-2538); only a
                     // value typed `!` itself is skipped.
-                    if !Self::is_never_concrete(&value_info.ty)
-                        && !self.is_slice_struct_type(InferType::Concrete(ctx.return_type))
-                    {
-                        self.add_constraint(Constraint::contextual(
-                            value_info.ty,
-                            self.type_to_infer(ctx.return_type),
-                            span,
-                        ));
+                    if !Self::is_never_concrete(&value_info.ty) {
+                        let return_ty = self.type_to_infer(ctx.return_type);
+                        self.constrain_slot(value_info.ty, return_ty, span);
                     }
                 } else {
                     // Return without value - function must return unit
@@ -2329,16 +2346,10 @@ impl<'a> ConstraintGenerator<'a> {
                             continue;
                         };
                         let param_ty = self.type_to_infer(param.ty);
-                        if self.is_slice_struct_type(param_ty.clone())
-                            || Self::is_callback_param_type(&param_ty)
-                        {
+                        if Self::is_callback_param_type(&param_ty) {
                             continue;
                         }
-                        self.add_constraint(Constraint::contextual(
-                            arg_info.ty,
-                            param_ty,
-                            arg_info.span,
-                        ));
+                        self.constrain_slot(arg_info.ty, param_ty, arg_info.span);
                     }
                     self.type_to_infer(def.result)
                 } else if is_print_builtin {
@@ -2393,16 +2404,10 @@ impl<'a> ConstraintGenerator<'a> {
                             // (`borrow arr`); skip strict equality and let sema
                             // materialize the fat pointer (ADR-0043, RUE-322).
                             // A callback parameter is bound by name (ADR-0096).
-                            if self.is_slice_struct_type(param_ty.clone())
-                                || Self::is_callback_param_type(param_ty)
-                            {
+                            if Self::is_callback_param_type(param_ty) {
                                 continue;
                             }
-                            self.add_constraint(Constraint::contextual(
-                                arg_info.ty,
-                                param_ty.clone(),
-                                arg_info.span,
-                            ));
+                            self.constrain_slot(arg_info.ty, param_ty.clone(), arg_info.span);
                         }
                         self.type_call_result(
                             inst_ref,
@@ -2609,14 +2614,9 @@ impl<'a> ConstraintGenerator<'a> {
                                     // literal or an already-typed array value was
                                     // rejected as "expected [i64; 2], found
                                     // [i64; 2]" (RUE-2212, RUE-2213).
-                                    if let Some(pointee) = pointee
-                                        && !self.is_slice_struct_type(InferType::Concrete(pointee))
-                                    {
-                                        self.add_constraint(Constraint::contextual(
-                                            info.ty,
-                                            self.type_to_infer(pointee),
-                                            info.span,
-                                        ));
+                                    if let Some(pointee) = pointee {
+                                        let pointee = self.type_to_infer(pointee);
+                                        self.constrain_slot(info.ty, pointee, info.span);
                                     }
                                 }
                                 _ => {}
@@ -3274,13 +3274,7 @@ impl<'a> ConstraintGenerator<'a> {
                             // A `str` field (ADR-0043 Phase 3, RUE-324) accepts a
                             // string literal (HM type `String`) by coercion; skip
                             // strict equality and let sema materialize the `str`.
-                            if !self.is_slice_struct_type(expected.clone()) {
-                                self.add_constraint(Constraint::contextual(
-                                    value_info.ty,
-                                    expected,
-                                    value_info.span,
-                                ));
-                            }
+                            self.constrain_slot(value_info.ty, expected, value_info.span);
                         }
                     }
                     InferType::Concrete(struct_ty)
@@ -3974,16 +3968,14 @@ impl<'a> ConstraintGenerator<'a> {
                                         // equality and let sema materialize the
                                         // fat-pointer view (ADR-0043, RUE-322,
                                         // RUE-559) — same as the direct-Call path.
-                                        if self.is_slice_struct_type(param_ty.clone())
-                                            || Self::is_callback_param_type(param_ty)
-                                        {
+                                        if Self::is_callback_param_type(param_ty) {
                                             continue;
                                         }
-                                        self.add_constraint(Constraint::contextual(
+                                        self.constrain_slot(
                                             arg_info.ty,
                                             param_ty.clone(),
                                             arg_info.span,
-                                        ));
+                                        );
                                     }
                                 } else {
                                     // Arity mismatch: just process the arguments;
@@ -4101,9 +4093,7 @@ impl<'a> ConstraintGenerator<'a> {
                                     // `Str(N)` expressions; sema still
                                     // requires exact capacity for non-literals
                                     // (RUE-634/RUE-636).
-                                    let defer_equality = self
-                                        .is_slice_struct_type(param_type.clone())
-                                        || Self::is_callback_param_type(param_type);
+                                    let defer_equality = Self::is_callback_param_type(param_type);
                                     let arg_info = self.generate_sequenced_operand(
                                         arg.value,
                                         ctx,
@@ -4114,11 +4104,11 @@ impl<'a> ConstraintGenerator<'a> {
                                         break;
                                     }
                                     if !defer_equality {
-                                        self.add_constraint(Constraint::contextual(
+                                        self.constrain_slot(
                                             arg_info.ty,
                                             param_type.clone(),
                                             arg_info.span,
-                                        ));
+                                        );
                                     }
                                 }
                                 method_sig.return_type.clone()
@@ -4690,19 +4680,14 @@ impl<'a> ConstraintGenerator<'a> {
         let args = self.rir.call_args(args);
         let mut arg_diverged = false;
         for (arg, param_type) in args.iter().zip(method_sig.param_types.iter()) {
-            let defer_equality = self.is_slice_struct_type(param_type.clone())
-                || Self::is_callback_param_type(param_type);
+            let defer_equality = Self::is_callback_param_type(param_type);
             let arg_info = self.generate_sequenced_operand(arg.value, ctx, !arg_diverged);
             arg_diverged |= !arg_info.continues;
             if self.was_canceled() {
                 break;
             }
             if !defer_equality {
-                self.add_constraint(Constraint::contextual(
-                    arg_info.ty,
-                    param_type.clone(),
-                    arg_info.span,
-                ));
+                self.constrain_slot(arg_info.ty, param_type.clone(), arg_info.span);
             }
         }
         // A zero-parameter associated `-> type` function is typed as the
@@ -5265,16 +5250,10 @@ impl<'a> ConstraintGenerator<'a> {
             // Slice parameters coerce from an array argument (ADR-0043,
             // RUE-322); see the non-generic path. A callback parameter is
             // bound by name in semantic analysis (ADR-0096).
-            if self.is_slice_struct_type(expected.clone())
-                || Self::is_callback_param_type(&expected)
-            {
+            if Self::is_callback_param_type(&expected) {
                 continue;
             }
-            self.add_constraint(Constraint::contextual(
-                arg_info.ty.clone(),
-                expected,
-                arg_info.span,
-            ));
+            self.constrain_slot(arg_info.ty.clone(), expected, arg_info.span);
         }
 
         // Compute the actual return type by substituting type parameters —

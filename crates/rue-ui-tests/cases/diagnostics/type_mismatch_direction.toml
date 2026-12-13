@@ -121,10 +121,11 @@ fn main() -> i32 {
 compile_fail = true
 error_contains = ["E0206", "expected bool, found {integer}"]
 
-# `str` annotations intentionally survive inference so semantic analysis can
-# enforce the first-class string ownership rule. Their compatibility backstop
-# must still know that an untyped integer initializer was a literal before it
-# defaulted to i32, and should point at that initializer expression.
+# A `str` slot takes no equality in inference, so semantic analysis can admit
+# a string literal by coercion and enforce the first-class string ownership
+# rule. Inference still rejects an integer literal there before it defaults to
+# i32, so the literal is named `{integer}` at every `str` slot, as at a `bool`
+# slot; a `str` local's mismatch points at its initializer (RUE-2626, RUE-2581).
 [[case]]
 name = "untyped_integer_literal_at_str_local"
 source = """
@@ -184,6 +185,7 @@ error_contains = ["E0206", "expected str, found i32", "test.rue:3:18"]
 
 [[case]]
 name = "literal_derived_expression_at_str_local"
+description = "Arithmetic on untyped literals is still an untyped integer, as at a bool local."
 source = """
 fn main() -> i32 {
     let s: str = 5 + 1;
@@ -191,7 +193,120 @@ fn main() -> i32 {
 }
 """
 compile_fail = true
-error_contains = ["E0206", "expected str, found i32", "test.rue:2:18"]
+error_contains = ["E0206", "expected str, found {integer}", "test.rue:2:18"]
+
+# Every other `str` slot names the literal the same way (RUE-2581): the
+# argument, the result, an assignment, a struct field, a method argument, an
+# `if` whose arms are literals, and a local still holding an untyped literal.
+[[case]]
+name = "untyped_integer_literal_at_str_argument"
+source = """
+fn f(s: str) -> i32 { 0 }
+fn main() -> i32 {
+    f(5)
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}", "test.rue:3:7"]
+
+[[case]]
+name = "untyped_integer_literal_at_str_result"
+source = """
+fn g() -> str { return 5; }
+fn main() -> i32 {
+    let s = g();
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "untyped_integer_literal_at_str_tail_result"
+source = """
+fn g() -> str { 5 }
+fn main() -> i32 {
+    let s = g();
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}", "test.rue:1:17"]
+
+[[case]]
+name = "untyped_integer_literal_assigned_to_str"
+source = """
+fn main() -> i32 {
+    let mut s: str = "a";
+    s = 5;
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}", "test.rue:3:9"]
+
+[[case]]
+name = "untyped_integer_literal_at_str_field"
+source = """
+struct Q { s: str }
+fn main() -> i32 {
+    let q = Q { s: 5 };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}", "test.rue:3:20"]
+
+[[case]]
+name = "untyped_integer_literal_at_str_method_argument"
+source = """
+struct W {
+    fn m(self, s: str) -> i32 { 0 }
+}
+fn main() -> i32 {
+    let w = W {};
+    w.m(5)
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}", "test.rue:6:9"]
+
+[[case]]
+name = "untyped_integer_if_at_str_local"
+source = """
+fn main() -> i32 {
+    let s: str = if true { 5 } else { 6 };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "untyped_integer_local_at_str_argument"
+source = """
+fn f(s: str) -> i32 { 0 }
+fn main() -> i32 {
+    let x = 5;
+    f(x)
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "integer_local_typed_later_at_str_argument"
+description = "A literal local that another use types keeps that type's name."
+source = """
+fn f(s: str) -> i32 { 0 }
+fn main() -> i32 {
+    let x = 5;
+    let y: i64 = x;
+    f(x)
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found i64"]
 
 [[case]]
 name = "wildcard_untyped_integer_at_str_local"

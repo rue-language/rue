@@ -4730,7 +4730,7 @@ fn choose(comptime s: str) -> i32 { 0 }
 fn main() -> i32 { choose(7) }
 """
 compile_fail = true
-error_contains = "type mismatch: expected str, found i32"
+error_contains = "type mismatch: expected str, found {integer}"
 
 [[case]]
 name = "comptime_string_parameter_rejects_wrong_type_in_const"
@@ -4742,7 +4742,32 @@ const ANSWER: i32 = choose(7);
 fn main() -> i32 { ANSWER }
 """
 compile_fail = true
-error_contains = "type mismatch: expected str, found i32"
+error_contains = "type mismatch: expected str, found {integer}"
+
+[[case]]
+name = "comptime_bool_parameter_rejects_integer_literal_in_const"
+spec = ["4.14:5", "4.14:28", "6.5:2"]
+description = "An integer literal at a non-integer comptime parameter in a const initializer is named {integer}, as in a body, not by its default width; a typed integer keeps its own type"
+source = """
+fn choose(comptime b: bool) -> i32 { 0 }
+const ANSWER: i32 = choose(7);
+fn main() -> i32 { ANSWER }
+"""
+compile_fail = true
+error_contains = "type mismatch: expected bool, found {integer}"
+
+[[case]]
+name = "comptime_bool_parameter_rejects_typed_integer_in_const"
+spec = ["4.14:5", "4.14:28", "6.5:2"]
+description = "A typed integer constant at a non-integer comptime parameter keeps its declared type in the mismatch"
+source = """
+fn choose(comptime b: bool) -> i32 { 0 }
+const N: i64 = 7;
+const ANSWER: i32 = choose(N);
+fn main() -> i32 { ANSWER }
+"""
+compile_fail = true
+error_contains = "type mismatch: expected bool, found i64"
 
 [[case]]
 name = "comptime_set_reject_runtime_let"

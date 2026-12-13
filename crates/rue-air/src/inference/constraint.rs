@@ -97,6 +97,16 @@ pub enum Constraint {
     ///
     /// Generated for array indexing which requires non-negative indices.
     IsUnsigned(InferType, Span),
+
+    /// A value (first type) flows into a `str` slot (second type). Semantic
+    /// analysis owns admission there, because a string literal reaches it by
+    /// coercion, so inference adds no equality. It rejects only an integer
+    /// literal, which no such coercion admits, so the mismatch names the literal as
+    /// `{integer}` at every slot, as an ordinary contextual equality does,
+    /// rather than the `i32` it would later default to (RUE-2581). Checked
+    /// with the other predicates, after every equality has settled the
+    /// literal's class.
+    ViewSlot(InferType, InferType, Span),
 }
 
 impl Constraint {
@@ -133,6 +143,11 @@ impl Constraint {
         Constraint::IsUnsigned(ty, span)
     }
 
+    /// Create a view-slot constraint (see [`Constraint::ViewSlot`]).
+    pub fn view_slot(value: InferType, slot: InferType, span: Span) -> Self {
+        Constraint::ViewSlot(value, slot, span)
+    }
+
     /// Get the span for this constraint (for error reporting).
     pub fn span(&self) -> Span {
         match self {
@@ -146,7 +161,8 @@ impl Constraint {
             | Constraint::IsSigned(_, span)
             | Constraint::IsInteger(_, span)
             | Constraint::IsNumeric(_, span)
-            | Constraint::IsUnsigned(_, span) => *span,
+            | Constraint::IsUnsigned(_, span)
+            | Constraint::ViewSlot(_, _, span) => *span,
         }
     }
 }
