@@ -803,14 +803,17 @@ impl<'a> Verifier<'a> {
         //   per moved place that a dropped read overlaps a solve, O(B + E + M),
         //   M the move events.
         // So with F facts, semantic time is
-        // O(B + E + I + O + T + P + A + F * (B + E) + K * I + G * M), K the
-        // raw-init keys and G the checked moved places: still F times the
+        // O(B + E + I + O + T + P + A + F * (B + E) + K * I + G * M
+        //   + H * (B + E + I)),
+        // K the raw-init keys, G the checked moved places and H the
+        // consumption facts that take the drop-flag guarded retry (every
+        // conditionally moved or dropped value does): still F times the
         // block count whenever many facts live in a branchy body. Batching
         // facts into one bit-parallel solve per class is RUE-1841.
         // The drop-flag guard scan and the second check it enables run only
         // for a consumption fact that fails without them; each costs a scan
-        // of the reachable instructions, O(B + E + I), plus a lookup per
-        // cleared flag slot at each of the fact's drops.
+        // of the reachable instructions, O(B + E + I) (the H term), plus a
+        // lookup per cleared flag slot at each of the fact's drops.
         // The target-independent flag facts are shared: one scan, and one
         // O(B + E + W) solve per cleared slot, W the flag writes. Auxiliary
         // memory is O(B + V + P + A + F) plus the event indexes and the
