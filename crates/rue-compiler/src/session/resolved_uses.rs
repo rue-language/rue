@@ -126,6 +126,71 @@ pub struct ResolvedBody {
     pub end: u32,
 }
 
+/// The resolved structure of a written type, as far as tools can map it back
+/// onto its syntax: named declarations, and the arrays, pointers, slices and
+/// function types around them. Everything else is `Other`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTypeShape {
+    Named(ResolvedDefinitionId),
+    Array(Box<ResolvedTypeShape>),
+    Pointer(Box<ResolvedTypeShape>),
+    Slice(Box<ResolvedTypeShape>),
+    Function(Vec<ResolvedTypeShape>, Box<ResolvedTypeShape>),
+    Other,
+}
+
+impl ResolvedTypeShape {
+    fn from_type(ty: &crate::durable_semantics::DurableType) -> Self {
+        use rue_air::SemanticImportType as T;
+        match ty {
+            T::Nominal(key) => Self::Named(ResolvedDefinitionId::from_key(key)),
+            T::Array { element, .. } => Self::Array(Box::new(Self::from_type(element))),
+            T::PtrConst(element) | T::PtrMut(element) => {
+                Self::Pointer(Box::new(Self::from_type(element)))
+            }
+            T::Slice { element, .. } => Self::Slice(Box::new(Self::from_type(element))),
+            T::Function { params, result } => Self::Function(
+                params
+                    .iter()
+                    .map(|(_, param)| Self::from_type(param))
+                    .collect(),
+                Box::new(Self::from_type(result)),
+            ),
+            _ => Self::Other,
+        }
+    }
+
+    fn names_anything(&self) -> bool {
+        match self {
+            Self::Named(_) => true,
+            Self::Array(inner) | Self::Pointer(inner) | Self::Slice(inner) => {
+                inner.names_anything()
+            }
+            Self::Function(params, result) => {
+                params.iter().any(Self::names_anything) || result.names_anything()
+            }
+            Self::Other => false,
+        }
+    }
+}
+
+/// Where in a declaration a resolved type is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedTypeSlot {
+    /// Parameter `index`, counting written parameters other than `self`.
+    Parameter(u32),
+    Result,
+    /// Field `index` of a struct, in declaration order.
+    Field(u32),
+    /// Payload position `position` of variant `variant` of an enum.
+    VariantPayload {
+        variant: u32,
+        position: u32,
+    },
+    /// The written type of a constant.
+    Const,
+}
+
 /// One declaration of the program and where it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDeclaration {
@@ -139,6 +204,9 @@ pub struct ResolvedDeclaration {
     /// For a module binding (`const m = @import("m.rue")`), the logical path
     /// of the module it binds.
     pub imports: Option<Arc<str>>,
+    /// The resolved types the declaration's signature, fields or payloads
+    /// spell, for the slots that name a declaration.
+    pub types: Vec<(ResolvedTypeSlot, ResolvedTypeShape)>,
 }
 
 /// One module of the program.
@@ -159,6 +227,9 @@ pub struct ResolvedUses {
     pub bodies: Vec<ResolvedBody>,
     /// Sorted and free of duplicates.
     pub uses: Vec<ResolvedUse>,
+    /// The resolved type of each local declaration (`let`), keyed by the
+    /// declaration instruction's file and range.
+    pub local_types: Vec<(u32, u32, u32, ResolvedTypeShape)>,
 }
 
 #[derive(Default)]
@@ -167,6 +238,7 @@ struct Collector {
     declarations: BTreeMap<ResolvedDefinitionId, ResolvedDeclaration>,
     bodies: BTreeMap<ResolvedBody, u32>,
     uses: BTreeSet<ResolvedUse>,
+    local_types: BTreeMap<(u32, u32, u32), ResolvedTypeShape>,
 }
 
 impl CompilerSession {
@@ -202,6 +274,11 @@ impl CompilerSession {
                 .map(|body| body.expect("dense"))
                 .collect(),
             uses: collector.uses.into_iter().collect(),
+            local_types: collector
+                .local_types
+                .into_iter()
+                .map(|((file, start, end), shape)| (file, start, end, shape))
+                .collect(),
         })
     }
 
@@ -249,6 +326,7 @@ impl CompilerSession {
                     is_public: declaration.is_public,
                     location,
                     analysed: false,
+                    types: declaration_types(&declaration.payload),
                     imports: match &declaration.payload {
                         crate::durable_semantics::DurableDeclarationPayload::ModuleBinding {
                             target,
@@ -322,9 +400,70 @@ impl CompilerSession {
             let next = out.bodies.len() as u32;
             let body_index = *out.bodies.entry(resolved_body).or_insert(next);
             collect_body_uses(semantic, locator.file_id.0, base, body_index, &mut out.uses);
+            for inst in semantic.instructions.iter() {
+                if let rue_air::SemanticBodyInstData::Alloc { init, .. } = &inst.data
+                    && let Some(init) = semantic.instructions.get(*init as usize)
+                {
+                    let shape = ResolvedTypeShape::from_type(&init.ty);
+                    if shape.names_anything() {
+                        out.local_types.insert(
+                            (
+                                locator.file_id.0,
+                                base + inst.anchor.start,
+                                base + inst.anchor.end,
+                            ),
+                            shape,
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn declaration_types(
+    payload: &crate::durable_semantics::DurableDeclarationPayload,
+) -> Vec<(ResolvedTypeSlot, ResolvedTypeShape)> {
+    use crate::durable_semantics::DurableDeclarationPayload as P;
+    let mut types = Vec::new();
+    let mut push = |slot, ty: &crate::durable_semantics::DurableType| {
+        let shape = ResolvedTypeShape::from_type(ty);
+        if shape.names_anything() {
+            types.push((slot, shape));
+        }
+    };
+    match payload {
+        P::Callable {
+            parameters, result, ..
+        } => {
+            for (index, parameter) in parameters.iter().enumerate() {
+                push(ResolvedTypeSlot::Parameter(index as u32), &parameter.ty);
+            }
+            push(ResolvedTypeSlot::Result, result);
+        }
+        P::Struct { fields, .. } => {
+            for (index, (_, ty)) in fields.iter().enumerate() {
+                push(ResolvedTypeSlot::Field(index as u32), ty);
+            }
+        }
+        P::Enum { variants, .. } => {
+            for (variant, (_, payload)) in variants.iter().enumerate() {
+                for (position, ty) in payload.iter().enumerate() {
+                    push(
+                        ResolvedTypeSlot::VariantPayload {
+                            variant: variant as u32,
+                            position: position as u32,
+                        },
+                        ty,
+                    );
+                }
+            }
+        }
+        P::Const { ty, .. } => push(ResolvedTypeSlot::Const, ty),
+        P::ModuleBinding { .. } | P::Destructor => {}
+    }
+    types
 }
 
 fn collect_body_uses(

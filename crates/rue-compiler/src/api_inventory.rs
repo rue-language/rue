@@ -7638,7 +7638,7 @@ fn unstable_views_do_not_alias_query_engine_records() {
         [
             "pubusecrate::diagnostic::{ColorChoice,DiagnosticFormatter,JsonDiagnostic,JsonDiagnosticFormatter,JsonSpan,JsonSuggestion,MultiFileFormatter,MultiFileJsonFormatter,SourceInfo,};",
             "pubusecrate::import_discovery::{AcceptedImportSource,DiscoverySourceAssembler,ExplicitImportBinding,ImportDemandFrontier,ImportDemandMode,ImportDemandRoots,ImportDiscoveryPlan,ImportDiscoveryRequest,ImportDiscoveryWave,ImportInputRevision,ImportObservation,ImportObservationLedger,ImportObservationStatus,requested_path_for_module,};",
-            "pubusecrate::session::{ResolvedBody,ResolvedDeclaration,ResolvedDefinitionId,ResolvedModule,ResolvedUse,ResolvedUseRole,ResolvedUseTarget,ResolvedUses,};",
+            "pubusecrate::session::{ResolvedBody,ResolvedDeclaration,ResolvedDefinitionId,ResolvedModule,ResolvedTypeShape,ResolvedTypeSlot,ResolvedUse,ResolvedUseRole,ResolvedUseTarget,ResolvedUses,};",
             "pubusecrate::test_candidates::{TestCandidate,TestCandidateInventory,TestCandidateOutcome,UnimportedTestFile,};",
             "pubusecrate::warm_fresh_parity::ParityObservation;",
             "pubuserue_air::normalize_module_path;",

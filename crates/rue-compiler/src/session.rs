@@ -58,8 +58,8 @@ use import_discovery_owner::ImportDiscoveryOwner;
 pub use metrics::*;
 use program_artifacts::no_published_program;
 pub use resolved_uses::{
-    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedUse,
-    ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedTypeShape,
+    ResolvedTypeSlot, ResolvedUse, ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
 };
 pub use rooted_artifacts::*;
 #[cfg(test)]
