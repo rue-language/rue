@@ -135,11 +135,34 @@ impl Stats {
 /// Errors only when removing a resolved block parameter's arguments cannot
 /// allocate the rewritten edge payload; the caller discards the editor then.
 pub fn run(cfg: &mut Cfg) -> Result<Stats, crate::CfgEditError> {
+    let stats = run_once(cfg)?;
+    #[cfg(test)]
+    assert_fixpoint(cfg);
+    Ok(stats)
+}
+
+fn run_once(cfg: &mut Cfg) -> Result<Stats, crate::CfgEditError> {
     let (mut driver, use_index) = Driver::new(cfg);
     driver.seed(cfg);
     driver.drain(cfg, &use_index);
     driver.remove_resolved_params(cfg)?;
     Ok(driver.stats)
+}
+
+/// The fixpoint claim, checked wherever tests run constopt: a second run on
+/// the first run's output, which starts from scratch and so sees every fact
+/// the first run's output implies, must find nothing more to rewrite. An
+/// event the first run failed to re-queue (RUE-2545's late alias of an alias
+/// root) shows up here as a second-run fold.
+#[cfg(test)]
+fn assert_fixpoint(cfg: &Cfg) {
+    let mut again = cfg.clone();
+    let stats = run_once(&mut again).expect("a second constopt run allocates what the first did");
+    assert!(
+        !stats.made_progress(),
+        "constopt did not reach its fixpoint on `{}`: a second run made progress: {stats:?}",
+        cfg.fn_name()
+    );
 }
 
 /// The constant payloads propagation understands. Strings and aggregates are
