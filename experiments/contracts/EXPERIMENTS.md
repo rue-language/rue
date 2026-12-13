@@ -98,3 +98,21 @@ The [behavioral trial](evals/README.md#whole-filter-verification) caught all fou
 A local `python3 bench.py` run measured 87.08 ± 2.62 ms for checking 1,000 scalar functions and 150.72 ± 5.58 ms for direct native builds. Those functions exercise the existing scalar path. The small differences from earlier runs are within normal variation. The stream sweeps are separate commands and add no enumeration to ordinary builds.
 
 **Next question.** Can the scanner and parser share a mutable token buffer while preserving these guarantees? Try one owner with a scoped writer, then read-only views. Measure allocations and compile time against the current scanner. Insist on a test that rejects a live view across buffer growth and an executable comparison of emitted tokens on malformed input.
+
+## One owner and scoped mutation
+
+The new [compiler outline tool](native/README.md) uses one owner for each of its three buffers. The scanner grows the token buffer. Once scanning returns, the parser borrows the tokens and writes a separate delimiter table and declaration index. None of the functions needs an explicit lifetime or a panic effect. The parser accepts 60,000 nested delimiter pairs and can outline its own source. It still skips function bodies.
+
+**Decision.** Keep scoped `inout` and explicit read-only views for the next compiler trial. Checking all arguments together rejects a saved view across a possible reallocation, even if the compiler changes argument evaluation order. It also rejects passing the length alongside the writer. Introducing a local for the length works. Appending preserves a minimum length, so an immediate read of the first element is safe. Old upper bounds may be stale. Adding operations that shrink storage would require revisiting this rule.
+
+The [allocator and scanner trials](evals/README.md#buffers-and-tokenization) checked record layout, drops, lexical behavior and injected allocation failures. The earlier C bootstrap still produces the same stage 3 binary. The new tool deliberately retains the full token stream for reuse by later passes. Run `python3 bench.py --buffers` to compare it with counting tokens without retaining them. Measurements below use the same machine and input for each row, with eleven fresh processes after warmup, in ms ± MAD.
+
+| Scan mode | Outline source, 3,329 tokens | 10,000 generated functions, 360,000 tokens |
+| --- | ---: | ---: |
+| Count tokens | 2.50 ± 0.46 | 32.51 ± 2.24 |
+| Store all tokens | 4.62 ± 2.32 | 50.84 ± 5.38 |
+| Store, pair delimiters and print outline | 3.74 ± 0.83 | 84.77 ± 21.31 |
+
+The full frontend checked the 13,705-byte tool in 10.18 ± 2.04 ms and built it through native linking in 93.26 ± 14.72 ms. The separate 1,000-function scalar run measured 149.19 ± 41.59 ms to check and 169.01 ± 6.19 ms to build. The short runs and the scalar check were noisy. These measurements show an appreciable cost for retaining 360,000 tokens. They neither isolate an ownership-checking overhead nor establish a release-quality Lattice time.
+
+**Next question.** Can the scanner report distinct failures and byte offsets through the type system, with callers required to account for each possibility? The current parser encodes failures as integers.

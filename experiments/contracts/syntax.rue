@@ -19,9 +19,17 @@ pub const U64: u64 = 0;
 pub const VARIABLE: u64 = 18446744073709551614;
 // A slice is a second-class view. Its elements are concrete values, and
 // type variables can never be instantiated with a view.
+// An owner occupies a local descriptor, an inout parameter its address.
+// Buffer elements are concrete values. Neither kind of view can escape.
+const BUFFER_BASE: u64 = 4611686018427387904;
+pub const OWNED: u64 = 18446744073709551613;
 const SLICE_BASE: u64 = 9223372036854775808;
 pub fn is_slice(ty: u64) -> bool { ty >= SLICE_BASE && ty < VARIABLE }
-pub fn element(ty: u64) -> u64 { ty - SLICE_BASE }
+pub fn is_buffer(ty: u64) -> bool { ty >= BUFFER_BASE && ty < SLICE_BASE }
+pub fn element(ty: u64) -> u64 {
+    if is_buffer(ty) { ty - BUFFER_BASE } else { ty - SLICE_BASE }
+}
+pub fn view_type(ty: u64) -> u64 { SLICE_BASE + element(ty) }
 
 @copy
 pub struct Record {
@@ -55,6 +63,7 @@ pub struct Function {
     generic_at: u64,
     console: bool,
     writes: bool,
+    mutates: bool,
     checked_panic: bool,
     result: bounds.Range,
     // Optional result upper bound, by parameter index after Console erasure.
@@ -86,6 +95,13 @@ pub const COUNT: u64 = 1009;
 // left identifies a checked ASCII string literal in the source.
 pub const WRITE: u64 = 1010;
 pub const TEXT: u64 = 1011;
+// BUFFER owns an empty buffer until its continuation (otherwise) returns.
+// PUSH/SET mutate left and continue at otherwise. SET uses an ARG pair
+// in right holding the index and value. MUT_VIEW passes exclusive access.
+pub const BUFFER: u64 = 1012;
+pub const PUSH: u64 = 1013;
+pub const SET: u64 = 1014;
+pub const MUT_VIEW: u64 = 1015;
 @copy
 pub struct Node {
     kind: u64,
@@ -103,6 +119,7 @@ pub struct Program {
     offsets: Index,
     variable_counts: Index,
     has_generics: bool,
+    has_buffers: bool,
     has_bytes_output: bool,
     records: Records,
     fields: Fields,
@@ -174,13 +191,19 @@ pub struct Program {
     fn ty(borrow self, id: u64) -> u64 { self.types.get_or(id, U64) }
     fn width(borrow self, id: u64) -> u64 {
         if is_slice(id) { return 2; }
+        if is_buffer(id) { return 1; }
         if id == U64 || id == VARIABLE { 1 } else { self.record(id).count }
     }
     fn slot_width(borrow self, param: Param) -> u64 {
+        if param.extent == OWNED { return 3; }
         if param.extent != MISSING {
             return param.extent * self.width(element(param.ty));
         }
         self.width(param.ty)
+    }
+    fn extent(borrow self, slot: u64) -> u64 {
+        let param = self.param(slot);
+        if is_buffer(param.ty) { MISSING } else { param.extent }
     }
     fn offset(borrow self, slot: u64) -> u64 { self.offsets.get_or(slot, MISSING) }
 
@@ -190,7 +213,7 @@ pub struct Program {
 
     fn function(borrow self, i: u64) -> Function {
         self.funcs.get_or(i, Function {
-            name: 0, start: 0, arity: 0, output: U64, generic_at: MISSING, console: false, writes: false, checked_panic: false, result: bounds.none(), length_bound: MISSING, body: 0,
+            name: 0, start: 0, arity: 0, output: U64, generic_at: MISSING, console: false, writes: false, mutates: false, checked_panic: false, result: bounds.none(), length_bound: MISSING, body: 0,
         })
     }
 
@@ -345,7 +368,7 @@ struct Parser {
 
     fn record_decl(inout self) {
         let name = self.need(t.IDENT, "expected record name");
-        if self.p.record_id(name) != MISSING || self.p.named(name, "Console") {
+        if self.p.record_id(name) != MISSING || self.p.named(name, "Console") || self.p.named(name, "Buffer") {
             self.fail(name, "duplicate or reserved record name");
         }
         let _ = self.need(t.LBRACE, "expected '{' after record name");
@@ -433,7 +456,7 @@ struct Parser {
     }
 
     fn array_operation(inout self, at: u64, slot: u64, depth: u64) -> u64 {
-        if !is_slice(self.p.param(slot).ty) {
+        if !is_slice(self.p.param(slot).ty) && !is_buffer(self.p.param(slot).ty) {
             self.fail(at, "expected an array or borrowed slice");
             return MISSING;
         }
@@ -483,14 +506,75 @@ struct Parser {
         self.add(ARRAY, name, slot, args, rest)
     }
 
+    fn buffer_type(inout self, binding: bool) -> u64 {
+        self.p.has_buffers = true;
+        if !self.p.named(self.pos, "Buffer") { self.fail(self.pos, "expected Buffer<Element>"); return U64; }
+        self.pos += 1;
+        let _ = self.need(t.LT, "expected '<' after Buffer");
+        let at = self.pos;
+        let ty = self.value_type();
+        // In a binding, the lexer can combine the closing '>' with '='.
+        if !binding || !self.eat(t.GTEQ) {
+            let _ = self.need(t.GT, "expected '>' after buffer element type");
+            if binding { let _ = self.need(t.EQ, "expected '=' in buffer binding"); }
+        }
+        if ty == VARIABLE { self.fail(at, "buffer elements must have a concrete type"); }
+        if !self.p.error.is_empty() { return U64; }
+        BUFFER_BASE + ty
+    }
+
+    fn buffer_binding(inout self, name: u64, depth: u64, tail: bool) -> u64 {
+        let _ = self.need(t.COLON, "let mut requires a Buffer type");
+        let ty = self.buffer_type(true);
+        let _ = self.need(t.LBRACKET, "initialize a buffer with []");
+        let _ = self.need(t.RBRACKET, "initialize a buffer with []");
+        let _ = self.need(t.SEMI, "expected ';' after buffer");
+        if !self.p.error.is_empty() { return MISSING; }
+        let slot = self.p.params.len();
+        self.p.params.push(Param { name: name, ty: ty, extent: OWNED, allowed: bounds.full() });
+        self.scope.push(slot);
+        let rest = self.block(depth + 1, tail);
+        let _ = self.scope.pop_or(MISSING);
+        self.add(BUFFER, name, slot, 0, rest)
+    }
+
+    fn mutation(inout self, depth: u64, tail: bool) -> u64 {
+        let at = self.pos;
+        let slot = self.variable(at);
+        if !is_buffer(self.p.param(slot).ty) {
+            self.fail(at, "mutation requires an owned or inout Buffer");
+            return MISSING;
+        }
+        let replace = self.p.named(at + 2, "set");
+        self.pos += 3;
+        let _ = self.need(t.BANG, "buffer mutation requires '!'");
+        let _ = self.need(t.LPAREN, "expected '(' after mutation");
+        let first = self.expr(0, depth + 1, false);
+        let mut value = first;
+        if replace {
+            let _ = self.need(t.COMMA, "set! takes an index and value");
+            let second = self.expr(0, depth + 1, false);
+            value = self.add(ARG, at, first, second, 0);
+        }
+        let _ = self.need(t.RPAREN, "expected ')' after mutation");
+        let _ = self.need(t.SEMI, "expected ';' after mutation");
+        let rest = self.block(depth + 1, tail);
+        self.add(if replace { SET } else { PUSH }, at, slot, value, rest)
+    }
+
     fn args(inout self, depth: u64) -> u64 {
         if self.eat(t.RPAREN) { return MISSING; }
         if depth >= 64 { self.fail(self.pos, "argument nesting limit"); return MISSING; }
         let at = self.pos;
-        let arg = if self.eat(t.BORROW) {
+        let arg = if self.eat(t.INOUT) {
+            let name = self.need(t.IDENT, "inout requires a buffer name");
+            let slot = self.variable(name);
+            if !is_buffer(self.p.param(slot).ty) { self.fail(name, "inout requires a mutable Buffer"); }
+            self.add(MUT_VIEW, name, slot, 0, 0)
+        } else if self.eat(t.BORROW) {
             let name = self.need(t.IDENT, "borrow requires an array or slice name");
             let slot = self.variable(name);
-            if !is_slice(self.p.param(slot).ty) { self.fail(name, "borrow requires an array or slice"); }
+            if !is_slice(self.p.param(slot).ty) && !is_buffer(self.p.param(slot).ty) { self.fail(name, "borrow requires an array or slice"); }
             self.add(VIEW, name, slot, 0, 0)
         } else { self.expr(0, depth + 1, false) };
         let mut next = MISSING;
@@ -545,11 +629,18 @@ struct Parser {
             let rest = self.block(depth + 1, tail);
             return self.add(kind, receiver, value, rest, 0);
         }
+        if self.kind() == t.IDENT && self.p.token(self.pos + 1).kind == t.DOT &&
+            (self.p.named(self.pos + 2, "push") || self.p.named(self.pos + 2, "set")) &&
+            (self.p.token(self.pos + 3).kind == t.BANG || self.p.token(self.pos + 3).kind == t.LPAREN) {
+            return self.mutation(depth, tail);
+        }
         if !self.eat(t.LET) { return self.expr(0, depth, tail); }
+        let mutable = self.eat(t.MUT);
         let name = self.need(t.IDENT, "expected name after let");
         if self.is_console(name) || self.find_param(name) != MISSING {
             self.fail(name, "duplicate local or parameter");
         }
+        if mutable { return self.buffer_binding(name, depth, tail); }
         if self.eat(t.COLON) { return self.array_binding(name, depth, tail); }
         let _ = self.need(t.EQ, "expected '=' in let binding");
         let value = self.expr(0, depth + 1, false);
@@ -600,6 +691,7 @@ struct Parser {
                 (self.kind() == t.DOT && self.p.token(self.pos + 2).kind == t.LPAREN) {
                 return self.array_operation(at, slot, depth);
             }
+            if is_buffer(self.p.param(slot).ty) { self.fail(at, "Buffer cannot escape its scope, use borrow or inout"); }
             if is_slice(self.p.param(slot).ty) {
                 self.fail(at, "array or slice cannot escape its scope, pass it with 'borrow'");
             }
@@ -668,7 +760,7 @@ struct Parser {
         self.type_name = MISSING;
         if self.eat(t.LT) {
             self.type_name = self.need(t.IDENT, "expected type parameter name");
-            if self.p.record_id(self.type_name) != MISSING || self.p.named(self.type_name, "Console") {
+            if self.p.record_id(self.type_name) != MISSING || self.p.named(self.type_name, "Console") || self.p.named(self.type_name, "Buffer") {
                 self.fail(self.type_name, "type parameter conflicts with an existing type");
             }
             let _ = self.need(t.GT, "expected '>' after one type parameter");
@@ -687,23 +779,27 @@ struct Parser {
                 let _ = self.need(t.COMMA, "expected ',' after Console parameter");
             }
         }
-        if writes && self.console == MISSING {
-            self.fail(name, "a writing function requires a borrowed Console");
-        }
+        let mut mutates = false;
         let start = self.p.params.len();
         let mut generic_at = MISSING;
         while self.kind() != t.RPAREN && self.p.error.is_empty() {
             let by_view = self.eat(t.BORROW);
+            let exclusive = !by_view && self.eat(t.INOUT);
+            if exclusive { mutates = true; }
             let arg = self.need(t.IDENT, "expected parameter name");
             if self.is_console(arg) || self.find_param(arg) != MISSING { self.fail(arg, "duplicate parameter"); }
             let _ = self.need(t.COLON, "expected ':'");
-            let ty = if by_view { self.slice_type() } else { self.value_type() };
+            let ty = if by_view { self.slice_type() } else if exclusive { self.buffer_type(false) } else { self.value_type() };
             if ty == VARIABLE && generic_at == MISSING { generic_at = self.scope.len(); }
             self.scope.push(self.p.params.len());
             self.p.params.push(Param { extent: MISSING, name: arg, ty: ty, allowed: bounds.full() });
             if !self.eat(t.COMMA) { break; }
         }
         let _ = self.need(t.RPAREN, "expected ')'");
+        if writes && self.console == MISSING && !mutates {
+            self.fail(name, "a writing function requires a borrowed Console or an inout Buffer");
+        }
+        if mutates && !writes { self.fail(name, "inout parameters require '!' on the function"); }
         let _ = self.need(t.ARROW, "expected '->'");
         let output = self.value_type();
         if self.type_name != MISSING && generic_at == MISSING {
@@ -767,7 +863,7 @@ struct Parser {
         }
         self.p.funcs.push(Function {
             name: name, start: start, arity: arity, output: output, generic_at: generic_at,
-            console: self.console != MISSING, writes: writes,
+            console: self.console != MISSING, writes: writes, mutates: mutates,
             checked_panic: checked_panic, result: result, length_bound: length_bound, body: body,
         });
     }
@@ -779,7 +875,7 @@ pub fn parse(source: Text) -> Program {
         p: Program {
             source: source, tokens: tokens, nodes: Nodes.new(),
             types: Index.new(), offsets: Index.new(), variable_counts: Index.new(), has_generics: false,
-            has_bytes_output: false,
+            has_bytes_output: false, has_buffers: false,
             records: Records.new(), fields: Fields.new(), records_by_symbol: Index.new(),
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),

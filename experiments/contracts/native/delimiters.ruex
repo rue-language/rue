@@ -1,0 +1,56 @@
+// One entry per token. Zero means unpaired. For a closed pair the two
+// entries point at each other, biased by one to leave zero free.
+// Before a delimiter closes, its entry links to the previous opener.
+// This lets the same buffer serve as a stack while scanning the tokens.
+fn closes(kind: u64) -> u64 no_panic {
+    if kind == 40 { return 41; }
+    if kind == 91 { return 93; }
+    if kind == 123 { 125 } else { 0 }
+}
+
+fn is_close(kind: u64) -> u64 no_panic {
+    if kind == 41 { return 1; }
+    if kind == 93 { return 1; }
+    if kind == 125 { 1 } else { 0 }
+}
+
+fn link_from!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64) -> u64 no_panic {
+    if i >= tokens.len() { return top; }
+    let k = tokens[i].kind;
+    if closes(k) != 0 {
+        pairs.push!(top);
+        link_from!(borrow tokens, inout pairs, i + 1, i + 1)
+    } else {
+        if is_close(k) == 1 {
+            let previous = close_pair!(borrow tokens, inout pairs, i, top, k);
+            if previous > i { i + 1 } else { link_from!(borrow tokens, inout pairs, i + 1, previous) }
+        } else {
+            pairs.push!(0);
+            link_from!(borrow tokens, inout pairs, i + 1, top)
+        }
+    }
+}
+
+fn close_pair!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64, k: u64) -> u64 no_panic {
+    if i >= tokens.len() { return 0; }
+    if top == 0 { return i + 1; }
+    let open = top - 1;
+    if open >= tokens.len() { return i + 1; }
+    if open >= pairs.len() { return i + 1; }
+    if closes(tokens[open].kind) != k { return i + 1; }
+    let previous = pairs[open];
+    pairs.set!(open, i + 1);
+    pairs.push!(top);
+    previous
+}
+
+// Return the first mismatched closer or innermost unclosed delimiter,
+// using one-based token positions. Zero means all delimiters matched.
+fn link_delimiters!(borrow tokens: [Token], inout pairs: Buffer<u64>) -> u64 no_panic {
+    if pairs.len() != 0 { return 1; }
+    link_from!(borrow tokens, inout pairs, 0, 0)
+}
+
+fn partner(borrow pairs: [u64], i: u64) -> u64 no_panic {
+    if i < pairs.len() { pairs[i] } else { 0 }
+}

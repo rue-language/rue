@@ -3,6 +3,7 @@
 // is necessary. Shape errors in unreachable branches still matter.
 const std = @import("std");
 const s = @import("syntax.rue");
+const access = @import("access.rue");
 const t = @import("ruelex/token.rue");
 const Text = std.strbuf.StrBuf;
 
@@ -13,6 +14,13 @@ fn fail(inout p: s.Program, at: u64, why: Text) {
 fn name(borrow p: s.Program, ty: u64) -> Text {
     if ty == s.U64 { return "u64"; }
     if ty == s.VARIABLE { return "the type parameter"; }
+    if s.is_buffer(ty) {
+        let mut msg = Text.new();
+        msg.push_str("inout Buffer<");
+        msg.push_str(name(borrow p, s.element(ty)));
+        msg.push_str(">");
+        return msg;
+    }
     if s.is_slice(ty) {
         let mut msg = Text.new();
         msg.push_str("borrow [");
@@ -33,13 +41,13 @@ fn expect(inout p: s.Program, at: u64, actual: u64, needed: u64) {
     fail(inout p, at, msg);
 }
 
-fn require_type(inout p: s.Program, id: u64, needed: u64) {
-    let ty = infer(inout p, id);
+fn require_type(inout p: s.Program, inout loans: access.Loans, id: u64, needed: u64) {
+    let ty = infer(inout p, inout loans, id);
     let at = p.node(id).at;
     expect(inout p, at, ty, needed);
 }
 
-fn literal(inout p: s.Program, e: s.Node) {
+fn literal(inout p: s.Program, inout loans: access.Loans, e: s.Node) {
     let record = p.record(e.left);
     let mut args = e.right;
     let mut i: u64 = 0;
@@ -54,7 +62,7 @@ fn literal(inout p: s.Program, e: s.Node) {
             fail(inout p, arg.at, msg);
             return;
         }
-        require_type(inout p, arg.left, s.U64);
+        require_type(inout p, inout loans, arg.left, s.U64);
         i += 1;
         args = arg.right;
     }
@@ -63,8 +71,8 @@ fn literal(inout p: s.Program, e: s.Node) {
     }
 }
 
-fn projection(inout p: s.Program, id: u64, e: s.Node) {
-    let ty = infer(inout p, e.left);
+fn projection(inout p: s.Program, inout loans: access.Loans, id: u64, e: s.Node) {
+    let ty = infer(inout p, inout loans, e.left);
     if ty == s.U64 { fail(inout p, e.at, "u64 has no fields"); return; }
     if ty == s.VARIABLE { fail(inout p, e.at, "a type parameter has no known fields"); return; }
     let record = p.record(ty);
@@ -84,10 +92,11 @@ fn projection(inout p: s.Program, id: u64, e: s.Node) {
     fail(inout p, e.at, msg);
 }
 
-fn call(inout p: s.Program, e: s.Node) -> u64 {
+fn call(inout p: s.Program, inout loans: access.Loans, e: s.Node) -> u64 {
     let index = p.lookup(e.at);
     if index == s.MISSING { fail(inout p, e.at, "unknown function"); return s.U64; }
     let f = p.function(index);
+    loans.arguments(inout p, e.left, true);
     // Infer one substitution per call. In the body of another generic
     // function the substitution can itself be that caller's opaque type.
     let mut argument = s.MISSING;
@@ -97,7 +106,11 @@ fn call(inout p: s.Program, e: s.Node) -> u64 {
         let item = p.node(list);
         let ty = p.param(f.start + i).ty;
         if ty == s.VARIABLE {
-            let actual = infer(inout p, item.left);
+            let actual = infer(inout p, inout loans, item.left);
+            if s.is_buffer(actual) {
+                fail(inout p, item.at, "an inout Buffer cannot instantiate a value type parameter");
+                return s.U64;
+            }
             if s.is_slice(actual) {
                 fail(inout p, item.at, "a borrowed slice cannot instantiate a value type parameter");
                 return s.U64;
@@ -105,7 +118,7 @@ fn call(inout p: s.Program, e: s.Node) -> u64 {
             if argument == s.MISSING { argument = actual; }
             expect(inout p, item.at, actual, argument);
         } else {
-            require_type(inout p, item.left, ty);
+            require_type(inout p, inout loans, item.left, ty);
         }
         i += 1;
         list = item.right;
@@ -113,65 +126,85 @@ fn call(inout p: s.Program, e: s.Node) -> u64 {
     if list != s.MISSING || i != f.arity {
         fail(inout p, e.at, "wrong number of arguments");
     }
+    loans.arguments(inout p, e.left, false);
     if f.output == s.VARIABLE { argument } else { f.output }
 }
 
-fn infer(inout p: s.Program, id: u64) -> u64 {
+fn infer(inout p: s.Program, inout loans: access.Loans, id: u64) -> u64 {
     if !p.error.is_empty() { return s.U64; }
     let e = p.node(id);
     let mut ty = s.U64;
     if e.kind == t.IDENT {
         ty = p.param(e.left).ty;
     } else if e.kind == s.RECORD {
-        literal(inout p, e);
+        literal(inout p, inout loans, e);
         ty = e.left;
     } else if e.kind == s.FIELD {
-        projection(inout p, id, e);
+        projection(inout p, inout loans, id, e);
     } else if e.kind == s.CALL {
-        ty = call(inout p, e);
+        ty = call(inout p, inout loans, e);
     } else if e.kind == s.ARRAY {
         let element = s.element(p.param(e.left).ty);
         let mut args = e.right;
         while args != s.MISSING && p.error.is_empty() {
             let arg = p.node(args);
-            require_type(inout p, arg.left, element);
+            require_type(inout p, inout loans, arg.left, element);
             args = arg.right;
         }
-        ty = infer(inout p, e.otherwise);
+        ty = infer(inout p, inout loans, e.otherwise);
+    } else if e.kind == s.BUFFER {
+        ty = infer(inout p, inout loans, e.otherwise);
+    } else if e.kind == s.PUSH || e.kind == s.SET {
+        loans.acquire(inout p, e);
+        let element = s.element(p.param(e.left).ty);
+        if e.kind == s.SET {
+            let pair = p.node(e.right);
+            require_type(inout p, inout loans, pair.left, s.U64);
+            require_type(inout p, inout loans, pair.right, element);
+        } else {
+            require_type(inout p, inout loans, e.right, element);
+        }
+        loans.release(borrow p, e);
+        ty = infer(inout p, inout loans, e.otherwise);
     } else if e.kind == s.VIEW {
+        ty = s.view_type(p.param(e.left).ty);
+    } else if e.kind == s.MUT_VIEW {
         ty = p.param(e.left).ty;
-    } else if e.kind == s.LEN {
-        ty = s.U64;
-    } else if e.kind == s.INDEX {
-        require_type(inout p, e.right, s.U64);
-        ty = s.element(p.param(e.left).ty);
-    } else if e.kind == s.COUNT {
-        require_type(inout p, e.otherwise, s.U64);
+    } else if e.kind == s.LEN || e.kind == s.INDEX || e.kind == s.COUNT {
+        if p.has_buffers { loans.acquire(inout p, e); }
+        if e.kind == s.INDEX {
+            require_type(inout p, inout loans, e.right, s.U64);
+            ty = s.element(p.param(e.left).ty);
+        } else if e.kind == s.COUNT {
+            require_type(inout p, inout loans, e.otherwise, s.U64);
+        }
+        if p.has_buffers { loans.release(borrow p, e); }
     } else if e.kind == t.LET {
-        let value = infer(inout p, e.right);
+        let value = infer(inout p, inout loans, e.right);
         let binding = p.param(e.left);
         p.params.set(e.left, s.Param { name: binding.name, ty: value, extent: s.MISSING, allowed: binding.allowed });
-        ty = infer(inout p, e.otherwise);
+        ty = infer(inout p, inout loans, e.otherwise);
     } else if e.kind == s.PRINT || e.kind == s.WRITE || e.kind == s.TEXT {
-        if e.kind != s.TEXT { require_type(inout p, e.left, s.U64); }
-        ty = infer(inout p, e.right);
+        if e.kind != s.TEXT { require_type(inout p, inout loans, e.left, s.U64); }
+        ty = infer(inout p, inout loans, e.right);
     } else if e.kind == t.IF {
-        require_type(inout p, e.left, s.U64);
-        ty = infer(inout p, e.right);
-        require_type(inout p, e.otherwise, ty);
+        require_type(inout p, inout loans, e.left, s.U64);
+        ty = infer(inout p, inout loans, e.right);
+        require_type(inout p, inout loans, e.otherwise, ty);
     } else if e.kind != t.INT {
-        require_type(inout p, e.left, s.U64);
-        require_type(inout p, e.right, s.U64);
+        require_type(inout p, inout loans, e.left, s.U64);
+        require_type(inout p, inout loans, e.right, s.U64);
     }
     if ty != s.U64 { p.types.set(id, ty); }
     ty
 }
 
 pub fn resolve(inout p: s.Program) {
+    let mut loans = access.new(borrow p);
     let mut i: u64 = 0;
     while i < p.funcs.len() && p.error.is_empty() {
         let f = p.function(i);
-        require_type(inout p, f.body, f.output);
+        require_type(inout p, inout loans, f.body, f.output);
         i += 1;
     }
     if !p.error.is_empty() { return; }

@@ -1,0 +1,60 @@
+// Second-class access. A call holds all its direct views while it evaluates
+// the other arguments. No view can be captured in a value or returned.
+// Each binding starts free. Positive counts denote shared access, and
+// EXCLUSIVE denotes a writer. Distinct inout parameters are disjoint by
+// induction on calls. Only local owners and inout parameters need tracking.
+const std = @import("std");
+const s = @import("syntax.rue");
+const States = std.arraybuf.ArrayBuf(u64);
+const EXCLUSIVE: u64 = 18446744073709551615;
+
+pub struct Loans {
+    states: States,
+
+    fn acquire(inout self, inout p: s.Program, e: s.Node) {
+        if !p.error.is_empty() || !s.is_buffer(p.param(e.left).ty) { return; }
+        let old = self.states.get_or(e.left, 0);
+        let writes = e.kind == s.MUT_VIEW || e.kind == s.SET || e.kind == s.PUSH;
+        if old == EXCLUSIVE || (old != 0 && writes) {
+            let mut msg = p.word(e.at);
+            if old == EXCLUSIVE {
+                msg.push_str(" is already passed inout, use a separate binding before the call");
+            } else {
+                msg.push_str(" is borrowed, finish reading it before mutation");
+            }
+            p.error = p.diagnostic(e.at, msg);
+            return;
+        }
+        // A push or replacement evaluates its operands before writing.
+        // They may read this buffer, but cannot invalidate its storage.
+        self.states.set(e.left, if e.kind == s.MUT_VIEW { EXCLUSIVE } else { old + 1 });
+    }
+
+    fn release(inout self, borrow p: s.Program, e: s.Node) {
+        if !p.error.is_empty() || !s.is_buffer(p.param(e.left).ty) { return; }
+        let old = self.states.get_or(e.left, 0);
+        self.states.set(e.left, if old == EXCLUSIVE { 0 } else { old - 1 });
+    }
+
+    fn arguments(inout self, inout p: s.Program, first: u64, enter: bool) {
+        if !p.has_buffers { return; }
+        let mut list = first;
+        while list != s.MISSING && p.error.is_empty() {
+            let arg = p.node(list);
+            let value = p.node(arg.left);
+            if value.kind == s.MUT_VIEW || value.kind == s.VIEW {
+                if enter { self.acquire(inout p, value); }
+                else { self.release(borrow p, value); }
+            }
+            list = arg.right;
+        }
+    }
+}
+
+pub fn new(borrow p: s.Program) -> Loans {
+    let mut states = States.new();
+    if p.has_buffers {
+        while states.len() < p.params.len() { states.push(0); }
+    }
+    Loans { states: states }
+}

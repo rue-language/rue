@@ -76,3 +76,11 @@ python3 ruex.py --frontend /tmp/ruex verify-stream samples/unescape.ruex \
 ## Cursor proof stress test
 
 Run `python3 evals/lookahead.py`. The [generator](lookahead.py) varies comparison direction, all six operators, branch selection, aliases, offsets, cursor source and which slice is read. Bounds and offsets include both ends of u64. The checker accepted 2,576 of 10,368 programs. Every accepted function ran in the independent interpreter for 25 combinations of two slice lengths and seven scalar indices, including the two largest u64 values. None of the 450,800 calls trapped. The check does not establish that every rejection was necessary or cover all possible slice lengths.
+
+## Buffers and tokenization
+
+Run `python3 evals/buffers.py` and `python3 evals/scanner.py` from `experiments/contracts`. Both take an optional `--frontend /tmp/ruex`.
+
+The [allocation harness](buffers.c) wraps the native allocator at link time and checks live blocks, guards around each block and normal cleanup. The [program generator](buffers.py) also injects failures at initial allocation and during growth. Both failures exited 1. An empty buffer used zero allocations. For 300,001 scalar pushes through a tail-recursive writer the harness saw 17 allocations, 17 frees and 6,291,456 bytes live at peak. A nested case balanced all 16 allocations. Records of widths 1, 2, 3, 7 and 16 words each took 14 allocations and 14 frees for 50,001 elements, with all fields preserved. This does not detect every possible invalid read or cover the host allocator.
+
+The [scanner comparison](scanner.py) runs an independent Python lexer over the source corpus, generated inputs, all byte values and long individual tokens. At the buffer milestone the scanner agreed on 75,086 tokens in 1,057 inputs, including the first error position on 677 invalid inputs. Corpus counts change as programs are added. These checks concern tokenization, including malformed inputs. They say nothing about the correctness of subsequent type checking.

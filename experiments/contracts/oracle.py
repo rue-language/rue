@@ -45,6 +45,8 @@ class EvaluationLimit(RuntimeError):
 @dataclass
 class Function:
     params: dict
+    bang: bool
+    console: bool
     type_parameter: Optional[str]
     result_type: str
     requires: list
@@ -61,7 +63,17 @@ class Record:
 @dataclass(frozen=True)
 class Slice:
     element_type: str
-    values: Union[bytes, tuple]
+    values: Union[bytes, tuple, list]
+
+
+@dataclass
+class Buffer:
+    element_type: str
+    values: list
+
+    def view(self):
+        # The view shares storage. Only Buffer permits mutation.
+        return Slice(self.element_type, self.values)
 
 
 @dataclass
@@ -72,6 +84,8 @@ class Execution:
 
 
 def value_type(value):
+    if isinstance(value, Buffer):
+        return f"Buffer<{value.element_type}>"
     if isinstance(value, Slice):
         return f"[{value.element_type}]"
     return value.name if isinstance(value, Record) else "u64"
@@ -84,13 +98,16 @@ class Parser:
                        if not token.isspace() and not token.startswith("//"))
         self.current = next(self.tokens, "")
         self.following = next(self.tokens, "")
+        self.third = next(self.tokens, "")
+        self.fourth = next(self.tokens, "")
         self.console = None
         self.records = {}
         self.scope = set()
 
     def take(self):
         token = self.current
-        self.current, self.following = self.following, next(self.tokens, "")
+        self.current, self.following = self.following, self.third
+        self.third, self.fourth = self.fourth, next(self.tokens, "")
         return token
 
     def accept(self, token):
@@ -154,9 +171,19 @@ class Parser:
         self.expect("]")
         return element
 
+    def buffer_element(self, binding=False):
+        self.expect("Buffer")
+        self.expect("<")
+        element = self.type_name(None)
+        if not binding or not self.accept(">="):
+            self.expect(">")
+            if binding:
+                self.expect("=")
+        return element
+
     def record_declaration(self):
         name = self.name()
-        if name in ("Console", "u64") or name in self.records:
+        if name in ("Console", "Buffer", "u64") or name in self.records:
             raise SourceError(f"duplicate type {name!r}")
         self.expect("{")
         fields = {}
@@ -204,11 +231,11 @@ class Parser:
             name = self.name()
             if name in functions:
                 raise SourceError(f"duplicate function {name!r}")
-            self.accept("!")
+            self.bang = self.accept("!")
             type_parameter = None
             if self.accept("<"):
                 type_parameter = self.name()
-                if type_parameter in ("u64", "Console") or type_parameter in self.records:
+                if type_parameter in ("u64", "Console", "Buffer") or type_parameter in self.records:
                     raise SourceError(f"type parameter {type_parameter!r} conflicts with an existing type")
                 self.expect(">")
             self.expect("(")
@@ -216,11 +243,16 @@ class Parser:
             params = {}
             while self.current != ")":
                 borrowed = self.accept("borrow")
+                mutable = not borrowed and self.accept("inout")
                 param = self.name()
                 if param in params or param == self.console:
                     raise SourceError(f"duplicate parameter {param!r}")
                 self.expect(":")
-                if not borrowed:
+                if mutable:
+                    if not self.bang:
+                        raise SourceError("inout parameters require a '!' function")
+                    params[param] = f"Buffer<{self.buffer_element()}>"
+                elif not borrowed:
                     params[param] = self.type_name(type_parameter)
                 elif not params and self.console is None and self.accept("Console"):
                     self.console = param
@@ -229,6 +261,8 @@ class Parser:
                 if not self.accept(","):
                     break
             self.expect(")")
+            if self.bang and self.console is None and not any(t.startswith("Buffer<") for t in params.values()):
+                raise SourceError("'!' requires a Console or inout Buffer")
             if type_parameter is not None and type_parameter not in params.values():
                 raise SourceError(f"{name} must use {type_parameter} in a parameter type")
             self.expect("->")
@@ -245,7 +279,8 @@ class Parser:
             self.scope = set(params)
             body = self.body(tail=True)
             self.expect("}")
-            functions[name] = Function(params, type_parameter, result_type, requires, ensures, body)
+            functions[name] = Function(params, self.bang, self.console is not None, type_parameter,
+                                       result_type, requires, ensures, body)
         if not functions:
             raise SourceError("expected at least one function")
         return functions
@@ -253,15 +288,39 @@ class Parser:
     def body(self, tail=False):
         outer_scope = self.scope.copy()
         statements = []
-        while self.current == "let" or (self.current == self.console and self.following == "."):
+        while True:
             if self.accept("let"):
+                mutable = self.accept("mut")
                 name = self.name()
-                element = self.element_type() if self.accept(":") else None
-                self.expect("=")
-                initializer = self.array(element) if element is not None else self.expression()
+                if name == self.console:
+                    raise SourceError(f"duplicate binding {name!r}")
+                if mutable:
+                    self.expect(":")
+                    element = self.buffer_element(binding=True)
+                    self.expect("[")
+                    self.expect("]")
+                    initializer = ("buffer", element)
+                else:
+                    element = self.element_type() if self.accept(":") else None
+                    self.expect("=")
+                    initializer = self.array(element) if element is not None else self.expression()
                 statements.append(("let", name, initializer))
                 self.scope.add(name)
-            else:
+            elif self.following == "." and self.third in ("push", "set") and self.fourth == "!":
+                receiver = self.name()
+                self.expect(".")
+                operation = self.name()
+                self.expect("!")
+                self.expect("(")
+                index = None
+                if operation == "set":
+                    index = self.expression()
+                    self.expect(",")
+                statements.append((operation, receiver, (index, self.expression())))
+                self.expect(")")
+            elif self.current == self.console and self.following == ".":
+                if not self.bang:
+                    raise SourceError("Console output requires a '!' function")
                 self.expect(self.console)
                 self.expect(".")
                 operation = self.name()
@@ -275,6 +334,8 @@ class Parser:
                     argument = self.expression()
                 statements.append((operation, None, argument))
                 self.expect(")")
+            else:
+                break
             self.expect(";")
         result = self.expression(tail)
         self.scope = outer_scope
@@ -377,21 +438,24 @@ class Parser:
             if writes:
                 raise SourceError("expected '(' after bang")
             return ("name", name)
-        if self.current == "borrow" and self.following == self.console:
+        console = self.current == "borrow" and self.following == self.console
+        if console:
+            if writes and not self.bang:
+                raise SourceError("forwarded Console output requires a '!' function")
             self.take()
             self.take()
             if self.current != ")":
                 self.expect(",")
         args = []
         while not self.accept(")"):
-            if self.accept("borrow"):
-                args.append(("borrow", self.name()))
+            if self.current in ("borrow", "inout"):
+                args.append((self.take(), self.name()))
             else:
                 args.append(self.expression())
             if not self.accept(","):
                 self.expect(")")
                 break
-        return ("call", name, args)
+        return ("call", name, args, writes, console)
 
 
 class Program:
@@ -448,8 +512,8 @@ class Program:
         for (param, expected), arg in zip(fn.params.items(), args):
             actual = value_type(arg)
             if expected == fn.type_parameter:
-                if isinstance(arg, Slice):
-                    raise SourceError(f"{name} cannot instantiate {expected} with a borrowed slice")
+                if isinstance(arg, (Slice, Buffer)):
+                    raise SourceError(f"{name} cannot instantiate {expected} with a slice or buffer")
                 if substitution is not None and actual != substitution:
                     raise SourceError(f"{name} inferred both {substitution} and {actual} for {expected}")
                 substitution = actual
@@ -476,9 +540,59 @@ class Program:
             raise SourceError("expected a slice binding")
         name = receiver[1]
         view = env.get(name)
-        if not isinstance(view, Slice):
-            raise SourceError(f"{name!r} is not an array or borrowed slice")
+        if not isinstance(view, (Slice, Buffer)):
+            raise SourceError(f"{name!r} is not an array, slice or buffer")
         return view
+
+    def arguments(self, args, env, execution):
+        # A loan covers the whole call. Resolve direct loans first, so
+        # sibling expressions have the same rights in either argument order.
+        # Buffers cannot be copied or bound by value, so names identify owners.
+        loans = {}
+        for arg in args:
+            if arg[0] not in ("borrow", "inout"):
+                continue
+            kind, name = arg
+            view = self.slice(("name", name), env)
+            if name in loans and (kind == "inout" or isinstance(loans[name], Buffer)):
+                raise SourceError(f"conflicting loans of {name!r}")
+            if kind == "inout":
+                if not isinstance(view, Buffer):
+                    raise SourceError(f"inout requires a mutable buffer, found {name!r}")
+                loans[name] = view
+            else:
+                loans[name] = view.view() if isinstance(view, Buffer) else view
+        if not loans:
+            return [self.value(arg, env, execution) for arg in args]
+        siblings = env.copy()
+        for name, view in loans.items():
+            if isinstance(view, Buffer):
+                del siblings[name]
+            else:
+                siblings[name] = view
+        return [loans[arg[1]] if arg[0] in ("borrow", "inout")
+                else self.value(arg, siblings, execution) for arg in args]
+
+    def mutate(self, name, operands, env, execution):
+        owner = env.get(name)
+        if not isinstance(owner, Buffer):
+            raise SourceError(f"{name!r} requires a mutable buffer")
+        # Reads of the receiver are permitted in both operands. Evaluate
+        # index and value once, in source order, before testing bounds.
+        scope = env | {name: owner.view()}
+        index, item = operands
+        position = self.value(index, scope, execution) if index is not None else None
+        value = self.value(item, scope, execution)
+        if value_type(value) != owner.element_type:
+            raise SourceError(f"{name!r} expects elements of type {owner.element_type}")
+        if position is None:
+            owner.values.append(value)
+        elif type(position) is not int:
+            raise SourceError("set! expects a u64 index")
+        elif position >= len(owner.values):
+            raise Trap(f"index {position} out of bounds for length {len(owner.values)}")
+        else:
+            owner.values[position] = value
 
     def predicate(self, condition, env, execution):
         op, left, right = condition
@@ -497,15 +611,22 @@ class Program:
             if parts[0] not in env:
                 raise SourceError(f"unknown binding {parts[0]!r}")
             value = env[parts[0]]
+            if isinstance(value, Buffer):
+                raise SourceError("a buffer cannot be used as a value")
             if isinstance(value, Slice):
                 raise SourceError("a slice must be borrowed or used through a slice operation")
             return value
-        if kind == "borrow":
-            return self.slice(("name", parts[0]), env)
         if kind == "call":
-            name, args = parts
-            values = [self.value(arg, env, execution) for arg in args]
+            name, args, bang, console = parts
+            target = self.functions.get(name)
+            if target and target.bang != bang:
+                raise SourceError(f"call must match the '!' marker on {name}")
+            if target and target.console != console:
+                raise SourceError(f"call must match the Console parameter on {name}")
+            values = self.arguments(args, env, execution)
             return self.call(name, values, execution)
+        if kind == "buffer":
+            return Buffer(parts[0], [])
         if kind == "array":
             element, items = parts
             values = tuple(self.value(item, env, execution) for item in items)
@@ -516,7 +637,10 @@ class Program:
             return len(self.slice(parts[0], env).values)
         if kind == "index":
             receiver, index = parts
-            values = self.slice(receiver, env).values
+            view = self.slice(receiver, env)
+            if isinstance(view, Buffer):
+                env = env | {receiver[1]: view.view()}
+            values = view.values
             position = self.value(index, env, execution)
             if position >= len(values):
                 raise Trap(f"index {position} out of bounds for length {len(values)}")
@@ -524,8 +648,11 @@ class Program:
         if kind == "count":
             receiver, binding, condition = parts
             scope = env.copy()
+            view = self.slice(receiver, env)
+            if isinstance(view, Buffer):
+                scope[receiver[1]] = view.view()
             count = 0
-            for item in self.slice(receiver, env).values:
+            for item in view.values:
                 scope[binding] = item
                 count += self.predicate(condition, scope, execution)
             return count
@@ -550,6 +677,8 @@ class Program:
                     if name in scope:
                         raise SourceError(f"duplicate binding {name!r}")
                     scope[name] = self.value(expr, scope, execution)
+                elif statement in ("push", "set"):
+                    self.mutate(name, expr, scope, execution)
                 elif statement == "print":
                     value = self.value(expr, scope, execution)
                     if execution.emit is not None:

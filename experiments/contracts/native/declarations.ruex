@@ -1,0 +1,82 @@
+// The first parser pass locates each signature and body so that all
+// names can be made visible before checking body expressions.
+fn kind(borrow tokens: [Token], i: u64) -> u64 no_panic {
+    if i < tokens.len() { tokens[i].kind } else { 0 }
+}
+
+// A spelling of at most eight ASCII bytes fits in one u64.
+// Keep the arithmetic bounded even when called with arbitrary words.
+fn pack_word(borrow source: [u64], i: u64, end: u64, packed: u64) -> u64 no_panic {
+    if i >= end { return packed; }
+    if i >= source.len() { return 0; }
+    if source[i] >= 256 { return 0; }
+    let byte = source[i] % 256;
+    let bits = packed % 72057594037927936;
+    pack_word(borrow source, i + 1, end, bits * 256 + byte)
+}
+
+fn word(borrow source: [u64], borrow tokens: [Token], i: u64) -> u64 no_panic {
+    if i >= tokens.len() { return 0; }
+    let tok = tokens[i];
+    if tok.kind != 256 { return 0; }
+    if tok.end < tok.start { return 0; }
+    if tok.end - tok.start > 8 { return 0; }
+    pack_word(borrow source, tok.start, tok.end, 0)
+}
+
+// Skip the optional effect marker and one type parameter. Return the
+// opening parenthesis or zero (a name always precedes the parenthesis).
+fn parameters(borrow tokens: [Token], i: u64) -> u64 no_panic {
+    if i >= tokens.len() { return 0; }
+    let at = if tokens[i].kind == 33 { i + 1 } else { i };
+    if at >= tokens.len() { return 0; }
+    if tokens[at].kind == 40 { return at; }
+    if tokens[at].kind != 60 { return 0; }
+    if tokens.len() - at < 4 { return 0; }
+    if tokens[at + 1].kind != 256 { return 0; }
+    if tokens[at + 2].kind != 62 { return 0; }
+    if tokens[at + 3].kind == 40 { at + 3 } else { 0 }
+}
+
+fn signature_end(borrow source: [u64], borrow tokens: [Token], i: u64) -> u64 no_panic {
+    if i >= tokens.len() { return 0; }
+    let k = tokens[i].kind;
+    if k == 123 { return i; }
+    if k == 125 { return 0; }
+    if k == 59 { return 0; }
+    let id = word(borrow source, borrow tokens, i);
+    if id == 26222 { return 0; } // fn
+    if id == 126943973696372 { return 0; } // struct
+    signature_end(borrow source, borrow tokens, i + 1)
+}
+
+fn function_brace(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u64], params: u64) -> u64 no_panic {
+    if params == 0 { return 0; }
+    let arrow = partner(borrow pairs, params);
+    if arrow >= tokens.len() { return 0; }
+    if tokens.len() - arrow < 3 { return 0; }
+    if tokens[arrow].kind != 259 { return 0; }
+    if tokens[arrow + 1].kind != 256 { return 0; }
+    signature_end(borrow source, borrow tokens, arrow + 2)
+}
+
+fn declarations!(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u64],
+                 inout defs: Buffer<Declaration>, i: u64) -> u64 no_panic {
+    if i >= tokens.len() { return 0; }
+    if tokens.len() - i < 3 { return i + 1; }
+    if tokens[i + 1].kind != 256 { return i + 2; }
+    let id = word(borrow source, borrow tokens, i);
+    let params = if id == 26222 { parameters(borrow tokens, i + 2) } else { 0 };
+    let brace = if id == 126943973696372 {
+        i + 2
+    } else {
+        function_brace(borrow source, borrow tokens, borrow pairs, params)
+    };
+    if brace == 0 { return i + 1; }
+    if kind(borrow tokens, brace) != 123 { return i + 1; }
+    let after = partner(borrow pairs, brace);
+    if after <= brace { return i + 1; }
+    if after > tokens.len() { return i + 1; }
+    defs.push!(Declaration { first: i, name: i + 1, params: params, brace: brace, after: after });
+    declarations!(borrow source, borrow tokens, borrow pairs, inout defs, after)
+}

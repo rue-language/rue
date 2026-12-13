@@ -95,9 +95,31 @@ fn store_local(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Tex
     store_value(borrow p, ty, base, parameter_end(borrow p, inst), inout out);
 }
 
-// Owners occupy consecutive frame words. Element zero starts at the first
-// word, the highest address. Borrowed views carry that address and the length.
+// A buffer owner stores (allocation base, length, one-past-end) in
+// ascending address order. An inout parameter points to that descriptor.
+// The owner occupies three descending frame words, so its base is last.
+fn buffer_address(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    let start = inst.offset(borrow p, slot);
+    let end = parameter_end(borrow p, inst);
+    if p.param(slot).extent == s.OWNED {
+        out.push_str("    leaq ");
+        frame_word(start + 2, end, inout out);
+    } else {
+        out.push_str("    movq ");
+        frame_word(start, end, inout out);
+    }
+    out.push_str(", %rcx\n");
+}
+
+// In both fixed arrays and buffers the first element occupies the highest
+// addresses. Views carry the address of its first word and the length.
 fn slice_base(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    if s.is_buffer(p.param(slot).ty) {
+        buffer_address(borrow p, inst, slot, inout out);
+        out.push_str("    movq 16(%rcx), %rcx\n    leaq -8(%rcx), %rdx\n");
+        out.push_str("    testq %rcx, %rcx\n    cmovneq %rdx, %rcx\n");
+        return;
+    }
     let extent = p.param(slot).extent;
     if extent == 0 {
         out.push_str("    xorl %ecx, %ecx\n");
@@ -110,6 +132,11 @@ fn slice_base(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text
 }
 
 fn slice_length(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
+    if s.is_buffer(p.param(slot).ty) {
+        buffer_address(borrow p, inst, slot, inout out);
+        out.push_str("    movq 8(%rcx), %rcx\n");
+        return;
+    }
     let extent = p.param(slot).extent;
     if extent == s.MISSING {
         out.push_str("    movq ");
@@ -137,6 +164,39 @@ fn slice_element(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: T
             field += 1;
         }
     }
+}
+
+// Stage the index and the complete value before taking an address. The
+// last field lies on top of the stack, including for one-word records.
+fn buffer_write(borrow p: s.Program, inst: sp.Instance, e: s.Node, inout out: Text) {
+    let ty = s.element(p.param(e.left).ty);
+    let stride = p.width(ty) * 8;
+    let mut value = e.right;
+    if e.kind == s.SET {
+        let args = p.node(e.right);
+        expr(borrow p, inst, args.left, false, inout out);
+        out.push_str("    pushq %rax\n");
+        value = args.right;
+    }
+    expr(borrow p, inst, value, false, inout out);
+    if ty == s.U64 { out.push_str("    pushq %rax\n"); }
+    buffer_address(borrow p, inst, e.left, inout out);
+    if e.kind == s.PUSH {
+        out.push_str("    movq %rcx, %rdi\n");
+        numbered("    movq $", stride, ", %rsi\n", inout out);
+        out.push_str("    call .Lbuffer_append\n");
+    } else {
+        numbered("    movq ", stride, "(%rsp), %rax\n", inout out);
+        out.push_str("    cmpq 8(%rcx), %rax\n    jae .Lbounds\n");
+        numbered("    imulq $", stride, ", %rax\n", inout out);
+        out.push_str("    movq 16(%rcx), %rcx\n    subq %rax, %rcx\n    subq $8, %rcx\n");
+    }
+    let mut field = p.width(ty);
+    while field != 0 {
+        field -= 1;
+        numbered("    popq -", field * 8, "(%rcx)\n", inout out);
+    }
+    if e.kind == s.SET { release(1, inout out); }
 }
 
 fn array_init(borrow p: s.Program, inst: sp.Instance, slot: u64, first: u64, inout out: Text) {
@@ -225,7 +285,8 @@ fn borrows_local_array(borrow p: s.Program, first: u64) -> bool {
     while list != s.MISSING {
         let arg = p.node(list);
         let value = p.node(arg.left);
-        if value.kind == s.VIEW && p.param(value.left).extent != s.MISSING { return true; }
+        if (value.kind == s.VIEW || value.kind == s.MUT_VIEW)
+            && p.param(value.left).extent != s.MISSING { return true; }
         list = arg.right;
     }
     false
@@ -277,6 +338,20 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, tail: bool, inout out: 
     } else if e.kind == s.ARRAY {
         array_init(borrow p, inst, e.left, e.right, inout out);
         expr(borrow p, inst, e.otherwise, tail, inout out);
+    } else if e.kind == s.BUFFER {
+        buffer_address(borrow p, inst, e.left, inout out);
+        out.push_str("    movq $0, (%rcx)\n    movq $0, 8(%rcx)\n    movq $0, 16(%rcx)\n");
+        // A pending drop precludes a tail jump. The continuation includes
+        // both arms of any early return and leaves its result live here.
+        expr(borrow p, inst, e.otherwise, false, inout out);
+        buffer_address(borrow p, inst, e.left, inout out);
+        out.push_str("    call .Lbuffer_drop\n");
+    } else if e.kind == s.PUSH || e.kind == s.SET {
+        buffer_write(borrow p, inst, e, inout out);
+        expr(borrow p, inst, e.otherwise, tail, inout out);
+    } else if e.kind == s.MUT_VIEW {
+        buffer_address(borrow p, inst, e.left, inout out);
+        out.push_str("    pushq %rcx\n");
     } else if e.kind == s.VIEW {
         slice_base(borrow p, inst, e.left, inout out);
         out.push_str("    pushq %rcx\n");
@@ -357,6 +432,48 @@ fn stdout_arg(register: Text, inout out: Text) {
     out.push_str("\n");
 }
 
+// The live elements fill the high end of the allocation. On growth,
+// copy this suffix once to the new high end. No view can outlive a push.
+fn buffer_runtime(inout out: Text) {
+    // Preserve both scalar results in %rax and record results on the stack.
+    out.push_str(".Lbuffer_drop:\n    movq (%rcx), %rdi\n    testq %rdi, %rdi\n");
+    out.push_str("    jz .Lbuffer_empty\n    pushq %rax\n");
+    align_libc(inout out);
+    out.push_str("    call free@PLT\n    leave\n    popq %rax\n.Lbuffer_empty:\n    ret\n");
+
+    // %rdi = descriptor, %rsi = element size in bytes. The used byte
+    // count always fits the allocation. Return the new first word in %rcx.
+    out.push_str(".Lbuffer_append:\n    movq 8(%rdi), %rax\n    imulq %rsi, %rax\n");
+    out.push_str("    movq 16(%rdi), %rcx\n    subq %rax, %rcx\n");
+    out.push_str("    cmpq (%rdi), %rcx\n    je .Lbuffer_grow\n");
+    out.push_str(".Lbuffer_ready:\n    incq 8(%rdi)\n    subq $8, %rcx\n    ret\n");
+
+    // A first allocation reserves eight elements. Further capacities
+    // double in bytes, rejecting sizes above PTRDIFF_MAX before malloc.
+    out.push_str(".Lbuffer_grow:\n");
+    align_libc(inout out);
+    out.push_str("    pushq %r12\n    pushq %r13\n    pushq %r14\n    pushq %r15\n");
+    out.push_str("    movq %rdi, %r12\n    movq %rax, %r13\n    leaq (,%rsi,8), %r14\n");
+    out.push_str("    testq %r13, %r13\n    jz .Lbuffer_alloc\n");
+    out.push_str("    movq %r13, %r14\n    addq %r14, %r14\n    jo .Lbuffer_oom\n");
+    out.push_str(".Lbuffer_alloc:\n    movq %r14, %rdi\n    call malloc@PLT\n");
+    out.push_str("    testq %rax, %rax\n    jz .Lbuffer_oom\n");
+    out.push_str("    movq %rax, %r15\n    addq %rax, %r14\n");
+    out.push_str("    testq %r13, %r13\n    jz .Lbuffer_commit\n");
+    out.push_str("    movq %r14, %rdi\n    subq %r13, %rdi\n    movq (%r12), %rsi\n");
+    out.push_str("    movq %r13, %rdx\n    call memcpy@PLT\n");
+    out.push_str("    movq (%r12), %rdi\n    call free@PLT\n");
+    out.push_str(".Lbuffer_commit:\n    movq %r15, (%r12)\n    movq %r14, 16(%r12)\n");
+    out.push_str("    movq %r12, %rdi\n    movq %r14, %rcx\n    subq %r13, %rcx\n");
+    out.push_str("    popq %r15\n    popq %r14\n    popq %r13\n    popq %r12\n");
+    out.push_str("    leave\n    jmp .Lbuffer_ready\n");
+
+    out.push_str(".Lbuffer_oom:\n    movq stderr@GOTPCREL(%rip), %rsi\n    movq (%rsi), %rsi\n");
+    out.push_str("    leaq .Lbuffer_oom_msg(%rip), %rdi\n    call fputs@PLT\n");
+    out.push_str("    movl $1, %edi\n    call exit@PLT\n    ud2\n");
+    out.push_str(".pushsection .rodata\n.Lbuffer_oom_msg:\n    .asciz \"error: buffer allocation failed\\n\"\n.popsection\n");
+}
+
 fn runtime(inout out: Text) {
     out.push_str(".Lprint_u64:\n");
     align_libc(inout out);
@@ -435,6 +552,7 @@ fn functions(borrow p: s.Program, borrow plan: sp.Plan, inout out: Text) {
         }
         out.push_str("    leave\n    ret\n");
     }
+    if p.has_buffers { buffer_runtime(inout out); }
     runtime(inout out);
 }
 

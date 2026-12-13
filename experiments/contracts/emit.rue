@@ -31,29 +31,31 @@ fn element_name(borrow p: s.Program, inst: sp.Instance, slice_ty: u64, inout out
     type_name(inst.concrete(s.element(slice_ty)), inout out);
 }
 
+// An owned buffer or stdin can be borrowed anywhere a fixed array
+// can. Use the same host representation on both sides of those calls.
+fn heap_arrays(borrow p: s.Program) -> bool { p.has_buffers || p.streaming() }
+
 fn array_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     let param = p.param(slot);
-    if p.streaming() {
+    if heap_arrays(borrow p) {
         out.push_str("_rue_std.arraybuf.ArrayBuf(");
         element_name(borrow p, inst, param.ty, inout out);
         out.push_str(")");
     } else {
         out.push_str("[");
         element_name(borrow p, inst, param.ty, inout out);
-        out.push_str("; ");
-        out.push_str(@to_string(param.extent));
+        if param.extent != s.MISSING {
+            out.push_str("; ");
+            out.push_str(@to_string(param.extent));
+        }
         out.push_str("]");
     }
 }
 
 fn parameter_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     let param = p.param(slot);
-    if s.is_slice(param.ty) {
-        if p.streaming() { out.push_str("_rue_std.arraybuf.ArrayBuf("); }
-        else { out.push_str("["); }
-        element_name(borrow p, inst, param.ty, inout out);
-        if p.streaming() { out.push_str(")"); }
-        else { out.push_str("]"); }
+    if s.is_slice(param.ty) || s.is_buffer(param.ty) {
+        array_type(borrow p, inst, slot, inout out);
     } else {
         type_name(inst.concrete(param.ty), inout out);
     }
@@ -153,6 +155,39 @@ fn input_helpers(inout out: Text) {
     out.push_str("}\n");
 }
 
+// Evaluate arguments in source order before taking the exclusive receiver.
+// This also permits a read from the same buffer, such as xs.push!(xs[0]).
+fn mutation(borrow p: s.Program, inst: sp.Instance, e: s.Node, inout out: Text) {
+    out.push_str("({ let ");
+    let mut value = e.right;
+    if e.kind == s.SET {
+        let pair = p.node(e.right);
+        numbered_local("_rue_position_", e.at, inout out);
+        out.push_str(": u64 = ");
+        expr(borrow p, inst, pair.left, inout out);
+        out.push_str("; let ");
+        value = pair.right;
+    }
+    numbered_local("_rue_value_", e.at, inout out);
+    out.push_str(": ");
+    element_name(borrow p, inst, p.param(e.left).ty, inout out);
+    out.push_str(" = ");
+    expr(borrow p, inst, value, inout out);
+    out.push_str("; ");
+    param_name(e.left, inout out);
+    if e.kind == s.SET {
+        out.push_str(".set(");
+        numbered_local("_rue_position_", e.at, inout out);
+        out.push_str(", ");
+    } else {
+        out.push_str(".push(");
+    }
+    numbered_local("_rue_value_", e.at, inout out);
+    out.push_str("); ");
+    expr(borrow p, inst, e.otherwise, inout out);
+    out.push_str(" })");
+}
+
 fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
@@ -171,19 +206,24 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
             if list != s.MISSING { out.push_str(", "); }
         }
         out.push_str(")");
+    } else if e.kind == s.PUSH || e.kind == s.SET {
+        mutation(borrow p, inst, e, inout out);
+    } else if e.kind == s.MUT_VIEW {
+        out.push_str("inout ");
+        param_name(e.left, inout out);
     } else if e.kind == s.VIEW {
         out.push_str("borrow ");
         param_name(e.left, inout out);
     } else if e.kind == s.LEN {
         let param = p.param(e.left);
-        if !p.streaming() && param.extent != s.MISSING {
+        if !heap_arrays(borrow p) && param.extent != s.MISSING {
             out.push_str(@to_string(param.extent));
         } else {
             param_name(e.left, inout out);
             out.push_str(".len()");
         }
     } else if e.kind == s.INDEX {
-        if p.streaming() {
+        if heap_arrays(borrow p) {
             let option_name = e.at;
             out.push_str(" ({ let ");
             numbered_local("_rue_Option_", option_name, inout out);
@@ -214,7 +254,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         out.push_str(": u64 = 0; let mut ");
         numbered_local("_rue_index_", suffix, inout out);
         out.push_str(": u64 = 0; ");
-        if p.streaming() {
+        if heap_arrays(borrow p) {
             out.push_str("let ");
             numbered_local("_rue_Option_", suffix, inout out);
             out.push_str(" = _rue_std.option.Option(");
@@ -225,7 +265,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         numbered_local("_rue_index_", suffix, inout out);
         out.push_str(" < ");
         let array = p.param(e.left);
-        if !p.streaming() && array.extent != s.MISSING {
+        if !heap_arrays(borrow p) && array.extent != s.MISSING {
             out.push_str(@to_string(array.extent));
         } else {
             param_name(e.left, inout out);
@@ -235,7 +275,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         param_name(e.right, inout out);
         out.push_str(": ");
         type_name(element_ty, inout out);
-        if p.streaming() {
+        if heap_arrays(borrow p) {
             out.push_str(" = match ");
             param_name(e.left, inout out);
             out.push_str(".get(_rue_operand(");
@@ -334,13 +374,18 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         out.push_str("; ");
         expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
-    } else if e.kind == s.ARRAY {
-        if p.streaming() {
-            out.push_str("({ let _rue_ArrayBuf_ = _rue_std.arraybuf.ArrayBuf(");
-            element_name(borrow p, inst, p.param(e.left).ty, inout out);
-            out.push_str("); let mut ");
+    } else if e.kind == s.ARRAY || e.kind == s.BUFFER {
+        let heap = heap_arrays(borrow p);
+        if heap {
+            out.push_str("({ let ");
+            numbered_local("_rue_ArrayBuf_", e.left, inout out);
+            out.push_str(" = ");
+            array_type(borrow p, inst, e.left, inout out);
+            out.push_str("; let mut ");
             param_name(e.left, inout out);
-            out.push_str(" = _rue_ArrayBuf_.new(); ");
+            out.push_str(" = ");
+            numbered_local("_rue_ArrayBuf_", e.left, inout out);
+            out.push_str(".new(); ");
         } else {
             out.push_str("({ let ");
             param_name(e.left, inout out);
@@ -348,10 +393,10 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
             array_type(borrow p, inst, e.left, inout out);
             out.push_str(" = [");
         }
-        let mut list = e.right;
+        let mut list = if e.kind == s.ARRAY { e.right } else { s.MISSING };
         while list != s.MISSING {
             let arg = p.node(list);
-            if p.streaming() {
+            if heap {
                 param_name(e.left, inout out);
                 out.push_str(".push(");
                 expr(borrow p, inst, arg.left, inout out);
@@ -360,9 +405,9 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
                 expr(borrow p, inst, arg.left, inout out);
             }
             list = arg.right;
-            if !p.streaming() && list != s.MISSING { out.push_str(", "); }
+            if !heap && list != s.MISSING { out.push_str(", "); }
         }
-        if !p.streaming() { out.push_str("]; "); }
+        if !heap { out.push_str("]; "); }
         expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else if e.kind == t.IF {
@@ -392,7 +437,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
 
 pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
-    if p.has_bytes_output || p.streaming() {
+    if p.has_bytes_output || heap_arrays(borrow p) {
         out.push_str("const _rue_std = @import(\"std\");\n");
     }
     record_declarations(borrow p, inout out);
@@ -409,7 +454,9 @@ pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
         let mut j: u64 = 0;
         while j < f.arity {
             if j != 0 { out.push_str(", "); }
-            if s.is_slice(p.param(f.start + j).ty) { out.push_str("borrow "); }
+            let ty = p.param(f.start + j).ty;
+            if s.is_slice(ty) { out.push_str("borrow "); }
+            else if s.is_buffer(ty) { out.push_str("inout "); }
             param_name(f.start + j, inout out);
             out.push_str(": ");
             parameter_type(borrow p, inst, f.start + j, inout out);
@@ -449,8 +496,9 @@ fn pair(r: b.Range, inout out: Text) {
 }
 
 fn type_json(borrow p: s.Program, ty: u64, inout out: Text) {
-    if s.is_slice(ty) {
-        out.push_str("{\"borrowed_slice\":");
+    if s.is_slice(ty) || s.is_buffer(ty) {
+        if s.is_buffer(ty) { out.push_str("{\"inout_buffer\":"); }
+        else { out.push_str("{\"borrowed_slice\":"); }
         type_json(borrow p, s.element(ty), inout out);
         out.push_str("}");
         return;
@@ -495,7 +543,15 @@ pub fn contracts(borrow p: s.Program) -> Text {
         out.push_str("\",\"no_panic\":");
         if f.checked_panic { out.push_str("true"); } else { out.push_str("false"); }
         if f.console { out.push_str(",\"capabilities\":[\"Console\"]"); }
-        if f.writes { out.push_str(",\"effects\":[\"Console.write\"]"); }
+        if f.mutates || (f.writes && f.console) {
+            out.push_str(",\"effects\":[");
+            if f.writes && f.console {
+                out.push_str("\"Console.write\"");
+                if f.mutates { out.push_str(","); }
+            }
+            if f.mutates { out.push_str("\"Buffer.mutate\""); }
+            out.push_str("]");
+        }
         if f.length_bound != s.MISSING {
             out.push_str(",\"result_le_length_of\":");
             out.push_str(@to_string(f.length_bound));

@@ -150,6 +150,47 @@ python3 evals/outdegree.py
 
 The sample prints 2. The [graph trial](evals/README.md#outdegree) checks which edges count, a stronger property than the result bound.
 
+## Growable storage and exclusive access
+
+```rue
+fn collect!(inout values: Buffer<u64>, n: u64) -> u64 no_panic {
+    if n == 0 { return values.len(); }
+    values.push!(n);
+    collect!(inout values, n - 1)
+}
+
+fn first(borrow values: [u64]) -> u64 no_panic {
+    if values.len() == 0 { return 0; }
+    values[0]
+}
+
+fn main() -> u64 no_panic {
+    let mut values: Buffer<u64> = [];
+    let count = collect!(inout values, 42);
+    first(borrow values)
+}
+```
+
+A buffer starts empty and owns its allocation until its block returns. It can hold u64 or a concrete record. Use `push!(value);` to append and `set!(index, value);` to replace an element. Replacement checks the index after evaluating the index and value in order. Indexing gives a copy. Reading a saved copy remains safe after the owner grows. Each successful push raises the known minimum length on that path. A previous upper bound can become stale after growth.
+
+A function that takes an `inout` buffer needs a bang. This exposes a `Buffer.mutate` effect on the signature. A function that owns its only mutable storage can stay plain, even when calling a helper with `inout`. The surrounding program cannot observe that allocation through a returned value. Console writes still need their own authority and bang.
+
+The [access checker](access.rue) enforces these rules statically, including in unreachable code.
+
+* `borrow values` gives a read-only `[u64]` view for the duration of a call. Multiple readers may overlap. After the call the owner can grow again.
+* `inout values` requires exclusive access across **all** arguments of the call. `copy!(borrow values, inout values)` and `insert!(inout values, values.len())` are errors. Bind a length to a local first when needed. This rule is deliberately independent of argument order.
+* Iteration holds a read-only view throughout its predicate. The arguments to indexing, `push!` and `set!` can read the receiver, so `values.push!(values[0]);` is legal. They cannot mutate it through a nested call. A saved pointer could otherwise be invalidated by growth.
+* Neither an owner nor a view is a first-class value. You cannot return it, assign it to another owner, store it in a record or hide it in a generic parameter. This leaves no escaping references to annotate with lifetimes.
+
+The native backend reserves space for eight elements on the first push and doubles capacity when full. It frees storage on every normal return, including a return guard. A trap aborts the program. Allocation failure is a separate process resource failure that exits 1 on x64. `no_panic` covers arithmetic and index errors, with no guarantee of available memory. The host path uses the seed compiler's `ArrayBuf` in programs with dynamic buffers, including for fixed arrays in those programs.
+
+The [new compiler's scanner and declaration parser](native/README.md) exercise these rules. Build the outline tool and run it on an example.
+
+```sh
+python3 native.py --frontend /tmp/ruex -o /tmp/rue-outline
+/tmp/rue-outline < samples/outdegree.ruex
+```
+
 ## Authority, effects and the bang
 
 ```rue
@@ -170,9 +211,9 @@ fn main!(borrow log: Console) -> u64 no_panic {
 
 Try `python3 ruex.py --frontend /tmp/ruex run samples/report.ruex --backend x64`. The two explicit lines are 18 and 60. The runner prints the result 42.
 
-The entry point can accept one borrowed console. A function can forward the borrow as its first argument, never manufacture it, store it in a numeric binding or return it. The first parameter declares what the caller must supply. A bang declares the function may write. Removing the bang from a printing function, omitting it at a call site or forwarding the call from a plain function is an error. A plain function can borrow the console and pass it to another plain function. The checker enforces this rule in dead code too. Panic is an independent property. A write can be panic-free under the modeled arithmetic rules.
+The entry point can accept one borrowed console. A function can forward the borrow as its first argument, never manufacture it, store it in a numeric binding or return it. The first parameter declares what the caller must supply. On a function with a Console, a bang declares that the function may write to it. Removing the bang from a printing function, omitting it at a call site or forwarding the call from a plain function is an error. A plain function can borrow the console and pass it to another plain function. The checker enforces this rule in dead code too. Panic is an independent property. A write can be panic-free under the modeled arithmetic rules.
 
-This experiment has one console with decimal and raw byte output. Capability parameters are erased after checking. Both backends evaluate arguments and operands left to right. A print statement emits an unsigned decimal and a newline, then continues with the rest of the block. The check covers the language's permission to request output. It gives no guarantee about the OS accepting it. The final display of a program result belongs to the runner.
+This experiment has one console with decimal and raw byte output. Console parameters are erased after checking. Both backends evaluate arguments and operands left to right. A print statement emits an unsigned decimal and a newline, then continues with the rest of the block. The check covers the language's permission to request output. It gives no guarantee about the OS accepting it. The final display of a program result belongs to the runner.
 
 ## Binary input and output
 
@@ -258,6 +299,9 @@ python3 evals/billing.py
 python3 evals/outdegree.py
 python3 evals/streams.py
 python3 evals/lookahead.py
+python3 evals/buffers.py
+python3 evals/scanner.py
+python3 bench.py --buffers
 python3 bench.py
 python3 bench.py --selfhost
 ```

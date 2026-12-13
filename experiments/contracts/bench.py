@@ -84,10 +84,67 @@ def selfhost_cost(compiler, work):
         raise RuntimeError("measured compiler failed to reproduce itself")
 
 
+def buffer_cost(compiler, work):
+    """Separate token retention cost from delimiter matching and declaration parsing."""
+    from native import sources
+
+    compiler.require_x64()
+    path = work / "outline.ruex"
+    path.write_bytes(sources())
+    binary = work / "outline"
+    print("Fresh process, median ± MAD in ms, 11 samples after one warmup")
+    print(f"Outline tool source: {path.stat().st_size} bytes")
+    print("Check            ", measure(lambda: compiler.request("check", path)))
+    print("Build x64        ", measure(lambda: compiler.build(path, binary, backend="x64")))
+
+    # These two programs use exactly the same token recognizer. Counting
+    # without retaining spans is the lower bound for a streaming consumer.
+    count = b"""
+fn count(borrow s:[u64], i:u64, n:u64)->u64 {
+    if i >= s.len() { return n; }
+    let c = s[i];
+    if c == 32 { return count(borrow s, i + 1, n); }
+    if c == 9 { return count(borrow s, i + 1, n); }
+    if c == 10 { return count(borrow s, i + 1, n); }
+    if c == 13 { return count(borrow s, i + 1, n); }
+    let token = lex_token(borrow s, i);
+    if token.kind == 0 { return 0; }
+    if token.kind == 265 { return count(borrow s, lex_comment_end(borrow s, token.end), n); }
+    count(borrow s, token.end, n + 1)
+}
+fn main!(borrow out:Console, borrow s:[u64])->u64 {
+    out.print!(count(borrow s, 0, 0));
+    0
+}
+"""
+    retain = b"""
+fn main!(borrow out:Console, borrow s:[u64])->u64 {
+    let mut tokens: Buffer<Token> = [];
+    let status = tokenize!(borrow s, inout tokens);
+    out.print!(tokens.len());
+    status
+}
+"""
+    for name, driver in (("count", count), ("retain", retain)):
+        source = work / (name + ".ruex")
+        source.write_bytes(sources(("scan",)) + driver)
+        compiler.build(source, work / name, backend="x64")
+    for data in (path.read_bytes(), workload(10000).encode()):
+        def run(name):
+            return subprocess.check_output([work / name], input=data, timeout=15)
+        tokens = int(run("count"))
+        if not tokens or int(run("retain")) != tokens:
+            raise RuntimeError("scanner counts disagree")
+        print(f"Input {len(data)} bytes, {tokens} tokens")
+        for name in ("count", "retain", "outline"):
+            print(f"{name:17}", measure(lambda: run(name)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--buffers", action="store_true", help="compare streaming and retained tokens")
     mode.add_argument("--selfhost", action="store_true", help="time the compiler rebuilding itself")
     mode.add_argument("--generics", action="store_true",
                         help="measure generic instantiation with x64 cc and GNU size")
@@ -95,6 +152,8 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         compiler = Compiler(temp, args.frontend)
         source = Path(temp) / "scale.ruex"
+        if args.buffers:
+            return buffer_cost(compiler, Path(temp))
         if args.selfhost:
             return selfhost_cost(compiler, Path(temp))
         if args.generics:

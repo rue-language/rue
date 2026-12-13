@@ -49,9 +49,11 @@ fn place(borrow p: s.Program, e: s.Node) -> u64 {
 }
 
 fn same(borrow p: s.Program, x: s.Node, y: s.Node) -> bool {
-    // Lengths are stable. Compare the binding itself, since empty local
-    // arrays can share a frame offset with the next slot.
-    if x.kind == s.LEN { return y.kind == s.LEN && x.left == y.left; }
+    // Immutable views keep their length. Buffer lengths can grow between
+    // reads. Compare binding IDs since empty arrays can share a frame offset.
+    if x.kind == s.LEN {
+        return y.kind == s.LEN && x.left == y.left && !s.is_buffer(p.param(x.left).ty);
+    }
     let index = place(borrow p, x);
     index != s.MISSING && index == place(borrow p, y)
 }
@@ -95,7 +97,7 @@ struct Checker {
         if callee.writes != (e.otherwise == 1) {
             self.fail(borrow p, e.at, "call must match the function's '!' effect marker");
         }
-        if callee.writes && !self.writes {
+        if callee.console && callee.writes && !self.writes {
             self.fail(borrow p, e.at, "call may write to Console, mark the enclosing function with '!'");
         }
         let mut list = e.left;
@@ -111,7 +113,7 @@ struct Checker {
                 // The type checker requires a named VIEW in this position.
                 // A forwarded view has an unknown extent (the full u64 range).
                 let actual_slot = p.node(item.left).left;
-                let extent = p.param(actual_slot).extent;
+                let extent = p.extent(actual_slot);
                 if extent != s.MISSING { result = b.refine(result, t.LTEQ, extent); }
             }
             if live && !actual.within(param.allowed) {
@@ -287,24 +289,27 @@ struct Checker {
         }
     }
 
-    // A guard must refer to this exact immutable binding. Do not reuse a
-    // length test on an unrelated view, or equate repeated computations.
-    fn index_proven(borrow self, borrow p: s.Program, access: s.Node, index: b.Range) -> bool {
-        let extent = p.param(access.left).extent;
+    // Lower bounds survive pushes and replacements. Never reuse a bound
+    // on a different binding or assume an old upper bound still holds.
+    fn index_proven(borrow self, borrow p: s.Program, slot: u64, id: u64, index: b.Range) -> bool {
+        if s.is_buffer(p.param(slot).ty) && index.hi < self.facts.get_or(p.offset(slot), b.full()).lo {
+            return true;
+        }
+        let extent = p.extent(slot);
         if extent != s.MISSING && index.hi < extent { return true; }
-        if self.has_room(borrow p, p.node(access.right), access.left) { return true; }
+        if self.has_room(borrow p, p.node(id), slot) { return true; }
         let mut i = self.path.len();
         while i > 0 {
             i -= 1;
             let pred = self.path.get_or(i, Predicate { lhs: 0, op: 0, rhs: 0 });
             let a = p.node(pred.lhs);
             let bside = p.node(pred.rhs);
-            let flip = a.kind == s.LEN && a.left == access.left;
+            let flip = a.kind == s.LEN && a.left == slot;
             let length = if flip { a } else { bside };
-            if length.kind != s.LEN || length.left != access.left { continue; }
+            if length.kind != s.LEN || length.left != slot { continue; }
             let bound = if flip { bside } else { a };
             let op = if flip { b.reverse(pred.op) } else { pred.op };
-            if op == t.LT && same(borrow p, p.node(access.right), bound) { return true; }
+            if op == t.LT && same(borrow p, p.node(id), bound) { return true; }
             if bound.kind == t.INT {
                 if op == t.LT && index.hi <= bound.left { return true; }
                 if (op == t.LTEQ || op == t.EQEQ) && index.hi < bound.left { return true; }
@@ -331,15 +336,39 @@ struct Checker {
             }
             return self.visit(borrow p, e.otherwise, live);
         }
-        if e.kind == s.VIEW { return b.full(); }
+        if e.kind == s.VIEW || e.kind == s.MUT_VIEW { return b.full(); }
+        if e.kind == s.BUFFER { return self.visit(borrow p, e.otherwise, live); }
+        if e.kind == s.PUSH || e.kind == s.SET {
+            let mut value = e.right;
+            if e.kind == s.SET {
+                let pair = p.node(e.right);
+                let index = self.visit(borrow p, pair.left, live);
+                if live && self.strict && !self.index_proven(borrow p, e.left, pair.left, index) {
+                    self.fail(borrow p, e.at, "no_panic: set! index may be out of bounds");
+                }
+                value = pair.right;
+            }
+            let _ = self.visit(borrow p, value, live);
+            if e.kind == s.SET { return self.visit(borrow p, e.otherwise, live); }
+            // Only grow the known minimum for a successful push. Keep this
+            // fact within its continuation so it never leaks to a sibling arm.
+            let slot = p.offset(e.left);
+            let old = self.facts.get_or(slot, b.full());
+            let minimum = if old.lo == b.MAX { b.MAX } else { old.lo + 1 };
+            self.facts.set(slot, b.Range { lo: minimum, hi: b.MAX });
+            let result = self.visit(borrow p, e.otherwise, live);
+            self.facts.set(slot, old);
+            return result;
+        }
         if e.kind == s.LEN {
-            let length = p.param(e.left).extent;
+            if s.is_buffer(p.param(e.left).ty) { return self.facts.get_or(p.offset(e.left), b.full()); }
+            let length = p.extent(e.left);
             if length == s.MISSING { return b.full(); }
             return b.exact(length);
         }
         if e.kind == s.INDEX {
             let index = self.visit(borrow p, e.right, live);
-            if live && self.strict && !self.index_proven(borrow p, e, index) {
+            if live && self.strict && !self.index_proven(borrow p, e.left, e.right, index) {
                 let mut why = Text.new();
                 why.push_str("no_panic: index may be out of bounds, guard with index < ");
                 why.push_str(p.word(e.at));
@@ -350,7 +379,7 @@ struct Checker {
         }
         if e.kind == s.COUNT {
             let cond = p.node(e.otherwise);
-            let length = p.param(e.left).extent;
+            let length = p.extent(e.left);
             let _ = self.visit(borrow p, cond.left, live && length != 0);
             let _ = self.visit(borrow p, cond.right, live && length != 0);
             // One predicate evaluation per element, at most one increment.
@@ -460,7 +489,9 @@ fn within_length(borrow p: s.Program, id: u64, slot: u64, inout aliases: Binding
         if bounded { let _ = aliases.pop_or(s.MISSING); }
         return holds;
     }
-    if e.kind == s.ARRAY { return within_length(borrow p, e.otherwise, slot, inout aliases); }
+    if e.kind == s.ARRAY || e.kind == s.BUFFER || e.kind == s.PUSH || e.kind == s.SET {
+        return within_length(borrow p, e.otherwise, slot, inout aliases);
+    }
     if e.kind == s.PRINT || e.kind == s.WRITE || e.kind == s.TEXT { return within_length(borrow p, e.right, slot, inout aliases); }
     if e.kind == t.IF {
         return within_length(borrow p, e.right, slot, inout aliases) &&
@@ -487,7 +518,7 @@ pub fn verify(borrow p: s.Program) -> Text {
     let mut i: u64 = 0;
     while i < p.params.len() {
         let param = p.param(i);
-        if s.is_slice(param.ty) {
+        if s.is_slice(param.ty) || s.is_buffer(param.ty) {
             // Keep the fact offsets aligned with the abstract frame. Neither
             // a local array nor a view is itself a scalar expression.
             let mut word: u64 = 0;

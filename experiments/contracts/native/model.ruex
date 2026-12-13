@@ -1,0 +1,9 @@
+// Declaration boundaries are half-open token spans. The name, parameter
+// list and opening brace are token indices. Only functions have parameters.
+struct Declaration {
+    first: u64,
+    name: u64,
+    params: u64,
+    brace: u64,
+    after: u64,
+}
