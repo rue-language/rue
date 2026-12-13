@@ -765,6 +765,36 @@ impl Unifier {
         }
     }
 
+    /// Check a value flowing into a `str` slot
+    /// ([`Constraint::ViewSlot`]): only an integer literal is rejected, named
+    /// `{integer}` with the slot as the expectation. A class that also holds
+    /// a float or string literal is left alone; its join has its own
+    /// diagnostic.
+    pub fn check_view_slot(&self, value: &InferType, slot: &InferType) -> UnifyResult {
+        let root = match self.substitution.apply(value) {
+            InferType::IntLiteral => None,
+            InferType::Var(root) => Some(root),
+            _ => return UnifyResult::Ok,
+        };
+        if let Some(root) = root {
+            let in_class = |vars: &AHashSet<TypeVarId>| {
+                vars.iter().any(|&var| {
+                    matches!(
+                        self.substitution.apply(&InferType::Var(var)),
+                        InferType::Var(rep) if rep == root
+                    )
+                })
+            };
+            if !in_class(&self.int_literal_vars)
+                || in_class(&self.float_literal_vars)
+                || in_class(&self.string_literal_vars)
+            {
+                return UnifyResult::Ok;
+            }
+        }
+        Self::int_literal_mismatch(slot.clone(), VarSide::Found)
+    }
+
     pub fn check_numeric(&self, ty: &InferType) -> UnifyResult {
         let ty = self.substitution.apply(ty);
         match &ty {
@@ -1080,7 +1110,8 @@ impl Unifier {
                 Constraint::IsSigned(..)
                 | Constraint::IsInteger(..)
                 | Constraint::IsNumeric(..)
-                | Constraint::IsUnsigned(..) => {
+                | Constraint::IsUnsigned(..)
+                | Constraint::ViewSlot(..) => {
                     predicates.push(constraint);
                     continue;
                 }
@@ -1160,6 +1191,9 @@ impl Unifier {
                 Constraint::IsSigned(ty, span) => (self.check_signed(ty), *span),
                 Constraint::IsInteger(ty, span) => (self.check_integer(ty), *span),
                 Constraint::IsNumeric(ty, span) => (self.check_numeric(ty), *span),
+                Constraint::ViewSlot(value, slot, span) => {
+                    (self.check_view_slot(value, slot), *span)
+                }
                 Constraint::IsUnsigned(ty, span) => {
                     let applied = self.substitution.apply(ty);
                     match applied {

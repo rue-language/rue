@@ -2180,14 +2180,11 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         if let Some(annotation) = annotation_type
             && !self.operand_fits_slot(annotation, var_type, init_result.continues)
         {
+            // An untyped integer literal at a `str` annotation never reaches
+            // this check: inference rejects it as `{integer}`, as at every
+            // other annotation (RUE-2581).
             let init_span = self.body_rir_ref().get(init).span;
-            let mut error = self.type_mismatch_error(annotation, var_type, init_span);
-            if ctx.is_untyped_integer_literal(init)
-                && let ErrorKind::TypeMismatch { found, .. } = &mut error.kind
-            {
-                *found = self.format_infer_type_name(&crate::inference::InferType::IntLiteral);
-            }
-            return Err(error);
+            return Err(self.type_mismatch_error(annotation, var_type, init_span));
         }
 
         // If name is None, this is a wildcard pattern `_` that discards the value.

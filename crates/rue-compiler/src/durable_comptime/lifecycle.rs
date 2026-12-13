@@ -2355,6 +2355,14 @@ pub(crate) fn bind_durable_comptime_argument(
     // width-less marker out through the callee's result (RUE-2265). Only the
     // marker is contextual; a literal already committed to f32 or f64 still
     // has to match.
+    // An integer literal no context typed is named `{integer}` in a mismatch,
+    // as the body path's inference names it at the same argument (RUE-2581),
+    // not by the width it would default to.
+    let untyped_integer = ty.is_none()
+        && matches!(
+            &value,
+            crate::durable_semantics::DurableConstValue::Integer(_)
+        );
     let contextual_float = matches!(&ty, Some(DurableType::ComptimeFloat))
         && matches!(
             &value,
@@ -2390,6 +2398,11 @@ pub(crate) fn bind_durable_comptime_argument(
                 ))
             }
             DurableComptimeValueFitFailure::TypeMismatch { expected, found } => {
+                let found = if untyped_integer {
+                    "{integer}".to_owned()
+                } else {
+                    found
+                };
                 DurableComptimeFailure::failure(SemanticNucleusFailure::Diagnostic(
                     rue_error::ErrorKind::TypeMismatch { expected, found },
                 ))
