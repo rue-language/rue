@@ -1,0 +1,89 @@
+module Telemetry;
+
+// A batch starts with channel count and preview index. Each subsequent
+// packet contains channel, high byte, low byte and an additive check byte.
+// The last packet for a channel wins. A valid 65535 retracts a reading.
+struct Reading { channel: u64, bytes: Buffer<u64>, value: u64 }
+enum Slot { Missing, Reading(Reading), Damaged(Buffer<u64>) }
+enum Batch {
+    Complete(Buffer<Reading>),
+    Missing(u64),
+    BadChecksum(Buffer<u64>),
+    BadChannel(u64),
+    Truncated,
+}
+capability Report { fn emit!(value: u64) }
+
+fn receive(channel: u64, hi: u64, lo: u64, check: u64) -> Slot {
+    let expected = (channel + hi + lo) % 256;
+    if expected != check {
+        let mut fault: Buffer<u64> = [];
+        fault.push!(channel);
+        fault.push!(check);
+        fault.push!(expected);
+        return Slot::Damaged(move fault);
+    }
+    let value = hi * 256 + lo;
+    if value == 65535 { return Slot::Missing; }
+    let mut raw: Buffer<u64> = [];
+    raw.push!(hi);
+    raw.push!(lo);
+    return Slot::Reading(Reading { channel: channel, bytes: move raw, value: value });
+}
+
+fn decode(borrow data: [u64]) -> Batch {
+    if data.len() < 2 { return Batch::Truncated; }
+    if (data.len() - 2) % 4 != 0 { return Batch::Truncated; }
+    let count = data[0];
+    let mut slots: Buffer<Slot> = [];
+    for i in 0..count { slots.push!(Slot::Missing); }
+    for j in 0..(data.len() - 2) / 4 {
+        let pos = 2 + 4 * j;
+        let channel = data[pos];
+        if channel >= count { return Batch::BadChannel(channel); }
+        slots.set!(channel, receive(channel, data[pos + 1], data[pos + 2], data[pos + 3]));
+    }
+
+    // Report the first unresolved channel in channel order. The accepted
+    // prefix and the unread suffix can both contain nested owners here.
+    let mut ready: Buffer<Reading> = [];
+    for index in 0..count {
+        let next = slots.remove!(0);
+        match move next {
+            Slot::Damaged(fault) => { return Batch::BadChecksum(move fault); }
+            Slot::Reading(item) => { ready.push!(move item); }
+            Slot::Missing => { return Batch::Missing(index); }
+        }
+    }
+    return Batch::Complete(move ready);
+}
+
+pub fn main!(borrow input: [u64], using out: Report) -> u64 {
+    match decode(borrow input) {
+        Batch::Truncated => { return 1; }
+        Batch::BadChannel(channel) => {
+            out.emit!(channel);
+            return 2;
+        }
+        Batch::Missing(index) => {
+            out.emit!(index);
+            return 3;
+        }
+        Batch::BadChecksum(fault) => {
+            for detail in borrow fault { out.emit!(detail); }
+            return 4;
+        }
+        Batch::Complete(rows) => {
+            let preview = input[1];
+            out.emit!(rows.len());
+            if preview >= rows.len() { return 5; }
+            out.emit!(rows[preview].value);
+            for row in borrow rows {
+                out.emit!(row.channel);
+                out.emit!(row.bytes[0]);
+                out.emit!(row.bytes[1]);
+            }
+            return 0;
+        }
+    }
+}
