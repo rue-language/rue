@@ -1344,6 +1344,10 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         .get("commit")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let full_diff = arguments
+        .get("diff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if !valid_identifier(new_name) {
         return Err(Refusal::new(
             "bad-name",
