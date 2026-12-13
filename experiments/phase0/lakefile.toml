@@ -1,0 +1,10 @@
+name = "phase0"
+version = "0.1.0"
+defaultTargets = ["PhaseZero", "probe"]
+
+[[lean_lib]]
+name = "PhaseZero"
+
+[[lean_exe]]
+name = "probe"
+root = "Main"
