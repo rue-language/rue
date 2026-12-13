@@ -241,3 +241,16 @@ There is no consistent speed advantage on the smaller application. The system li
 * The native build reached a fixed point at 469 functions. The [conformance run](evals/README.md#native-compiler-conformance) passed 208 tests with 430 accepted and 411 rejected inputs. These are separate checks on implementation behavior.
 
 **Decision.** Keep the mathematical law and the input domain independently reviewable. Pin them when evaluating an agent's implementation. The [check erasure theorem](formal/RueGold/Fast.lean) establishes that arithmetic guards can be omitted in a UInt64 model on proved inputs. Keep native guards until the compiler's lowering and calling assumptions have a comparable justification.
+
+## Proof-carrying word code
+
+**Can we omit guards in a real compiler output and check the result without trusting that compiler?** The [opt-in producer and consumer](formal/CARRY.md) use the same independently reviewed mathematical law. The consumer has no dependency on a Rue compiler. It requires the original source, an explicit function and claim, the proposed package, and its own copy of the checker and Lean project.
+
+The self-hosted compiler produced a [60-byte clock](formal/examples/clock-plan/code.hex). The kernel checked its exact decoding and result for every admissible input. The optimized body omits underflow and overflow checks at byte offsets 37 and 57. The native entry still rejects out-of-domain input. Changing the literal at byte 49 from 60 to 59 left 60 correct readings and 86,340 wrong ones. Lean rejected the changed bytes. See [the guided review](REVIEW.md) to reproduce this.
+
+* The compiler reached a byte-identical fixed point with 473 functions, 199 checked for `no_panic`. The ordinary suite passed 211 tests. The 430 accepted and 411 rejected conformance inputs agreed. Ordinary compiler paths still emit checked arithmetic.
+* The Lean audit replayed the library and checked 30 axiom dependency lists. The five packages exercised 87,952 valid native inputs across clock, distance, saturated multiplication, division and a scoped remainder. The clock covered all 86,400 inputs. The two full-word pair laws were tested on 512 pairs each. Their mathematical proofs cover all 2¹²⁸ pairs.
+* Substituting any of the six clock package files was detected. Additional tests rejected missing and trailing bytes, the wrong arithmetic opcode, stale pins, an attempted weaker claim and a possible division by zero. Seven renderer tests covered structure, argument aliasing, invalid inputs and unsigned comparisons.
+* An independent review exposed two boundary problems. Writing an object inside its own package would invalidate the file inventory. The consumer now rejects that path. The independent parser accepted some reserved identifiers, unexpected whitespace and mismatched scalar and stream specifications. The verifier now rejects those cases. Checking a selected expression still leaves full source acceptance to the language compiler.
+
+**Decision.** Keep the proof tied to the actual bytes. Never treat a successful test run or the compiler's own assertion as permission to omit a guard. The next gap is the mapping from decoded instructions to the native body and its argument checks.

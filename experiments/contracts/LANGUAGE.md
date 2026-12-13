@@ -1,0 +1,226 @@
+# Experimental Rue language reference
+
+**Draft for `.ruex` programs on the experimental branch.** Start by asking what a caller can learn without reading a function body. Rue separates which inputs are legal, what a successful return promises, which resources the function may change, and whether it may panic. A separate specification can say **which answer is right**.
+
+## Read one whole program
+
+Advance a 24-hour clock by one minute. The input and result count seconds since midnight. At 23:59:59 the next reading should be 00:00:59.
+
+<!-- run: 59 -->
+```rue
+fn advance(seconds: u64) -> u64 no_panic
+    requires seconds < 86400
+    ensures result < 86400
+{
+    if seconds >= 86340 { seconds - 86340 } else { seconds + 60 }
+}
+
+fn main() -> u64 no_panic { advance(86399) }
+
+spec advance {
+    fn advance(t: u64) -> u64 no_panic
+        requires t < 86400
+        ensures result < 86400
+    {
+        (t + 60) % 86400
+    }
+}
+```
+
+| Text to review | What it means |
+| --- | --- |
+| `requires seconds < 86400` | Every caller must establish that the input is a second of this day. |
+| `ensures result < 86400` | Every normal return is another second of this day. |
+| `no_panic` | The checker must rule out the modeled traps on the allowed inputs. |
+| `fn advance` with no bang or capability parameters | The function cannot print or mutate the caller's storage. |
+| `spec advance` | On the reference domain the answer must agree with the separately written formula. |
+
+**Try to break it.** Change only `seconds + 60` to `seconds + 59`. Each guarantee in the function signature still holds. The specification now fails at midnight, when the answer is 59 and the formula gives 60. Changing `main` to pass `86400` instead makes the program fail at compile time. These are different mistakes.
+
+All five Rue examples on this page are complete files. Run them together with `python3 review.py` or follow the [guided review](REVIEW.md). To run one without building a compiler, save it as `example.ruex` and run `python3 oracle.py example.ruex` from `experiments/contracts`. This independent interpreter exercises the chosen inputs. Use [the compiler](README.md#try-it) for static checking and [the verification commands](#what-counts-as-evidence) for the behavior claim.
+
+## Values, evaluation and panic
+
+A file declares its types, then one or more functions, then any specifications. Top-level names are unique. Functions can call later definitions, themselves and each other. Checking a library needs no entry point.
+
+* `u64` is an unsigned integer from 0 through 18446744073709551615 inclusive. Literals are decimal. An out-of-range literal is a source error. Each arithmetic operation checks its **own** result. For instance, `(0 - 1) + 1` fails at the subtraction. Division rounds down. Remainder satisfies `x = (x / y) * y + x % y` for positive `y`.
+* Evaluate operands, arguments and initializers once, left to right. A block runs its statements in order and yields its last expression. A `let` binding is immutable and visible after its initializer to the end of that block. A new binding cannot shadow a live one.
+* A comparison operates on two words and occurs in a condition or predicate. It has no first-class Boolean result. `if` evaluates its condition and exactly one arm. Both arms must produce the same type. Only the outer function block allows a guard of the form `if condition { return expression; }`. Its false path is the rest of the function.
+* Overflow, underflow, division or remainder by zero, out-of-bounds access and a numeric byte write above 255 cause a panic. The native runner preserves earlier output, diagnoses the first fault and exits 101. There is no catch, resumption or unwinding.
+
+**`no_panic` is independent of `!`.** An unmarked arithmetic function may panic without touching any external resource. A function may write output and still be panic-free. Neither annotation promises termination, sufficient stack or memory, or successful operating-system I/O.
+
+## Contracts and branch facts
+
+<!-- run: 42 -->
+```rue
+fn divide(n: u64, d: u64) -> u64 no_panic requires d != 0 {
+    n / d
+}
+
+fn average_or_zero(total: u64, count: u64) -> u64 no_panic {
+    if count == 0 { return 0; }
+    divide(total, count)
+}
+
+fn main() -> u64 no_panic { average_or_zero(126, 3) }
+```
+
+This prints 42. After the guard, `count` is in the interval [1, 2⁶⁴ − 1]. That fact discharges the call's obligation. Delete the guard and the call fails checking. Delete `divide`'s precondition and its own division fails checking.
+
+1. A `requires` clause narrows a `u64` parameter. An `ensures` clause narrows a `u64` result on normal return. Clauses on one value intersect. Empty intersections are illegal. In declarations `!=` may exclude only 0 or 2⁶⁴ − 1, keeping the set an exact interval. In program conditions `!=` can compare arbitrary words.
+2. On each reachable call the caller establishes the callee's preconditions, even in functions allowed to panic. The caller can use the declared guarantees, including on recursive calls. A `no_panic` caller additionally needs a `no_panic` callee. The checker checks every definition, including unused ones.
+3. Branch facts apply only on their paths. For instance, `if a < b { b - a } else { a - b }` can never underflow. The checker tracks selected relations on stable values. Two calls with identical arguments do not establish identity. Save a result in a local if later checks depend on it.
+4. Static analysis is conservative. The compiler can reject a mathematically safe expression such as `x - (x / 2)` for unrestricted `x` in a `no_panic` function. A failed proof is a reason to investigate. A concrete counterexample carries stronger information.
+
+## Data and expected failure
+
+<!-- run: 1439 -->
+```rue
+struct Time { hour: u64 < 24, minute: u64 < 60 }
+enum Reading { Valid(Time), Invalid }
+
+fn read_time(h: u64, m: u64) -> Reading no_panic {
+    if h >= 24 { return Reading.Invalid; }
+    if m >= 60 { return Reading.Invalid; }
+    Reading.Valid(Time { hour: h, minute: m })
+}
+
+fn minutes(t: Time) -> u64 no_panic ensures result < 1440 {
+    t.hour * 60 + t.minute
+}
+
+fn main() -> u64 no_panic {
+    match read_time(23, 59) {
+        Reading.Valid(t) => { minutes(t) },
+        Reading.Invalid => { 0 }
+    }
+}
+```
+
+This prints 1439. The call `read_time(24, 0)` would instead yield `Reading.Invalid`. Bad input is represented by an ordinary value. The caller chooses what to do with it.
+
+A `struct` is a named, immutable, copyable value with 1–16 ordered `u64` fields. A field may have one bound. Construction must supply every field in declaration order and establish every bound, even without `no_panic`. Projection gives the declared guarantee. Different names define distinct types even with identical fields.
+
+An `enum` has 1–16 named variants. Each carries nothing, one optionally bounded `u64`, or one earlier record. Construction checks the payload. `match` evaluates its subject once and runs the arm for its tag. Write each variant exactly once, bind any payload to a fresh name, and return the same type in every arm. An added variant therefore exposes missing cases. A program can still bind and ignore an enum value.
+
+## One generic parameter
+
+<!-- run: 28 -->
+```rue
+fn choose<T>(flag: u64, a: T, b: T) -> T no_panic {
+    if flag == 0 { a } else { b }
+}
+
+fn main() -> u64 no_panic {
+    let divisor = choose(1, 2, 3);
+    84 / divisor
+}
+```
+
+The result is 28. A generic function has one type parameter that occurs in at least one input. The arguments determine a single consistent substitution. An opaque `T` can be copied, selected and forwarded. The body cannot inspect its fields, do arithmetic on it or construct a fresh `T`. A normal return of type `T` therefore comes from a `T` argument. Here both candidates are positive, so division is safe even if the implementation of `choose` changes.
+
+## Mutation, borrowing and the bang
+
+<!-- run: 1 -->
+```rue
+fn record!(inout log: Buffer<u64>, t: u64) -> u64 no_panic {
+    log.push!(t);
+    log.len()
+}
+
+fn late(borrow log: [u64]) -> u64 no_panic ensures result <= log.len() {
+    log.count_where(|t| t >= 720)
+}
+
+fn main() -> u64 no_panic {
+    let mut log: Buffer<u64> = [];
+    let first = record!(inout log, 719);
+    let second = record!(inout log, 720);
+    late(borrow log)
+}
+```
+
+This counts one reading at or after noon. `record!` needs a bang because it can change storage supplied by its caller. `main` owns that storage privately. Its own signature can stay plain. The call site still spells `record!`.
+
+| Form | Rule |
+| --- | --- |
+| `let times: [u64] = [719, 720];` | Fixed, immutable local array. It may be empty. |
+| `let mut log: Buffer<u64> = [];` | Growable owner, initially empty. Only `push!` and `set!` mutate it. |
+| `borrow log` | Read-only view for a call. Readers can overlap and forward the view. |
+| `inout log` | Exclusive access to a buffer for the whole call, including evaluation of other arguments. |
+| `log[i]` | Copy the element at zero-based index `i`. The index must be below the current length. |
+| `log.set!(i, value);` | Evaluate index and value in order, check the index, then replace one element. |
+| `log.count_where(\|t\| t >= 720)` | Visit each element once in order. Count the true comparisons. Hold a shared view throughout the predicate. |
+
+An element is a word, record or enum. Owners and views cannot escape a block or call, become fields, or instantiate generics. No operation shrinks a buffer. A saved length can establish a lower bound after growth. It cannot provide a current upper bound. A `no_panic` read needs evidence about the **same** collection. One additional result clause, `ensures result <= log.len()`, can refer to a borrowed input slice.
+
+The call `record!(inout log, log.len())` conflicts with its own exclusive access. Bind the length first. A method such as `log.push!(log[0]);` may read its receiver during argument evaluation if the index is valid. It cannot mutate the receiver through a nested call. Types, effect permissions and access conflicts are checked even in unreachable code.
+
+## Console and entry points
+
+A function may accept `borrow out: Console` as its first parameter. Only the entry point receives this authority from the runner. Other functions can forward it with `borrow out`. A plain function may forward it to another plain function. To print, write or call a console writer, the enclosing function must also carry `!`. A function with `inout` requires `!`. Every bang needs a console or an `inout` parameter, and calls must match the declared spelling.
+
+`out.print!(n);` emits decimal digits and a newline. `out.write!(n);` emits one byte. `out.write!("ok\n");` accepts printable ASCII with escapes `\n`, `\r`, `\t`, `\"` and `\\`. These literals are specific to byte output. See the [report](samples/report.ruex) and [division command](samples/divide.ruex).
+
+An executable needs `main` returning `u64`. With only the optional console parameter, the runner prints the return value and a newline. A stream entry adds `borrow input: [u64]` after any console. It receives stdin as one word per byte. Its return value becomes the process exit status for 0–255, or 1 above that, with no implicit print. The native runner caps input at 16 MiB.
+
+## Compact grammar
+
+`?` means optional, `*` zero or more and `+` one or more. `list(X)` denotes one or more comma-separated items. Names such as `recordName`, `enumName` and `typeParam` refer to declarations in scope. This outlines the forms above. Scope, typing and contract rules still apply.
+
+```text
+file       = (record | enum)* function+ spec*
+record     = "struct" name "{" list(name ":" "u64" bound?) "}"
+enum       = "enum" name "{" list(name ("(" ("u64" bound? | recordName) ")")?) "}"
+function   = "fn" name "!"? ("<" name ">")? "(" list(param)? ")" "->" valueType
+             "no_panic"? ("requires" name bound)*
+             ("ensures" "result" (bound | "<=" name ".len()"))* body
+param      = name ":" valueType | "borrow" name ":" ("Console" | "[" element "]")
+           | "inout" name ":" "Buffer" "<" element ">"
+valueType  = element | typeParam
+element    = "u64" | recordName | enumName
+bound      = cmp decimal
+cmp        = "==" | "!=" | "<" | "<=" | ">" | ">="
+body       = "{" (statement | guard)* expr "}"
+guard      = "if" condition "{" "return" expr ";" "}"
+block      = "{" statement* expr "}"
+statement  = binding ";" | output ";" | mutation ";"
+binding    = "let" name "=" expr
+           | "let" name ":" "[" element "]" "=" "[" list(expr)? "]"
+           | "let" "mut" name ":" "Buffer" "<" element ">" "=" "[" "]"
+output     = name "." ("print!" "(" expr ")" | "write!" "(" (expr | string) ")")
+mutation   = name "." ("push!" "(" expr ")" | "set!" "(" expr "," expr ")")
+condition  = expr cmp expr
+expr       = product (("+" | "-") product)*
+product    = projection (("*" | "/" | "%") projection)*
+projection = atom ("." name)*
+atom       = decimal | name | "(" expr ")" | constructor | collectionRead
+           | name "!"? "(" list(argument)? ")"
+           | "if" condition block "else" block
+           | "match" expr "{" list(pattern "=>" block) "}"
+argument   = expr | "borrow" name | "inout" name
+constructor = recordName "{" list(name ":" expr) "}"
+            | enumName "." name ("(" expr ")")?
+pattern    = enumName "." name ("(" name ")")?
+collectionRead = name ("[" expr "]" | ".len()" | ".count_where(" "|" name "|" condition ")")
+spec       = "spec" name ("over" "[" list(decimal) "]" "through" decimal)?
+             "{" (record | enum)* function+ "}"
+```
+
+Operators at the same precedence associate left. Names are case-sensitive and match `[A-Za-z_][A-Za-z0-9_]*`, excluding [reserved words](native/arena.ruex). Space, tab, CR and LF separate tokens. `//` begins a comment through LF or end of file. The [scanner](native/scan.ruex), [signature parser](native/signature.ruex) and [body parser](native/body.ruex) give the exact token and punctuation rules.
+
+## What counts as evidence
+
+A `spec` contains a separate program with its own names, including a function with the target name. Up to eight specs may follow the production functions, one per target. Both targets require `no_panic`. The implementation must accept the reference's whole domain and provide at least its result guarantees. Ordinary compilation checks these obligations and leaves the reference out of the executable.
+
+For scalar comparisons the target has only `u64` inputs and result, with no console. The reference's input intervals define the Cartesian product to compare. A stream specification such as `spec main over [10, 65] through 3` covers every string of zero to three bytes over that alphabet. The alphabet must be nonempty with distinct byte values. The two stream entries must agree on console and bang. Compare both output bytes and exit status.
+
+| Question | Evidence | What can still go wrong |
+| --- | --- | --- |
+| Can a caller rely on the signature? | [Contract checks](native/verify.ruex) and [guard tests](test_contracts.py) | The checker can miss a proof or have a bug. The clock’s range still permits every second in the day. |
+| Can a function use that resource? | [Type and access checks](native/resolve.ruex), [console tests](test_effects.py) and [borrow tests](test_buffers.py) | Authority to write does not guarantee successful I/O. |
+| Does the program agree with the reference? | [Finite verification](README.md#executable-specifications-in-source) and [mutation tests](test_specs.py) | The reference or chosen domain can be wrong. Inspect the domain, especially the stream alphabet. |
+| Does a mathematical law hold for all allowed inputs? | [Lean proofs and replay](formal/README.md) for the extracted, pure, call-free scalar subset | The parser, native code generation, full type system and resource behavior remain outside the proof. |
+
+To review the clock, start with [its source](samples/seconds.ruex), [mathematical law](formal/RueGold/Laws.lean) and [compiled bytecode proof](formal/examples/clock-plan/Proof.lean). Decide first whether the formula and domain capture the behavior you want. That decision is the part a successful verification run cannot make for you.

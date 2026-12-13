@@ -1,0 +1,60 @@
+# How to review experimental Rue
+
+Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
+
+**The first thing to review is the claim.** Picture a 24-hour clock with no dates, time zones or leap seconds. Given any second since midnight, advance exactly one minute, retaining the seconds. The input and output must each lie between 0 and 86,399 inclusive. A valid call must finish without a panic. If that isn't the intended behavior, even a flawless proof of it gives you the wrong program.
+
+## 1. See a mistake that passes the type checker
+
+Open [clock.html](clock.html) locally in a browser. It works offline. Select **Change 60 to 59**. The demo changes one byte of the actual word code, then runs every second of the day with a small JavaScript interpreter. Try midnight and 23:59:00. The same faulty program gets one answer wrong and the other right.
+
+| Input | Expected | With the error | Why |
+| --- | --- | --- | --- |
+| 00:00:00 | 00:01:00 | 00:00:59 | The addition is off by one. |
+| 23:58:59 | 23:59:59 | 23:59:58 | Last input that takes the addition branch. |
+| 23:59:00 | 00:00:00 | 00:00:00 | The other branch subtracts 86,340. |
+| 23:59:59 | 00:00:59 | 00:00:59 | Testing only the program's `main` would miss the bug. |
+
+All 86,400 answers are still in range. Only 60 are right.
+
+## 2. Check the source yourself
+
+Run these commands in the directory containing [review.py](review.py), which is `experiments/contracts` in the repository. The first command uses only the Python 3.9+ standard library.
+
+```sh
+python3 review.py
+```
+
+Expect the five examples to return `59 42 1439 28 1`. The script checks the [clock implementation and its independent Rue specification](samples/seconds.ruex) on every input. Its third calculation splits time into minutes and seconds, advances the minute modulo 1,440, then puts the pieces back together. It also checks that the one-second mutation fails at midnight. This is a test of the source through a Python interpreter. You can read the whole calculation in `quick()`.
+
+## 3. Replay the proof without building Rue
+
+Use [Lean](https://lean-lang.org/install/) with Lake and the toolchain in [lean-toolchain](formal/lean-toolchain). With `elan` installed, the first run can download Lean 4.33.1. On Linux or macOS, run the following command.
+
+```sh
+python3 review.py --lean
+```
+
+This repeats the source checks, independently reconstructs the [60-byte package](formal/examples/clock-plan/claim.json) and checks the proof with the Lean kernel. Then the script makes the same single-byte change in a temporary copy. **Expect a pass for the original and rejection of the changed bytes.** The command exits unsuccessfully if the changed program is accepted.
+
+Three short passages are worth reading.
+
+1. [`Laws.clock`](formal/RueGold/Laws.lean) says exactly what answer to expect. Read the domain in `Laws.advance` too. `Fits` checks the argument count and bounds. The witness `inhabited` rules out vacuous success on an empty domain.
+2. [`Replay.exact_answer`](formal/examples/clock-plan/Proof.lean) says that the literal bytes in `code` decode and execute to that answer for every valid input. `Replay.agrees` covers the separate Rue reference. `Replay.emitted` pins the exact bytes to the proved lowering.
+3. [`Plan.bytes_safe`](formal/RueGold/Plan.lean) is the general theorem behind that result. Even an executed division by zero would prevent the required successful return.
+
+The proof starts at the extracted scalar expression. A reviewer still trusts the extraction, the local checker and the chosen mathematical specification. To review someone else's change, keep your own checked-out copy of the verifier and Lean project. Supply the source and claim you intend to review. The [consumer](formal/CARRY.md) regenerates the proof and assembly locally. It never runs code supplied in a package.
+
+## 4. Rebuild from the repository
+
+This step needs the full checkout, x86-64 Linux, `cc` and the repository's [Rue setup](README.md#try-it). It also runs the earlier steps.
+
+```sh
+python3 review.py --full
+```
+
+Set `RUE` to the absolute path of your built original Rue compiler, or let the repository select it. To reuse a seed, add `--seed /path/to/ruex`. The rebuild must produce identical compiler binaries across the last two generations. The examples must agree across both native backends and the seed. Finally the compiler must reproduce every file of the clock package from source. The verified word code and its separate x86-64 translation must both pass exhaustive clock comparison.
+
+**Where confidence stops.** The Lean proofs cover a pure, call-free scalar subset. The whole parser, type checker, native renderer, assembler and ABI remain outside that proof. No amount of clock testing proves them correct in general. The [extended audit](formal/CARRY.md#reproduce-the-experiments) checks additional functions, first faults, the proof's axiom dependencies and deliberately tampered packages.
+
+The normal compiler retains its runtime checks. Proof-carrying compilation is a separate, opt-in experiment.

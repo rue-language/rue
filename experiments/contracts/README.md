@@ -1,5 +1,7 @@
 # Experimental Rue compiler
 
+**Start here.** Read [the language reference](LANGUAGE.md) for five complete programs and a compact grammar. Follow [the guided review](REVIEW.md) to check the claims yourself. From this directory `python3 review.py` runs the examples and a clock mutation test with only Python. Open [clock.html](clock.html) locally to try the error interactively. Add `--lean` to the Python command to replay the [proof-carrying clock program](formal/CARRY.md) without building a Rue compiler.
+
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
 
 The **[executable Lean specification](formal/README.md)** gives a precise meaning to checked scalar expressions. It proves the [clock implementation and its embedded specification](formal/examples/Clock.lean) agree on every allowed input, and proves exact laws for unsigned distance and saturating multiplication over all pairs of words. Lean is optional and runs separately from normal compilation.

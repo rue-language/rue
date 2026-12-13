@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rue · A minute after midnight</title>
+<style>
+* {box-sizing:border-box}
+:root {--ink:#112f2e;--muted:#486360;--paper:#faf9f4;--line:#ccd8d2;--accent:#006d5c;--warn:#aa351e}
+body {margin:0;font:16px/1.55 system-ui,sans-serif;color:var(--ink);background:var(--paper)}
+main {width:min(950px,92%);margin:30px auto 64px}
+header, .spread {display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+header {border-bottom:1px solid var(--line);padding-bottom:14px;font-weight:600}
+b.logo {font:italic bold 36px Georgia,serif;letter-spacing:-2px}
+small, .label {font:600 12px/1.5 ui-monospace,monospace;letter-spacing:1.35px;text-transform:uppercase}
+h1,h2 {font:normal clamp(35px,5.6vw,58px)/1.08 Georgia,serif;letter-spacing:-.035em;margin:30px 0 10px}
+h2 {font-size:30px}
+p {margin:8px 0 17px;max-width:76ch}
+a {color:var(--accent);text-underline-offset:3px}
+button,input {font:inherit;color:inherit}
+button {font-size:14px;font-weight:600;padding:8px 12px;border-radius:5px;border:1px solid #99b2aa;background:#fff;cursor:pointer}
+button:hover {border-color:var(--accent);color:var(--accent)}
+button[aria-pressed=true] {color:#fff;border-color:var(--accent);background:var(--accent)}
+#bad[aria-pressed=true] {background:var(--warn);border-color:var(--warn)}
+input[type=range] {width:100%;accent-color:var(--accent);margin:16px 0;cursor:pointer}
+.panel {border:1px solid var(--line);border-radius:14px;background:white;margin:24px 0;overflow:hidden}
+.pad {padding:22px 26px}
+.titles {display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap}
+.numbers, .split {display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+.numbers {padding:22px 26px;background:#113d37;color:#fff}
+.numbers small {color:#a3dcca}
+.numbers output {font:500 clamp(22px,4.25vw,42px)/1.4 ui-monospace,monospace;display:block;letter-spacing:-.05em}
+#actual {color:#aef6cf}
+#actual.missed {color:#ffb19a}
+#input {border:1px solid #a8bfba;border-radius:5px;padding:5px;width:105px;font:18px ui-monospace,monospace}
+#results {border-top:1px solid var(--line);background:#edf7f0;color:#045946}
+#results.fail {background:#fff1e9;color:#972f19}
+#results p {margin:4px 0 0}
+.split {grid-template-columns:1fr 1fr}
+.split div {min-width:0}
+pre {font:14px/1.65 ui-monospace,monospace;padding:14px;background:#eaf0ed;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere}
+code {font: .93em ui-monospace, monospace}
+mark {background:#ccedd8;border-radius:3px;padding:0 2px}
+mark.fail {background:#ffd4c2}
+details {margin:22px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:13px 0}
+summary {cursor:pointer;font-weight:600}
+.links {display:flex;gap:14px;flex-wrap:wrap}
+@media (max-width:660px) {
+ .split {grid-template-columns:1fr;gap:0}
+ .numbers {grid-template-columns:1fr;padding:15px 18px;gap:6px}
+ .numbers>div {display:flex;justify-content:space-between;align-items:center}
+ .pad {padding:16px}
+ .titles {gap:10px}
+ small,.label {font-size:11px}
+ button {padding:7px}
+ main {margin-top:14px}
+}
+</style>
+<main>
+<header><b class="logo">Rue</b><small>Language experiment &nbsp; / &nbsp; 01</small></header>
+<h1>What counts as a minute?</h1>
+<p>A clock should advance by 60 seconds, wrapping at midnight. Change one byte in the compiled program. Its answers still fit in a day. Do they still tell the right time?</p>
+<noscript>This offline experiment requires JavaScript. The Python and Lean commands below work independently.</noscript>
+<section class="panel" aria-label="Clock experiment">
+ <div class="pad titles">
+  <span class="label">Word code · 60 bytes</span>
+  <div><button id="good" aria-pressed="true">Original</button> <button id="bad" aria-pressed="false">Change 60 to 59</button></div>
+ </div>
+ <div class="numbers" aria-live="polite">
+  <div><small>Input</small><output id="before"></output></div>
+  <div><small>Expected</small><output id="expected"></output></div>
+  <div><small>Program</small><output id="actual"></output></div>
+ </div>
+ <div class="pad">
+  <div class="spread">
+   <label>Second of day &nbsp;<input type="number" min="0" max="86399" value="0" id="input"></label>
+   <div><button data-t="0">Midnight</button> <button data-t="86339">23:58:59</button> <button data-t="86340">23:59:00</button> <button data-t="86399">23:59:59</button></div>
+  </div>
+  <input aria-label="Input time" id="slide" type="range" min="0" max="86399" value="0">
+  <div id="trace"></div>
+ </div>
+ <div class="pad" id="results" aria-live="polite"><strong id="count">Checking every second…</strong><p id="note"></p></div>
+</section>
+<div class="split">
+ <div><small>01 &nbsp; Rue implementation</small>
+<pre>if seconds &gt;= 86340 {
+    seconds - 86340
+} else {
+    seconds + <mark id="add">60</mark>
+}</pre></div>
+ <div><small>02 &nbsp; Independent law</small>
+<pre>(seconds + 60) % 86400</pre>
+<p>The result must be in range and exactly one minute ahead. Try 23:59:00 with the error enabled. The subtraction branch still works.</p></div>
+</div>
+<details>
+ <summary>Inspect the bytes this page runs</summary>
+ <p>This standalone page decodes the clock’s stack instructions in JavaScript. Byte 49 is the first byte of an eight-byte literal. The two arithmetic instructions are subtraction at 37 and addition at 57. The range of inputs is 0 through 86,399.</p>
+ <pre id="hex"></pre>
+ <p>The browser checks every input. It does not run Lean or execute the native assembly. The commands below check the actual Rue source and replay the proof independently.</p>
+</details>
+<h2>Check it yourself</h2>
+<p>From <code>experiments/contracts</code> on the experimental branch, the first command needs only Python 3.9+. The second adds the pinned Lean toolchain. It checks the original bytes and makes sure the kernel rejects the same one-byte change.</p>
+<pre>python3 review.py
+python3 review.py --lean</pre>
+<p>The Lean proof covers the extracted expression and its compiled word code. The source parser and final x86-64 translation are tested separately.</p>
+<div class="links">
+ <a href="https://github.com/rue-language/rue/blob/experiment/panic-contracts/experiments/contracts/LANGUAGE.md">Language guide</a>
+ <a href="https://github.com/rue-language/rue/blob/experiment/panic-contracts/experiments/contracts/samples/seconds.ruex">Clock source</a>
+ <a href="https://github.com/rue-language/rue/blob/experiment/panic-contracts/experiments/contracts/formal/examples/clock-plan/Proof.lean">Lean certificate</a>
+</div>
+</main>
+<script>
+"use strict";
+// review.py binds this copy to formal/examples/clock-plan/code.hex.
+const original = "020000000000000000014451010000000000250200000000000000000144510100000000001100020000000000000000013c00000000000000100000";
+const code = Uint8Array.from(original.match(/../g), b => parseInt(b,16));
+const ui = id => document.getElementById(id);
+const day = 86400;
+const time = s => [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(n => String(n).padStart(2,"0")).join(":");
+// Decode the small instruction subset used here. This demonstration
+// uses exact JS integers for this clock's small operands and results.
+function decode() {
+  let pc = 0;
+  function block() {
+    const ops = [];
+    for (;;) {
+      const opcode = code[pc++];
+      if (opcode === 0) return ops;
+      if (opcode === 1 || opcode === 2) {
+        const n = Number(new DataView(code.buffer).getBigUint64(pc,true));
+        pc += 8;
+        if (!Number.isSafeInteger(n) || (opcode === 2 && n !== 0)) throw Error("Invalid clock operand");
+        ops.push({opcode,n});
+      } else if (opcode === 37) ops.push({opcode,yes:block(),no:block()});
+      else if (opcode === 16 || opcode === 17) ops.push({opcode});
+      else throw Error("Unexpected clock instruction");
+    }
+  }
+  const ops = block();
+  if (pc !== code.length) throw Error("Trailing instructions");
+  return ops;
+}
+function run(ops,t) {
+  const stack = [];
+  function execute(block) {
+    for (const op of block) {
+      if (op.opcode === 1) stack.push(op.n);
+      else if (op.opcode === 2) stack.push(t);
+      else {
+        const b = stack.pop(), a = stack.pop();
+        if (op.opcode === 37) execute(a >= b ? op.yes : op.no);
+        else stack.push(op.opcode === 16 ? a+b : a-b);
+      }
+    }
+  }
+  execute(ops);
+  if (stack.length !== 1 || !Number.isSafeInteger(stack[0])) throw Error("Invalid clock result");
+  return stack[0];
+}
+let program;
+function show(n) {
+  const t = Math.min(day-1,Math.max(0,Math.trunc(Number(n) || 0)));
+  const actual = run(program,t), expected = (t+60)%day;
+  ui("input").value = ui("slide").value = t;
+  ui("before").textContent = time(t);
+  ui("expected").textContent = time(expected);
+  ui("actual").textContent = time(actual);
+  ui("actual").classList.toggle("missed",actual !== expected);
+  ui("trace").textContent = (t >= 86340 ? t+" − 86340" : t+" + "+code[49])+" = "+actual+" seconds. "+
+    (actual === expected ? "This input agrees." : "The clock is one second slow.");
+}
+function choose(bad) {
+  code[49] = bad ? 59 : 60;
+  ui("add").textContent = code[49];
+  ui("add").classList.toggle("fail",bad);
+  ui("bad").setAttribute("aria-pressed",String(bad));
+  ui("good").setAttribute("aria-pressed",String(!bad));
+  program = decode();
+  let wrong = 0, outside = 0;
+  for (let t=0;t<day;t++) {
+    const v = run(program,t);
+    if (v !== (t+60)%day) wrong++;
+    if (v < 0 || v >= day) outside++;
+  }
+  ui("results").classList.toggle("fail",wrong !== 0);
+  ui("count").textContent = (day-wrong).toLocaleString("en-US")+" of 86,400 answers match the law.";
+  ui("note").textContent = (day-outside).toLocaleString("en-US")+" answers stay in range. "+
+    (wrong ? wrong.toLocaleString("en-US")+" are wrong." : "Every second advances by one minute.");
+  ui("hex").textContent = Array.from(code,(b,i) => (i%10 === 0 ? (i ? "\n" : "")+String(i).padStart(2,"0")+"  " : " ")+b.toString(16).padStart(2,"0")).join("");
+  show(ui("input").value);
+}
+ui("slide").oninput = e => show(e.target.value);
+ui("input").onchange = e => show(e.target.value);
+ui("good").onclick = () => choose(false);
+ui("bad").onclick = () => choose(true);
+document.querySelectorAll("[data-t]").forEach(b => b.onclick = () => show(b.dataset.t));
+choose(false);
+</script>
+</html>
