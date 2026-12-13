@@ -1,0 +1,22 @@
+name = "rue-design"
+defaultTargets = ["Design", "rue-run", "rue-check", "rue-policy", "rue-sensor"]
+
+[[lean_lib]]
+name = "Design"
+roots = ["Machine", "Wire", "Ownership", "Rules", "Sensor", "Echo", "OwnershipCheck", "EchoCheck"]
+
+[[lean_exe]]
+name = "rue-run"
+root = "Run"
+
+[[lean_exe]]
+name = "rue-check"
+root = "Check"
+
+[[lean_exe]]
+name = "rue-policy"
+root = "Policy"
+
+[[lean_exe]]
+name = "rue-sensor"
+root = "Sensor"

@@ -1,0 +1,420 @@
+import Std
+
+/-! Executable dynamic semantics of Rue's structured ownership experiment.
+
+This machine starts at a typed instruction tree with explicit cleanup. Locals
+are distinct within a function. An owner carries heap identities, never the
+contents of the buffers. A projection and a borrow therefore see the same
+storage as their source. The separate static checks decide when these
+operations are allowed. A trap retains earlier output and releases and
+does not unwind. Resource exhaustion is a different outcome. -/
+namespace RueMachine
+
+inductive Value where
+  | atom (n : Nat)
+  | buffer (id : Nat)
+  | input (xs : Array Nat)
+  | record (fields : List (String × Value))
+  deriving Repr
+
+mutual
+  /-- Resources of a value in declaration order, recursively. -/
+  def Value.ids : Value → List Nat
+    | .atom _ | .input _ => []
+    | .buffer id => [id]
+    | .record fs => fieldIds fs
+  def fieldIds : List (String × Value) → List Nat
+    | [] => []
+    | (_,v) :: rest => v.ids ++ fieldIds rest
+end
+
+inductive Op where
+  | add | sub | mul | div | rem | lt | le | gt | ge | eq | ne
+  deriving Repr
+
+inductive Instr where
+  | lit (d : String) (n : Nat)
+  | new (d : String)
+  | copy (d x : String)
+  | move (d x : String)
+  | pack (d : String) (fields : List (String × String))
+  | project (d x field : String)
+  | len (d x : String)
+  | read (d x i : String)
+  | bin (d : String) (op : Op) (x y : String)
+  | call (d f : String) (args : List String)
+  | assign (x y : String)
+  | push (x y : String)
+  | put (x i y : String)
+  | out (x : String)
+  | drop (x : String)
+  | branch (x : String) (yes no : List Instr)
+  | loop (i lo hi : String) (body : List Instr)
+  | ret (x : String)
+  deriving Repr
+
+structure Param where
+  borrow : Bool
+  name : String
+  deriving Repr
+
+structure Fn where
+  params : List Param
+  body : List Instr
+  deriving Repr
+
+abbrev Program := List (String × Fn)
+
+structure Cell where
+  val : Value
+  borrowed : Bool := false
+  deriving Repr
+
+abbrev Store := List (String × Cell)
+
+structure State where
+  locals : Store := []
+  -- Allocating always appends. A released slot cannot alias a later buffer.
+  heap : Array (Option (Array Nat)) := #[]
+  output : Array Nat := #[]
+  drops : Array Nat := #[]
+  fuel : Nat := 2000000
+  deriving Repr
+
+inductive Fault where
+  | trap
+  | budget
+  | invalid (reason : String)
+  deriving Repr
+
+abbrev Run := EStateM Fault State
+abbrev Block := List Instr → Run (Option Value)
+
+def tick : Run Unit := do
+  let s ← get
+  match s.fuel with
+  | 0 => throw .budget
+  | n+1 => set {s with fuel := n}
+
+def lookup (x : String) : Run Cell := do
+  let some c := (← get).locals.lookup x | throw (.invalid s!"dead or unbound local {x}")
+  return c
+
+def erase (x : String) (ls : Store) : Store := ls.filter (fun kv => kv.1 != x)
+
+def save (d : String) (v : Value) (borrowed := false) : Run Unit :=
+  modify fun s => {s with locals := (d, ⟨v, borrowed⟩) :: erase d s.locals}
+
+def atom (x : String) : Run Nat := do
+  let .atom n := (← lookup x).val | throw (.invalid "expected scalar")
+  return n
+
+/-- Value contexts transfer owners and snapshot scalars and plain records.
+Borrowing a scalar permits returning a copy of it. -/
+def consume (x : String) : Run Value := do
+  let c ← lookup x
+  if !c.val.ids.isEmpty then
+    if c.borrowed then throw (.invalid s!"consumed loan {x}")
+    modify fun s => {s with locals := erase x s.locals}
+  return c.val
+
+def allocate (d : String) : Run Unit := do
+  let s ← get
+  set {s with heap := s.heap.push (some #[])}
+  save d (.buffer s.heap.size)
+
+def live (id : Nat) : Run (Array Nat) := do
+  let some (some xs) := (← get).heap[id]? | throw (.invalid "buffer is not live")
+  return xs
+
+def release (id : Nat) : Run Unit := do
+  let _ ← live id
+  modify fun s => {s with heap := s.heap.setIfInBounds id none, drops := s.drops.push id}
+
+def releaseAll : List Nat → Run Unit
+  | [] => pure ()
+  | id :: rest => do
+    release id
+    releaseAll rest
+
+def dropValue (v : Value) : Run Unit := releaseAll v.ids.reverse
+
+def contents (x : String) : Run (Array Nat) := do
+  match (← lookup x).val with
+  | .input xs => return xs
+  | .buffer id => live id
+  | _ => throw (.invalid "expected collection")
+
+def update (x : String) (index : Option Nat) (n : Nat) : Run Unit := do
+  let ⟨.buffer id, false⟩ ← lookup x | throw (.invalid "expected mutable buffer")
+  let xs ← live id
+  let ys ← match index with
+    | none => pure (xs.push n)
+    | some i => do
+      if i ≥ xs.size then throw .trap
+      pure (xs.setIfInBounds i n)
+  modify fun s => {s with heap := s.heap.setIfInBounds id (some ys)}
+
+def maxWord := 18446744073709551615
+
+def checked (n : Nat) : Run Nat := if n ≤ maxWord then pure n else throw .trap
+
+def bit (b : Bool) : Run Nat := pure (if b then 1 else 0)
+
+def binary (op : Op) (a b : Nat) : Run Nat :=
+  match op with
+  | .add => checked (a+b)
+  | .sub => if b ≤ a then pure (a-b) else throw .trap
+  | .mul => checked (a*b)
+  | .div => if b = 0 then throw .trap else pure (a/b)
+  | .rem => if b = 0 then throw .trap else pure (a%b)
+  | .lt => bit (a < b)
+  | .le => bit (a ≤ b)
+  | .gt => bit (a > b)
+  | .ge => bit (a ≥ b)
+  | .eq => bit (a == b)
+  | .ne => bit (a != b)
+
+/-- The loop bounds are values before the first iteration. Every iteration
+costs fuel even if its body is empty. A return exits every enclosing block. -/
+def iterate (body : Nat → Run (Option Value)) (start : Nat) : Nat → Run (Option Value)
+  | 0 => pure none
+  | count + 1 => do
+    tick
+    if let some v ← body start then return some v
+    iterate body (start + 1) count
+
+def enter (f : Fn) (args : List String) : Run Store := do
+  if f.params.length != args.length then throw (.invalid "arity mismatch")
+  let cells ← (f.params.zip args).mapM fun (param, x) => do
+    let v ← if param.borrow then do pure (← lookup x).val else consume x
+    pure (param.name, Cell.mk v param.borrow)
+  -- Save the caller only after the argument transfers.
+  let old := (← get).locals
+  modify fun s => {s with locals := cells}
+  return old
+
+def invoke (child : Block) (f : Fn) (args : List String) : Run Value := do
+  let old ← enter f args
+  let some result ← child f.body | throw (.invalid "missing return")
+  modify fun s => {s with locals := old}
+  return result
+
+def step (p : Program) (child : Block) (op : Instr) : Run (Option Value) := do
+  tick
+  match op with
+  | .lit d n => save d (.atom (← checked n))
+  | .new d => allocate d
+  | .copy d x =>
+    let v := (← lookup x).val
+    save d v (!v.ids.isEmpty)
+  | .move d x => save d (← consume x)
+  | .pack d fs =>
+    let values ← fs.mapM fun (field, x) => do pure (field, ← consume x)
+    save d (.record values)
+  | .project d x field =>
+    let .record fs := (← lookup x).val | throw (.invalid "expected record")
+    let some v := fs.lookup field | throw (.invalid "unknown field")
+    save d v (!v.ids.isEmpty)
+  | .len d x => save d (.atom (← contents x).size)
+  | .read d x i =>
+    let some n := (← contents x)[← atom i]? | throw .trap
+    save d (.atom n)
+  | .bin d k x y => save d (.atom (← binary k (← atom x) (← atom y)))
+  | .call d name args =>
+    let some f := p.lookup name | throw (.invalid "unknown function")
+    save d (← invoke child f args)
+  | .assign x y => save x (.atom (← atom y))
+  | .push x y => update x none (← atom y)
+  | .put x i y => update x (some (← atom i)) (← atom y)
+  | .out x =>
+    let n ← atom x
+    modify fun s => {s with output := s.output.push n}
+  | .drop x => dropValue (← consume x)
+  | .branch x yes no => return ← child (if (← atom x) == 0 then no else yes)
+  | .loop i lo hi body =>
+    let start ← atom lo
+    let stop ← atom hi
+    return ← iterate (fun n => do save i (.atom n); child body) start (stop-start)
+  | .ret x => return some (← consume x)
+  return none
+
+def sequence (one : Instr → Run (Option Value)) : Block
+  | [] => pure none
+  | op :: rest => do
+    if let some v ← one op then return some v
+    sequence one rest
+
+def eval (p : Program) : Nat → Block
+  | 0 => fun _ => throw .budget
+  | n+1 => sequence (step p (eval p n))
+
+def run (p : Program) (entry : String) (input : Array Nat) : Run Nat := do
+  let some f := p.lookup entry | throw (.invalid "unknown entry")
+  let args ← match f.params with
+    | [] => pure []
+    | [⟨true,x⟩] => do save x (.input input) true; pure [x]
+    | _ => throw (.invalid "bad entry parameters")
+  let .atom n ← invoke (eval p 256) f args | throw (.invalid "expected scalar result")
+  return n
+
+def freed (s : State) (id : Nat) : State :=
+  {s with heap := s.heap.setIfInBounds id none, drops := s.drops.push id}
+
+theorem release_result {s t : State} {id : Nat}
+    (ok : release id s = .ok () t) :
+    (∃ xs, s.heap[id]? = some (some xs)) ∧ t = freed s id := by
+  simp only [release, live, Bind.bind, EStateM.bind, Pure.pure,
+    get, getThe, MonadStateOf.get, EStateM.get, modify, modifyGet, MonadStateOf.modifyGet,
+    EStateM.modifyGet, throw, throwThe, MonadExceptOf.throw] at ok
+  cases e : s.heap[id]? with
+  | none => simp [e, EStateM.throw] at ok
+  | some v =>
+    cases v with
+    | none => simp [e, EStateM.throw] at ok
+    | some xs =>
+      simp [e, EStateM.pure] at ok
+      exact ⟨⟨xs, rfl⟩, ok.symm⟩
+
+theorem freed_at {s : State} {id : Nat} {xs : Array Nat}
+    (h : s.heap[id]? = some (some xs)) : (freed s id).heap[id]? = some none := by
+  have hi := (Array.getElem?_eq_some_iff.mp h).choose
+  simp [freed, hi]
+
+/-- An already released identity cannot be released again. -/
+theorem release_twice {s t : State} {id : Nat} (h : release id s = .ok () t) :
+    release id t = .error (.invalid "buffer is not live") t := by
+  obtain ⟨⟨xs, liveAt⟩, rfl⟩ := release_result h
+  simp [release, live, Bind.bind, EStateM.bind, get, getThe, MonadStateOf.get,
+    EStateM.get, throw, throwThe, MonadExceptOf.throw, EStateM.throw, freed_at liveAt]
+
+/-- The release trace is exact. All children of the record were distinct
+and live, all other slots are untouched, and cleanup itself emits no I/O. -/
+structure Released (s t : State) (ids : List Nat) : Prop where
+  distinct : ids.Nodup
+  existed : ∀ id ∈ ids, ∃ xs, s.heap[id]? = some (some xs)
+  heap : ∀ i, t.heap[i]? = if i ∈ ids then some none else s.heap[i]?
+  trace : t.drops.toList = s.drops.toList ++ ids
+  output : t.output = s.output
+
+theorem releaseAll_effect {s t : State} {ids : List Nat}
+    (ok : releaseAll ids s = .ok () t) : Released s t ids := by
+  induction ids generalizing s with
+  | nil =>
+    change EStateM.Result.ok () s = _ at ok
+    cases ok
+    constructor <;> simp
+  | cons id ids ih =>
+    simp only [releaseAll, Bind.bind, EStateM.bind] at ok
+    cases h : release id s with
+    | error => simp [h] at ok
+    | ok u a =>
+      simp only [h] at ok
+      obtain ⟨⟨xs, liveAt⟩, rfl⟩ := release_result h
+      have tail := ih ok
+      have fresh : id ∉ ids := by
+        intro bad
+        obtain ⟨_, hnone⟩ := tail.existed id bad
+        rw [freed_at liveAt] at hnone
+        cases hnone
+      refine ⟨List.nodup_cons.mpr ⟨fresh, tail.distinct⟩, ?_, ?_, ?_, tail.output⟩
+      · intro i hi
+        rcases List.mem_cons.mp hi with rfl | hmem
+        · exact ⟨xs, liveAt⟩
+        · have hne : id ≠ i := fun e => fresh (e ▸ hmem)
+          simpa [freed, Array.getElem?_setIfInBounds_ne hne] using tail.existed i hmem
+      · intro i
+        rw [tail.heap]
+        by_cases hmem : i ∈ ids
+        · simp [hmem]
+        by_cases e : id = i
+        · subst i
+          simp [fresh, freed_at liveAt]
+        · simp [hmem, Ne.symm e, freed, Array.getElem?_setIfInBounds_ne e]
+      · simp [tail.trace, freed]
+
+/-- Applies to arbitrarily nested aggregates in the interpreter. This
+postcondition is conditional on success. It does not prove that the
+compiler inserted every necessary cleanup or that every program returns. -/
+theorem drop_effect {s t : State} {v : Value}
+    (ok : dropValue v s = .ok () t) : Released s t v.ids.reverse :=
+  releaseAll_effect ok
+
+/-- Every successful allocation creates a new identity, even when the
+heap contains previously released slots. All prior slots are preserved. -/
+theorem allocate_fresh (s : State) (d : String) :
+    ∃ t, allocate d s = .ok () t ∧ t.locals.lookup d = some ⟨.buffer s.heap.size,false⟩ ∧
+      t.heap.size = s.heap.size + 1 ∧ t.heap[s.heap.size]? = some (some #[]) ∧
+      (∀ i, i < s.heap.size → t.heap[i]? = s.heap[i]?) ∧ t.drops = s.drops := by
+  refine ⟨{s with
+    heap := s.heap.push (some #[])
+    locals := (d, ⟨.buffer s.heap.size,false⟩) :: erase d s.locals},
+    rfl, List.lookup_cons_self, by simp, by simp, ?_, rfl⟩
+  intro i hi
+  simp [Array.getElem?_push, hi, Nat.ne_of_lt hi]
+
+theorem release_ready {s : State} {id : Nat} {xs : Array Nat}
+    (h : s.heap[id]? = some (some xs)) : release id s = .ok () (freed s id) := by
+  simp only [release, live, Bind.bind, EStateM.bind, Pure.pure, EStateM.pure,
+    get, getThe, MonadStateOf.get, EStateM.get, h]
+  rfl
+
+theorem releaseAll_ready {s : State} {ids : List Nat} (unique : ids.Nodup)
+    (ready : ∀ id ∈ ids, ∃ xs, s.heap[id]? = some (some xs)) :
+    ∃ t, releaseAll ids s = .ok () t := by
+  induction ids generalizing s with
+  | nil => exact ⟨s, rfl⟩
+  | cons id ids ih =>
+    obtain ⟨fresh, uniq⟩ := List.nodup_cons.mp unique
+    obtain ⟨xs, first⟩ := ready id (by simp)
+    have others : ∀ i ∈ ids, ∃ ys, (freed s id).heap[i]? = some (some ys) := by
+      intro i hi
+      have hne : id ≠ i := fun e => fresh (e ▸ hi)
+      simpa [freed, Array.getElem?_setIfInBounds_ne hne] using ready i (List.mem_cons_of_mem _ hi)
+    obtain ⟨t, ht⟩ := ih uniq others
+    exact ⟨t, by simp only [releaseAll, Bind.bind, EStateM.bind, release_ready first, ht]⟩
+
+/-- Dropping a value succeeds exactly when it contains a distinct set of
+live resources. This ranges over all heap states and depths of records. -/
+theorem drop_iff (s : State) (v : Value) :
+    (∃ t, dropValue v s = .ok () t) ↔
+      v.ids.Nodup ∧ (∀ id ∈ v.ids, ∃ xs, s.heap[id]? = some (some xs)) := by
+  constructor
+  · rintro ⟨_, h⟩
+    have result := drop_effect h
+    exact ⟨(List.reverse_perm _).nodup_iff.mp result.distinct, by simpa using result.existed⟩
+  · rintro ⟨unique, ready⟩
+    exact releaseAll_ready ((List.reverse_perm _).nodup_iff.mpr unique) (by simpa using ready)
+
+theorem lookup_erased (x : String) (locals : Store) : (erase x locals).lookup x = none := by
+  simp [erase]
+  grind
+
+def moved (s : State) (x d : String) (v : Value) : State :=
+  {s with locals := (d, ⟨v,false⟩) :: erase d (erase x s.locals)}
+
+/-- A successful whole-value transfer preserves every heap identity,
+updates the destination and makes the source inaccessible. -/
+theorem move_effect (p : Program) (child : Block) (s : State) (x d : String) (v : Value)
+    (found : s.locals.lookup x = some ⟨v, false⟩) (owner : v.ids ≠ [])
+    (fresh : x ≠ d) :
+    step p child (.move d x) {s with fuel := s.fuel + 1} = .ok none (moved s x d v) ∧
+    (moved s x d v).locals.lookup d = some ⟨v,false⟩ ∧
+    (moved s x d v).locals.lookup x = none := by
+  refine ⟨?_, List.lookup_cons_self, ?_⟩
+  · simp [step, tick, consume, lookup, save, moved, Bind.bind, EStateM.bind, Pure.pure,
+      EStateM.pure, get, getThe, MonadStateOf.get, EStateM.get, modify, modifyGet,
+      MonadStateOf.modifyGet, EStateM.modifyGet, set, MonadStateOf.set, EStateM.set,
+      found, owner]
+  · have h : erase d (erase x s.locals) = erase x (erase d s.locals) := by
+      simp [erase, List.filter_filter, Bool.and_comm]
+    simp [moved, List.lookup_cons, beq_eq_false_iff_ne.mpr fresh, h, lookup_erased]
+
+/-- A return in a branch or a loop body skips the remaining instructions
+of the block. In particular they cannot emit output or run cleanup twice. -/
+theorem return_skips {one : Instr → Run (Option Value)} {op : Instr} {s t : State}
+    {v : Value} (suffix : List Instr) (exit : one op s = .ok (some v) t) :
+    sequence one (op :: suffix) s = .ok (some v) t := by
+  simp [sequence, Bind.bind, EStateM.bind, Pure.pure, EStateM.pure, exit]
+
+end RueMachine
