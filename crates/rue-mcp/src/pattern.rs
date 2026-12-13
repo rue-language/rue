@@ -176,31 +176,92 @@ fn template_holes(template: &str) -> Vec<String> {
     names
 }
 
+/// Whether `text` can stand wherever an operand can without parentheses: at
+/// bracket depth zero it holds only names, literals, paths, field accesses,
+/// builtins and bracketed groups (calls, indexing, literals).
+fn is_atomic(text: &str) -> bool {
+    use rue_lexer::TokenKind;
+    let Ok((tokens, _)) = rue_lexer::Lexer::new(text).tokenize() else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for token in tokens {
+        match token.kind {
+            TokenKind::Eof => {}
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                depth = depth.saturating_sub(1)
+            }
+            _ if depth > 0 => {}
+            TokenKind::Ident(_)
+            | TokenKind::Int(_)
+            | TokenKind::Float(_)
+            | TokenKind::String(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::SelfValue
+            | TokenKind::SelfType
+            | TokenKind::Underscore
+            | TokenKind::Dot
+            | TokenKind::ColonColon
+            | TokenKind::At => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether text placed between `before` and `after` sits where no operator
+/// can bind into it: between an opening delimiter (`(`, `[`, `{`, `,`, `;`,
+/// `=`, `=>`) and a closing one (`)`, `]`, `}`, `,`, `;`), or at an end of
+/// the text, where the text it lands in is itself checked when placed.
+fn delimited(before: &str, after: &str) -> bool {
+    let before = before.trim_end();
+    let after = after.trim_start();
+    let assignment = before
+        .strip_suffix('=')
+        .is_some_and(|rest| !rest.ends_with(['=', '!', '<', '>']));
+    let opens = before.is_empty()
+        || assignment
+        || before.ends_with("=>")
+        || before.ends_with(['(', '[', '{', ',', ';']);
+    let closes = after.is_empty() || after.starts_with([')', ']', '}', ',', ';']);
+    opens && closes
+}
+
+/// `text` as it must be written between `before` and `after` so that it
+/// keeps its meaning: parenthesised unless it is atomic or delimited.
+fn grouped(text: &str, before: &str, after: &str) -> String {
+    if is_atomic(text) || delimited(before, after) {
+        text.to_owned()
+    } else {
+        format!("({text})")
+    }
+}
+
 fn instantiate(template: &str, holes: &[(String, String)]) -> String {
     let mut out = String::with_capacity(template.len());
-    let mut chars = template.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '$' {
-            out.push(ch);
-            continue;
-        }
-        let mut name = String::new();
-        while let Some(next) = chars.peek() {
-            if next.is_ascii_alphanumeric() || *next == '_' {
-                name.push(*next);
-                chars.next();
-            } else {
-                break;
+    let mut rest = template;
+    while let Some(dollar) = rest.find('$') {
+        out.push_str(&rest[..dollar]);
+        let after_dollar = &rest[dollar + 1..];
+        let length = after_dollar
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after_dollar.len());
+        let name = &after_dollar[..length];
+        rest = &after_dollar[length..];
+        match holes.iter().find(|(hole, _)| hole == name) {
+            Some((_, text)) => {
+                let text = grouped(text, &out, rest);
+                out.push_str(&text);
             }
-        }
-        match holes.iter().find(|(hole, _)| *hole == name) {
-            Some((_, text)) => out.push_str(text),
             None => {
                 out.push('$');
-                out.push_str(&name);
+                out.push_str(name);
             }
         }
     }
+    out.push_str(rest);
     out
 }
 
@@ -459,7 +520,9 @@ fn render(
                 }
                 let inner = &matches[child];
                 text.push_str(&source[cursor as usize..inner.start as usize]);
-                text.push_str(&render(child, matches, nesting, rules, source));
+                let replacement = render(child, matches, nesting, rules, source);
+                let after = &source[inner.end as usize..*end as usize];
+                text.push_str(&grouped(&replacement, &text, after));
                 cursor = inner.end;
             }
             text.push_str(&source[cursor as usize..*end as usize]);
@@ -568,7 +631,11 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
             edits.entry(m.file).or_default().push(TextEdit {
                 start: m.start,
                 end: m.end,
-                text: render(root, &matches, &nesting, &rules, source),
+                text: grouped(
+                    &render(root, &matches, &nesting, &rules, source),
+                    &source[..m.start as usize],
+                    &source[m.end as usize..],
+                ),
             });
         }
         let changes = edits
@@ -624,5 +691,32 @@ mod tests {
         );
         assert!(parse_pattern("$a").is_err());
         assert!(parse_pattern("$").is_err());
+    }
+
+    #[test]
+    fn captures_are_grouped_unless_atomic_or_delimited() {
+        for atomic in [
+            "x",
+            "s.items[i]",
+            "f(a + b)",
+            "model.empty()",
+            "@min(a, b)",
+            "Point { x: 1 }",
+        ] {
+            assert!(is_atomic(atomic), "{atomic}");
+        }
+        for compound in ["a + b", "-x", "!done", "a == b", "if c { a } else { b }"] {
+            assert!(!is_atomic(compound), "{compound}");
+        }
+        assert_eq!(grouped("a + b", "f(", ")"), "a + b");
+        assert_eq!(grouped("a + b", "g(x, ", ", y)"), "a + b");
+        assert_eq!(grouped("a + b", "let v = ", ";"), "a + b");
+        assert_eq!(grouped("a + b", "", " * 2"), "(a + b)");
+        assert_eq!(grouped("a + b", "v == ", ";"), "(a + b)");
+        assert_eq!(grouped("a + b", "x <= ", ";"), "(a + b)");
+        assert_eq!(
+            instantiate("$x * 2 + f($x)", &[("x".to_owned(), "a + b".to_owned())]),
+            "(a + b) * 2 + f(a + b)"
+        );
     }
 }

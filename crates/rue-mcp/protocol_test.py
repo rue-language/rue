@@ -811,6 +811,50 @@ def repeated_hole_tests(process, directory):
     assert [row[0:2] for row in rows] == [[8, 5], [8, 24]], rows
 
 
+PRECEDENCE_SOURCE = """fn inc(x: i32) -> i32 {
+    x + 1
+}
+
+fn double(x: i32) -> i32 {
+    x * 2
+}
+
+fn keep(x: i32) -> i32 {
+    x
+}
+
+fn main() -> i32 {
+    let a = 1;
+    let b = 2;
+    let c = double(a + b);
+    let d = inc(a) * 3;
+    let e = inc(inc(b)) * 3;
+    keep(inc(a)) + c + d + e
+}
+"""
+
+
+def precedence_tests(process, directory):
+    """Captures and replacements keep their meaning where they are placed."""
+    root = write_program(directory, "precedence", {"main.rue": PRECEDENCE_SOURCE}) / "main.rue"
+    result = program_call(process, "precedence", "rewrite", {
+        "root": str(root),
+        "rules": [{"pattern": "double($x)", "template": "$x * 2"}, {"pattern": "inc($x)", "template": "$x + 1"}],
+        "commit": True,
+    })
+    assert result["committed"] is True, result
+    text = root.read_text(encoding="utf-8")
+    # A capture in an operator position, a replacement in one, a nested
+    # replacement, and a delimited slot that needs no parentheses.
+    for line in [
+        "    let c = (a + b) * 2;",
+        "    let d = (a + 1) * 3;",
+        "    let e = ((b + 1) + 1) * 3;",
+        "    keep(a + 1) + c + d + e",
+    ]:
+        assert line in text.splitlines(), text
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -820,6 +864,7 @@ def program_tool_tests():
         baseline_error_tests(process, directory)
         pattern_tests(process, directory)
         repeated_hole_tests(process, directory)
+        precedence_tests(process, directory)
         std_copy_tests(directory)
     close(process)
 
