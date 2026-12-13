@@ -1600,17 +1600,43 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         } else {
             CallLoanKind::Borrow
         };
-        // The innermost frame is the argument list currently being lowered.
-        // Its own `inout` entry is the accessor's enclosing exclusive access,
-        // not a second loan; outer frames still represent genuinely nested
-        // calls and must conflict.
+        // Outer frames are genuinely nested calls and always conflict. In the
+        // innermost frame (the argument list, or by-ref method receiver,
+        // currently being analyzed):
+        //
+        // * An `inout` entry is not checked here. It is either the enclosing
+        //   use of this accessor result (`wr(inout p.cm())`) or a direct
+        //   sibling exclusive use of the root (`using(inout g, g.at(0))`,
+        //   `g.m(g.at(0))` with `inout self`), which the per-call
+        //   exclusivity check (E0426, E0430) and the post-argument and
+        //   receiver re-checks reject with the precise conflict.
+        // * A `borrow` entry contributed by the argument whose place spine
+        //   holds this accessor call (`rd(borrow p.cm())`, `rdi(borrow
+        //   p.cm().v)`) loans the place this result produces: it is the
+        //   enclosing use of the result, not a shared access of the root
+        //   (spec 6.6:10, RUE-2661). Exactly that one entry is exempt; a
+        //   sibling argument's `borrow` of the same root (`f(borrow p.c,
+        //   borrow p.cm())`) still conflicts with an exclusive result.
         let frame_count = ctx.ownership.call_loaned_roots.len();
         let root_key = Self::bound_ledger_root(root, ctx);
+        let mut own_borrow_entry = ctx
+            .ownership
+            .borrow_arg_place
+            .is_some_and(|arg| self.place_spine_contains_accessor(arg, inst_ref, ctx));
         for (frame_index, frame) in ctx.ownership.call_loaned_roots.iter().enumerate() {
+            let innermost = frame_index + 1 == frame_count;
             if frame.iter().any(|(r, kind, _view_materialized)| {
-                Some(*r) == root_key
-                    && !(frame_index + 1 == frame_count && *kind == CallLoanKind::Inout)
-                    && (*kind == CallLoanKind::Inout || accessor_loan_kind == CallLoanKind::Inout)
+                if Some(*r) != root_key {
+                    return false;
+                }
+                if innermost && *kind == CallLoanKind::Inout {
+                    return false;
+                }
+                if innermost && own_borrow_entry && *kind == CallLoanKind::Borrow {
+                    own_borrow_entry = false;
+                    return false;
+                }
+                *kind == CallLoanKind::Inout || accessor_loan_kind == CallLoanKind::Inout
             }) {
                 return Err(CompileError::new(
                     ErrorKind::AccessorLoanConflict {
@@ -1848,6 +1874,29 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
                 self.place_root_with_accessors(*receiver, ctx)
             }
             _ => None,
+        }
+    }
+
+    /// Whether `accessor` is an accessor call on the place spine of
+    /// `place`: `place` itself, or reached from it through field, index and
+    /// accessor-receiver links. Index operands and accessor arguments are not
+    /// on the spine.
+    fn place_spine_contains_accessor(
+        &self,
+        place: InstRef,
+        accessor: InstRef,
+        ctx: &AnalysisContext,
+    ) -> bool {
+        match &self.body_rir_ref().get(place).data {
+            InstData::FieldGet { base, .. } | InstData::IndexGet { base, .. } => {
+                self.place_spine_contains_accessor(*base, accessor, ctx)
+            }
+            InstData::MethodCall { receiver, .. } => {
+                place == accessor
+                    || (self.place_root_with_accessors(place, ctx).is_some()
+                        && self.place_spine_contains_accessor(*receiver, accessor, ctx))
+            }
+            _ => false,
         }
     }
 
@@ -8853,7 +8902,10 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
             } else {
                 None
             };
+            let borrow_place = (byref_root.is_some() && arg.is_borrow()).then_some(arg.value);
             let prev_byref_root = std::mem::replace(&mut ctx.ownership.byref_arg_root, byref_root);
+            let prev_borrow_place =
+                std::mem::replace(&mut ctx.ownership.borrow_arg_place, borrow_place);
             // An elaborated operand is materialized at the parameter's type, so
             // a string literal at a `borrow StrBuf` position becomes the
             // literal-backed `cap == 0` header and an enum-typed fallible
@@ -8897,6 +8949,7 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
                 ctx.missing_inference_integer_type = previous;
             }
             ctx.ownership.byref_arg_root = prev_byref_root;
+            ctx.ownership.borrow_arg_place = prev_borrow_place;
             let mut arg_result = arg_result?;
             if !continues {
                 Self::restore_reachable_loop_edges(ctx, &reachable_edges_before_arg);
