@@ -1040,7 +1040,7 @@ pub(crate) fn durable_target_path_pattern_matches<N: AsRef<str>>(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct TypedSemanticConst {
     pub(crate) value: DurableConstValue,
     /// `None` is reserved for an unconstrained integer literal. Every named
@@ -1048,22 +1048,70 @@ pub(crate) struct TypedSemanticConst {
     /// canonical semantic type; consumers must never reconstruct it from the
     /// value's magnitude.
     pub(crate) ty: Option<DurableType>,
+    /// Presentation only. The value is an integer computed by negation or
+    /// arithmetic from untyped integer literals alone (`-7`, `3 + 4`), and
+    /// `ty` is the `i32` the operation defaulted to because no context gave
+    /// it an integer type. A type mismatch names such a value `{integer}`,
+    /// as the body path's inference names the same expression (RUE-2668).
+    ///
+    /// Evaluation and admission never read it, and equality ignores it, so
+    /// the value is accepted and rejected exactly where its `ty` says.
+    /// Whether such an operation should instead stay untyped and adopt a
+    /// later context's type is the const-inference question of RUE-2360.
+    pub(crate) untyped_literal_origin: bool,
 }
 
+impl PartialEq for TypedSemanticConst {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.ty == other.ty
+    }
+}
+
+impl Eq for TypedSemanticConst {}
+
 impl TypedSemanticConst {
-    pub(crate) fn typed(value: DurableConstValue, ty: DurableType) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(value: DurableConstValue, ty: Option<DurableType>) -> Self {
+        Self {
             value,
-            ty: Some(ty),
-        })
+            ty,
+            untyped_literal_origin: false,
+        }
+    }
+
+    pub(crate) fn typed(value: DurableConstValue, ty: DurableType) -> Arc<Self> {
+        Arc::new(Self::new(value, Some(ty)))
     }
 
     pub(crate) fn integer_literal(value: i128) -> Arc<Self> {
-        Arc::new(Self {
-            value: DurableConstValue::Integer(value),
-            ty: None,
-        })
+        Arc::new(Self::new(DurableConstValue::Integer(value), None))
     }
+
+    /// Whether a type mismatch at `slot` names this value `{integer}`
+    /// rather than its type: an untyped integer literal, or an operation on
+    /// untyped literals alone ([`Self::untyped_literal_origin`]), at a slot
+    /// that is neither an integer nor a float type. At those two kinds of
+    /// slot the value's own type is the honest name, or no mismatch occurs.
+    pub(crate) fn names_as_untyped_integer_at(&self, slot: &DurableType) -> bool {
+        durable_names_as_untyped_integer(
+            &self.value,
+            self.ty.is_none() || self.untyped_literal_origin,
+            slot,
+        )
+    }
+}
+
+/// [`TypedSemanticConst::names_as_untyped_integer_at`] for a consumer that
+/// has already taken the value apart: `untyped` is whether the value's type
+/// is absent or only its untyped-literal default.
+pub(crate) fn durable_names_as_untyped_integer(
+    value: &DurableConstValue,
+    untyped: bool,
+    slot: &DurableType,
+) -> bool {
+    untyped
+        && matches!(value, DurableConstValue::Integer(_))
+        && durable_int_width(slot).is_none()
+        && !matches!(slot, DurableType::F32 | DurableType::F64)
 }
 
 /// AIR's type marker for a durable value.
@@ -1427,7 +1475,7 @@ mod tests {
     use super::*;
 
     fn value(value: DurableConstValue, ty: Option<DurableType>) -> EvaluatedSemanticConst {
-        EvaluatedSemanticConst::Value(Arc::new(TypedSemanticConst { value, ty }))
+        EvaluatedSemanticConst::Value(Arc::new(TypedSemanticConst::new(value, ty)))
     }
 
     #[test]
@@ -1450,7 +1498,7 @@ mod tests {
 
     #[test]
     fn call_result_mismatch_checks_only_scalar_typed_values() {
-        let typed = |value, ty| TypedSemanticConst { value, ty };
+        let typed = |value, ty| TypedSemanticConst::new(value, ty);
         let mismatch = |expected: &str, found: &str| {
             Some(SemanticNucleusFailure::Diagnostic(
                 rue_error::ErrorKind::TypeMismatch {

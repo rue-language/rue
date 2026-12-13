@@ -938,3 +938,124 @@ fn main() -> i32 {
 """
 compile_fail = true
 error_contains = ["[E0481]"]
+
+# An operation on untyped integer literals alone in a const initializer
+# (`-7`, `3 + 4`) is evaluated at the i32 it defaults to, but its mismatch
+# names it {integer}, as the body path does (RUE-2668). Every case here was
+# already rejected with E0206; only the found side's wording changed.
+
+[[case]]
+name = "negated_literal_const_at_str"
+description = "A negated integer literal at a const's str type is named {integer}, as in a body (RUE-2668)."
+source = """
+const S: str = -7;
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "literal_arithmetic_const_at_bool"
+description = "Integer literal arithmetic at a const's bool type is named {integer}, as in a body (RUE-2668)."
+source = """
+const S: bool = 3 + 4;
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected bool, found {integer}"]
+
+[[case]]
+name = "nested_literal_arithmetic_const_at_str"
+description = "Nested negation and arithmetic on literals alone is still named {integer} (RUE-2668)."
+source = """
+const S: str = -(3 + 4) * 2;
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "negated_literal_at_comptime_str_parameter_in_const"
+description = "A negated integer literal at a comptime str parameter in a const initializer is named {integer} (RUE-2668)."
+source = """
+fn choose(comptime s: str) -> i32 { 1 }
+const A: i32 = choose(-7);
+fn main() -> i32 { A }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "literal_arithmetic_at_comptime_bool_parameter_in_const"
+description = "Integer literal arithmetic at a comptime bool parameter in a const initializer is named {integer} (RUE-2668)."
+source = """
+fn choose(comptime b: bool) -> i32 { 1 }
+const A: i32 = choose(3 + 4);
+fn main() -> i32 { A }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected bool, found {integer}"]
+
+[[case]]
+name = "literal_arithmetic_const_struct_field_at_str"
+description = "Integer literal arithmetic at a const struct literal's str field is named {integer} (RUE-2668)."
+source = """
+struct P { s: str }
+const X: P = P { s: 3 + 4 };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found {integer}"]
+
+[[case]]
+name = "literal_arithmetic_const_array_element_at_bool"
+description = "A negated literal element of a const bool array is named {integer} (RUE-2668)."
+source = """
+const X: [bool; 2] = [true, -1];
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected bool, found {integer}"]
+
+[[case]]
+name = "literal_arithmetic_const_if_arm_at_bool"
+description = "Integer literal arithmetic in a const if arm at bool is named {integer} (RUE-2668)."
+source = """
+const X: bool = if true { 3 + 4 } else { 1 };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected bool, found {integer}"]
+
+[[case]]
+name = "arithmetic_on_a_typed_const_keeps_its_type"
+description = "Arithmetic with a typed constant operand is an i32, not an untyped literal (RUE-2668)."
+source = """
+const N: i32 = 3;
+const S: str = N + 4;
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found i32"]
+
+[[case]]
+name = "literal_arithmetic_through_a_typed_local_keeps_its_type"
+description = "Literal arithmetic read back through an i32 local is an i32 (RUE-2668)."
+source = """
+const S: str = { let y = 3 + 4; let z: i32 = y; z };
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found i32"]
+
+[[case]]
+name = "literal_arithmetic_through_a_typed_comptime_call_keeps_its_type"
+description = "Literal arithmetic returned from a comptime call at i32 is an i32 (RUE-2668)."
+source = """
+fn id(comptime n: i32) -> i32 { n }
+fn choose(comptime b: bool) -> i32 { 1 }
+const A: i32 = choose(id(3 + 4));
+fn main() -> i32 { A }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected bool, found i32"]
