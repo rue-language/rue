@@ -35,8 +35,8 @@ At a maintainer's request, a measurement prototype of Phase 2 (the
 parser-built lossless tree) is being built ahead of acceptance under
 RUE-2676, so that its performance impact is measured rather than estimated.
 The prototype exists to produce numbers. It does not merge to trunk unless
-this ADR is accepted and the ADR-0071 gate holds or the maintainers have
-ruled on open question 1.
+this ADR is accepted and either the ADR-0071 gate holds or the maintainers
+have ruled on open question 1.
 
 Tracked by the Linear project **Agent-authored codemods** under the RUE-2673
 epic. It would ratify the direction captured in RUE-505.
@@ -288,8 +288,8 @@ test "literal modes become variants" {
 What Rue's rules give this API, and what they do not:
 
 - **Ownership.** A changeset is moved into `fork`, and a fork is moved into
-  `check`, so using either one twice is a compile error in the codemod. A
-  fork that is dropped, for example when `?` returns early, is discarded and
+  `check`, so using either one twice is a compile error in the codemod. As
+  sketched, a fork that is dropped, for example when `?` returns early, is discarded and
   nothing reaches disk. Handles are small copyable values.
 - **Evidence as a type.** `check` consumes the fork and returns a checked
   fork, and `commit` accepts only that type. The type checker therefore
