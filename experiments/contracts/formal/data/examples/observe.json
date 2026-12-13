@@ -1,0 +1,24 @@
+{
+  "types": [
+    ["struct","Sample",[["channel","u8",0,255],["reading","u16",0,65535]]],
+    ["struct","Readings",[["before","u16",0,65535],["after","u16",0,65535]]]
+  ],
+  "functions": [
+    {"name":"read","params":[["n","&u16"]],"result":"u16",
+     "requires":[[0,65535]],"ensures":[0,65535],"bang":false,"console":false,
+     "body":["block",[],["name","n"]]},
+    {"name":"inspect","params":[["s","&Sample"]],"result":"u16",
+     "requires":[[0,18446744073709551615]],"ensures":[0,65535],"bang":false,"console":false,
+     "body":["block",[],["call","read",[["loan",["field",["name","s"],"reading"]]],false,false]]},
+    {"name":"observe","params":[["a","u16"],["b","u16"]],"result":"Readings",
+     "requires":[[0,65535],[0,65535]],"ensures":[0,18446744073709551615],
+     "bang":false,"console":false,
+     "body":["block",[
+       ["let","log",["buffer","Sample"]],
+       ["push","log",[null,["record","Sample",[["cast","u8",["number",7]],["name","a"]]]]],
+       ["let","saved",["call","inspect",[["loan",["index","log",["number",0]]]],false,false]],
+       ["set","log",[["number",0],["record","Sample",[["cast","u8",["number",7]],["name","b"]]]]]
+     ],["record","Readings",[["name","saved"],
+        ["call","inspect",[["loan",["index","log",["number",0]]]],false,false]]]]}
+  ]
+}

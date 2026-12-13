@@ -1,4 +1,5 @@
 import RueData.Typing
+import RueData.Eval
 
 /-! Constructor/eliminator laws. These quantify over arbitrary declarations and
 field lists, including nested ADTs. They refer to the same definitions called
@@ -75,5 +76,91 @@ theorem variant_selection {s : Schema} {name tag : String} {d : Decl}
     rw [memberName] at selected
     obtain ⟨a, ha⟩ := Option.isSome_iff_exists.mp selected
     exact ⟨eq.symm, m, a, rfl, valid, ha, beq_iff_eq.mp (List.find?_some (p := fun arm : Arm => arm.tag == tag) ha)⟩
+
+/-- Restriction changes only permissions. Lookup still identifies exactly
+the same binding. No uniqueness assumption about names is needed here. -/
+theorem restrict_lookup (c : Context) (roots : List String) (x : String) :
+    (c.restrict roots).locals.lookup x =
+      if x ∈ roots then (c.locals.lookup x).map Local.readOnly else c.locals.lookup x := by
+  rcases c with ⟨locals, bang, console⟩
+  simp only [Context.restrict]
+  induction locals with
+  | nil => simp
+  | cons head rest ih =>
+    rcases head with ⟨key, slot⟩
+    by_cases h : x = key
+    · subst key
+      split <;> simp_all
+    · have ne : (x == key) = false := beq_eq_false_iff_ne.mpr h
+      simpa [List.lookup_cons, ne] using ih
+
+/-- Every borrowed root is read-only while checking every argument,
+irrespective of its position or how many projections the borrow selects. -/
+theorem reserve_shared {c : Context} {args : List Expr} {arg : Expr} {x : String} {slot : Local}
+    (present : arg ∈ args) (root : arg.borrowRoot = some x)
+    (localSlot : c.locals.lookup x = some slot) :
+    (c.reserve args).locals.lookup x = some slot.readOnly := by
+  have h := List.mem_filterMap.mpr ⟨arg, present, root⟩
+  rw [Context.reserve, restrict_lookup, if_pos h, localSlot]
+  rfl
+
+/-- Independent mutable slots and owners retain their original permissions. -/
+theorem reserve_other (c : Context) {args : List Expr} {x : String}
+    (other : ∀ arg ∈ args, arg.borrowRoot ≠ some x) :
+    (c.reserve args).locals.lookup x = c.locals.lookup x := by
+  have h : x ∉ args.filterMap Expr.borrowRoot := by
+    intro inArgs
+    obtain ⟨arg, present, root⟩ := List.mem_filterMap.mp inArgs
+    exact other arg present root
+  rw [Context.reserve, restrict_lookup, if_neg h]
+
+/-- The loan wrapper spends one tick and evaluates its place exactly once.
+This equality includes arbitrary index effects, errors, output and fuel. -/
+theorem loan_once (child : Expr → Run Datum) (s : State) {place : Expr} {x : String}
+    (valid : (Expr.loan place).borrowRoot = some x) :
+    evalArgument child (.loan place) {s with fuel := s.fuel + 1} = child place s := by
+  simp only [evalArgument, valid, Option.isNone_some, Bool.false_eq_true, if_false]
+  rfl
+
+/-- All three write forms are rejected at a borrowed root. The result
+does not depend on the type or effects of the write's operands. -/
+theorem reserve_rejects_writes {c : Context} {args : List Expr} {arg : Expr} {x : String}
+    {slot : Local} (present : arg ∈ args) (root : arg.borrowRoot = some x)
+    (binding : c.locals.lookup x = some slot)
+    (child : Context → Expr → Check Kind) (i e : Expr) :
+    let check := checkStmt child (c.reserve args)
+    (check (.assign x e)).isOk = false ∧
+    (check (.push x e)).isOk = false ∧
+    (check (.set x i e)).isOk = false := by
+  have h := reserve_shared present root binding
+  cases k : slot.kind <;>
+    simp [checkStmt, checkBuffer, Context.find, h, Local.readOnly, k,
+      Bind.bind, Except.bind, Pure.pure, Except.pure, throw, throwThe,
+      MonadExceptOf.throw, Except.isOk, Except.toBool]
+
+/-- Loan syntax cannot be used as an ordinary expression. In particular,
+putting a loan under a block to disguise it as a call argument fails. -/
+theorem loan_direct_only (p : Program) (c : Context) (depth : Nat) (place : Expr) (x : String) :
+    (infer p depth c (.loan place)).isOk = false ∧
+    (infer p depth c (.borrow x)).isOk = false := by
+  cases depth <;> exact ⟨rfl, rfl⟩
+
+/-- Once an argument reserves the root, no further nested call's reservation
+can restore write access. The nested calls can borrow the same root again. -/
+theorem reserve_nested {c : Context} {args : List Expr} {arg : Expr} {x : String}
+    {slot : Local} (present : arg ∈ args) (root : arg.borrowRoot = some x)
+    (binding : c.locals.lookup x = some slot) (calls : List (List Expr)) :
+    (calls.foldl Context.reserve (c.reserve args)).locals.lookup x = some slot.readOnly := by
+  have h := reserve_shared present root binding
+  generalize c.reserve args = locked at h ⊢
+  induction calls generalizing locked with
+  | nil => exact h
+  | cons args rest ih =>
+    apply ih
+    rw [Context.reserve, restrict_lookup, h]
+    split
+    · rcases slot with ⟨k, _⟩
+      cases k <;> rfl
+    · rfl
 
 end RueData

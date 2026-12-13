@@ -38,12 +38,27 @@ def Value.ty : Value → Ty
   | .atom x => .scalar x.ty
   | .record name _ | .variant name _ _ => .named name
 
+/-- Use the intrinsic proof of an unsigned width whenever the bound is
+the entire domain. This also lets the evaluator reduce on a symbolic
+scalar without deciding a comparison on its unknown value. -/
+def acceptsScalar (b : Bounds) (x : Scalar) : Bool :=
+  if b.lo == 0 && b.hi == x.ty.cap then true else decide (b.holds x.n)
+
+@[simp] theorem acceptsScalar_iff (b : Bounds) (x : Scalar) :
+    acceptsScalar b x = true ↔ b.holds x.n := by
+  unfold acceptsScalar
+  split
+  · rename_i eq
+    simp at eq
+    simp [RueFlow.Bounds.holds, eq.1, eq.2, x.fits]
+  · simp
+
 /-- Immediate type and range check. Nested values have already passed
 their own checks during construction or input decoding. -/
 def Member.accepts (m : Member) : Option Value → Bool
   | none => m.ty.isNone
   | some v => m.ty == some v.ty && match v with
-    | .atom x => decide (m.bound.holds x.n)
+    | .atom x => acceptsScalar m.bound x
     | _ => true
 
 def fieldsOk : List Member → List Value → Bool
@@ -57,9 +72,16 @@ def getField (name : String) : List Member → List Value → Option Value
 
 inductive Kind where
   | value (ty : Ty)
+  | loan (ty : Ty)
   | slice (ty : Ty)
   | buffer (ty : Ty)
   deriving Repr, DecidableEq
+
+/-- A loan is an argument convention. The callee observes the immutable
+contents and can freely copy them. Values contain no reference constructor. -/
+def Kind.localKind : Kind → Kind
+  | .loan t => .value t
+  | k => k
 
 inductive Datum where
   | value (x : Value)
@@ -97,6 +119,7 @@ inductive Expr where
   | block (stmts : List Stmt) (result : Expr)
   | call (name : String) (args : List Expr) (bang console : Bool)
   | borrow (name : String)
+  | loan (place : Expr)
   | array (ty : Ty) (items : List Expr)
   | literal (bytes : List UInt8)
   | buffer (ty : Ty)
@@ -120,6 +143,21 @@ inductive Stmt where
   | push (name : String) (e : Expr)
   | set (name : String) (index e : Expr)
 end
+
+/-- Place grammar for projections. An index is rooted in a collection
+name. The index expression has no additional syntactic restrictions. -/
+def Expr.placeRoot : Expr → Option String
+  | .name x | .index x _ => some x
+  | .field base _ => base.placeRoot
+  | _ => none
+
+/-- Bare arguments use `borrow` for values and slices alike. Projected
+arguments use `loan`. A temporary never qualifies as a place. -/
+def Expr.borrowRoot : Expr → Option String
+  | .borrow x => some x
+  | .loan (.field base _) => base.placeRoot
+  | .loan (.index x _) => some x
+  | _ => none
 
 def Arm.tag : Arm → String
   | .mk t _ _ => t

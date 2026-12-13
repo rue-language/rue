@@ -1,0 +1,8 @@
+struct Cell { flag: bool, value: u16 }
+fn index!(borrow out: Console, n: u64) -> u64 { out.print!(n); 0 }
+fn sum(borrow x: u16, y: u64, borrow z: u16) -> u64 { u64(x) + y + u64(z) }
+fn main!(borrow out: Console) -> u64 {
+    let a: [Cell] = [Cell { flag: true, value: u16(65535) }];
+    sum(borrow a[index!(borrow out, 1)].value, index!(borrow out, 2),
+        borrow a[index!(borrow out, 3)].value)
+}

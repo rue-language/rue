@@ -72,7 +72,8 @@ def env (ha : a ≤ 127) (hb : b ≤ 127) : Store :=
 theorem enter_bend (ha : a ≤ 127) (hb : b ≤ 127) :
     enter bend.params (args ha hb) {} = .ok () {locals := env ha hb} := by
   simp [enter, bend, args, env, List.forIn_cons, Std.toStream, Std.Stream.next?,
-        Datum.atom, Datum.kind, Value.ty, RueFlow.Bounds.holds, byte, Nat.not_lt.mpr ha, Nat.not_lt.mpr hb,
+        Datum.atom, Datum.kind, Kind.localKind, Value.ty, acceptsScalar, RueFlow.Ty.cap,
+        RueFlow.Bounds.holds, byte, Nat.not_lt.mpr ha, Nat.not_lt.mpr hb,
         Bind.bind, Pure.pure, EStateM.bind, EStateM.pure, EStateM.get, EStateM.modifyGet,
         declare, modify, get, modifyGet, getThe, MonadStateOf.get, MonadStateOf.modifyGet]
   <;> rfl

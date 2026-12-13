@@ -113,9 +113,9 @@ def logical (isOr : Bool) (a b : Run Datum) : Run Datum := do
 def enter (params : List Param) (args : List Datum) : Run Unit := do
   if params.length != args.length then throw .type
   for param in params, arg in args do
-    if arg.kind != param.kind then throw .type
+    if arg.kind != param.kind.localKind then throw .type
     if let .value (.atom x) := arg then
-      if ¬param.bound.holds x.n then throw .precondition
+      if acceptsScalar param.bound x != true then throw .precondition
     declare param.name {val := arg}
 
 def invoke (evalBody : Expr → Run Datum) (f : Fn) (args : List Datum) : Run Datum := do
@@ -125,7 +125,7 @@ def invoke (evalBody : Expr → Run Datum) (f : Fn) (args : List Datum) : Run Da
   let result ← asValue (← evalBody f.body)
   if result.ty != f.result then throw .type
   if let .atom x := result then
-    if ¬f.post.holds x.n then throw .postcondition
+    if acceptsScalar f.post x != true then throw .postcondition
   modify fun s => {s with locals := old}
   return .value result
 
@@ -164,6 +164,22 @@ def executeStmt (eval : Expr → Run Datum) (stmt : Stmt) : Run Unit := do
     let x ← asValue (← eval e)
     updateBuffer name (some i) x
 
+/-- The checked source excludes writes to reserved roots during a call.
+Therefore a mathematical value suffices to interpret the loan. Its place is
+read at this argument's turn, with all effects of the index evaluated once. -/
+def evalArgument (child : Expr → Run Datum) (arg : Expr) : Run Datum := do
+  match arg with
+  | .borrow x =>
+    tick
+    match (← readCell x).val with
+    | .value v => return .value v
+    | .seq t _ xs => return .seq t false xs
+  | .loan place =>
+    tick
+    if arg.borrowRoot.isNone then throw .type
+    child place
+  | _ => child arg
+
 /-- Depth bounds call nesting as well as expression nesting. State.fuel
 bounds the total amount of work, independently of the depth bound. -/
 def eval (p : Program) : Nat → Expr → Run Datum
@@ -194,11 +210,9 @@ def eval (p : Program) : Nat → Expr → Run Datum
     | .call name args bang console =>
       let some f := getFn p name | throw .type
       if bang != f.bang || console != f.console then throw .type
-      let values ← args.mapM child
+      let values ← args.mapM (evalArgument child)
       invoke child f values
-    | .borrow name =>
-      let (ty, xs) ← sequenceAt name
-      return .seq ty false xs
+    | .borrow _ | .loan _ => throw .type
     | .array ty items =>
       let mut xs := #[]
       for item in items do

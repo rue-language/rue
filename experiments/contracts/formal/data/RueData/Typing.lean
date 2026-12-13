@@ -30,13 +30,23 @@ def Context.sequence (c : Context) (name : String) : Check Ty := do
   | .buffer t | .slice t => return t
   | _ => throw s!"expected collection {name}"
 
-/-- While evaluating an index, predicate or borrow's sibling arguments,
-an owner can only be used through a read-only view. -/
-def Context.shared (c : Context) (name : String) : Context :=
+/-- Borrowing makes the whole root read-only. A buffer can still be
+indexed, counted or lent to more readers. -/
+def Local.readOnly (slot : Local) : Local :=
+  match slot.kind with
+  | .buffer t => ⟨.slice t, false⟩
+  | k => ⟨k, false⟩
+
+def Context.restrict (c : Context) (roots : List String) : Context :=
   {c with locals := c.locals.map fun (x, slot) =>
-    match slot.kind with
-    | .buffer t => if x == name then (x, ⟨.slice t, false⟩) else (x, slot)
-    | _ => (x, slot)}
+    (x, if roots.contains x then slot.readOnly else slot)}
+
+def Context.shared (c : Context) (name : String) : Context := c.restrict [name]
+
+/-- Collect all loans before checking any argument. This also protects
+roots borrowed by *later* siblings while checking a nested index or call. -/
+def Context.reserve (c : Context) (args : List Expr) : Context :=
+  c.restrict (args.filterMap Expr.borrowRoot)
 
 def Kind.byValue : Kind → Check Ty
   | .value t => .ok t
@@ -101,19 +111,31 @@ def checkStmt (infer : Context → Expr → Check Kind) (c : Context)
     expectTy (← infer (c.shared name) e) t
     return c
 
+/-- Only a direct argument can have a loan kind. Projected places are
+checked as ordinary reads, in the context with all call loans reserved. -/
+def argumentKind (infer : Context → Expr → Check Kind) (c : Context) (arg : Expr) :
+    Check Kind := do
+  match arg with
+  | .borrow x =>
+    match (← c.find x).kind with
+    | .value t => return .loan t
+    | .slice t | .buffer t => return .slice t
+    | .loan _ => throw "loan escaped into a local"
+  | .loan place =>
+    if arg.borrowRoot.isNone then throw "expected a projected place"
+    return .loan (← (← infer c place).byValue)
+  | _ => return .value (← (← infer c arg).byValue)
+
 def checkCall (infer : Context → Expr → Check Kind) (c : Context) (p : Program)
     (name : String) (args : List Expr) (bang console : Bool) : Check Kind := do
   let some f := getFn p name | throw s!"unknown function {name}"
   if bang != f.bang || console != f.console then throw s!"effect mismatch calling {name}"
   if (bang && !c.bang) || (console && !c.console) then throw "missing Console permission"
   if args.length != f.params.length then throw s!"wrong arity calling {name}"
-  let mut locked := c
-  for arg in args do
-    if let .borrow x := arg then locked := locked.shared x
+  let locked := c.reserve args
   for param in f.params, arg in args do
-    if param.kind != (← infer locked arg) then throw s!"argument type mismatch calling {name}"
-    if let .slice _ := param.kind then
-      let .borrow _ := arg | throw "expected explicit borrow"
+    if param.kind != (← argumentKind infer locked arg) then
+      throw s!"argument type or borrowing mode mismatch calling {name}"
   return .value f.result
 
 def Ty.known (schema : Schema) : Ty → Check Unit
@@ -223,7 +245,7 @@ def infer (p : Program) : Nat → Context → Expr → Check Kind
       let final ← stmts.foldlM (checkStmt child) c
       return .value (← (← child final result).byValue)
     | .call name args bang console => checkCall child c p name args bang console
-    | .borrow name => return .slice (← c.sequence name)
+    | .borrow _ | .loan _ => throw "borrow outside a direct argument"
     | .array t xs =>
       t.known p.schema
       for x in xs do expectTy (← child c x) t
@@ -273,18 +295,25 @@ def checkProgram (p : Program) : Check Unit := do
   for f in p.functions do
     if f.name.isEmpty || seen.contains f.name then throw s!"invalid or duplicate function {f.name}"
     seen := f.name :: seen
+    -- A program entry receives only the optional borrowed stdin slice.
+    -- In particular, an ordinary scalar argument cannot masquerade as a loan.
+    if f.name == "main" then
+      if f.result != .scalar .u64 then throw "main must return u64"
+      match f.params with
+      | [] | [⟨_, .slice (.scalar .u64), _⟩] => pure ()
+      | _ => throw "invalid entry parameters"
     if f.bang && !f.console then throw s!"{f.name} lacks Console"
     let mut c : Context := {bang := f.bang, console := f.console}
     for x in f.params do
       match x.kind with
-      | .value t =>
+      | .value t | .loan t =>
         t.known p.schema
         t.checkBounds x.bound
       | .slice t =>
         t.known p.schema
         if x.bound.lo != 0 || x.bound.hi != RueFlow.Ty.u64.cap then throw "bound on slice"
       | .buffer _ => throw "inout outside this model"
-      c ← c.bind x.name {kind := x.kind}
+      c ← c.bind x.name {kind := x.kind.localKind}
     f.result.known p.schema
     f.result.checkBounds f.post
     expectTy (← infer p 512 c f.body) f.result

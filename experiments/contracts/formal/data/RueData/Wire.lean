@@ -48,6 +48,7 @@ def ty (s : String) : Ty :=
 
 def kind (s : String) : Kind :=
   match s.toList with
+  | '&' :: rest => .loan (ty (String.ofList rest))
   | '[' :: rest =>
     match rest.reverse with
     | ']' :: inner => .slice (ty (String.ofList inner.reverse))
@@ -114,6 +115,7 @@ def expr : Nat → Json → Decode Expr
     | #[.str "call", .str name, .arr args, .bool bang, .bool console] =>
       return .call name (← args.toList.mapM child) bang console
     | #[.str "borrow", .str name] => return .borrow name
+    | #[.str "loan", place] => return .loan (← child place)
     | #[.str "array", .str t, .arr xs] => return .array (ty t) (← xs.toList.mapM child)
     | #[.str "literal", xs] => return .literal (← byteList xs)
     | #[.str "buffer", .str t] => return .buffer (ty t)
@@ -154,7 +156,7 @@ def function (j : Json) : Decode Fn := do
     let #[.str id, .str t] ← arg.getArr? | throw "expected a parameter name and type"
     let k := kind t
     let b ← match limits with
-      | none => pure (match k with | .value t => t.range | _ => domain .u64)
+      | none => pure (match k with | .value t | .loan t => t.range | _ => domain .u64)
       | some rs => bounds (rs[i]?.getD .null)
     pure (Param.mk id k b)
   let result := ty (← (← j.getObjVal? "result").getStr?)
@@ -192,7 +194,7 @@ def inputValue (schema : Schema) : Nat → Ty → Json → Decode Value
 
 def argument (schema : Schema) (p : Param) (j : Json) : Decode Datum := do
   match p.kind with
-  | .value t => return .value (← inputValue schema 33 t j)
+  | .value t | .loan t => return .value (← inputValue schema 33 t j)
   | .slice t =>
     let xs ← j.getArr?
     if xs.size > 1000000 then throw "input slice too large"

@@ -5,3 +5,5 @@ import RueData.Laws
 import RueData.Sample
 import RueData.Pin
 import RueData.Scan
+import RueData.Handle
+import RueData.Observe

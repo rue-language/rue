@@ -40,16 +40,6 @@ theorem latest_ready (channel reading : Nat)
     let value : Scalar := ⟨.u16, reading, hr⟩
     run program latest [ready ⟨.u8, channel, hc⟩ value] =
       .ok (.atom value) {fuel := 199989} := by
-  intro value
-  -- Definitional reduction of the full interpreter stops only at the
-  -- dynamic postcondition on the (symbolic) value read from the array.
-  change (do
-      if ¬latest.post.holds value.n then throw .postcondition
-      modify fun s => {s with locals := []}
-      pure (.atom value) : Run Datum)
-    {locals := [("item", ⟨ready ⟨.u8, channel, hc⟩ value, none⟩)], fuel := 199989} = _
-  have fits : latest.post.holds value.n := ⟨Nat.zero_le _, hr⟩
-  simp only [fits, not_true_eq_false, if_false]
   rfl
 
 theorem latest_empty :

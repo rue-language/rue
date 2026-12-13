@@ -1,0 +1,16 @@
+struct Sample { channel: u8, reading: u16 }
+struct Readings { before: u16, after: u16 }
+
+fn read(borrow n: u16) -> u16 no_panic { n }
+
+fn inspect(borrow s: Sample) -> u16 no_panic {
+    read(borrow s.reading)
+}
+
+fn observe(a: u16, b: u16) -> Readings no_panic {
+    let mut log: Buffer<Sample> = [];
+    log.push!(Sample { channel: u8(7), reading: a });
+    let saved = inspect(borrow log[0]);
+    log.set!(0, Sample { channel: u8(7), reading: b });
+    Readings { before: saved, after: inspect(borrow log[0]) }
+}
