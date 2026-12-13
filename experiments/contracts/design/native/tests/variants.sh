@@ -5,6 +5,7 @@ set -eu
 out=$(realpath -- "$1")
 cd "$(dirname "$0")/../.."
 compiler="$out/ruec"
+sh native/tests/derive.sh "$out"
 (
     cd formal
     "$compiler" plan payload.ruex > "$out/payload.json"

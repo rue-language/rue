@@ -1,0 +1,40 @@
+module Monitor;
+
+type Level = u64 where 1 <= self <= 100;
+struct Rise { old: Level, new: Level, invariant old < new }
+enum Sample { Skip, Up(Rise) }
+
+fn classify(a: u64, b: u64) -> Sample no_panic {
+    if a == 0 { return Sample::Skip; }
+    if b <= 100 && a < b {
+        return Sample::Up(Rise { old: a, new: b });
+    }
+    return Sample::Skip;
+}
+
+fn relative(r: Rise) -> u64 no_panic {
+    let change = r.new - r.old;
+    // The type checker does not propagate a difference's upper bound.
+    if change > 99 { return 0; }
+    return 100 * change / r.old;
+}
+
+pub fn main(borrow stream: [u64]) -> u64 no_panic {
+    let mut events: Buffer<Sample> = [];
+    let mut last = 0;
+    for x in borrow stream {
+        events.push!(classify(last, x));
+        last = x;
+    }
+    let mut peak = 0;
+    for e in move events {
+        match e {
+            Sample::Skip => {}
+            Sample::Up(r) => {
+                let pct = relative(r);
+                if pct > peak { peak = pct; }
+            }
+        }
+    }
+    return peak;
+}

@@ -13,7 +13,14 @@ from pathlib import Path
 from statistics import median
 from time import process_time_ns
 
-from . import bridge, collection_audit, ownership_cases, test_collections, test_design
+from . import (
+    bridge,
+    collection_audit,
+    mutations,
+    ownership_cases,
+    test_collections,
+    test_design,
+)
 from .bridge import FORMAL, HERE, executable, observation, request, require
 from .compiler import Workspace, digest
 from .examples.booking import reference as booking
@@ -38,6 +45,14 @@ PROOFS = {
     "RueEnums": "pack_transfer match_transfer match_empty exact_coverage drop_active replace_active "
     "all_arms dispatch_path",
     "RuePayload": "decoded ownership_ok count_data count_missing entrypoint rejected_leak",
+    "RueDerive": "binary_coverage flipRel_sound negateRel_sound comparison_sound narrow_valid "
+    "narrow_sound arithmetic_sound guard_sound binary_step Authority.Occurs.collected "
+    "effect_use_authorized effect_call_reached effect_from_entry certified site_sound "
+    "certified_graph certified_authority assigned_unstable",
+    "RueDerive.Facts": "refine_sound record_sound limit_sound assume_sound known_sound "
+    "branch_sound arithmetic_safe",
+    "RueDerive.Indices": "loop_access read_step remove_step iterate_safe",
+    "RueDivisor": "generated_checks verified_body decoded decoded_zero accepted rejected returns_five traps",
     "Sensor": "readings idempotent one_pass accounting report_correct",
 }
 
@@ -55,6 +70,13 @@ def proofs():
         "Ownership",
         "OwnershipCheck",
         "Rules",
+        "Arithmetic",
+        "Authority",
+        "IndexSafety",
+        "Derive",
+        "Facts",
+        "Certification",
+        "Divisor",
         "Echo",
         "EchoCheck",
         "Sensor",
@@ -67,7 +89,7 @@ def proofs():
         stdout=sys.stderr,
     )
     # Force a fresh read of the JSON even if a prebuilt .olean is present.
-    for fixture in ("Echo", "Handoff", "Payload"):
+    for fixture in ("Echo", "Handoff", "Payload", "Divisor"):
         subprocess.run(
             ["lake", "env", "lean", "-DwarningAsError=true", f"./{fixture}.lean"],
             check=True,
@@ -295,6 +317,7 @@ def audit(native=True):
     summary.update(
         native=native,
         theorems=proofs(),
+        mutations=mutations.audit(),
         plans=ownership_cases.replay(),
         loan_matrix=ownership_cases.replay(ownership_cases.loan_matrix()),
     )

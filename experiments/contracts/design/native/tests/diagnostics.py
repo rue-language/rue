@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from ... import bridge
 from ...bridge import FORMAL, HERE, require
 from ...collection_audit import success
+from ...examples.monitor import inputs, peak
 from ...examples.tracks import reference as midi
 from ..audit import Job, compare_json, run_trial
 from .cases import Source, Trial, changed
@@ -64,15 +65,7 @@ def predict(data):
 
 def binding(compiler, work):
     """A policy can be internally consistent and stale for a different plan."""
-    text = """module Range;
-type Nonzero = u64 where 1 <= self <= 10;
-enum Divisor { Value(Nonzero) }
-pub fn main() -> u64 no_panic {
-    match Divisor::Value(2) {
-        Divisor::Value(n) => { return 10 / n; }
-    }
-}
-"""
+    text = (FORMAL / "divisor.ruex").read_text()
     correct = Source("nonzero", [text])
     baseline = run_trial(
         compiler, work, Trial(correct, [b""], lambda _: success(5, [])), with_c=True
@@ -82,15 +75,27 @@ pub fn main() -> u64 no_panic {
 
     job = Job(compiler, work, Source("range-proof", [text]))
     plan, policy = job.translate(job.workspace.files(job.paths))
+    compare_json("divisor proof fixture", plan, json.loads((FORMAL / "divisor.json").read_text()))
+    good = bridge.derive(plan)
+    require(len(good) == 2, good)
     altered = deepcopy(plan)
     first = altered["functions"][0]["body"][0]
     require(first[0] == "lit" and first[2] == 2, "expected the constructor operand")
     first[2] = 0
     # The ownership checker and numeric policy checker answer different
     # questions. Never pass an altered plan to a native code generator.
-    (ownership,) = bridge.request("check", [altered])
+    (ownership,) = bridge.request("ownership", [altered])
     (numeric,) = bridge.request("policy", [policy])
-    require(numeric["ok"], "valid policy rejected")
+    require(ownership["ok"] and numeric["ok"], "failed to reproduce the independent checks")
+    (derived,) = bridge.request("check", [altered])
+    require(not derived["ok"] and "Nonzero" in derived["error"], derived)
+    for claims in (policy, dict(policy, obligations=[])):
+        try:
+            bridge.validate((altered, claims))
+        except bridge.Error as error:
+            require("Nonzero" in str(error), error)
+        else:
+            raise AssertionError("stale evidence rescued an invalid plan")
     (result,) = bridge.model(altered, [b""])
     require(result["trap"], "the zero divisor must trap")
     try:
@@ -101,9 +106,18 @@ pub fn main() -> u64 no_panic {
             "invalid_source_rejected": True,
             "edited_plan_ownership_accepted": ownership["ok"],
             "edited_plan_trap": True,
+            "derived": good,
+            "edited_plan_rejection": derived["error"],
             "source_comparison_rejected": True,
         }
     raise AssertionError("edited plan was accepted as the original")
+
+
+def monitor(compiler, work):
+    """Compare the agent-written monitor with a direct definition of a rise."""
+    source = Source("monitor", [(HERE / "examples" / "monitor.ruex").read_text()])
+    trial = Trial(source, inputs(), lambda data: success(peak(data), [0]))
+    return run_trial(compiler, work, trial, with_c=True)
 
 
 def audit(compiler):
@@ -136,6 +150,7 @@ def audit(compiler):
                 with_c=True,
             ),
             "binding": binding(compiler, work),
+            "monitor": monitor(compiler, work),
             "diagnostics": run_trial(compiler, work, Trial(source, rows, predict), with_c=True),
             "results": dict(sorted(results.items())),
             "shortened": predict(short),

@@ -43,7 +43,7 @@ grep -Fq 'accepts' "$work/failure"
 grep -Fq 'is not definitionally equal' "$work/failure"
 echo 'PASS kernel rejected a changed discriminant in the installed match'
 cd ../..
-python3 -m unittest design.test_enums
+python3 -m unittest design.test_enums design.test_derive design.test_authority
 python3 -m design.native.audit "$work/ruec" --with-c
 python3 -m design.native.kernels "$work/ruec" "$work/choosec"
 python3 -m design.native.tests.ownership_trial "$work/ruec"
