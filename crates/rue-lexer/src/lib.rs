@@ -406,8 +406,9 @@ impl TokenKind {
     }
 
     /// A one-byte tag naming this kind without its payload, in declaration
-    /// order. A compact syntax structure stores it instead of the whole
-    /// kind; the payload is recoverable from the token's spelling.
+    /// order. A compact token table can store it instead of the whole kind
+    /// (RUE-2676 measured one); the payload is recoverable from the token's
+    /// spelling.
     pub fn tag(&self) -> u8 {
         match self {
             TokenKind::Fn => 0,
@@ -739,8 +740,8 @@ impl std::fmt::Display for TokenKind {
 mod tests {
     use super::*;
 
-    /// `tag` must name every kind uniquely: a compact syntax structure
-    /// stores it in place of the kind. One list feeds both an exhaustive
+    /// `tag` must name every kind uniquely, so that a compact token table
+    /// can store it in place of the kind. One list feeds both an exhaustive
     /// match, which stops compiling when a variant is added, and the array
     /// the tags are checked over, so the check cannot miss a kind.
     #[test]
