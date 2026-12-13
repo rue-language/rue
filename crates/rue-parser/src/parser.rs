@@ -5,12 +5,12 @@
 use crate::ast::*;
 use crate::directives::{DirectiveArgValue, DirectiveName};
 use crate::parser_policy::{condition, diagnostics, nesting, recovery};
-use crate::syntax::{NodeRecord, RetainedSyntax, SyntaxKind, SyntaxMode};
+use crate::syntax::{NodeRecord, RetainedSyntax, SyntaxKind};
 use lasso::{Spur, ThreadedRodeo};
 use rue_error::{CompileError, CompileErrors, ErrorKind, MultiErrorResult};
 use rue_lexer::{Token, TokenKind};
 use rue_span::{FileId, Span};
-use tracing::{info, info_span};
+use tracing::{info, info_span, warn};
 
 type PResult<T> = Result<T, ()>;
 
@@ -42,7 +42,7 @@ pub struct Parser {
     /// Whether grammar productions record [`NodeRecord`]s for a lossless tree.
     record_syntax: bool,
     /// Completed grammar productions, in completion (post-) order, as token
-    /// ranges. Folded into a [`SyntaxTree`] after the grammar runs.
+    /// ranges. Folded into a [`crate::syntax::SyntaxTree`] after the grammar runs.
     syntax_records: Vec<NodeRecord>,
 }
 struct PrimitiveTypeSpurs {
@@ -266,30 +266,25 @@ impl Parser {
     pub fn parse_recovered_preserving_interner_and_tokens(
         self,
     ) -> (Option<Ast>, ThreadedRodeo, Vec<Token>, CompileErrors) {
-        self.parse_recovered(None, None, SyntaxMode::Off)
+        self.parse_recovered(None)
     }
 
     /// [`Self::parse_recovered_preserving_interner_and_tokens`], additionally
-    /// building the lossless structure `mode` names from `source`, the text
-    /// the parser's tokens were lexed from, and retaining it in
-    /// [`Ast::syntax`]. A compact structure shares `shared_source` (the same
-    /// text) instead of copying it.
-    pub fn parse_recovered_with_syntax(
+    /// building the lossless syntax tree from `source`, the text the parser's
+    /// tokens were lexed from, and retaining it in [`Ast::syntax`]. This is
+    /// the compiler's parse path.
+    pub fn parse_recovered_with_tree(
         self,
         source: &str,
-        shared_source: Option<&std::sync::Arc<String>>,
-        mode: SyntaxMode,
     ) -> (Option<Ast>, ThreadedRodeo, Vec<Token>, CompileErrors) {
-        self.parse_recovered(Some(source), shared_source, mode)
+        self.parse_recovered(Some(source))
     }
 
     fn parse_recovered(
         mut self,
-        syntax_source: Option<&str>,
-        shared_source: Option<&std::sync::Arc<String>>,
-        syntax_mode: SyntaxMode,
+        tree_source: Option<&str>,
     ) -> (Option<Ast>, ThreadedRodeo, Vec<Token>, CompileErrors) {
-        self.record_syntax = syntax_source.is_some() && syntax_mode.records_nodes();
+        self.record_syntax = tree_source.is_some();
         if self.record_syntax {
             // About 0.59 recorded productions per token across the
             // repository (1.31M nodes for 2.24M tokens).
@@ -341,30 +336,25 @@ impl Parser {
         };
         let raw_parse_error_count = self.errors.raw_count();
         let parse_error_count = self.errors.retained_len();
-        let syntax = match syntax_source {
-            Some(source) if syntax_mode != SyntaxMode::Off => {
-                let _span = info_span!("parser_syntax_build", mode = syntax_mode.name()).entered();
-                RetainedSyntax::build(
-                    syntax_mode,
-                    source,
-                    shared_source,
-                    self.file_id,
-                    &self.tokens,
-                    &self.syntax_records,
-                )
+        let syntax = match tree_source {
+            Some(source) => {
+                let _span = info_span!("parser_syntax_build").entered();
+                RetainedSyntax::build(source, self.file_id, &self.tokens, &self.syntax_records)
             }
-            _ => RetainedSyntax::None,
+            None => RetainedSyntax::NotBuilt,
         };
         self.syntax_records = Vec::new();
         let syntax_work = syntax.work();
-        // A requested structure that could not be built faithfully is
-        // dropped, not retained half-built; count it so it cannot pass
-        // silently.
-        let syntax_build_failures = usize::from(
-            syntax_source.is_some()
-                && syntax_mode != SyntaxMode::Off
-                && matches!(syntax, RetainedSyntax::None),
-        );
+        // A tree that could not be built faithfully is dropped, not retained
+        // half-built; count it and say why so it cannot pass silently.
+        let syntax_tree_failures = usize::from(syntax.failure().is_some());
+        if let Some(failure) = syntax.failure() {
+            warn!(
+                failure = failure.name(),
+                token_count = self.tokens.len(),
+                "lossless syntax tree not built"
+            );
+        }
         let ast = Ast { items, syntax };
         {
             let _span = info_span!("parser_directive_validation").entered();
@@ -385,8 +375,7 @@ impl Parser {
                 parse_error_count,
                 diagnostic_equality_checks,
                 validation_error_count,
-                syntax_mode = syntax_mode.name(),
-                syntax_build_failures,
+                syntax_tree_failures,
                 syntax_nodes = syntax_work.nodes,
                 syntax_trivia = syntax_work.trivia,
                 syntax_retained_bytes = syntax_work.retained_bytes,
@@ -416,8 +405,7 @@ impl Parser {
             parse_error_count,
             diagnostic_equality_checks,
             validation_error_count = 0,
-            syntax_mode = syntax_mode.name(),
-            syntax_build_failures,
+            syntax_tree_failures,
             syntax_nodes = syntax_work.nodes,
             syntax_trivia = syntax_work.trivia,
             syntax_retained_bytes = syntax_work.retained_bytes,
@@ -441,7 +429,7 @@ impl Parser {
         (
             Ast {
                 items,
-                syntax: RetainedSyntax::None,
+                syntax: RetainedSyntax::NotBuilt,
             },
             errors,
             self.interner,

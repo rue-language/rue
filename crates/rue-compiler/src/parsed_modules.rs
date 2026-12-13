@@ -1176,6 +1176,7 @@ impl ParsedModulesWork {
         self.syntax.parser_invocations += other.syntax.parser_invocations;
         self.syntax.lexed_bytes += other.syntax.lexed_bytes;
         self.syntax.tokens += other.syntax.tokens;
+        self.syntax.syntax_tree_failures += other.syntax.syntax_tree_failures;
         self.modules_considered += other.modules_considered;
         self.previous_module_lookups += other.previous_module_lookups;
         self.frontier_items += other.frontier_items;
@@ -1538,13 +1539,8 @@ pub(crate) fn parse_source_snapshot_module_with_stage(
     staged: Option<StagedModuleParse>,
     meter: &crate::source_snapshot::IdentityResolutionMeter,
 ) -> (Result<Arc<ParsedModule>, CompileErrors>, SyntaxWork) {
-    let (result, work, diagnostics) = parse_source_snapshot_module_with_stage_and_diagnostics(
-        snapshot,
-        module,
-        staged,
-        meter,
-        rue_parser::syntax::SyntaxMode::Off,
-    );
+    let (result, work, diagnostics) =
+        parse_source_snapshot_module_with_stage_and_diagnostics(snapshot, module, staged, meter);
     if diagnostics.is_empty() {
         (result, work)
     } else {
@@ -1559,7 +1555,6 @@ pub(crate) fn parse_source_snapshot_module_with_stage_and_diagnostics(
     module: &ModuleId,
     staged: Option<StagedModuleParse>,
     meter: &crate::source_snapshot::IdentityResolutionMeter,
-    syntax_mode: rue_parser::syntax::SyntaxMode,
 ) -> (
     Result<Arc<ParsedModule>, CompileErrors>,
     SyntaxWork,
@@ -1573,14 +1568,13 @@ pub(crate) fn parse_source_snapshot_module_with_stage_and_diagnostics(
     match file_id {
         Ok(file_id) => {
             if let Some(staged) = staged
-                && staged.syntax_mode == syntax_mode
                 && snapshot
                     .shared_source_text(file_id)
                     .is_some_and(|text| exact_same_source(&text, &staged.source_text))
             {
                 return build_module_from_staged(snapshot, file_id, staged);
             }
-            parse_snapshot_file(snapshot, file_id, syntax_mode)
+            parse_snapshot_file(snapshot, file_id)
         }
         Err(errors) => (Err(errors.clone()), SyntaxWork::default(), errors),
     }
@@ -1609,9 +1603,6 @@ pub(crate) struct StagedModuleParse {
     /// buffer — and `SourceId` equality reduces to exact bytes anyway: its
     /// version is single-valued and its digest is a function of the bytes.
     source_text: Arc<String>,
-    /// The lossless syntax structure the wave's parse built beside the AST.
-    /// A staged parse is consumed only by a query of the same session mode.
-    syntax_mode: rue_parser::syntax::SyntaxMode,
     ast: Arc<Ast>,
     interner: ThreadedRodeo,
     tokens: crate::syntax::TransientTokenBuffer,
@@ -1645,7 +1636,6 @@ pub(crate) fn parse_unpublished_module(
     module: &ModuleId,
     physical_path: &str,
     source: &Arc<String>,
-    syntax_mode: rue_parser::syntax::SyntaxMode,
 ) -> Option<(Vec<ImportDirective>, StagedModuleParse)> {
     // Occurrence keys carry file-relative offsets, so the placeholder file id
     // below never reaches a published span; the staged consumer rebinds every
@@ -1653,8 +1643,6 @@ pub(crate) fn parse_unpublished_module(
     let outcome = crate::syntax::parse_file(
         crate::queries::SourceView::new(physical_path, source, FileId::new(1)),
         ThreadedRodeo::new(),
-        syntax_mode,
-        Some(source),
     );
     if !outcome.diagnostics.is_empty() {
         return None;
@@ -1666,7 +1654,6 @@ pub(crate) fn parse_unpublished_module(
         StagedModuleParse {
             module: module.clone(),
             source_text: source.clone(),
-            syntax_mode,
             ast,
             interner: outcome.interner,
             tokens: outcome.tokens,
@@ -1746,20 +1733,13 @@ pub(crate) fn rebind_parsed_module(
 fn parse_snapshot_file(
     snapshot: &SourceSnapshot,
     file_id: FileId,
-    syntax_mode: rue_parser::syntax::SyntaxMode,
 ) -> (
     Result<Arc<ParsedModule>, CompileErrors>,
     SyntaxWork,
     CompileErrors,
 ) {
     let source = snapshot.source(file_id).expect("metadata membership");
-    let shared_source = snapshot.shared_source_text(file_id);
-    let outcome = crate::syntax::parse_file(
-        source,
-        ThreadedRodeo::new(),
-        syntax_mode,
-        shared_source.as_ref(),
-    );
+    let outcome = crate::syntax::parse_file(source, ThreadedRodeo::new());
     let work = outcome.work;
     let tokens = outcome.tokens;
     // Syntax diagnostics are carried by the side channel. A fatal recovery
@@ -4058,7 +4038,7 @@ fn Wrap(comptime T: type) -> type {
         let ast = ProvenancedAst {
             ast: Arc::new(Ast {
                 items: Vec::new(),
-                syntax: rue_parser::syntax::RetainedSyntax::None,
+                syntax: rue_parser::syntax::RetainedSyntax::NotBuilt,
             }),
             provenance: symbol.provenance,
             source: source.clone(),
@@ -4352,53 +4332,39 @@ fn Wrap(comptime T: type) -> type {
         );
     }
 
-    /// The lossless structure a parse retains is charged with its module, so
-    /// retention accounting sees what each syntax mode keeps alive.
+    /// The lossless syntax tree a parse retains is charged with its module,
+    /// so retention accounting sees what the tree keeps alive.
     #[test]
     fn retained_syntax_is_charged_with_its_parsed_module() {
-        use rue_parser::syntax::SyntaxMode;
         let text = "// header\nfn main() -> i32 {\n    let x = 1 + 2; // sum\n    x\n}\n";
         let snap = snapshot(&[(3, "/main.rue", "main.rue", text)], 3);
         let module = ModuleId::from_logical_path("main.rue").unwrap();
         let meter = crate::source_snapshot::IdentityResolutionMeter::default();
-        let parse = |mode| {
-            parse_source_snapshot_module_with_stage_and_diagnostics(
-                &snap, &module, None, &meter, mode,
-            )
-            .0
-            .unwrap()
-        };
-        let off = parse(SyntaxMode::Off);
-        assert_eq!(off.ast().syntax.retained_charge(), 0);
-        for mode in [
-            SyntaxMode::SideTable,
-            SyntaxMode::Tree,
-            SyntaxMode::CompactSideTable,
-            SyntaxMode::CompactTree,
-            SyntaxMode::TriviaOnly,
-        ] {
-            let module = parse(mode);
-            let syntax = module.ast().syntax.retained_charge();
-            assert!(syntax > 0, "{mode:?}");
-            // The module reaches its one AST through two fields (the payload
-            // and the snapshot-local alias), and aliases are charged per
-            // reachable field, so the AST's syntax is charged twice, exactly
-            // as the AST's items are.
-            assert_eq!(
-                module.retained_allocation_charge(),
-                off.retained_allocation_charge() + 2 * syntax,
-                "{mode:?}"
-            );
-        }
+        let module =
+            parse_source_snapshot_module_with_stage_and_diagnostics(&snap, &module, None, &meter)
+                .0
+                .unwrap();
+        let syntax = module.ast().syntax.retained_charge();
+        assert!(syntax > 0);
+        let mut without_tree = module.ast().clone();
+        without_tree.syntax = rue_parser::syntax::RetainedSyntax::NotBuilt;
+        // The module reaches its one AST through two fields (the payload and
+        // the snapshot-local alias), and aliases are charged per reachable
+        // field, so the AST's tree is charged twice, exactly as the AST's
+        // items are.
+        use crate::retained_charge::RetainedCharge;
+        assert_eq!(
+            module.ast().retained_charge(),
+            without_tree.retained_charge() + syntax
+        );
+        assert!(module.retained_allocation_charge() >= 2 * syntax);
     }
 
-    /// A session configured with a lossless syntax mode retains the
-    /// structure in every module its canonical parse query publishes,
-    /// including modules reached through an import, and a default session
-    /// retains none.
+    /// Every module a session's canonical parse query publishes retains its
+    /// lossless syntax tree, including modules reached through an import,
+    /// and the tree writes back to the module's exact source.
     #[test]
-    fn session_lossless_syntax_mode_reaches_every_published_module() {
-        use rue_parser::syntax::{RetainedSyntax, SyntaxMode};
+    fn every_published_module_retains_its_syntax_tree() {
         let snap = snapshot(
             &[
                 (
@@ -4416,31 +4382,16 @@ fn Wrap(comptime T: type) -> type {
             ],
             3,
         );
-        let program = |configuration| {
-            crate::CompilerSession::with_configuration(configuration)
+        let program =
+            crate::CompilerSession::with_configuration(crate::CompilerSessionConfig::default())
                 .update(&snap)
                 .into_owner_result()
-                .unwrap()
-        };
-        let default = program(crate::CompilerSessionConfig::default());
-        let tree = program(crate::unstable::with_lossless_syntax(
-            crate::CompilerSessionConfig::default(),
-            SyntaxMode::Tree,
-        ));
-        assert_eq!(default.modules().len(), 2);
-        assert_eq!(tree.modules().len(), 2);
-        for module in default.modules() {
-            assert!(matches!(module.ast().syntax, RetainedSyntax::None));
-        }
-        for module in tree.modules() {
+                .unwrap();
+        assert_eq!(program.modules().len(), 2);
+        for module in program.modules() {
             let text = module.shared_source_text();
-            assert_eq!(
-                module.ast().syntax.to_text().as_deref(),
-                Some(text.as_str()),
-                "{}",
-                module.module_id()
-            );
-            assert!(module.ast().syntax.tree().is_some());
+            let tree = module.ast().syntax.tree().expect("every module has a tree");
+            assert_eq!(tree.to_text(), text.as_str(), "{}", module.module_id());
         }
     }
 
@@ -4456,13 +4407,7 @@ fn Wrap(comptime T: type) -> type {
         );
         let module = ModuleId::from_logical_path("main.rue").unwrap();
         let shared = Arc::new(text.to_owned());
-        let (sites, mut staged) = parse_unpublished_module(
-            &module,
-            "/main.rue",
-            &shared,
-            rue_parser::syntax::SyntaxMode::Off,
-        )
-        .unwrap();
+        let (sites, mut staged) = parse_unpublished_module(&module, "/main.rue", &shared).unwrap();
         assert_eq!(sites.len(), 1);
         // A sentinel the fresh path cannot produce, proving which path ran.
         staged.work.lexed_bytes = 424_242;
@@ -4518,13 +4463,7 @@ fn Wrap(comptime T: type) -> type {
         // A stage for different bytes is discarded, never used: the fresh
         // parse runs and its work shows the snapshot's own byte count.
         let other = Arc::new("fn main() -> i32 { 1 }".to_owned());
-        let (_, stale) = parse_unpublished_module(
-            &module,
-            "/main.rue",
-            &other,
-            rue_parser::syntax::SyntaxMode::Off,
-        )
-        .unwrap();
+        let (_, stale) = parse_unpublished_module(&module, "/main.rue", &other).unwrap();
         let (mismatch, mismatch_work) = parse_source_snapshot_module_with_stage(
             &snap,
             &module,

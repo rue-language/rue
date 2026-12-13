@@ -24,19 +24,6 @@ pub use crate::test_candidates::{
     TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
 };
 pub use crate::warm_fresh_parity::ParityObservation;
-/// The lossless syntax structure a session's parses build (ADR-0099
-/// measurement prototype, RUE-2676).
-pub use rue_parser::syntax::SyntaxMode as LosslessSyntaxMode;
-
-/// `configuration` with every parse in its session building the lossless
-/// syntax structure `mode` names (ADR-0099 measurement prototype). Unstable:
-/// it lives here rather than on the stable [`crate::CompilerSessionConfig`].
-pub fn with_lossless_syntax(
-    configuration: crate::CompilerSessionConfig,
-    mode: LosslessSyntaxMode,
-) -> crate::CompilerSessionConfig {
-    configuration.with_lossless_syntax(mode)
-}
 
 /// Decode one manifest binding reference into its typed origin and escaped
 /// payload. Trusted IDs are minted only by accepted source assembly in the
@@ -3488,6 +3475,8 @@ pub struct ParseMetrics {
     pub parser_invocations: usize,
     pub lexed_bytes: usize,
     pub tokens: usize,
+    /// Parses whose lossless syntax tree could not be built.
+    pub syntax_tree_failures: usize,
     pub modules_considered: usize,
     pub previous_module_lookups: usize,
     pub frontier_items: usize,
@@ -3507,6 +3496,7 @@ impl ParseMetrics {
             parser_invocations: work.syntax.parser_invocations,
             lexed_bytes: work.syntax.lexed_bytes,
             tokens: work.syntax.tokens,
+            syntax_tree_failures: work.syntax.syntax_tree_failures,
             modules_considered: work.modules_considered,
             previous_module_lookups: work.previous_module_lookups,
             frontier_items: work.frontier_items,

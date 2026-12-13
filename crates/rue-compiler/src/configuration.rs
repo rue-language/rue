@@ -37,7 +37,6 @@ pub struct CompilerSessionConfig {
     workers: usize,
     retained_byte_budget: u64,
     dependency_pin_budget: u64,
-    lossless_syntax: rue_parser::syntax::SyntaxMode,
 }
 
 impl Default for CompilerSessionConfig {
@@ -79,7 +78,6 @@ impl CompilerSessionConfig {
             workers,
             retained_byte_budget,
             dependency_pin_budget,
-            lossless_syntax: rue_parser::syntax::SyntaxMode::Off,
         })
     }
 
@@ -105,20 +103,6 @@ impl CompilerSessionConfig {
     /// The runtime-wide dependency and input observation budget.
     pub fn dependency_pin_budget(&self) -> u64 {
         self.dependency_pin_budget
-    }
-
-    /// Select the lossless syntax structure every parse in this session builds
-    /// beside its AST (ADR-0099 measurement prototype, RUE-2676 and RUE-2681).
-    /// It is fixed for the session's lifetime, so every memoized parse agrees
-    /// with it.
-    pub(crate) fn with_lossless_syntax(mut self, mode: rue_parser::syntax::SyntaxMode) -> Self {
-        self.lossless_syntax = mode;
-        self
-    }
-
-    /// The lossless syntax structure this session's parses build.
-    pub(crate) fn lossless_syntax(&self) -> rue_parser::syntax::SyntaxMode {
-        self.lossless_syntax
     }
 
     pub(crate) fn retention_budgets(self) -> RetentionBudgets {

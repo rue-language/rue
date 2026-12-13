@@ -68,6 +68,9 @@ pub struct SyntaxWork {
     pub lexed_bytes: usize,
     /// Total tokens produced by successful lexer invocations.
     pub tokens: usize,
+    /// Parses that produced an AST but could not build its lossless syntax
+    /// tree (see `rue_parser::syntax`). Every such parse is also logged.
+    pub syntax_tree_failures: usize,
 }
 
 pub(crate) struct FileParseOutcome {
@@ -79,14 +82,7 @@ pub(crate) struct FileParseOutcome {
     pub(crate) work: SyntaxWork,
 }
 
-/// `shared_source` is the shared buffer holding `source`'s text, when the
-/// caller has one; a compact lossless structure retains it instead of a copy.
-pub(crate) fn parse_file(
-    source: SourceView<'_>,
-    interner: ThreadedRodeo,
-    syntax_mode: rue_parser::syntax::SyntaxMode,
-    shared_source: Option<&std::sync::Arc<String>>,
-) -> FileParseOutcome {
+pub(crate) fn parse_file(source: SourceView<'_>, interner: ThreadedRodeo) -> FileParseOutcome {
     let _file_span = info_span!("parse_file", path = %source.path).entered();
     let mut work = SyntaxWork {
         lexer_invocations: 1,
@@ -129,12 +125,16 @@ pub(crate) fn parse_file(
     let (ast, interner, tokens, parser_errors) = {
         let _span = info_span!("parser").entered();
         let parser = Parser::new(tokens, interner);
-        parser.parse_recovered_with_syntax(source.source, shared_source, syntax_mode)
+        parser.parse_recovered_with_tree(source.source)
     };
 
     let parser_reused_allocation = tokens.as_ptr() as usize == token_allocation;
     let mut diagnostics = lexer_errors;
     diagnostics.extend(parser_errors);
+    work.syntax_tree_failures = usize::from(
+        ast.as_ref()
+            .is_some_and(|ast| ast.syntax.failure().is_some()),
+    );
     let recovered = ast.map(std::sync::Arc::new);
     let result = match &recovered {
         Some(ast) => diagnostics.clone().into_result_with(ast.clone()),
@@ -311,12 +311,7 @@ mod tests {
         let lex_source = SourceView::new("lex.rue", "fn lex_name() { $ }", FileId::new(1));
         let FileParseOutcome {
             result, interner, ..
-        } = parse_file(
-            lex_source,
-            ThreadedRodeo::new(),
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
-        );
+        } = parse_file(lex_source, ThreadedRodeo::new());
         assert!(result.is_err());
         let lex_name = interner.get("lex_name").unwrap();
         assert_eq!(interner.resolve(&lex_name), "lex_name");
@@ -324,12 +319,7 @@ mod tests {
         let parse_source = SourceView::new("parse.rue", "fn parse_name( { }", FileId::new(2));
         let FileParseOutcome {
             result, interner, ..
-        } = parse_file(
-            parse_source,
-            interner,
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
-        );
+        } = parse_file(parse_source, interner);
         assert!(result.is_err());
         let parse_name = interner.get("parse_name").unwrap();
         assert_eq!(interner.resolve(&lex_name), "lex_name");
@@ -338,12 +328,7 @@ mod tests {
         let good_source = SourceView::new("good.rue", "fn good_name() {}", FileId::new(3));
         let FileParseOutcome {
             result, interner, ..
-        } = parse_file(
-            good_source,
-            interner,
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
-        );
+        } = parse_file(good_source, interner);
         let parsed = result.unwrap();
         let Item::Function(function) = &parsed.items[0] else {
             panic!("expected a function");
@@ -360,8 +345,6 @@ mod tests {
         let outcome = parse_file(
             SourceView::new("recovered.rue", source, FileId::new(7)),
             ThreadedRodeo::new(),
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
         );
         let ast = outcome.recovered.expect("recovery should retain the AST");
         assert!(!outcome.diagnostics.is_empty());
@@ -405,8 +388,6 @@ mod tests {
         } = parse_file(
             SourceView::new("valid.rue", valid, FileId::new(1)),
             ThreadedRodeo::new(),
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
         );
         result.unwrap();
         assert!(
@@ -427,8 +408,6 @@ mod tests {
         } = parse_file(
             SourceView::new("parse.rue", parse_error, FileId::new(2)),
             ThreadedRodeo::new(),
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
         );
         assert!(result.is_err());
         assert!(
@@ -443,8 +422,6 @@ mod tests {
         let FileParseOutcome { result, work, .. } = parse_file(
             SourceView::new("lex.rue", lex_error, FileId::new(3)),
             ThreadedRodeo::new(),
-            rue_parser::syntax::SyntaxMode::Off,
-            None,
         );
         assert!(result.is_err());
         assert_eq!(work.lexed_bytes, lex_error.len());
