@@ -2233,7 +2233,7 @@ error_contains = "E0456"
 
 [[case]]
 name = "struct_pattern_arm_consumes_an_empty_linear_struct"
-spec = ["4.7:44", "5.1:21"]
+spec = ["4.7:44", "5.1:23"]
 preview = "struct_patterns"
 preview_should_pass = true
 description = "An arm's struct pattern over a field-less linear scrutinee or payload consumes it (RUE-2540)"
@@ -2252,7 +2252,7 @@ exit_code = 42
 
 [[case]]
 name = "struct_pattern_arm_takes_a_linear_struct_apart_whole"
-spec = ["4.7:44", "5.1:21"]
+spec = ["4.7:44", "5.1:23"]
 preview = "struct_patterns"
 preview_should_pass = true
 source = """
@@ -2268,7 +2268,7 @@ exit_code = 42
 
 [[case]]
 name = "struct_pattern_arm_leaves_another_linear_value_unconsumed"
-spec = ["4.7:44", "3.8:32"]
+spec = ["4.7:44", "5.1:23", "3.8:32"]
 preview = "struct_patterns"
 preview_should_pass = true
 source = """
@@ -2281,6 +2281,40 @@ fn main() -> i32 {
 """
 compile_fail = true
 error_contains = ["E0406", "linear value 'e' must be consumed"]
+
+[[case]]
+name = "struct_pattern_arm_does_not_consume_a_linear_struct_with_a_destructor"
+spec = ["4.7:44", "5.1:24"]
+preview = "struct_patterns"
+preview_should_pass = true
+description = "An arm's struct pattern over a linear scrutinee or payload with a destructor does not discharge it"
+source = """
+linear struct Done {}
+drop fn Done(self) { @dbg(1); }
+enum R { Ok(Done), Err(i32) }
+fn main() -> i32 {
+    let r = R.Ok(Done {});
+    match r { R.Ok(Done {}) => 0, R.Err(e) => e }
+}
+"""
+compile_fail = true
+error_contains = ["E0406", "struct pattern does not consume linear value of type 'Done', which has a destructor"]
+
+[[case]]
+name = "struct_pattern_arm_cannot_discard_a_linear_field_of_a_linear_struct"
+spec = ["4.7:44", "5.1:23"]
+preview = "struct_patterns"
+preview_should_pass = true
+source = """
+linear struct Token { id: i32 }
+linear struct Ticket { t: Token, n: i32 }
+fn main() -> i32 {
+    let k = Ticket { t: Token { id: 1 }, n: 2 };
+    match k { Ticket { t: _, n } => n }
+}
+"""
+compile_fail = true
+error_contains = "E0478"
 
 [[case]]
 name = "struct_pattern_arm_drops_an_empty_destructor_struct_once"

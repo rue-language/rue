@@ -480,7 +480,9 @@ copied, a move field is moved out of the temporary, a field whose type carries
 a linear value cannot be discarded (E0478), and a move field of a struct that
 has a destructor cannot be moved out (E0456, 3.9). Whatever the temporary still
 owns at the end of the arm is dropped then, with the arm's other bindings, in
-reverse declaration order (4.7:31).
+reverse declaration order (4.7:31). Over a struct declared `linear`, the arm's
+pattern consumes or rejects the matched value exactly as a let statement's
+does (5.1:23, 5.1:24).
 
 {{ rule(id="4.7:45", cat="example") }}
 
