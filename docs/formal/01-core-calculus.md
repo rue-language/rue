@@ -1969,6 +1969,7 @@ a mode-bearing place, not a value:
   mode(result_mode) = shared if result_mode = borrow, exclusive if result_mode = inout
   add (root(p), mode(result_mode)) to Λ_expr    -- extent: the enclosing FULL EXPRESSION
   Λ_expr ∪ Λ_call of every call in that extent is CONSISTENT   (law of exclusivity, §5.4)
+      -- a call loan on a place reached through this result belongs to the entry above (core:5.8:34)
   ─────────────────────────────────────────────────────────────────────── (Accessor-Call)
   Γ;Σ;Λ ⊢ p.f(e1, ..., ek) ⇒ place(mode(result_mode), T) ⊣ Σk
 ```
@@ -1989,12 +1990,25 @@ depends on.
 <a id="core:5.8:34"></a>**[core:5.8:34]** The result is usable in **place contexts only**: it may be read (a `Copy`-shaped
 read; reading out an owning value would mint a second owner and is rejected —
 the same argument as the RUE-651 `get` gate), projected further, passed as a
-`borrow` argument, or compared (§5.4's compare loan). A `place(exclusive, T)`
-result, or a place projected from one, may also be passed as an `inout`
-argument or be the receiver of an `inout self` method (prose `6.6:10`,
-`6.6:15`): that use is covered by the result's own `(root(p), exclusive)` entry
-in `Λ_expr`, so it adds no further exclusive entry for `root(p)` to `Λ_call`;
-every other exclusive use of `root(p)` in the extent stays inconsistent. A
+`borrow` argument, be the receiver of a `borrow self` method, or compared
+(§5.4's compare loan). A `place(exclusive, T)` result, or a place projected
+from one, may also be passed as an `inout` argument or be the receiver of an
+`inout self` method (prose `6.6:10`, `6.6:15`). None of these by-reference
+uses is a new access of `root(p)`: the call loan `(Call)` takes for a `borrow`
+or `inout` argument, or for a `borrow self` or `inout self` receiver, on a
+place reached through the result is attributed to the result's own
+`(root(p), mode(result_mode))` entry in `Λ_expr`, and is not added to that
+call's `Λ_call` again as an entry on `root(p)`. The (Accessor-Call) premise
+"`Λ_expr ∪ Λ_call` … CONSISTENT" therefore does not set a result against its
+own use: `set(inout v.get_mut(i))` and `v.get_mut(i).reset()` are consistent,
+and so is a `borrow self` method on an exclusive result. The attribution covers
+only places reached through the result. Every other use of `root(p)` in the
+extent is an entry of its own and stays checked against the result's loan: an
+exclusive use (an `inout` argument or `inout self` receiver on `root(p)` or a
+place under it, an assignment to it, a move of it) is inconsistent with any
+accessor result, and a shared use (a `borrow` argument or `borrow self`
+receiver on a place under `root(p)` not reached through the result) is
+inconsistent with an exclusive one, in either order (prose `6.6:10`). A
 `place(shared, T)` result, or a place projected from one, is not mutable, so
 (Call)'s `p mutable` premise fails for it as an `inout` argument or as the
 receiver of an `inout self` method: it is rejected with E0259 when `root(p)` is
