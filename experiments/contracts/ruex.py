@@ -117,6 +117,12 @@ def main():
     verify.add_argument("--function", required=True)
     verify.add_argument("--oracle", action="store_true",
                         help="also replay both functions through the independent interpreter")
+    streams = sub.add_parser("verify-stream", help="compare exit status and stdout on bounded byte strings")
+    streams.set_defaults(function="main")
+    streams.add_argument("source", type=Path)
+    streams.add_argument("--against", type=Path, required=True)
+    streams.add_argument("--alphabet-hex", type=bytes.fromhex, required=True, help="distinct bytes in hex")
+    streams.add_argument("--max-length", type=int, required=True)
     for mode in ("check", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
@@ -134,10 +140,15 @@ def main():
         if args.mode == "bootstrap":
             shutil.copy2(compiler.frontend, args.o)
             return 0
-        if args.mode == "verify":
+        if args.mode in ("verify", "verify-stream"):
             from verify import compare, Inconclusive
             try:
-                report = compare(compiler, args.source, args.against, args.function, oracle=args.oracle)
+                if args.mode == "verify-stream":
+                    from verify_stream import compare_streams
+                    report = compare_streams(compiler, args.source, args.against,
+                                             args.alphabet_hex, args.max_length)
+                else:
+                    report = compare(compiler, args.source, args.against, args.function, oracle=args.oracle)
             except Inconclusive as error:
                 report = {"function": args.function, "status": "inconclusive", "reason": str(error)}
             print(json.dumps(report))

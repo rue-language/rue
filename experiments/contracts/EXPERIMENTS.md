@@ -86,3 +86,15 @@ The compiler written in the bootstrap subset performs less semantic analysis tha
 Keep explicit panic promises, local arithmetic proofs, bounded records, scoped read-only views, capability passing and finite behavioral checks together for the next trial. They caught complementary errors in real programs. The [percent decoder](evals/README.md#percent-decoding) needed a stronger helper precondition before the checker accepted it. A separate executable specification then found an actual logic error that the type system allowed. Its repaired implementation agrees on every input to the two-digit decoder.
 
 Keep generics limited to representation-independent operations for now. Defer general resumable effect handlers, arbitrary logical predicates and a production self-hosting switch. The current evidence shows a use for typed authority and small, predictable checks. It leaves open how well larger programs can express resource ownership, handle fallible I/O and avoid accidental shared errors in specifications. A useful next test would be a mutable token buffer shared by the scanner and parser with a checked borrowing boundary.
+
+## Follow-up — from a checked helper to a checked filter
+
+The two-digit decoder already agreed with its specification for all 65,536 inputs. The surrounding filter still lacked a panic guarantee, and a change in how it advanced its cursor could duplicate output without changing the decoder.
+
+**Decision.** Keep two small additions. A guard on the remaining length proves constant-offset reads and advances. A [bounded stream comparison](README.md#compare-complete-filters) tests what the user of a command actually observes. The full filter now declares `no_panic` and `ensures result <= 2`. The interval admits status 1. The executable specification distinguishes exactly when to produce 0 or 2 and which bytes to write.
+
+The [behavioral trial](evals/README.md#whole-filter-verification) caught all four deliberate changes to output order, error handling and cursor advancement. A [separate stress test](evals/README.md#cursor-proof-stress-test) replayed accepted cursor proofs on small slices. An independent reviewer also found two safe cases the checker rejected. Equality guards now work in either direction for subtraction, and two length reads of the same view compare equal even in unreachable arms.
+
+A local `python3 bench.py` run measured 87.08 ± 2.62 ms for checking 1,000 scalar functions and 150.72 ± 5.58 ms for direct native builds. Those functions exercise the existing scalar path. The small differences from earlier runs are within normal variation. The stream sweeps are separate commands and add no enumeration to ordinary builds.
+
+**Next question.** Can the scanner and parser share a mutable token buffer while preserving these guarantees? Try one owner with a scoped writer, then read-only views. Measure allocations and compile time against the current scanner. Insist on a test that rejects a live view across buffer growth and an executable comparison of emitted tokens on malformed input.

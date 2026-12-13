@@ -22,12 +22,15 @@ fn decode(high: u64, low: u64) -> u64 no_panic
     h * 16 + l
 }
 
-fn process!(borrow out: Console, borrow input: [u64], i: u64) -> u64 {
+fn process!(borrow out: Console, borrow input: [u64], i: u64) -> u64 no_panic
+    ensures result <= 2
+{
     if i >= input.len() { return 0; }
     let b = input[i];
     if b > 255 { return 2; }
     if b == 37 {
-        if input.len() - i < 3 { 2 } else {
+        let remaining = input.len() - i;
+        if remaining < 3 { 2 } else {
             let a = input[i + 1];
             let c = input[i + 2];
             if a > 255 { 2 } else {
@@ -46,4 +49,8 @@ fn process!(borrow out: Console, borrow input: [u64], i: u64) -> u64 {
     }
 }
 
-fn main!(borrow out: Console, borrow input: [u64]) -> u64 { process!(borrow out, borrow input, 0) }
+fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic
+    ensures result <= 2
+{
+    process!(borrow out, borrow input, 0)
+}

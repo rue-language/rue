@@ -92,6 +92,38 @@ class LengthContracts(unittest.TestCase):
         self.check(header + "{ let y = if i < xs.len() { xs[i] } else { 0 }; xs[i] }",
                    "out of bounds")
 
+    def test_lookahead_distinguishes_advancing_from_reading(self):
+        prefix = "fn look(borrow xs:[u64], borrow ys:[u64], i:u64, j:u64)->u64 no_panic { "
+        start = "if i > xs.len() { return 0; } "
+        guard = "let room = xs.len() - i; let left = room; if left < 3 { return 0; } "
+        for value in ("xs[i + 2]", "xs[1 + i]", "i + 3", "3 + i"):
+            self.check(prefix + start + guard + value + " }")
+        for value, reason in (
+                ("xs[i + 3]", "out of bounds"), ("ys[1 + i]", "out of bounds"),
+                ("xs[j + 1]", "overflow"), ("i + 4", "overflow")):
+            self.check(prefix + start + guard + value + " }", reason)
+        self.check(prefix + guard + "xs[i + 1] }", "underflow")
+        self.check(prefix + start + "if 2 < xs.len() - i { xs[2 + i] } else { 0 } }")
+        self.check(prefix + start + "if 2 <= xs.len() - i { xs[2 + i] } else { 0 } }", "out of bounds")
+        self.check(prefix + start + "let x = if xs.len() - i >= 3 { i + 3 } else { 0 }; i + 3 }",
+                   "overflow")
+
+    def test_lengths_have_stable_identity_and_symmetric_equality(self):
+        prefix = "fn size(borrow xs:[u64], borrow ys:[u64], i:u64)->u64 no_panic { "
+        for pred in ("xs.len() == i", "i == xs.len()"):
+            self.check(prefix + "if " + pred + " { xs.len() - i } else { 0 } }")
+        self.check(prefix + "if xs.len() != xs.len() { 1 / 0 } else { 0 } }")
+        self.check(prefix + "if xs.len() != ys.len() { 1 / 0 } else { 0 } }", "zero")
+        self.check(prefix + "if i <= ys.len() { xs.len() - i } else { 0 } }", "underflow")
+        self.check(prefix + "let empty: [u64] = []; let x = i; empty.len() - x }", "underflow")
+
+    def test_repeated_calls_are_not_a_stable_cursor(self):
+        prefix = "fn index(i:u64)->u64 no_panic { i } fn f(borrow xs:[u64], i:u64)->u64 no_panic { "
+        self.check(prefix + "if index(i) > xs.len() { return 0; } xs.len() - index(i) }",
+                   "underflow")
+        self.check(prefix + "if i > xs.len() { return 0; } "
+                   "if xs.len() - i > 1 { xs[index(i) + 1] } else { 0 } }", "overflow")
+
     def test_iteration_enforces_predicate_obligations(self):
         header = "fn bad(borrow xs:[u64])->u64 no_panic "
         self.check(header + "{ xs.count_where(|x| 1 / x == 0) }", "divisor")

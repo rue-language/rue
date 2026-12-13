@@ -51,3 +51,28 @@ python3 ruex.py --frontend /tmp/ruex verify samples/unescape.ruex --against eval
 ```
 
 The first exits 3. The second exits 0 after 65,536 comparisons. The native and interpreted results agree on both sides. A separate filter test covers malformed and truncated escapes, mixed case, embedded NUL, literal `+` and all 256 output bytes repeated 1,024 times on x64. This is one trial with a supplied contract and a hint during repair. It cannot estimate general agent success rates or show that both agents interpreted the brief correctly.
+
+## Whole-filter verification
+
+The [specification](unescape_spec.ruex) was written by a separate agent given the byte-level brief and language guide, without access to the implementation or its tests. It keeps a state for ordinary input, a percent sign, or one pending digit. It consumes exactly one input byte per step and uses two ASCII tables. The [implementation](../samples/unescape.ruex) uses arithmetic digit conversion and reads three bytes together when it sees a percent sign.
+
+Run `python3 evals/streams.py` from `experiments/contracts`. The runner creates four temporary variants from the checked sample. All preserve its declared interface and still agree with the scalar specification on all 65,536 pairs. Each stream run uses the eight-byte alphabet `00 25 2b 30 41 47 66 ff` and lengths zero through four. Each native result is checked against independent execution of the same source.
+
+| Program | Differences out of 4,681 | Shortest failing input in hex | Observable difference |
+| --- | ---: | --- | --- |
+| Original | 0 | — | — |
+| Accept a truncated escape | 865 | `25` | Exit 0 instead of 2 |
+| Emit a percent sign before reporting an invalid pair | 880 | `25 00 00` | Extra byte `25` on exit 2 |
+| Resume at the low digit | 144 | `25 30 30` | Output `00 30` instead of `00` |
+| Emit ordinary bytes after the recursive call | 3,421 | `00 2b` | Reversed bytes `2b 00` |
+
+A second sweep includes adjacent escapes by taking lengths zero through six over `%`, `0`, `A` and `f`. It found no difference in 5,461 inputs. The two domains overlap.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex verify-stream samples/unescape.ruex \
+    --against evals/unescape_spec.ruex --alphabet-hex 25304166 --max-length 6
+```
+
+## Cursor proof stress test
+
+Run `python3 evals/lookahead.py`. The [generator](lookahead.py) varies comparison direction, all six operators, branch selection, aliases, offsets, cursor source and which slice is read. Bounds and offsets include both ends of u64. The checker accepted 2,576 of 10,368 programs. Every accepted function ran in the independent interpreter for 25 combinations of two slice lengths and seven scalar indices, including the two largest u64 values. None of the 450,800 calls trapped. The check does not establish that every rejection was necessary or cover all possible slice lengths.

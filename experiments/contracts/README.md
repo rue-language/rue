@@ -21,7 +21,7 @@ python3 ruex.py --frontend /tmp/ruex contracts samples/ratio.ruex
 python3 ruex.py --frontend /tmp/ruex diff samples/ratio.ruex samples/weakened.ruex
 ```
 
-Both runs print `42`. The rejected example fails at 2:7. The diff reports two weakened guarantees and exits 3. Omit `--frontend /tmp/ruex` to rebuild the compiler on each invocation, useful while editing the frontend. For a standalone binary, replace `run` with `build` and supply `-o PATH`. Use `emit` and `asm` to inspect lowerings. The host is the default. The x64 backend and `verify` require x86-64 Linux with `cc`.
+Both runs print `42`. The rejected example fails at 2:7. The diff reports two weakened guarantees and exits 3. Omit `--frontend /tmp/ruex` to rebuild the compiler on each invocation, useful while editing the frontend. For a standalone binary, replace `run` with `build` and supply `-o PATH`. Use `emit` and `asm` to inspect lowerings. The host is the default. The x64 backend, `verify` and `verify-stream` require x86-64 Linux with `cc`.
 
 ## What the checker establishes
 
@@ -210,6 +210,34 @@ Add `--oracle` for a second reading of both source files. The independent parser
 python3 ruex.py --frontend /tmp/ruex verify evals/line_total.ruex --against evals/expected.ruex --function line_total --oracle
 ```
 
+## Compare complete filters
+
+The checked [percent decoder](samples/unescape.ruex) can look two bytes ahead. First it checks `i < input.len()`, making `input.len() - i` safe. If at least three bytes remain, it can advance by three or read at offsets zero through two.
+
+```rue
+fn third(borrow input: [u64], i: u64) -> u64 no_panic {
+    if i >= input.len() { return 0; }
+    let remaining = input.len() - i;
+    if remaining < 3 { return 0; }
+    input[i + 2]
+}
+```
+
+Changing the last line to `input[i + 3]` fails checking. The proof follows immutable names for the remaining length and requires the same cursor and slice for a read. This rule covers literal offsets. Runtime bounds checks stay in the executable.
+
+`verify-stream` checks every input up to a chosen length over the supplied byte alphabet, including the empty string. Its entry point is `main` with a borrowed `[u64]` input and an optional Console. Both definitions must promise `no_panic` and the candidate must preserve the specification's entry contract. File-local helpers can differ.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex verify-stream samples/unescape.ruex \
+    --against evals/unescape_spec.ruex --alphabet-hex 00252b30414766ff --max-length 4
+```
+
+This checks 4,681 inputs over NUL, `%`, `+`, `0`, `A`, `G`, `f` and byte 255. The [independent specification](evals/unescape_spec.ruex) reads one byte at a time and uses a state machine. The [driver](verify_stream.py) runs both programs through x64 and independently interprets each input on both sides. It compares bytes and raw results across backends, then compares stdout and process exit status across programs, including output before an error. A return above 255 maps to exit 1.
+
+A mismatch exits 3 and includes the shortest counterexample in hex, with ties broken by unsigned byte order. An incomplete run or a disagreement between backends exits 2 with `inconclusive`. Exit 0 means equality on exactly the reported domain. Two implementations can agree on a mistaken specification, or differ on inputs beyond the chosen bounds.
+
+The [native harness](stream_sweep.c) calls each program's `rue_stream` entry repeatedly in a single process. It supplies the same slice layout as the CLI and records each call's output boundary separately. This checks program behavior in memory. The actual stdin adapter has separate integration tests. Limits are 32 input bytes, 100,000 cases, 4,096 output bytes per case and 16 MiB total output per program. Each side gets ten seconds of native execution and 30 seconds of oracle replay, subject to the interpreter's per-call budget.
+
 ## Rebuild the compiler
 
 The [bootstrap compiler](bootstrap/README.md) reads its own source and emits C11. A rebuild checks the generated C and executable bytes across generations. See the guide for the language subset, architecture and trust boundary.
@@ -228,6 +256,8 @@ The checksum prints 186. The second command uses the rebuilt compiler and a syst
 python3 -m unittest discover -v
 python3 evals/billing.py
 python3 evals/outdegree.py
+python3 evals/streams.py
+python3 evals/lookahead.py
 python3 bench.py
 python3 bench.py --selfhost
 ```

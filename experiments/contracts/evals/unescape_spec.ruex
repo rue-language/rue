@@ -1,0 +1,55 @@
+fn lookup(borrow upper: [u64], borrow lower: [u64], byte: u64, i: u64) -> u64 no_panic
+    ensures result <= 16
+{
+    if i >= 16 { return 16; }
+    if i >= upper.len() { return 16; }
+    if i >= lower.len() { return 16; }
+    if upper[i] == byte { return i; }
+    if lower[i] == byte { return i; }
+    lookup(borrow upper, borrow lower, byte, i + 1)
+}
+
+fn digit(byte: u64) -> u64 no_panic ensures result <= 16 {
+    let upper: [u64] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70];
+    let lower: [u64] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+    lookup(borrow upper, borrow lower, byte, 0)
+}
+
+fn normal() -> u64 no_panic ensures result == 0 { 0 }
+fn percent() -> u64 no_panic ensures result == 1 { 1 }
+fn one_digit() -> u64 no_panic ensures result == 2 { 2 }
+
+fn scan!(borrow out: Console, borrow input: [u64], i: u64, state: u64, high: u64) -> u64 no_panic
+    requires state <= 2
+    requires high < 16
+    ensures result <= 2
+{
+    if i >= input.len() { return if state == normal() { 0 } else { 2 }; }
+    let byte = input[i];
+    if byte > 255 { return 2; }
+    let next = i + 1;
+    if state == normal() {
+        if byte == 37 {
+            scan!(borrow out, borrow input, next, percent(), 0)
+        } else {
+            out.write!(byte);
+            scan!(borrow out, borrow input, next, normal(), 0)
+        }
+    } else {
+        let value = digit(byte);
+        if value == 16 {
+            2
+        } else {
+            if state == percent() {
+                scan!(borrow out, borrow input, next, one_digit(), value)
+            } else {
+                out.write!(high * 16 + value);
+                scan!(borrow out, borrow input, next, normal(), 0)
+            }
+        }
+    }
+}
+
+fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic ensures result <= 2 {
+    scan!(borrow out, borrow input, 0, normal(), 0)
+}

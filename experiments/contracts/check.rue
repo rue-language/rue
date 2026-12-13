@@ -49,6 +49,9 @@ fn place(borrow p: s.Program, e: s.Node) -> u64 {
 }
 
 fn same(borrow p: s.Program, x: s.Node, y: s.Node) -> bool {
+    // Lengths are stable. Compare the binding itself, since empty local
+    // arrays can share a frame offset with the next slot.
+    if x.kind == s.LEN { return y.kind == s.LEN && x.left == y.left; }
     let index = place(borrow p, x);
     index != s.MISSING && index == place(borrow p, y)
 }
@@ -180,7 +183,7 @@ struct Checker {
         let left = b.restrict(a, pred.op, rhs);
         let right = b.restrict(rhs, b.reverse(pred.op), a);
         let impossible = left.empty() || right.empty() ||
-            (lhs_slot != s.MISSING && lhs_slot == rhs_slot && (pred.op == t.LT || pred.op == t.GT || pred.op == t.BANGEQ));
+            (same(borrow p, lhs_node, rhs_node) && (pred.op == t.LT || pred.op == t.GT || pred.op == t.BANGEQ));
         if lhs_slot != s.MISSING { self.facts.set(lhs_slot, left); }
         if rhs_slot != s.MISSING { self.facts.set(rhs_slot, right); }
         self.path.push(pred);
@@ -194,8 +197,52 @@ struct Checker {
         if impossible { b.none() } else { result }
     }
 
+    // Resolve a named remaining length in one reverse pass over the live
+    // lets. Never equate distinct calls, even with identical arguments.
+    fn origin(borrow self, borrow p: s.Program, id: u64) -> s.Node {
+        let mut e = p.node(id);
+        let mut i = self.bindings.len();
+        while i > 0 && e.kind == t.IDENT {
+            i -= 1;
+            let binding = p.node(self.bindings.get_or(i, s.MISSING));
+            if binding.left == e.left { e = p.node(binding.right); }
+        }
+        e
+    }
+
+    // From xs.len() - i >= n, a step can reach offset n while a read must
+    // stay below n. Any slice witnesses u64 addition. An access requires
+    // the very slice in the guard. The subtraction itself is checked first.
+    fn has_room(borrow self, borrow p: s.Program, sum: s.Node, slot: u64) -> bool {
+        if sum.kind != t.PLUS { return false; }
+        let left = p.node(sum.left);
+        let right = p.node(sum.right);
+        let delta = if left.kind == t.INT { left } else { right };
+        if delta.kind != t.INT { return false; }
+        let cursor = if left.kind == t.INT { right } else { left };
+        let mut i = self.path.len();
+        while i > 0 {
+            i -= 1;
+            let pred = self.path.get_or(i, Predicate { lhs: 0, op: 0, rhs: 0 });
+            let flip = p.node(pred.lhs).kind == t.INT;
+            let bound = p.node(if flip { pred.lhs } else { pred.rhs });
+            if bound.kind != t.INT { continue; }
+            let op = if flip { b.reverse(pred.op) } else { pred.op };
+            let room = b.refine(b.full(), op, bound.left);
+            if room.empty() || delta.left > room.lo { continue; }
+            if slot != s.MISSING && delta.left == room.lo { continue; }
+            let diff = self.origin(borrow p, if flip { pred.rhs } else { pred.lhs });
+            if diff.kind != t.MINUS { continue; }
+            let length = p.node(diff.left);
+            if length.kind != s.LEN || (slot != s.MISSING && length.left != slot) { continue; }
+            if same(borrow p, cursor, p.node(diff.right)) { return true; }
+        }
+        false
+    }
+
     fn guarded(borrow self, borrow p: s.Program, e: s.Node) -> bool {
         if e.kind != t.MINUS && e.kind != t.PLUS { return false; }
+        if self.has_room(borrow p, e, s.MISSING) { return true; }
         let x = p.node(e.left);
         let y = p.node(e.right);
         let mut i = self.path.len();
@@ -206,7 +253,10 @@ struct Checker {
                 let forward = less_equal(pred.op);
                 let lo = p.node(if forward { pred.lhs } else { pred.rhs });
                 let hi = p.node(if forward { pred.rhs } else { pred.lhs });
-                if e.kind == t.MINUS && same(borrow p, hi, x) && same(borrow p, lo, y) { return true; }
+                if e.kind == t.MINUS {
+                    if same(borrow p, hi, x) && same(borrow p, lo, y) { return true; }
+                    if pred.op == t.EQEQ && same(borrow p, lo, x) && same(borrow p, hi, y) { return true; }
+                }
                 if e.kind == t.PLUS && sum_guard(borrow p, lo, hi, x, y) { return true; }
             }
         }
@@ -242,6 +292,7 @@ struct Checker {
     fn index_proven(borrow self, borrow p: s.Program, access: s.Node, index: b.Range) -> bool {
         let extent = p.param(access.left).extent;
         if extent != s.MISSING && index.hi < extent { return true; }
+        if self.has_room(borrow p, p.node(access.right), access.left) { return true; }
         let mut i = self.path.len();
         while i > 0 {
             i -= 1;
