@@ -27,4 +27,4 @@ root = "CheckOwnership"
 
 [[lean_exe]]
 name = "rue-monitor"
-root = "Monitor"
+root = "RunMonitor"
