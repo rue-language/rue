@@ -32,6 +32,9 @@ sh tests/memory.sh "$work/audition" "$PWD/proof/.lake/build/bin/rue-memory"
 (cd ../formal && lake build)
 sh proof/compare.sh
 cd ../..
+python3 -m unittest design.test_enums
 python3 -m design.native.audit "$work/ruec" --with-c
 python3 -m design.native.kernels "$work/ruec" "$work/choosec"
 python3 -m design.native.tests.ownership_trial "$work/ruec"
+python3 -m design.native.tests.enum_trial "$work/ruec"
+python3 -m design.native.tests.diagnostics "$work/ruec"

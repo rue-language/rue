@@ -131,7 +131,7 @@ class Job:
     def check(self):
         plan, policy = self.translate(self.workspace.files(self.paths))
         bridge.validate((plan, policy))
-        if self.label in ("handoff-0", "echo"):
+        if self.label in ("handoff-0", "echo", "payload"):
             name = self.label.split("-")[0]
             compare_json(
                 name + " proof fixture", plan, json.loads((FORMAL / f"{name}.json").read_text())

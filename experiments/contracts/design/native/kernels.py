@@ -271,7 +271,10 @@ def ranking(compiler, work):
     # Change the trap target, stride, data pointer, removal call, length
     # decrement and the ABI's result slot without touching the ranking leaf.
     buffer_faults = (0x3D30, 0x3D37, 0x3D3F, 0x3D78, 0x3D94, 0x3809)
-    for pos in buffer_faults:
+    # Independently perturb the callback displacement, decrement, dispatch,
+    # data length, descriptor size, syscall, underflow jump and log label.
+    release_faults = (0x1070, 0x3DBE, 0x3DCE, 0x3DE2, 0x3DF0, 0x3C52, 0x3C67, 0x3FDC)
+    for pos in buffer_faults + release_faults:
         image = bytearray(linked.read_bytes())
         image[pos] ^= 1
         corrupt.write_bytes(image)
@@ -297,6 +300,7 @@ def ranking(compiler, work):
         "rejected_caller_mutations": 6,
         "rejected_score_mutations": len(faults),
         "rejected_buffer_mutations": len(buffer_faults),
+        "rejected_destructor_mutations": len(release_faults),
         "rejected_wrong_field": bad_score,
         "rejected_layout_mutations": 7,
         "corpus": count,

@@ -24,6 +24,7 @@ tracks=../examples/tracks
 "$out/ruec" build --kernel "choose=$out/rank.bin" "$tracks/midi.ruex" "$tracks/audition.ruex" -o "$out/audition"
 sh proof/replay.sh --midi "$out/rank.ruex" "$out/rank.bin" "$out/audition"
 sh tests/memory.sh "$out/audition" "$here/proof/.lake/build/bin/rue-memory"
+sh tests/variants.sh "$out"
 "$out/audition" < "$tracks/audition.mid" > "$out/report.txt" 2> "$out/trace.txt"
 cat "$out/trace.txt"
 awk 'NR==3 {first=$1} NR==10 {second=$1} END {

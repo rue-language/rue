@@ -23,7 +23,7 @@ BOOKING = EXAMPLES / "booking"
 TRIALS = HERE / "trials"
 PROOFS = {
     "Ownership": "path_safe all_returns balanced exactly_one no_reuse",
-    "RueMachine": "allocate_fresh release_twice drop_effect drop_iff move_effect return_skips "
+    "RueMachine": "Value.plain_empty allocate_fresh release_twice drop_effect drop_iff move_effect return_skips "
     "remove_effect remove_order remove_transfer transfer_effect transfer_drop_iff read_effect "
     "replace_effect replace_order replace_ids replace_safe buffer_cleanup bounds_trap scope_effect",
     "OwnershipCheck": "invalidate_lookup view_loan loan_root extract_issue insert_transfer "
@@ -35,6 +35,9 @@ PROOFS = {
     "RuePolicy": "fits_sound fits_complete separated_sound separated_complete entails_sound "
     "entails_complete relation_sound obligations_sound unique_name declared "
     "delegation transitive output_authorized no_output",
+    "RueEnums": "pack_transfer match_transfer match_empty exact_coverage drop_active replace_active "
+    "all_arms dispatch_path",
+    "RuePayload": "decoded ownership_ok count_data count_missing entrypoint rejected_leak",
     "Sensor": "readings idempotent one_pass accounting report_correct",
 }
 
@@ -46,6 +49,8 @@ def proofs():
         "Collections",
         "Traversal",
         "Handoff",
+        "Enums",
+        "Payload",
         "Wire",
         "Ownership",
         "OwnershipCheck",
@@ -62,7 +67,7 @@ def proofs():
         stdout=sys.stderr,
     )
     # Force a fresh read of the JSON even if a prebuilt .olean is present.
-    for fixture in ("Echo", "Handoff"):
+    for fixture in ("Echo", "Handoff", "Payload"):
         subprocess.run(
             ["lake", "env", "lean", "-DwarningAsError=true", f"./{fixture}.lean"],
             check=True,
