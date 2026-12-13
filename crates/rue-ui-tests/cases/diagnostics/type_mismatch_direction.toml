@@ -1008,7 +1008,7 @@ compile_fail = true
 error_contains = ["E0206", "expected str, found {integer}"]
 
 [[case]]
-name = "literal_arithmetic_const_array_element_at_bool"
+name = "negated_literal_const_array_element_at_bool"
 description = "A negated literal element of a const bool array is named {integer} (RUE-2668)."
 source = """
 const X: [bool; 2] = [true, -1];
@@ -1059,3 +1059,14 @@ fn main() -> i32 { A }
 """
 compile_fail = true
 error_contains = ["E0206", "expected bool, found i32"]
+
+[[case]]
+name = "mixed_literal_and_typed_const_arithmetic_keeps_its_type"
+description = "An operation with any typed operand, even beside a literal-only operation, is an i32 (RUE-2668)."
+source = """
+const N: i32 = 3;
+const S: str = (1 + 2) * (3 + N);
+fn main() -> i32 { 0 }
+"""
+compile_fail = true
+error_contains = ["E0206", "expected str, found i32"]

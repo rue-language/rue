@@ -77,15 +77,6 @@ pub(crate) struct DurableComptimeHost<'a, A: DurableComptimeHostAuthority + ?Siz
     /// so a root that fails or is not ready drops the whole set, and a retry
     /// starts from a fresh host.
     anonymous_self_under_construction: std::collections::BTreeSet<crate::AnonymousNominalKey>,
-    /// Whether the integer operation whose type was chosen last defaulted to
-    /// `i32` with only untyped literals as operands and no integer type from
-    /// its context. The engine asks for an operation's type
-    /// (`integer_operation_type`, `unary_integer_type`) immediately before
-    /// it finishes the operation (`finish_arith`), which takes this flag and
-    /// records it on the result as
-    /// [`TypedSemanticConst::untyped_literal_origin`]. Presentation only
-    /// (RUE-2668).
-    untyped_literal_operation: std::cell::Cell<bool>,
 }
 
 impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
@@ -95,7 +86,6 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
             services: DurableComptimeServices::new(authority),
             anonymous_bindings: std::collections::BTreeMap::new(),
             anonymous_self_under_construction: std::collections::BTreeSet::new(),
-            untyped_literal_operation: std::cell::Cell::new(false),
         }
     }
 
@@ -117,12 +107,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
     /// Whether `value` is an integer no context typed: an untyped literal,
     /// or an operation on untyped literals alone that defaulted to `i32`.
     fn has_untyped_literal_origin(value: &EvaluatedSemanticConst) -> bool {
-        matches!(
-            value,
-            EvaluatedSemanticConst::Value(typed)
-                if matches!(typed.value, DurableConstValue::Integer(_))
-                    && (typed.ty.is_none() || typed.untyped_literal_origin)
-        )
+        matches!(value, EvaluatedSemanticConst::Value(typed) if typed.is_untyped_integer())
     }
 
     /// A type's diagnostic spelling, naming each anonymous literal this root
@@ -519,9 +504,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
             return "_".to_owned();
         };
         match (&typed.value, typed.ty.as_ref()) {
-            (DurableConstValue::Integer(_), _)
-                if typed.ty.is_none() || typed.untyped_literal_origin =>
-            {
+            (DurableConstValue::Integer(_), _) if typed.is_untyped_integer() => {
                 "{integer}".to_owned()
             }
             (_, Some(DurableType::ComptimeFloat)) | (DurableConstValue::Float(_), None) => {
@@ -1479,11 +1462,6 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeTypeAlgebra
         rhs: &Self::Value,
         _site: &rue_air::ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> rue_air::ComptimeHostResult<Option<Self::Type>, Self::Failure> {
-        self.untyped_literal_operation.set(
-            resolved_type.is_none()
-                && Self::has_untyped_literal_origin(lhs)
-                && Self::has_untyped_literal_origin(rhs),
-        );
         let lhs_type = lhs.as_integer_type();
         let rhs_type = rhs.as_integer_type();
         let ty = DurableComptimeScalarPolicy::integer_operation_type(
@@ -1509,8 +1487,6 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeTypeAlgebra
         operand: &Self::Value,
         _site: &rue_air::ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> rue_air::ComptimeHostResult<Option<Self::Type>, Self::Failure> {
-        self.untyped_literal_operation
-            .set(resolved_type.is_none() && Self::has_untyped_literal_origin(operand));
         let operand = operand.as_integer_type();
         DurableComptimeScalarPolicy::unary_integer_type(
             resolved_type.map(AsRef::as_ref),
@@ -2161,9 +2137,15 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeValueAlgebra
         result: rue_air::integer_semantics::CheckedIntegerResult,
         ty: Option<Self::Type>,
         op: &str,
+        operands: rue_air::ComptimeArithOperands<'_, Self::Value>,
         _site: &rue_air::ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> rue_air::ComptimeHostResult<Option<Self::Value>, Self::Failure> {
-        let untyped_literal_origin = self.untyped_literal_operation.take();
+        // An operation on untyped literals alone that no context typed.
+        let untyped_literal_origin = !operands.contextual_type
+            && operands
+                .operands
+                .iter()
+                .all(|operand| Self::has_untyped_literal_origin(operand));
         let ty = ty.unwrap_or(DurableComptimeType(DurableType::I32));
         let value = DurableComptimeScalarPolicy::checked_integer_result(ty.as_ref(), result, op)
             .map_err(durable_host_error)?;

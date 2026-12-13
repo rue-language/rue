@@ -156,9 +156,9 @@ pub use sema::{
     next_comptime_depth, occupying_body_parameter_types, parameter_place_base_types,
 };
 pub use sema::{
-    COMPTIME_MATCH_NO_SELECTED_ARM, ComptimeDiagnosticSite, ComptimeIntegerOperation,
-    ComptimeMatchPattern, ComptimePatternDecision, ComptimeSemanticRejection,
-    ComptimeUnaryOperation, comptime_arithmetic_operation_name,
+    COMPTIME_MATCH_NO_SELECTED_ARM, ComptimeArithOperands, ComptimeDiagnosticSite,
+    ComptimeIntegerOperation, ComptimeMatchPattern, ComptimePatternDecision,
+    ComptimeSemanticRejection, ComptimeUnaryOperation, comptime_arithmetic_operation_name,
     comptime_arithmetic_overflow_reason, comptime_scalar_pattern_decision,
     comptime_untyped_integer_result, decode_comptime_match_pattern,
 };

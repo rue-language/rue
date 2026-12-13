@@ -837,11 +837,14 @@ pub trait ComptimeValueAlgebra: ComptimeDomain {
     ) -> ComptimeOutcome<Self::Value, Self::Failure> {
         ComptimeOutcome::RuntimeDependent
     }
+    /// Finish an integer operation: its checked `result` at `ty` (`None`
+    /// for an untyped operation), and `operands`, what it was computed from.
     fn finish_arith(
         &self,
         result: CheckedIntegerResult,
         ty: Option<Self::Type>,
         op: &str,
+        operands: ComptimeArithOperands<'_, Self::Value>,
         site: &ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> ComptimeHostResult<Option<Self::Value>, Self::Failure>;
     /// Resolve a string literal in a semantic context. Hosts retain the
@@ -3655,6 +3658,26 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         Ok(())
     }
 
+    /// The integer type an operation's context gives it, if any: a
+    /// declared/substituted result type, else the host's expression type.
+    fn integer_operation_hint(
+        &self,
+        env: &ComptimeEnv<'_, H::Value, H::Type, H::Name, H::File, H::CanonicalIdentity>,
+        inst_ref: InstRef,
+    ) -> Option<H::Type> {
+        // A declared/substituted parameter type is an explicit contract for
+        // this evaluation.  It must win over the probe's provisional i32
+        // expression type (notably for `use(Id(i8), 1 << 8)`).
+        env.expected_result
+            .as_ref()
+            .filter(|ty| self.host.type_integer_semantics(ty).is_some())
+            .cloned()
+            .or_else(|| {
+                self.host
+                    .const_expr_type(&self.program_key(), env, inst_ref)
+            })
+    }
+
     fn integer_type_for(
         &mut self,
         env: &ComptimeEnv<'_, H::Value, H::Type, H::Name, H::File, H::CanonicalIdentity>,
@@ -3663,51 +3686,44 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         rhs: &H::Value,
         span: Span,
     ) -> ComptimeOutcome<Option<H::Type>, H::Failure> {
-        host_value!(self.admit_region_operands(env, inst_ref, &[lhs, rhs], span));
-        // A declared/substituted parameter type is an explicit contract for
-        // this evaluation.  It must win over the probe's provisional i32
-        // expression type (notably for `use(Id(i8), 1 << 8)`).
-        let hint = env
-            .expected_result
-            .as_ref()
-            .filter(|ty| self.host.type_integer_semantics(ty).is_some())
-            .cloned()
-            .or_else(|| {
-                self.host
-                    .const_expr_type(&self.program_key(), env, inst_ref)
-            });
-        let site = self.diagnostic_site(span);
-        ComptimeOutcome::Known(host_value!(self.host.integer_operation_type(
-            hint.as_ref(),
-            lhs,
-            rhs,
-            &site,
-        )))
+        let (ty, _) =
+            outcome_value!(self.integer_type_and_context_for(env, inst_ref, lhs, rhs, span));
+        ComptimeOutcome::Known(ty)
     }
 
+    /// [`Self::integer_type_for`], with whether the operation's context gave
+    /// it an integer type, for [`ComptimeArithOperands::contextual_type`].
+    fn integer_type_and_context_for(
+        &mut self,
+        env: &ComptimeEnv<'_, H::Value, H::Type, H::Name, H::File, H::CanonicalIdentity>,
+        inst_ref: InstRef,
+        lhs: &H::Value,
+        rhs: &H::Value,
+        span: Span,
+    ) -> ComptimeOutcome<(Option<H::Type>, bool), H::Failure> {
+        host_value!(self.admit_region_operands(env, inst_ref, &[lhs, rhs], span));
+        let hint = self.integer_operation_hint(env, inst_ref);
+        let site = self.diagnostic_site(span);
+        let ty = host_value!(
+            self.host
+                .integer_operation_type(hint.as_ref(), lhs, rhs, &site,)
+        );
+        ComptimeOutcome::Known((ty, hint.is_some()))
+    }
+
+    /// The unary counterpart of [`Self::integer_type_and_context_for`].
     fn unary_integer_type_for(
         &mut self,
         env: &ComptimeEnv<'_, H::Value, H::Type, H::Name, H::File, H::CanonicalIdentity>,
         inst_ref: InstRef,
         operand: &H::Value,
         span: Span,
-    ) -> ComptimeOutcome<Option<H::Type>, H::Failure> {
+    ) -> ComptimeOutcome<(Option<H::Type>, bool), H::Failure> {
         host_value!(self.admit_region_operands(env, inst_ref, &[operand], span));
-        let hint = env
-            .expected_result
-            .as_ref()
-            .filter(|ty| self.host.type_integer_semantics(ty).is_some())
-            .cloned()
-            .or_else(|| {
-                self.host
-                    .const_expr_type(&self.program_key(), env, inst_ref)
-            });
+        let hint = self.integer_operation_hint(env, inst_ref);
         let site = self.diagnostic_site(span);
-        ComptimeOutcome::Known(host_value!(self.host.unary_integer_type(
-            hint.as_ref(),
-            operand,
-            &site,
-        )))
+        let ty = host_value!(self.host.unary_integer_type(hint.as_ref(), operand, &site,));
+        ComptimeOutcome::Known((ty, hint.is_some()))
     }
 
     fn finish_arith_value(
@@ -3715,10 +3731,12 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         result: CheckedIntegerResult,
         ty: Option<H::Type>,
         op: &str,
+        operands: ComptimeArithOperands<'_, H::Value>,
         span: Span,
     ) -> ComptimeOutcome<H::Value, H::Failure> {
         let site = self.diagnostic_site(span);
-        let Some(value) = host_value!(self.host.finish_arith(result, ty, op, &site)) else {
+        let Some(value) = host_value!(self.host.finish_arith(result, ty, op, operands, &site))
+        else {
             return ComptimeOutcome::RuntimeDependent;
         };
         ComptimeOutcome::Known(value)
@@ -5355,7 +5373,8 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                 return self.integer_literal_as_float(magnitude, true, ty);
             }
             let literal = H::Value::integer(magnitude as i128);
-            let ty = outcome_value!(self.unary_integer_type_for(env, inst_ref, &literal, span,));
+            let (ty, contextual_type) =
+                outcome_value!(self.unary_integer_type_for(env, inst_ref, &literal, span,));
             if let Some(ref ty) = ty {
                 if self.host.type_is_unsigned(ty) {
                     if let Some(failure) = self
@@ -5393,7 +5412,16 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                 || CheckedIntegerResult::from_raw((magnitude as i128).checked_neg()),
                 |integer| integer.checked_neg_literal_report_i128(magnitude as i128),
             );
-            self.finish_arith_value(result, ty, "negation", span)
+            self.finish_arith_value(
+                result,
+                ty,
+                "negation",
+                ComptimeArithOperands {
+                    operands: &[&literal],
+                    contextual_type,
+                },
+                span,
+            )
         } else {
             match self.eval(*operand, env) {
                 ComptimeOutcome::Known(value) => {
@@ -5409,7 +5437,7 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                             &self.diagnostic_site(span),
                         );
                     };
-                    let ty =
+                    let (ty, contextual_type) =
                         outcome_value!(self.unary_integer_type_for(env, inst_ref, &value, span,));
                     if let Some(ref ty) = ty {
                         if self.host.type_is_unsigned(ty) {
@@ -5441,7 +5469,16 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                         self.declared_integer_result(inst_ref, env, result, ty, |integer| {
                             integer.checked_neg_report_i128(n)
                         });
-                    self.finish_arith_value(result, ty, "negation", span)
+                    self.finish_arith_value(
+                        result,
+                        ty,
+                        "negation",
+                        ComptimeArithOperands {
+                            operands: &[&value],
+                            contextual_type,
+                        },
+                        span,
+                    )
                 }
                 other => other,
             }
@@ -5504,8 +5541,13 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
             ArithOperands::Integer(l, r) => (l, r),
         };
         let (l, r) = Self::integer_pair(&operands).expect("integer operands");
-        let ty =
-            outcome_value!(self.integer_type_for(env, inst_ref, &operands.0, &operands.1, span,));
+        let (ty, contextual_type) = outcome_value!(self.integer_type_and_context_for(
+            env,
+            inst_ref,
+            &operands.0,
+            &operands.1,
+            span,
+        ));
         let result = ty
             .as_ref()
             .and_then(|ty| self.host.type_integer_semantics(ty))
@@ -5516,7 +5558,16 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         let (result, ty) = self.declared_integer_result(inst_ref, env, result, ty, |integer| {
             integer.checked_add_report_i128(l, r)
         });
-        self.finish_arith_value(result, ty, "+", span)
+        self.finish_arith_value(
+            result,
+            ty,
+            "+",
+            ComptimeArithOperands {
+                operands: &[&operands.0, &operands.1],
+                contextual_type,
+            },
+            span,
+        )
     }
 
     /// One arm of [`Self::eval_dispatch`], given the instruction's decoded
@@ -5552,8 +5603,13 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
             ArithOperands::Integer(l, r) => (l, r),
         };
         let (l, r) = Self::integer_pair(&operands).expect("integer operands");
-        let ty =
-            outcome_value!(self.integer_type_for(env, inst_ref, &operands.0, &operands.1, span,));
+        let (ty, contextual_type) = outcome_value!(self.integer_type_and_context_for(
+            env,
+            inst_ref,
+            &operands.0,
+            &operands.1,
+            span,
+        ));
         let result = ty
             .as_ref()
             .and_then(|ty| self.host.type_integer_semantics(ty))
@@ -5564,7 +5620,16 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         let (result, ty) = self.declared_integer_result(inst_ref, env, result, ty, |integer| {
             integer.checked_sub_report_i128(l, r)
         });
-        self.finish_arith_value(result, ty, "-", span)
+        self.finish_arith_value(
+            result,
+            ty,
+            "-",
+            ComptimeArithOperands {
+                operands: &[&operands.0, &operands.1],
+                contextual_type,
+            },
+            span,
+        )
     }
 
     /// One arm of [`Self::eval_dispatch`], given the instruction's decoded
@@ -5600,8 +5665,13 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
             ArithOperands::Integer(l, r) => (l, r),
         };
         let (l, r) = Self::integer_pair(&operands).expect("integer operands");
-        let ty =
-            outcome_value!(self.integer_type_for(env, inst_ref, &operands.0, &operands.1, span,));
+        let (ty, contextual_type) = outcome_value!(self.integer_type_and_context_for(
+            env,
+            inst_ref,
+            &operands.0,
+            &operands.1,
+            span,
+        ));
         let result = ty
             .as_ref()
             .and_then(|ty| self.host.type_integer_semantics(ty))
@@ -5612,7 +5682,16 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         let (result, ty) = self.declared_integer_result(inst_ref, env, result, ty, |integer| {
             integer.checked_mul_report_i128(l, r)
         });
-        self.finish_arith_value(result, ty, "*", span)
+        self.finish_arith_value(
+            result,
+            ty,
+            "*",
+            ComptimeArithOperands {
+                operands: &[&operands.0, &operands.1],
+                contextual_type,
+            },
+            span,
+        )
     }
 
     /// One arm of [`Self::eval_dispatch`], given the instruction's decoded
@@ -5642,8 +5721,13 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                 ArithOperands::Integer(l, r) => (l, r),
             };
         let (l, r) = Self::integer_pair(&operands).expect("integer operands");
-        let ty =
-            outcome_value!(self.integer_type_for(env, inst_ref, &operands.0, &operands.1, span,));
+        let (ty, contextual_type) = outcome_value!(self.integer_type_and_context_for(
+            env,
+            inst_ref,
+            &operands.0,
+            &operands.1,
+            span,
+        ));
         if r == 0 {
             return match ty {
                 Some(_) => ComptimeOutcome::Trap(ComptimeTrap {
@@ -5689,7 +5773,16 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                 integer.checked_rem_report_i128(l, r)
             }
         });
-        self.finish_arith_value(result, ty, op, span)
+        self.finish_arith_value(
+            result,
+            ty,
+            op,
+            ComptimeArithOperands {
+                operands: &[&operands.0, &operands.1],
+                contextual_type,
+            },
+            span,
+        )
     }
 
     /// One arm of [`Self::eval_dispatch`], given the instruction's decoded
@@ -6202,7 +6295,7 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
                 &self.diagnostic_site(span),
             );
         };
-        let ty = outcome_value!(self.unary_integer_type_for(env, inst_ref, &n, span,));
+        let (ty, _) = outcome_value!(self.unary_integer_type_for(env, inst_ref, &n, span,));
         let v = match ty
             .as_ref()
             .and_then(|ty| self.host.type_integer_semantics(ty))

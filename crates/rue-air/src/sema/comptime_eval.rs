@@ -4303,6 +4303,7 @@ impl<'h, H: OrdinaryBodyAnalysisHost> ComptimeValueAlgebra for OrdinaryBodyEngin
         result: CheckedIntegerResult,
         ty: Option<Type>,
         op: &str,
+        _operands: crate::sema::ComptimeArithOperands<'_, ConstValue>,
         site: &ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> ComptimeHostResult<Option<ConstValue>, Self::Failure> {
         OrdinaryBodyEngine::finish_arith(self, result, ty, op, site.span()).map_err(Into::into)

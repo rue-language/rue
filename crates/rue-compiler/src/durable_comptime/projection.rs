@@ -1095,23 +1095,38 @@ impl TypedSemanticConst {
         durable_names_as_untyped_integer(
             &self.value,
             self.ty.is_none() || self.untyped_literal_origin,
-            slot,
+            Some(slot),
+        )
+    }
+
+    /// Whether this value is an integer no context typed: an untyped
+    /// literal or an operation on untyped literals alone.
+    pub(crate) fn is_untyped_integer(&self) -> bool {
+        durable_names_as_untyped_integer(
+            &self.value,
+            self.ty.is_none() || self.untyped_literal_origin,
+            None,
         )
     }
 }
 
-/// [`TypedSemanticConst::names_as_untyped_integer_at`] for a consumer that
-/// has already taken the value apart: `untyped` is whether the value's type
-/// is absent or only its untyped-literal default.
+/// The one rule for naming a value `{integer}` (RUE-2581, RUE-2668), for a
+/// consumer that has already taken the value apart: `untyped` is whether its
+/// type is absent or only its untyped-literal default. With a `slot`, the
+/// value is named against it, which only a slot that is neither an integer
+/// nor a float type does; without one (an array literal's element type) it
+/// is named on its own.
 pub(crate) fn durable_names_as_untyped_integer(
     value: &DurableConstValue,
     untyped: bool,
-    slot: &DurableType,
+    slot: Option<&DurableType>,
 ) -> bool {
     untyped
         && matches!(value, DurableConstValue::Integer(_))
-        && durable_int_width(slot).is_none()
-        && !matches!(slot, DurableType::F32 | DurableType::F64)
+        && slot.is_none_or(|slot| {
+            durable_int_width(slot).is_none()
+                && !matches!(slot, DurableType::F32 | DurableType::F64)
+        })
 }
 
 /// AIR's type marker for a durable value.

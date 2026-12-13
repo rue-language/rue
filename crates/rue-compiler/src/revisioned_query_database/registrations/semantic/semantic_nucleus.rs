@@ -1183,7 +1183,7 @@ $runtime
                                                                 // named `{integer}` below (RUE-2668).
                                                                 let typed_scalar = typed.ty.as_ref().filter(|found| {
                                                                     *found != &ty
-                                                                        && !crate::durable_comptime::durable_names_as_untyped_integer(&value, untyped_integer, &ty)
+                                                                        && !crate::durable_comptime::durable_names_as_untyped_integer(&value, untyped_integer, Some(&ty))
                                                                         && (crate::durable_comptime::durable_int_width(found).is_some()
                                                                             || matches!(found, crate::durable_semantics::DurableType::Bool)
                                                                             // A float the evaluator computed at
@@ -1217,7 +1217,7 @@ $runtime
                                                                     // reads the same, though it carries the
                                                                     // `i32` it defaulted to (RUE-2668).
                                                                     (_, crate::durable_semantics::DurableConstValue::Integer(_), None)
-                                                                        if crate::durable_comptime::durable_names_as_untyped_integer(&value, untyped_integer, &ty) =>
+                                                                        if crate::durable_comptime::durable_names_as_untyped_integer(&value, untyped_integer, Some(&ty)) =>
                                                                     {
                                                                         rue_error::ErrorKind::TypeMismatch {
                                                                             expected: durable_type_diagnostic_name(&ty),

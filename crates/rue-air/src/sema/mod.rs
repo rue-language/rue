@@ -69,8 +69,8 @@ pub(crate) use aggregate_resolution::{
 };
 pub use comptime::ComptimeMethodReceiverPolicy;
 pub use comptime::{
-    COMPTIME_MATCH_NO_SELECTED_ARM, ComptimeDiagnosticSite, ComptimeFloatWidth,
-    ComptimeMatchPattern, ComptimePatternDecision, ComptimeSemanticRejection,
+    COMPTIME_MATCH_NO_SELECTED_ARM, ComptimeArithOperands, ComptimeDiagnosticSite,
+    ComptimeFloatWidth, ComptimeMatchPattern, ComptimePatternDecision, ComptimeSemanticRejection,
     ComptimeUnaryOperation, comptime_arithmetic_operation_name,
     comptime_arithmetic_overflow_reason, comptime_scalar_pattern_decision,
     comptime_untyped_integer_result, decode_comptime_match_pattern,
