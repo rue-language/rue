@@ -757,6 +757,7 @@ pub(super) mod structured_type_adapter_tests {
                 TypedSemanticConst {
                     value: DurableConstValue::Type(DurableType::I32),
                     ty: Some(DurableType::ComptimeType),
+                    untyped_literal_origin: false,
                 },
                 false,
             )
@@ -775,6 +776,7 @@ pub(super) mod structured_type_adapter_tests {
                 TypedSemanticConst {
                     value: DurableConstValue::Integer(value),
                     ty: Some(DurableType::I32),
+                    untyped_literal_origin: false,
                 },
                 false,
             )
@@ -1043,6 +1045,7 @@ pub(super) mod structured_type_adapter_tests {
                 TypedSemanticConst {
                     value: DurableConstValue::Type(ty),
                     ty: Some(DurableType::ComptimeType),
+                    untyped_literal_origin: false,
                 },
                 false,
             )
@@ -1068,6 +1071,7 @@ pub(super) mod structured_type_adapter_tests {
                 TypedSemanticConst {
                     value,
                     ty: Some(ty),
+                    untyped_literal_origin: false,
                 },
                 false,
             )

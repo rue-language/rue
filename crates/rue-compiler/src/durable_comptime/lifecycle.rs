@@ -2414,7 +2414,11 @@ pub(crate) fn bind_durable_comptime_argument(
     argument: TypedSemanticConst,
     direct_unit_literal: bool,
 ) -> Result<(), DurableComptimeFailure> {
-    let TypedSemanticConst { value, ty } = argument;
+    let TypedSemanticConst {
+        value,
+        ty,
+        untyped_literal_origin,
+    } = argument;
     // A comptime value parameter whose declared type reads another comptime
     // parameter (`comptime a: [i32; N]`) has its type only at a call, from
     // the retained syntax (RUE-2435, RUE-2550). The host resolves it before
@@ -2473,6 +2477,12 @@ pub(crate) fn bind_durable_comptime_argument(
             crate::durable_semantics::DurableConstValue::Float(_)
         )
         && matches!(&expected, DurableType::F32 | DurableType::F64);
+    // An operation on untyped literals alone (`-7`, `3 + 4`) carries the
+    // `i32` it defaulted to and is checked as one, but a mismatch names it
+    // as the literal is (RUE-2668).
+    let untyped_operation = untyped_literal_origin
+        && durable_int_width(&expected).is_none()
+        && !matches!(&expected, DurableType::F32 | DurableType::F64);
     if let Some(found) = ty
         && found != expected
         && !contextual_float
@@ -2485,7 +2495,11 @@ pub(crate) fn bind_durable_comptime_argument(
         return Err(DurableComptimeFailure::failure(
             SemanticNucleusFailure::Diagnostic(rue_error::ErrorKind::TypeMismatch {
                 expected: durable_type_diagnostic_name(&expected),
-                found: durable_type_diagnostic_name(&found),
+                found: if untyped_operation {
+                    "{integer}".to_owned()
+                } else {
+                    durable_type_diagnostic_name(&found)
+                },
             }),
         ));
     }
@@ -2677,6 +2691,7 @@ mod effect_lifecycle_tests {
         TypedSemanticConst {
             value,
             ty: Some(ty),
+            untyped_literal_origin: false,
         }
     }
 
@@ -2742,6 +2757,7 @@ mod effect_lifecycle_tests {
             TypedSemanticConst {
                 value: DurableConstValue::Integer(300),
                 ty: None,
+                untyped_literal_origin: false,
             },
             false,
         )

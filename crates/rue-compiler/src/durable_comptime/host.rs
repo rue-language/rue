@@ -77,6 +77,15 @@ pub(crate) struct DurableComptimeHost<'a, A: DurableComptimeHostAuthority + ?Siz
     /// so a root that fails or is not ready drops the whole set, and a retry
     /// starts from a fresh host.
     anonymous_self_under_construction: std::collections::BTreeSet<crate::AnonymousNominalKey>,
+    /// Whether the integer operation whose type was chosen last defaulted to
+    /// `i32` with only untyped literals as operands and no integer type from
+    /// its context. The engine asks for an operation's type
+    /// (`integer_operation_type`, `unary_integer_type`) immediately before
+    /// it finishes the operation (`finish_arith`), which takes this flag and
+    /// records it on the result as
+    /// [`TypedSemanticConst::untyped_literal_origin`]. Presentation only
+    /// (RUE-2668).
+    untyped_literal_operation: std::cell::Cell<bool>,
 }
 
 impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
@@ -86,6 +95,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
             services: DurableComptimeServices::new(authority),
             anonymous_bindings: std::collections::BTreeMap::new(),
             anonymous_self_under_construction: std::collections::BTreeSet::new(),
+            untyped_literal_operation: std::cell::Cell::new(false),
         }
     }
 
@@ -102,6 +112,17 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
                 .map(|key| key.with_canonical_producer().into_owned()),
         );
         self
+    }
+
+    /// Whether `value` is an integer no context typed: an untyped literal,
+    /// or an operation on untyped literals alone that defaulted to `i32`.
+    fn has_untyped_literal_origin(value: &EvaluatedSemanticConst) -> bool {
+        matches!(
+            value,
+            EvaluatedSemanticConst::Value(typed)
+                if matches!(typed.value, DurableConstValue::Integer(_))
+                    && (typed.ty.is_none() || typed.untyped_literal_origin)
+        )
     }
 
     /// A type's diagnostic spelling, naming each anonymous literal this root
@@ -272,6 +293,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
             *value = EvaluatedSemanticConst::Value(Arc::new(TypedSemanticConst {
                 value: float,
                 ty: Some(expected.clone()),
+                untyped_literal_origin: false,
             }));
         }
     }
@@ -367,9 +389,11 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
         if let EvaluatedSemanticConst::Value(typed) = value {
             let float_slot = matches!(slot, DurableType::F32 | DurableType::F64);
             let literal = match (&typed.value, typed.ty.as_ref()) {
-                (DurableConstValue::Integer(_), None)
-                    if durable_int_width(slot).is_none() && !float_slot =>
-                {
+                // An operation on untyped literals alone (`-7`, `3 + 4`) is
+                // named as the literal is, though it carries the `i32` it
+                // defaulted to; that `i32` is rejected here all the same
+                // (RUE-2668).
+                (DurableConstValue::Integer(_), _) if typed.names_as_untyped_integer_at(slot) => {
                     Some("{integer}")
                 }
                 (DurableConstValue::Float(_), Some(DurableType::ComptimeFloat)) if !float_slot => {
@@ -465,6 +489,7 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
         *value = EvaluatedSemanticConst::Value(Arc::new(TypedSemanticConst {
             value: DurableConstValue::Float(Arc::from(canonical)),
             ty: typed.ty.clone(),
+            untyped_literal_origin: false,
         }));
     }
 
@@ -487,13 +512,18 @@ impl<'a, A: DurableComptimeHostAuthority + ?Sized> DurableComptimeHost<'a, A> {
 
     /// The element type of an array literal as the body type checker names
     /// it in a mismatch: its first element's type, `{integer}` or `{float}`
-    /// for an untyped literal, and `_` for an empty literal.
+    /// for an untyped literal or an operation on untyped literals alone
+    /// (RUE-2668), and `_` for an empty literal.
     fn literal_element_type_name(first: Option<&EvaluatedSemanticConst>) -> String {
         let Some(EvaluatedSemanticConst::Value(typed)) = first else {
             return "_".to_owned();
         };
         match (&typed.value, typed.ty.as_ref()) {
-            (DurableConstValue::Integer(_), None) => "{integer}".to_owned(),
+            (DurableConstValue::Integer(_), _)
+                if typed.ty.is_none() || typed.untyped_literal_origin =>
+            {
+                "{integer}".to_owned()
+            }
             (_, Some(DurableType::ComptimeFloat)) | (DurableConstValue::Float(_), None) => {
                 "{float}".to_owned()
             }
@@ -1449,6 +1479,11 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeTypeAlgebra
         rhs: &Self::Value,
         _site: &rue_air::ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> rue_air::ComptimeHostResult<Option<Self::Type>, Self::Failure> {
+        self.untyped_literal_operation.set(
+            resolved_type.is_none()
+                && Self::has_untyped_literal_origin(lhs)
+                && Self::has_untyped_literal_origin(rhs),
+        );
         let lhs_type = lhs.as_integer_type();
         let rhs_type = rhs.as_integer_type();
         let ty = DurableComptimeScalarPolicy::integer_operation_type(
@@ -1474,6 +1509,8 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeTypeAlgebra
         operand: &Self::Value,
         _site: &rue_air::ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> rue_air::ComptimeHostResult<Option<Self::Type>, Self::Failure> {
+        self.untyped_literal_operation
+            .set(resolved_type.is_none() && Self::has_untyped_literal_origin(operand));
         let operand = operand.as_integer_type();
         DurableComptimeScalarPolicy::unary_integer_type(
             resolved_type.map(AsRef::as_ref),
@@ -1874,6 +1911,7 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeValueAlgebra
             value = EvaluatedSemanticConst::Value(Arc::new(TypedSemanticConst {
                 value: typed.value.clone(),
                 ty: Some(ty.clone()),
+                untyped_literal_origin: false,
             }));
         }
         Ok(value)
@@ -2125,9 +2163,21 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeValueAlgebra
         op: &str,
         _site: &rue_air::ComptimeDiagnosticSite<Self::ProgramKey>,
     ) -> rue_air::ComptimeHostResult<Option<Self::Value>, Self::Failure> {
+        let untyped_literal_origin = self.untyped_literal_operation.take();
         let ty = ty.unwrap_or(DurableComptimeType(DurableType::I32));
         let value = DurableComptimeScalarPolicy::checked_integer_result(ty.as_ref(), result, op)
             .map_err(durable_host_error)?;
+        // The flag only names the value in a later mismatch; the value is an
+        // `i32` like any other for evaluation and admission (RUE-2668).
+        if untyped_literal_origin && ty.0 == DurableType::I32 {
+            return Ok(Some(EvaluatedSemanticConst::Value(Arc::new(
+                TypedSemanticConst {
+                    value: DurableConstValue::Integer(value),
+                    ty: Some(ty.0),
+                    untyped_literal_origin: true,
+                },
+            ))));
+        }
         Ok(Some(EvaluatedSemanticConst::integer_typed(value, Some(ty))))
     }
 
@@ -2140,6 +2190,7 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeValueAlgebra
             TypedSemanticConst {
                 value: DurableConstValue::String(content.0),
                 ty: None,
+                untyped_literal_origin: false,
             },
         )))
     }
@@ -2166,6 +2217,7 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeValueAlgebra
             TypedSemanticConst {
                 value: DurableConstValue::Float(Arc::from(canonical)),
                 ty: Some(DurableType::ComptimeFloat),
+                untyped_literal_origin: false,
             },
         )))
     }
@@ -2189,6 +2241,7 @@ impl<A: DurableComptimeHostAuthority + ?Sized> rue_air::ComptimeValueAlgebra
             TypedSemanticConst {
                 value: DurableConstValue::Float(Arc::from(text)),
                 ty: Some(ty.map_or(DurableType::ComptimeFloat, |ty| ty.0)),
+                untyped_literal_origin: false,
             },
         ))))
     }

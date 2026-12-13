@@ -1031,6 +1031,11 @@ $runtime
                                                         typed.ty,
                                                         Some(crate::durable_semantics::DurableType::ComptimeFloat)
                                                     );
+                                                    // An untyped integer literal, or an operation on
+                                                    // untyped literals alone that defaulted to i32.
+                                                    // Presentation only (RUE-2668).
+                                                    let untyped_integer =
+                                                        typed.ty.is_none() || typed.untyped_literal_origin;
                                                     let value = typed.value;
                                                     let resolved_type = match declared_type_resolution {
                                                         Some(Ok(ty)) => Ok(ty),
@@ -1169,13 +1174,16 @@ $runtime
                                                                 // value is not a literal, so the mismatch is the
                                                                 // body path's E0206 between the two types
                                                                 // (`let k: i32 = a;` with `a: i8`), not E0800.
-                                                                // Untyped arithmetic the evaluator defaulted
-                                                                // (`1 + 2` as i32, `1.5 + 1.0` as f64) carries
-                                                                // a type too and takes this wording, where run
-                                                                // time words it from the literal's side; the
-                                                                // two are not told apart here (RUE-2360).
+                                                                // Untyped float arithmetic the evaluator
+                                                                // defaulted (`1.5 + 1.0` as f64) carries a type
+                                                                // too and takes this wording, where run time
+                                                                // words it from the literal's side (RUE-2360).
+                                                                // Untyped integer arithmetic (`1 + 2`, `-7`)
+                                                                // is told apart by its provenance flag and
+                                                                // named `{integer}` below (RUE-2668).
                                                                 let typed_scalar = typed.ty.as_ref().filter(|found| {
                                                                     *found != &ty
+                                                                        && !crate::durable_comptime::durable_names_as_untyped_integer(&value, untyped_integer, &ty)
                                                                         && (crate::durable_comptime::durable_int_width(found).is_some()
                                                                             || matches!(found, crate::durable_semantics::DurableType::Bool)
                                                                             // A float the evaluator computed at
@@ -1204,11 +1212,12 @@ $runtime
                                                                     // literal found: `let x: bool = 1;` is
                                                                     // "expected bool, found {integer}" and
                                                                     // `let x: i32 = 1.5;` is "expected i32,
-                                                                    // found comptime_float".
+                                                                    // found comptime_float". An operation on
+                                                                    // untyped literals alone (`-7`, `3 + 4`)
+                                                                    // reads the same, though it carries the
+                                                                    // `i32` it defaulted to (RUE-2668).
                                                                     (_, crate::durable_semantics::DurableConstValue::Integer(_), None)
-                                                                        if typed.ty.is_none()
-                                                                            && crate::durable_comptime::durable_int_width(&ty).is_none()
-                                                                            && !matches!(ty, crate::durable_semantics::DurableType::F32 | crate::durable_semantics::DurableType::F64) =>
+                                                                        if crate::durable_comptime::durable_names_as_untyped_integer(&value, untyped_integer, &ty) =>
                                                                     {
                                                                         rue_error::ErrorKind::TypeMismatch {
                                                                             expected: durable_type_diagnostic_name(&ty),
