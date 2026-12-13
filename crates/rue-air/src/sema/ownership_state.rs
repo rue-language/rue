@@ -599,6 +599,14 @@ pub(crate) struct OwnershipState {
     /// reject forwarding a by-ref parameter to another function's by-ref
     /// parameter (RUE-143).
     pub byref_arg_root: Option<Spur>,
+    /// While analyzing the value of a `borrow` call argument, that argument's
+    /// expression: the identity of the `borrow` entry it contributed to the
+    /// innermost [`Self::call_loaned_roots`] frame. An accessor call on the
+    /// argument's own place spine (`rd(borrow p.cm())`, `rdi(borrow
+    /// p.cm().v)`) produces the place that entry loans, so its conflict check
+    /// exempts exactly that one entry and never a sibling argument's entry on
+    /// the same root (spec 6.6:10, RUE-2661).
+    pub borrow_arg_place: Option<rue_rir::InstRef>,
     /// The exact root place whose `@drop` operand is being analyzed. This is
     /// the one by-value consumer that may accept an already-moved descendant:
     /// the drop elaborator destroys the owned residue immediately. Keeping the
@@ -722,6 +730,7 @@ impl OwnershipState {
             moved_scope_stack: self.moved_scope_stack.clone(),
             loop_break_stack: self.loop_break_stack.clone(),
             byref_arg_root: None,
+            borrow_arg_place: None,
             drop_intrinsic_operand: None,
             call_loaned_roots: self.call_loaned_roots.clone(),
             iter_borrows: self.iter_borrows.clone(),
