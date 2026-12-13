@@ -546,13 +546,11 @@ fn path_selected(path: &str, arguments: &Map<String, Value>) -> bool {
                 .collect::<Vec<_>>()
         })
     };
-    let included = list("paths")
-        .is_none_or(|paths| paths.iter().any(|wanted| path.ends_with(wanted.as_str())));
-    let excluded = list("exclude").is_some_and(|paths| {
-        paths
-            .iter()
-            .any(|unwanted| path.ends_with(unwanted.as_str()))
-    });
+    // Whole path components: `model.rue` selects `src/model.rue`, never
+    // `src/bigmodel.rue`.
+    let ends_with = |suffix: &String| std::path::Path::new(path).ends_with(suffix);
+    let included = list("paths").is_none_or(|paths| paths.iter().any(ends_with));
+    let excluded = list("exclude").is_some_and(|paths| paths.iter().any(ends_with));
     included && !excluded
 }
 
