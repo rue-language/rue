@@ -140,8 +140,8 @@ string-valued expression, whose type is one the core's `T` does not yet list —
 the string types arrive with the deferred slice statics (§5.7's `⊳` note,
 §6.13.4), and a literal one is an `H0` static allocation (§6.13.2), though the
 operand need not be a literal (verified: `@panic(m)` for a string binding `m`
-compiles); a value expression of an integer or `bool` type (verified: the
-compiler's `@dbg` accepts exactly integer, `bool`, and `String`, rejecting an
+compiles); a value expression of an integer, float, or `bool` type (verified: the
+compiler's `@dbg` accepts exactly integer, float, `bool`, and `String`, rejecting an
 aggregate with E0702 — the `String` case again riding with the slice statics);
 and, for `@intCast`, a value expression of an integer type (`4.13:25`).
 Elaboration has already resolved `@intCast`'s result type, exactly as it
@@ -1940,7 +1940,17 @@ which is why `@dbg` is part of the `Outcome` the differential harness compares
 for any type — the text a `@dbg` produces for an integer, a `bool`, or a float
 is prose (`3.12:40`–`3.12:42` for the float cases, including `NaN`, `inf`,
 `-inf`, and `-0.0`), and the differential harness compares the two artifacts'
-output rather than deriving it from a rule here.
+output rather than deriving it from a rule here. What the calculus does fix
+is the rendering's domain: `render(v)` is defined only on the values `(Dbg)`
+admits, and it reads only what those values observably are, their integer,
+float, or boolean datum. Every one of them is `Copy` and names no allocation
+(§6.1), so the output is never a function of an identity the machine mints:
+not a binding location `ℓ`, not a buffer identity `A`, and not the identity
+the mechanization gives each aggregate (RUE-2323). That is what keeps the
+observable output independent of which fresh identities a run happens to
+choose. The surface's `String` case, when it arrives with the slice statics,
+renders its bytes (`4.13:8a`), read through its buffer, and never the buffer's
+identity.
 
 <a id="core:5.8:31"></a>**[core:5.8:31]** **Accessor calls (ADR-0062).** The accessor definition form `fn A.f(…) -> r T
 { b }`, its `yield` body form `b`, and the call expression `p.f(e1..ek)` are §2
@@ -2310,7 +2320,12 @@ immediately and exactly once, while a linear residue is excluded by the
 <a id="core:6.3:5"></a>**[core:6.3:5]** Only the selected place `d` is replaced by `⊘`; a declared-linear ancestor and
 all of its unrelated residue remain in the store and retain their ownership
 obligations. The selected value `v` is the result transferred to the context,
-not a value dropped by `destructure`. An untrackable path follows its closed
+not a value dropped by `destructure`. The aggregate nodes on the path from
+`ℓ@π_d` down to `v` are neither transferred nor dropped: once the leaf is
+handed on and the residue dropped, each of them holds only `⊘`s and ends
+without a drop or a destructor run (`3.9:34` keeps a destructor-bearing value
+off the path). That ending is a consumption, the same one a `match` gives its
+scrutinee (§6.6). An untrackable path follows its closed
 `Untrackable` fallback annotation below; it is not silently reclassified as an
 ordinary path after reduction. A by-reference or equality projection is not a
 value-context use and never fires this rule.
@@ -2776,7 +2791,17 @@ consumes is the leak the statics already rejected; an `Affine` one is dropped
 once, newest-first with its sibling bindings by `(D-EndScope)`). This is the
 operational content of "binding a variant's payload moves it out; a moved-out
 payload runs its destructor exactly once when its binding leaves scope"
-(`6.3:17`, `6.3:20`). `if` is the two-armed boolean special case:
+(`6.3:17`, `6.3:20`). The enum container itself — the tagged node whose
+payload `(D-Match)` has just handed to the `ℓi` — therefore ends here without a
+drop: no drop glue walks it and no destructor runs (an enum declares none, §3).
+This ending is the container's consumption. Apart from what a trap abandons
+(§6.12) and the pending operand temporaries RUE-2316 records, it is the one way an owned value ends other than by a drop (§6.11);
+§6.3's declared-linear destructure
+ends the containers on its path the same way. A statement that every owned
+value ends exactly once has to count both endings, consumptions as well as
+drops (the mechanization records a consumption as a `consume` event, RUE-2427).
+A `Copy` scrutinee was copied rather than moved and holds nothing owned, so its
+match consumes nothing. `if` is the two-armed boolean special case:
 
 ```
   ─────────────────────────────────────── (D-If-T)          ─────────────────────────────────────── (D-If-F)
@@ -3559,7 +3584,16 @@ neither claims anything about an uninhabited-parameter function such as
   initialization. The dynamic declared rule therefore cannot navigate through
   a moved-out part before its `split`.
 
-- <a id="core:7:5"></a>**[core:7:5]** **No double-free.** Every stored value's destructor runs at most once. *Because:*
+- <a id="core:7:5"></a>**[core:7:5]** **No double-free.** Every stored value's destructor runs at most once. The
+  claim is about values, and a value can change places: a move or a `match`
+  binding hands it to a new owner. The argument below, by contrast, goes
+  place by place, showing that the place a value leaves can no longer reach
+  it. Those meet only if a value can be followed from place to place, and
+  §6.1's values carry no identity to follow it by, so read against §6 as
+  written the claim is only as strong as the place-wise argument (RUE-2412
+  owns that gap). The mechanization states it over values: it mints an
+  identity at each aggregate introduction and counts identities
+  (`03-metatheory.md`, "No double-free"). *Because:*
   an ordinary move sets its consumed place to `MovedOut`, and the
   declared-linear rule transfers its selected leaf, applies each planned
   droppable residue drop exactly once in order, then sets `d ↦ MovedOut`/`⊘`;
