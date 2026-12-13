@@ -292,6 +292,7 @@ fn check_in_overlay(
     changes: &[FileChange],
     edited: &[(PathBuf, String, String)],
     preserve_resolution: bool,
+    introduced: &[Introduced],
 ) -> Result<Vec<String>, Refusal> {
     let user_files = analysis
         .files
@@ -345,6 +346,16 @@ fn check_in_overlay(
     // A rename or signature change must not change what any other name means:
     // every site resolved before the edit must resolve to the same
     // declaration after it (ADR-0099 Phase 4).
+    if preserve_resolution
+        && check.is_ok()
+        && let Some(problem) = unknowable_tokens(analysis, introduced, changes)
+    {
+        return Err(Refusal::new(
+            "capture",
+            "the edit binds a name that existing code may already use; nothing was written",
+        )
+        .with(problem));
+    }
     if preserve_resolution && let Ok(after) = &check {
         let edits_by_path = changes
             .iter()
@@ -387,6 +398,80 @@ fn check_in_overlay(
     Ok(new_diagnostics)
 }
 
+/// A name an edit binds, and the source ranges (file, start, end, in the
+/// unedited program) where a use of it could be written.
+pub(crate) struct Introduced {
+    pub(crate) name: String,
+    pub(crate) scope: Vec<(u32, u32, u32)>,
+}
+
+/// Pre-existing tokens spelled like a name the edit binds, inside that
+/// binding's scope, that had no resolved meaning before the edit (a named
+/// constant's use, a pattern binding, a body no root analyses). The gate
+/// cannot tell whether the new binding captures them, so the edit is refused.
+fn unknowable_tokens(
+    analysis: &Analysis,
+    introduced: &[Introduced],
+    changes: &[FileChange],
+) -> Option<Value> {
+    let known = analysis
+        .sites
+        .iter()
+        .filter(|site| site.exact)
+        .map(|site| (site.file, site.start))
+        .chain(
+            analysis
+                .declaration_names
+                .values()
+                .map(|(file, start, _)| (*file, *start)),
+        )
+        .collect::<BTreeSet<_>>();
+    let edited = changes
+        .iter()
+        .filter_map(|(physical, _, _, edits)| {
+            let canonical = std::fs::canonicalize(physical).ok()?;
+            let info = analysis.files.iter().find(|info| {
+                std::fs::canonicalize(&info.physical).is_ok_and(|path| path == canonical)
+            })?;
+            Some((info.file, edits))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut rows = Vec::new();
+    for introduced in introduced {
+        for &(file, low, high) in &introduced.scope {
+            let Some(info) = analysis.file(file) else {
+                continue;
+            };
+            let Some(tree) = info.tree() else { continue };
+            for token in tree.root().tokens() {
+                let range = token.text_range();
+                if !crate::semantic::is_ident(&token)
+                    || token.text() != introduced.name
+                    || range.start < low
+                    || range.end > high
+                    || known.contains(&(file, range.start))
+                    || edited.get(&file).is_some_and(|edits| {
+                        edits
+                            .iter()
+                            .any(|edit| edit.start <= range.start && range.end <= edit.end)
+                    })
+                {
+                    continue;
+                }
+                let (line, column) = info.line_col(range.start);
+                rows.push(json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line).trim()}));
+            }
+        }
+    }
+    (!rows.is_empty()).then(|| {
+        json!({
+            "problem": "a token spelled like the new binding has no resolved meaning to compare, so the binding could capture it",
+            "count": rows.len(),
+            "tokens": rows.into_iter().take(10).collect::<Vec<_>>(),
+        })
+    })
+}
+
 /// How a writing tool's edits are checked and applied.
 pub(crate) struct ApplyOptions {
     pub(crate) commit: bool,
@@ -396,6 +481,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) allow_unchecked: bool,
     /// Refuse an edit that changes what an existing name refers to.
     pub(crate) preserve_resolution: bool,
+    /// Names the edit binds, checked for capture of unresolved tokens.
+    pub(crate) introduced: Vec<Introduced>,
 }
 
 impl ApplyOptions {
@@ -414,6 +501,7 @@ impl ApplyOptions {
             full_diff: flag("diff"),
             allow_unchecked: flag("allowUnchecked"),
             preserve_resolution,
+            introduced: Vec::new(),
         }
     }
 }
@@ -431,6 +519,7 @@ pub(crate) fn check_and_apply(
         full_diff,
         allow_unchecked,
         preserve_resolution,
+        introduced,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -493,7 +582,14 @@ pub(crate) fn check_and_apply(
         program.last_check.take().expect("checked").1
     } else {
         program.last_check = None;
-        check_in_overlay(program, analysis, &changes, &edited, preserve_resolution)?
+        check_in_overlay(
+            program,
+            analysis,
+            &changes,
+            &edited,
+            preserve_resolution,
+            &introduced,
+        )?
     };
     if !commit {
         program.last_check = Some((key, new_diagnostics.clone()));

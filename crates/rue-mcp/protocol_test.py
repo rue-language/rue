@@ -1046,11 +1046,57 @@ def definition_tests(process, directory):
     assert result["refused"] == "not-found", result
 
 
+CONSTANT_CAPTURE_SOURCE = """const LIMIT: i32 = 10;
+
+const K: i32 = 5;
+
+fn h(p: i32) -> i32 {
+    let a = 1;
+    a + LIMIT + p
+}
+
+fn f(a: i32) -> i32 {
+    a + K
+}
+
+fn main() -> i32 {
+    h(2) + f(3)
+}
+"""
+
+
+def unknowable_capture_tests(process, directory):
+    """A new binding that could capture a token with no resolved meaning is refused."""
+    root = write_program(directory, "constant-capture", {"main.rue": CONSTANT_CAPTURE_SOURCE}) / "main.rue"
+    # Uses of a named constant are inlined, so no site records them: renaming
+    # a local or a parameter to the constant's name would capture them.
+    for request_id, line, column in [("capture-constant-local", 6, 9), ("capture-constant-param", 5, 6)]:
+        result = program_call(process, request_id, "rename", {
+            "root": str(root), "path": str(root), "line": line, "column": column, "newName": "LIMIT", "commit": True,
+        })
+        assert result["refused"] == "capture", result
+        assert [token["line"] for token in result["detail"]["tokens"]] == [7], result
+    # An added parameter is a new binding in the function's body too.
+    result = program_call(process, "capture-added-param", "change-signature", {
+        "root": str(root), "changes": [{"name": "f", "params": ["a", {"name": "K", "type": "i32", "default": "0"}]}],
+        "commit": True,
+    })
+    assert result["refused"] == "capture", result
+    assert [token["line"] for token in result["detail"]["tokens"]] == [11], result
+    assert root.read_text(encoding="utf-8") == CONSTANT_CAPTURE_SOURCE
+    # A name nothing in the scope spells is still accepted.
+    result = program_call(process, "constant-fresh", "rename", {
+        "root": str(root), "path": str(root), "line": 6, "column": 9, "newName": "base",
+    })
+    assert "refused" not in result, result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         definition_tests(process, directory)
         rename_capture_tests(process, directory)
+        unknowable_capture_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
         baseline_error_tests(process, directory)

@@ -429,7 +429,7 @@ fn merge(into: &mut ResolvedUses, from: ResolvedUses) {
 
 // --- Narrowing a use to its name token -------------------------------------
 
-fn is_ident(token: &rue_parser::syntax::SyntaxToken<'_>) -> bool {
+pub(crate) fn is_ident(token: &rue_parser::syntax::SyntaxToken<'_>) -> bool {
     matches!(token.kind(), rue_lexer::TokenKind::Ident(_))
         || matches!(
             token.kind(),
@@ -2070,12 +2070,30 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let outcome = crate::edits::check_and_apply(
-            program,
-            analysis,
-            changes,
-            crate::edits::ApplyOptions::from_arguments(arguments, true),
-        )?;
+        // The new name is a binding in the target's scope: its body for a
+        // local or parameter, otherwise any module of the program.
+        let scope = match &target {
+            ResolvedUseTarget::Local { body, .. } | ResolvedUseTarget::Param { body, .. } => {
+                analysis
+                    .resolved
+                    .bodies
+                    .get(*body as usize)
+                    .map(|body| vec![(body.file, body.start, body.end)])
+                    .unwrap_or_default()
+            }
+            _ => analysis
+                .files
+                .iter()
+                .filter(|info| info.editable)
+                .map(|info| (info.file, 0, u32::MAX))
+                .collect(),
+        };
+        let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
+        options.introduced = vec![crate::edits::Introduced {
+            name: new_name.to_owned(),
+            scope,
+        }];
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({
             "target": target_label(&target, analysis),
             "from": old_name,
@@ -2095,7 +2113,11 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
 /// an added one with the expression every call site passes for it.
 enum NewParam {
     Keep(String),
-    Add { text: String, default: String },
+    Add {
+        name: String,
+        text: String,
+        default: String,
+    },
 }
 
 /// Split the elements of a parenthesised list into their text ranges and
@@ -2191,6 +2213,7 @@ fn parse_new_params(value: &Value) -> Result<Vec<NewParam>, Refusal> {
                 match (name, ty, default) {
                     (Some(name), Some(ty), Some(default)) if valid_identifier(name) => {
                         Ok(NewParam::Add {
+                            name: name.to_owned(),
                             text: format!("{name}: {ty}"),
                             default: default.to_owned(),
                         })
@@ -2245,6 +2268,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
     with_program(root, |program, analysis, timing| {
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut summary = Vec::new();
+        let mut introduced = Vec::new();
         let mut reordered_effectful_sites = 0usize;
         for change in &changes {
             let name = change
@@ -2321,6 +2345,15 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                     Refusal::new("not-found", format!("no declaration site for `{name}`"))
                 })?;
             let (file, start, end) = declaration;
+            // An added parameter is a new binding in the function's body.
+            for entry in &new_params {
+                if let NewParam::Add { name, .. } = entry {
+                    introduced.push(crate::edits::Introduced {
+                        name: name.clone(),
+                        scope: vec![(file, start, end)],
+                    });
+                }
+            }
             let info = analysis.file(file).expect("declaration file");
             let tree = info
                 .tree()
@@ -2583,12 +2616,9 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 )
             })
             .collect::<Vec<_>>();
-        let outcome = crate::edits::check_and_apply(
-            program,
-            analysis,
-            changes,
-            crate::edits::ApplyOptions::from_arguments(arguments, true),
-        )?;
+        let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
+        options.introduced = introduced;
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({"changed": summary});
         if reordered_effectful_sites > 0 {
             result["behaviour"] = json!(format!(
