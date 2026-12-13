@@ -15,7 +15,6 @@
 use super::*;
 use rue_lexer::TokenKind;
 use rue_parser::syntax::{SyntaxToken, TriviaKind};
-use std::collections::HashSet;
 
 /// Characters of signature text kept per row before it is cut.
 const SIGNATURE_LIMIT: usize = 200;
@@ -55,7 +54,7 @@ struct Catalog {
     decls: Vec<Decl>,
     by_target: HashMap<ResolvedUseTarget, usize>,
     /// How many user declarations share an (owner, name), for handle length.
-    counts: HashMap<(Option<String>, String), usize>,
+    counts: HashMap<(Option<String>, String, bool), usize>,
 }
 
 fn kind_label(kind: &str) -> Option<(&'static str, SyntaxKind)> {
@@ -197,10 +196,10 @@ impl Catalog {
             .enumerate()
             .map(|(index, decl)| (decl.target.clone(), index))
             .collect();
-        let mut counts: HashMap<(Option<String>, String), usize> = HashMap::new();
+        let mut counts: HashMap<(Option<String>, String, bool), usize> = HashMap::new();
         for decl in decls.iter().filter(|decl| !decl.std) {
             *counts
-                .entry((decl.owner.clone(), decl.name.clone()))
+                .entry((decl.owner.clone(), decl.name.clone(), decl.kind == "field"))
                 .or_insert(0) += 1;
         }
         Self {
@@ -223,10 +222,12 @@ impl Catalog {
         let plain = Self::plain(decl);
         let shared = self
             .counts
-            .get(&(decl.owner.clone(), decl.name.clone()))
+            .get(&(decl.owner.clone(), decl.name.clone(), decl.kind == "field"))
             .is_some_and(|count| *count > 1);
         if decl.std || shared {
-            format!("{}::{plain}", decl.module)
+            // The standard library's logical paths start with a NUL byte;
+            // the name resolver matches the clean spelling too.
+            format!("{}::{plain}", decl.module.trim_start_matches('\0'))
         } else {
             plain
         }
@@ -240,7 +241,7 @@ impl Catalog {
         };
         if self
             .counts
-            .contains_key(&(owner.map(str::to_owned), name.to_owned()))
+            .contains_key(&(owner.map(str::to_owned), name.to_owned(), false))
         {
             format!("{module}::{plain}")
         } else {
@@ -367,43 +368,98 @@ fn signature(node: SyntaxNode<'_>) -> String {
     text
 }
 
+fn is_break(c: char) -> bool {
+    c == '\n' || c == '\r'
+}
+
+/// Start of the line `offset` is on. `\r\n`, `\n` and a bare `\r` all end a line.
 fn line_start(text: &str, offset: u32) -> usize {
-    text[..offset as usize].rfind('\n').map_or(0, |at| at + 1)
+    text[..offset as usize]
+        .rfind(is_break)
+        .map_or(0, |at| at + 1)
+}
+
+/// Length of the line break at `at`, or 0.
+fn break_len(text: &str, at: usize) -> usize {
+    let rest = &text[at..];
+    if rest.starts_with("\r\n") {
+        2
+    } else if rest.starts_with(['\n', '\r']) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The file's own line ending: the first one it uses.
+fn eol_of(text: &str) -> &'static str {
+    match text.find(is_break) {
+        Some(at) if text[at..].starts_with("\r\n") => "\r\n",
+        Some(at) if text[at..].starts_with('\r') => "\r",
+        _ => "\n",
+    }
+}
+
+fn uses_tabs(text: &str) -> bool {
+    text.split(is_break).any(|line| line.starts_with('\t'))
+}
+
+/// Snippet text with every line ending as `\n`.
+fn normalised(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// The whitespace in front of `offset` on its line, when nothing else is.
 fn indent_before(text: &str, offset: u32) -> String {
     let start = line_start(text, offset);
     let before = &text[start..offset as usize];
-    if before.trim().is_empty() {
-        before.to_owned()
-    } else {
-        // The declaration shares its line with code: indent like that line.
-        before
-            .chars()
-            .take_while(|c| *c == ' ' || *c == '\t')
-            .collect()
-    }
+    // The shape of the line's indentation either way.
+    before
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+/// Whether anything but whitespace or a comment follows `end` on its line.
+fn code_follows(text: &str, end: u32) -> bool {
+    let line = text[end as usize..].split(is_break).next().unwrap_or("");
+    let trimmed = line.trim_start();
+    !(trimmed.is_empty() || trimmed.starts_with("//"))
 }
 
 /// The end of the line a declaration ends on when only whitespace or a
 /// comment follows it there, else the declaration's own end.
 fn end_of_line(text: &str, end: u32) -> usize {
-    let rest = &text[end as usize..];
-    let line = rest.split('\n').next().unwrap_or("");
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with("//") {
-        end as usize + line.trim_end().len()
+    if code_follows(text, end) {
+        return end as usize;
+    }
+    let line = text[end as usize..].split(is_break).next().unwrap_or("");
+    end as usize + line.trim_end().len()
+}
+
+/// Spaces and tabs at `at`.
+fn blanks_at(text: &str, at: usize) -> usize {
+    text[at..].len() - text[at..].trim_start_matches([' ', '\t']).len()
+}
+
+/// A spliced-in text that ends in a line comment would swallow code that
+/// follows it on the same line. Returns the text, broken onto a new line when
+/// that could happen, and how many bytes of the following blanks to consume.
+fn guard_tail(text: &str, end: usize, new_text: String, indent: &str) -> (String, usize) {
+    let last = new_text.rsplit('\n').next().unwrap_or("");
+    if code_follows(text, end as u32) && last.contains("//") {
+        (format!("{new_text}\n{indent}"), blanks_at(text, end))
     } else {
-        end as usize
+        (new_text, 0)
     }
 }
 
 /// `text` with every line after the first moved so that its least-indented
 /// line sits at `indent`: a snippet copied from `show`, dedented, or written
 /// flush left all land at the right depth. The first line gets `indent` too
-/// when `indent_first`.
-fn reindent(text: &str, indent: &str, indent_first: bool) -> String {
+/// when `indent_first`. With `tabs`, leading runs of four spaces inside the
+/// snippet become tabs.
+fn reindent(text: &str, indent: &str, indent_first: bool, tabs: bool) -> String {
     let mut lines = text.split('\n');
     let first = lines.next().unwrap_or("");
     let rest = lines.collect::<Vec<_>>();
@@ -423,7 +479,15 @@ fn reindent(text: &str, indent: &str, indent_first: bool) -> String {
         out.push('\n');
         if !line.trim().is_empty() {
             out.push_str(indent);
-            out.push_str(line[least.min(width(line))..].trim_end());
+            let relative = &line[least.min(width(line))..];
+            let spaces = relative.len() - relative.trim_start_matches(' ').len();
+            if tabs && spaces >= 4 {
+                out.push_str(&"\t".repeat(spaces / 4));
+                out.push_str(&" ".repeat(spaces % 4));
+                out.push_str(relative[spaces..].trim_end());
+            } else {
+                out.push_str(relative.trim_end());
+            }
         }
     }
     out
@@ -546,10 +610,7 @@ fn classify(before: SyntaxNode<'_>, after: SyntaxNode<'_>) -> &'static str {
 // --- outline ----------------------------------------------------------------------
 
 fn module_matches(info: &FileInfo, wanted: &str) -> bool {
-    info.path == wanted
-        || info.path.ends_with(wanted)
-        || info.logical == wanted
-        || info.logical.ends_with(wanted)
+    path_ends_with(&info.path, wanted) || path_ends_with(&info.logical, wanted)
 }
 
 pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -620,6 +681,17 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             "modules": modules,
             "count": total,
         });
+        if !analysis.rejected.is_empty() {
+            result["warning"] = json!(format!(
+                "the program has compile errors ({}); declarations in bodies the compiler could not analyse and the use counts are incomplete",
+                analysis
+                    .rejected
+                    .iter()
+                    .map(|(roots, errors)| format!("{roots}: {} errors", errors.len()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if total > limit {
             result["more"] = json!(total - limit);
         }
@@ -732,13 +804,18 @@ struct Planned {
     op: usize,
 }
 
+/// A function the transaction writes: its module, owner, name and handle.
+type Touched = (Arc<str>, Option<String>, String, String);
+
 struct Plan {
     edits: Vec<Planned>,
     changes: Vec<(String, &'static str)>,
     /// Declarations the transaction deletes, by catalog index.
     deletes: Vec<usize>,
-    /// Files that got an appended declaration and need a final newline.
-    appended: HashSet<u32>,
+    /// Texts appended to a module's end, merged into one edit per file.
+    appends: Vec<(u32, String, usize)>,
+    /// Functions and methods the transaction writes, for the unchecked report.
+    touched: Vec<Touched>,
 }
 
 fn string_field<'a>(
@@ -788,6 +865,8 @@ fn plan_replace(
     handle: &str,
     source: &str,
 ) -> Result<(), Refusal> {
+    let source = normalised(source);
+    let source = source.as_str();
     let decl = require_user(catalog.resolve(analysis, handle)?, "replace")?;
     if matches!(decl.kind, "field" | "variant") {
         return Err(Refusal::new(
@@ -825,17 +904,28 @@ fn plan_replace(
         ));
     }
     let change = classify(before, *after);
-    let indent = indent_before(info.text(), decl.extent);
+    let text = info.text();
+    let indent = indent_before(text, decl.extent);
+    let body = reindent(source.trim(), &indent, false, uses_tabs(text));
+    let (body, consumed) = guard_tail(text, decl.end as usize, body, &indent);
     plan.edits.push(Planned {
         file: decl.file,
         edit: TextEdit {
             start: decl.extent,
-            end: decl.end,
-            text: reindent(source.trim(), &indent, false),
+            end: decl.end + consumed as u32,
+            text: body.replace('\n', eol_of(text)),
         },
         op: index,
     });
     plan.changes.push((catalog.handle(decl), change));
+    if matches!(decl.kind, "fn" | "method" | "assoc") {
+        plan.touched.push((
+            decl.module.clone(),
+            decl.owner.clone(),
+            decl.name.clone(),
+            catalog.handle(decl),
+        ));
+    }
     Ok(())
 }
 
@@ -847,6 +937,7 @@ fn plan_replace_body(
     handle: &str,
     body: &str,
 ) -> Result<(), Refusal> {
+    let body = normalised(body);
     let decl = require_user(catalog.resolve(analysis, handle)?, "replace-body")?;
     if !matches!(decl.kind, "fn" | "method" | "assoc") {
         return Err(Refusal::new(
@@ -880,14 +971,17 @@ fn plan_replace_body(
         )
     })?;
     let unchanged = token_texts(block.tokens()) == token_texts(new_block.tokens());
-    let indent = indent_before(info.text(), decl.extent);
+    let text = info.text();
+    let indent = indent_before(text, decl.extent);
     let range = block.text_range();
+    let new_text = reindent(body, &indent, false, uses_tabs(text));
+    let (new_text, consumed) = guard_tail(text, range.end as usize, new_text, &indent);
     plan.edits.push(Planned {
         file: decl.file,
         edit: TextEdit {
             start: range.start,
-            end: range.end,
-            text: reindent(body, &indent, false),
+            end: range.end + consumed as u32,
+            text: new_text.replace('\n', eol_of(text)),
         },
         op: index,
     });
@@ -895,14 +989,25 @@ fn plan_replace_body(
         catalog.handle(decl),
         if unchanged { "layout-only" } else { "body" },
     ));
+    plan.touched.push((
+        decl.module.clone(),
+        decl.owner.clone(),
+        decl.name.clone(),
+        catalog.handle(decl),
+    ));
     Ok(())
 }
 
-/// The (name, kind) of each declaration a snippet consists of.
-fn item_names(items: &[SyntaxNode<'_>]) -> Vec<String> {
+/// The name and kind of each declaration a snippet consists of.
+fn item_names(items: &[SyntaxNode<'_>]) -> Vec<(String, SyntaxKind)> {
     items
         .iter()
-        .map(|item| ident_text(*item).unwrap_or("(unnamed)").to_owned())
+        .map(|item| {
+            (
+                ident_text(*item).unwrap_or("(unnamed)").to_owned(),
+                item.kind(),
+            )
+        })
         .collect()
 }
 
@@ -913,7 +1018,8 @@ fn plan_insert(
     index: usize,
     op: &Map<String, Value>,
 ) -> Result<(), Refusal> {
-    let source = string_field(op, index, "source")?;
+    let source = normalised(string_field(op, index, "source")?);
+    let source = source.as_str();
     match (op.get("after"), op.get("module")) {
         (Some(after), None) => {
             let handle = after.as_str().ok_or_else(|| {
@@ -935,22 +1041,34 @@ fn plan_insert(
             if items.is_empty() {
                 return Err(Refusal::new("bad-snippet", "the snippet declares nothing"));
             }
-            let indent = indent_before(info.text(), anchor.extent);
-            let at = end_of_line(info.text(), anchor.end) as u32;
+            let text = info.text();
+            let indent = indent_before(text, anchor.extent);
+            let at = end_of_line(text, anchor.end);
+            let new_text = format!(
+                "\n\n{}",
+                reindent(source.trim(), &indent, true, uses_tabs(text))
+            );
+            let (new_text, consumed) = guard_tail(text, at, new_text, &indent);
             plan.edits.push(Planned {
                 file: anchor.file,
                 edit: TextEdit {
-                    start: at,
-                    end: at,
-                    text: format!("\n\n{}", reindent(source.trim(), &indent, true)),
+                    start: at as u32,
+                    end: (at + consumed) as u32,
+                    text: new_text.replace('\n', eol_of(text)),
                 },
                 op: index,
             });
-            for name in item_names(&items) {
-                plan.changes.push((
-                    catalog.new_handle(&anchor.module, anchor.owner.as_deref(), &name),
-                    "added",
-                ));
+            for (name, kind) in item_names(&items) {
+                let handle = catalog.new_handle(&anchor.module, anchor.owner.as_deref(), &name);
+                if matches!(kind, SyntaxKind::Function | SyntaxKind::Method) {
+                    plan.touched.push((
+                        anchor.module.clone(),
+                        anchor.owner.clone(),
+                        name,
+                        handle.clone(),
+                    ));
+                }
+                plan.changes.push((handle, "added"));
             }
             Ok(())
         }
@@ -991,22 +1109,20 @@ fn plan_insert(
             if items.is_empty() {
                 return Err(Refusal::new("bad-snippet", "the snippet declares nothing"));
             }
-            let text = info.text();
-            let at = text.trim_end().len() as u32;
-            let lead = if at == 0 { "" } else { "\n\n" };
-            plan.edits.push(Planned {
-                file: info.file,
-                edit: TextEdit {
-                    start: at,
-                    end: at,
-                    text: format!("{lead}{}", source.trim()),
-                },
-                op: index,
-            });
-            plan.appended.insert(info.file);
-            for name in item_names(&items) {
-                plan.changes
-                    .push((catalog.new_handle(&info.logical, None, &name), "added"));
+            let tabs = uses_tabs(info.text());
+            plan.appends
+                .push((info.file, reindent(source.trim(), "", false, tabs), index));
+            for (name, kind) in item_names(&items) {
+                let handle = catalog.new_handle(&info.logical, None, &name);
+                if matches!(kind, SyntaxKind::Function) {
+                    plan.touched.push((
+                        Arc::from(info.logical.as_str()),
+                        None,
+                        name,
+                        handle.clone(),
+                    ));
+                }
+                plan.changes.push((handle, "added"));
             }
             Ok(())
         }
@@ -1033,26 +1149,40 @@ fn plan_delete(
     }
     let info = file_of(analysis, decl)?;
     let text = info.text();
+    // A leading byte-order mark is not part of the first line.
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let mut start = decl.extent as usize;
-    let at_line_start = text[line_start(text, decl.extent)..start].trim().is_empty();
+    let line = line_start(text, decl.extent).max(bom);
+    let at_line_start = text[line.min(start)..start].trim().is_empty();
     if at_line_start {
-        start = line_start(text, decl.extent);
+        start = line.min(start);
     }
+    let follows = code_follows(text, decl.end);
     let mut end = end_of_line(text, decl.end);
-    if at_line_start {
-        if text[end..].starts_with("\r\n") {
-            end += 2;
-        } else if text[end..].starts_with('\n') {
-            end += 1;
+    if follows {
+        // Another declaration shares the line: it moves up to this one's place.
+        end += blanks_at(text, end);
+    } else if !at_line_start {
+        // This one trailed code: take the blanks that separated them.
+        while start > 0 && matches!(text.as_bytes()[start - 1], b' ' | b'\t') {
+            start -= 1;
         }
+    }
+    if at_line_start && !follows {
+        end += break_len(text, end);
         // One adjacent blank line goes too: the one after, else the one before.
-        let next = text[end..].split('\n').next().unwrap_or("");
-        if text[end..].contains('\n') && next.trim().is_empty() {
-            end += next.len() + 1;
-        } else if start > 0 {
-            let newline = start - 1;
-            let previous = text[..newline].rfind('\n').map_or(0, |at| at + 1);
-            if text[previous..newline].trim().is_empty() {
+        let next = text[end..].split(is_break).next().unwrap_or("");
+        let after_next = end + next.len();
+        if break_len(text, after_next) > 0 && next.trim().is_empty() {
+            end = after_next + break_len(text, after_next);
+        } else if start > bom {
+            let newline = if text[..start].ends_with("\r\n") {
+                start - 2
+            } else {
+                start - 1
+            };
+            let previous = line_start(text, newline as u32).max(bom);
+            if previous <= newline && text[previous..newline].trim().is_empty() {
                 start = previous;
             }
         }
@@ -1072,8 +1202,14 @@ fn plan_delete(
 }
 
 /// Refuse a delete while the compiler records uses of what it removes from
-/// declarations the transaction keeps.
-fn check_deletes(catalog: &Catalog, analysis: &Analysis, plan: &Plan) -> Result<(), Refusal> {
+/// declarations the transaction keeps, and (unless `unverified` is `skip`)
+/// while same-named tokens in places the compiler does not resolve remain.
+fn check_deletes(
+    catalog: &Catalog,
+    analysis: &Analysis,
+    plan: &Plan,
+    unverified: &str,
+) -> Result<(), Refusal> {
     if plan.deletes.is_empty() {
         return Ok(());
     }
@@ -1105,6 +1241,17 @@ fn check_deletes(catalog: &Catalog, analysis: &Analysis, plan: &Plan) -> Result<
             })
         })
         .collect::<Vec<_>>();
+    let row = |file: u32, offset: u32, target: &Decl| {
+        let info = analysis.file(file)?;
+        let (line, _) = info.line_col(offset);
+        Some(json!({
+            "in": catalog
+                .enclosing(file, offset)
+                .map_or_else(|| "(top level)".to_owned(), |decl| catalog.handle(decl)),
+            "at": format!("{}:{line}", info.path),
+            "uses": catalog.handle(target),
+        }))
+    };
     let mut rows = Vec::new();
     let mut total = 0;
     for site in analysis.sites.iter().filter(|site| site.role != "decl") {
@@ -1115,27 +1262,52 @@ fn check_deletes(catalog: &Catalog, analysis: &Analysis, plan: &Plan) -> Result<
             continue;
         }
         total += 1;
-        if rows.len() >= REFERENCE_LIMIT {
-            continue;
+        if rows.len() < REFERENCE_LIMIT
+            && let Some(row) = row(site.file, site.start, target)
+        {
+            rows.push(row);
         }
-        let Some(info) = analysis.file(site.file) else {
-            continue;
-        };
-        let (line, _) = info.line_col(site.start);
-        rows.push(json!({
-            "in": catalog
-                .enclosing(site.file, site.start)
-                .map_or_else(|| "(top level)".to_owned(), |decl| catalog.handle(decl)),
-            "at": format!("{}:{line}", info.path),
-            "uses": catalog.handle(target),
-        }));
     }
-    if total == 0 {
+    // Same-named tokens the compiler does not resolve: type names in casts,
+    // named constants, bodies no root reaches.
+    let mut unresolved = 0;
+    let mut unresolved_rows = Vec::new();
+    if unverified != "skip" {
+        for decl in &doomed {
+            for (file, start, _, _) in collect_references(analysis, decl.target.clone()).unverified
+            {
+                if inside(file, start) {
+                    continue;
+                }
+                unresolved += 1;
+                if unresolved_rows.len() < REFERENCE_LIMIT
+                    && let Some(row) = row(file, start, decl)
+                {
+                    unresolved_rows.push(row);
+                }
+            }
+        }
+    }
+    if total == 0 && unresolved == 0 {
         return Ok(());
+    }
+    if unverified == "include" {
+        total += unresolved;
+        rows.extend(unresolved_rows.clone());
+        rows.truncate(REFERENCE_LIMIT);
+    } else if total == 0 {
+        return Err(Refusal::new(
+            "unverified-sites",
+            format!("{unresolved} same-named tokens are in places the compiler does not resolve; pass unverified: \"include\" to count them as uses or \"skip\" to delete anyway"),
+        )
+        .with(json!({"count": unresolved, "sites": unresolved_rows})));
     }
     let mut detail = json!({"sites": rows});
     if total > rows.len() {
         detail["more"] = json!(total - rows.len());
+    }
+    if unverified == "refuse" && unresolved > 0 {
+        detail["unverified"] = json!({"count": unresolved, "sites": unresolved_rows});
     }
     Err(Refusal::new(
         "still-referenced",
@@ -1162,16 +1334,158 @@ fn check_overlaps(plan: &Plan) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// One declaration of a file, summarised by its tokens.
+struct ItemSummary {
+    owner: Option<String>,
+    name: String,
+    kind: SyntaxKind,
+    tokens: Vec<String>,
+    header: Vec<String>,
+}
+
+fn owned_tokens<'t>(tokens: impl Iterator<Item = SyntaxToken<'t>>) -> Vec<String> {
+    token_texts(tokens).into_iter().map(str::to_owned).collect()
+}
+
+/// Every top-level declaration of a tree and the methods inside its types. A
+/// type's own tokens leave its methods out, so a changed method is reported
+/// as the method.
+fn summarise(tree: &SyntaxTree) -> Vec<ItemSummary> {
+    let mut items = Vec::new();
+    for (index, node) in child_nodes(tree.root()).enumerate() {
+        let name = ident_text(node).map_or_else(|| format!("(unnamed {index})"), str::to_owned);
+        let methods = child_nodes(node)
+            .filter(|child| child.kind() == SyntaxKind::Method)
+            .collect::<Vec<_>>();
+        let inside = |token: &SyntaxToken<'_>| {
+            methods.iter().any(|method| {
+                let range = method.text_range();
+                range.start <= token.text_range().start && token.text_range().end <= range.end
+            })
+        };
+        items.push(ItemSummary {
+            owner: None,
+            name: name.clone(),
+            kind: node.kind(),
+            tokens: owned_tokens(node.tokens().filter(|token| !inside(token))),
+            header: owned_tokens(header_tokens(node).into_iter().filter(|t| !inside(t))),
+        });
+        for method in methods {
+            items.push(ItemSummary {
+                owner: Some(name.clone()),
+                name: ident_text(method).unwrap_or("(unnamed)").to_owned(),
+                kind: SyntaxKind::Method,
+                tokens: owned_tokens(method.tokens()),
+                header: owned_tokens(header_tokens(method).into_iter()),
+            });
+        }
+    }
+    items
+}
+
+/// What changed between two versions of a file, by declaration, judged on
+/// tokens alone: `(owner, name, kind, change)`.
+fn diff_items(
+    before: &[ItemSummary],
+    after: &[ItemSummary],
+) -> Vec<(Option<String>, String, SyntaxKind, &'static str)> {
+    let key = |item: &ItemSummary| (item.owner.clone(), item.name.clone(), item.kind);
+    let mut out = Vec::new();
+    let mut remaining = after.iter().collect::<Vec<_>>();
+    for old in before {
+        match remaining.iter().position(|new| key(new) == key(old)) {
+            Some(at) => {
+                let new = remaining.remove(at);
+                if new.tokens != old.tokens {
+                    let change = if matches!(old.kind, SyntaxKind::Function | SyntaxKind::Method)
+                        && new.header == old.header
+                    {
+                        "body"
+                    } else {
+                        "signature"
+                    };
+                    out.push((old.owner.clone(), old.name.clone(), old.kind, change));
+                }
+            }
+            None => out.push((old.owner.clone(), old.name.clone(), old.kind, "removed")),
+        }
+    }
+    for new in remaining {
+        out.push((new.owner.clone(), new.name.clone(), new.kind, "added"));
+    }
+    out
+}
+
+/// Merge appended declarations into one tail edit per file. A delete that
+/// reaches the end of the content is absorbed into it, so appending after
+/// deleting the last declaration neither overlaps nor leaves blank lines.
+fn resolve_appends(plan: &mut Plan, analysis: &Analysis) {
+    let mut files = plan
+        .appends
+        .iter()
+        .map(|(file, _, _)| *file)
+        .collect::<Vec<_>>();
+    files.dedup();
+    files.sort_unstable();
+    files.dedup();
+    for file in files {
+        let Some(info) = analysis.file(file) else {
+            continue;
+        };
+        let text = info.text();
+        let mut boundary = text.trim_end().len();
+        while let Some(delete) = plan.edits.iter().find(|planned| {
+            planned.file == file
+                && planned.edit.text.is_empty()
+                && (planned.edit.start as usize) < boundary
+                && planned.edit.end as usize >= boundary
+        }) {
+            boundary = text[..delete.edit.start as usize].trim_end().len();
+        }
+        plan.edits.retain(|planned| {
+            !(planned.file == file
+                && planned.edit.text.is_empty()
+                && planned.edit.start as usize >= boundary)
+        });
+        let mut tail = String::new();
+        let mut first_op = usize::MAX;
+        for (_, snippet, op) in plan.appends.iter().filter(|(f, _, _)| *f == file) {
+            first_op = first_op.min(*op);
+            if !(boundary == 0 && tail.is_empty()) {
+                tail.push_str("\n\n");
+            }
+            tail.push_str(snippet);
+        }
+        tail.push('\n');
+        plan.edits.push(Planned {
+            file,
+            edit: TextEdit {
+                start: boundary as u32,
+                end: text.len() as u32,
+                text: tail.replace('\n', eol_of(text)),
+            },
+            op: first_op,
+        });
+    }
+    plan.appends.clear();
+}
+
 pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
-    let commit = arguments
-        .get("commit")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let full_diff = arguments
-        .get("diff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let flag = |key: &str| arguments.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let (commit, full_diff, allow_unchecked) =
+        (flag("commit"), flag("diff"), flag("allowUnchecked"));
+    let unverified = match arguments.get("unverified").and_then(Value::as_str) {
+        None | Some("refuse") => "refuse",
+        Some("include") => "include",
+        Some("skip") => "skip",
+        Some(other) => {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!("unverified must be refuse, include or skip, not `{other}`"),
+            ));
+        }
+    };
     let ops = arguments
         .get("ops")
         .and_then(Value::as_array)
@@ -1183,7 +1497,8 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             edits: Vec::new(),
             changes: Vec::new(),
             deletes: Vec::new(),
-            appended: HashSet::new(),
+            appends: Vec::new(),
+            touched: Vec::new(),
         };
         for (index, op) in ops.iter().enumerate() {
             let op = op.as_object().ok_or_else(|| {
@@ -1238,66 +1553,108 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
         }
         check_overlaps(&plan)?;
-        check_deletes(&catalog, analysis, &plan)?;
-        // An appended declaration ends the file with a newline.
-        for file in &plan.appended {
-            let info = analysis.file(*file).expect("planned file");
-            if !info.text().ends_with('\n') {
-                let end = info.text().len() as u32;
-                plan.edits.push(Planned {
-                    file: *file,
-                    edit: TextEdit {
-                        start: end,
-                        end,
-                        text: "\n".to_owned(),
-                    },
-                    op: usize::MAX,
-                });
-            }
-        }
+        check_deletes(&catalog, analysis, &plan, unverified)?;
+        resolve_appends(&mut plan, analysis);
         let mut by_file: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         for planned in plan.edits {
             by_file.entry(planned.file).or_default().push(planned.edit);
         }
-        let changes = by_file
-            .into_iter()
-            .map(|(file, mut list)| {
-                list.sort_by_key(|edit| (edit.start, edit.end));
-                let info = analysis.file(file).expect("file of an edit");
-                (
-                    info.physical.clone(),
-                    info.path.clone(),
-                    info.text().to_owned(),
-                    list,
-                )
-            })
-            .collect::<Vec<_>>();
-        let behaviour = if plan
-            .changes
-            .iter()
-            .all(|(_, change)| *change == "layout-only")
-        {
+        // Judge the change on the files themselves: the declarations of each
+        // touched file before and after, so a token lost or merged anywhere
+        // (a neighbour swallowed by a comment, say) cannot pass as layout.
+        let mut changes = plan.changes;
+        let mut tokens_equal = true;
+        let mut file_changes = Vec::new();
+        for (file, mut list) in by_file {
+            list.sort_by_key(|edit| (edit.start, edit.end));
+            let info = analysis.file(file).expect("file of an edit");
+            let new_text = crate::edits::apply(info.text(), &list)?;
+            let after = parse_snippet(&new_text, false).ok();
+            match (info.tree(), after.as_ref()) {
+                (Some(old_tree), Some(new_tree)) => {
+                    let before_items = summarise(old_tree);
+                    let after_items = summarise(new_tree.tree());
+                    if token_texts(old_tree.root().tokens())
+                        != token_texts(new_tree.tree().root().tokens())
+                    {
+                        tokens_equal = false;
+                    }
+                    for (owner, name, kind, change) in diff_items(&before_items, &after_items) {
+                        let handle = catalog
+                            .decls
+                            .iter()
+                            .find(|decl| {
+                                decl.file == file
+                                    && decl.owner == owner
+                                    && decl.name == name
+                                    && decl.syntax == kind
+                            })
+                            .map_or_else(
+                                || catalog.new_handle(&info.logical, owner.as_deref(), &name),
+                                |decl| catalog.handle(decl),
+                            );
+                        match changes.iter_mut().find(|(known, _)| *known == handle) {
+                            Some(known) if known.1 == "layout-only" => known.1 = change,
+                            Some(_) => {}
+                            None => changes.push((handle, change)),
+                        }
+                    }
+                }
+                _ => tokens_equal = false,
+            }
+            file_changes.push((
+                info.physical.clone(),
+                info.path.clone(),
+                info.text().to_owned(),
+                list,
+            ));
+        }
+        let behaviour = if tokens_equal {
             "unchanged"
         } else {
             "may-change"
         };
-        let receipt = plan
-            .changes
+        let receipt = changes
             .iter()
             .map(|(handle, change)| json!({"handle": handle, "change": change}))
             .collect::<Vec<_>>();
-        let outcome =
-            match crate::edits::check_and_apply(program, analysis, changes, commit, full_diff) {
-                Ok(outcome) => outcome,
-                Err(mut refusal) => {
-                    // A refused commit still says what the change would have done.
-                    if let Value::Object(detail) = &mut refusal.detail {
-                        detail.insert("behaviour".to_owned(), json!(behaviour));
-                        detail.insert("changes".to_owned(), json!(receipt));
-                    }
-                    return Err(refusal);
+        let touched = plan.touched;
+        let unchecked = |after: &Analysis| -> Vec<String> {
+            touched
+                .iter()
+                .filter(|(module, owner, name, _)| {
+                    !after.resolved.declarations.iter().any(|declaration| {
+                        declaration.analysed
+                            && declaration.id.module == *module
+                            && declaration.id.owner.as_deref() == owner.as_deref()
+                            && *declaration.id.name == *name
+                    })
+                })
+                .map(|(_, _, _, handle)| handle.clone())
+                .collect()
+        };
+        let outcome = match crate::edits::check_and_apply_gated(
+            program,
+            analysis,
+            file_changes,
+            commit,
+            full_diff,
+            Some(&unchecked),
+            allow_unchecked,
+        ) {
+            Ok(outcome) => outcome,
+            Err(mut refusal) => {
+                // A refused commit still says what the change would have done.
+                if refusal.detail.is_null() {
+                    refusal.detail = json!({});
                 }
-            };
+                if let Value::Object(detail) = &mut refusal.detail {
+                    detail.insert("behaviour".to_owned(), json!(behaviour));
+                    detail.insert("changes".to_owned(), json!(receipt));
+                }
+                return Err(refusal);
+            }
+        };
         // `behaviour` and `changes` sort first among the result's keys.
         let mut result = json!({"behaviour": behaviour, "changes": receipt});
         for (key, value) in outcome {
@@ -1319,14 +1676,14 @@ mod tests {
     #[test]
     fn reindent_rebases_later_lines_onto_the_target() {
         let from_show = "fn f() {\n        x\n    }";
-        assert_eq!(reindent(from_show, "    ", false), from_show);
+        assert_eq!(reindent(from_show, "    ", false, false), from_show);
         let flush_left = "fn f() {\n    x\n}";
         assert_eq!(
-            reindent(flush_left, "    ", true),
+            reindent(flush_left, "    ", true, false),
             "    fn f() {\n        x\n    }"
         );
-        assert_eq!(reindent("fn f() {}", "", true), "fn f() {}");
-        assert_eq!(reindent("a\n\n  b  ", "  ", false), "a\n\n  b");
+        assert_eq!(reindent("fn f() {}", "", true, false), "fn f() {}");
+        assert_eq!(reindent("a\n\n  b  ", "  ", false, false), "a\n\n  b");
     }
 
     #[test]
@@ -1413,5 +1770,50 @@ mod tests {
         assert_eq!(end_of_line(text, 25), 25);
         assert_eq!(indent_before("  fn a() {}", 2), "  ");
         assert_eq!(line_start("ab\ncd", 4), 3);
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn every_line_ending_ends_a_line() {
+        let text = "a\rb\r\nc\nd";
+        assert_eq!(line_start(text, 2), 2);
+        assert_eq!(line_start(text, 5), 5);
+        assert_eq!(break_len(text, 1), 1);
+        assert_eq!(break_len(text, 3), 2);
+        assert_eq!(eol_of("a\r\nb"), "\r\n");
+        assert_eq!(eol_of("a\rb"), "\r");
+        assert_eq!(eol_of("ab"), "\n");
+        assert_eq!(end_of_line("fn a() {} // c\rnext", 9), 14);
+        assert!(uses_tabs("a\n\tb"));
+    }
+
+    #[test]
+    fn a_trailing_comment_is_broken_off_from_following_code() {
+        let text = "const A: i32 = 1; const B: i32 = 2;\n";
+        let (guarded, consumed) = guard_tail(text, 17, "const A: i32 = 1; // a".to_owned(), "");
+        assert_eq!(guarded, "const A: i32 = 1; // a\n");
+        assert_eq!(consumed, 1);
+        let (plain, consumed) = guard_tail(text, 17, "const A: i32 = 1;".to_owned(), "");
+        assert_eq!((plain.as_str(), consumed), ("const A: i32 = 1;", 0));
+    }
+
+    #[test]
+    fn module_paths_match_whole_components() {
+        assert!(path_ends_with("sub/data.rue", "data.rue"));
+        assert!(path_ends_with("data.rue", "data.rue"));
+        assert!(!path_ends_with("data.rue", "a.rue"));
+        assert!(path_ends_with("\0rue-std/_std.rue", "rue-std/_std.rue"));
+    }
+
+    #[test]
+    fn tabs_replace_leading_space_runs() {
+        assert_eq!(
+            reindent("fn f() {\n    x\n}", "\t", true, true),
+            "\tfn f() {\n\t\tx\n\t}"
+        );
     }
 }
