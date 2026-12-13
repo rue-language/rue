@@ -216,11 +216,6 @@ impl CompilerSession {
             .iter()
             .map(|module| (module.module_id().clone(), module))
             .collect::<BTreeMap<_, _>>();
-        let modules_by_file = graph
-            .modules
-            .iter()
-            .map(|module| (module.file_id().0, module))
-            .collect::<BTreeMap<_, _>>();
         for module in graph.modules.iter() {
             out.modules
                 .entry(module.file_id().0)
@@ -296,18 +291,13 @@ impl CompilerSession {
             let Some(locator) = locator.as_ref() else {
                 continue;
             };
-            // Anchors are relative to the body they were exported from. An
-            // anonymous member's body is a fragment of its producer, which
-            // the locator describes, so its own anchor is the extra offset.
-            let (semantic, anchor_base, owner) = match body.as_ref() {
-                crate::body_query::CanonicalBody::Ordinary { owner, body } => {
-                    (body, 0, Some(owner.clone()))
+            let (semantic, owner) = match body.as_ref() {
+                crate::body_query::CanonicalBody::Ordinary { owner, body, .. } => {
+                    (body, Some(owner.clone()))
                 }
-                crate::body_query::CanonicalBody::Anonymous {
-                    body, body_anchor, ..
-                } => (body, body_anchor.start, None),
+                crate::body_query::CanonicalBody::Anonymous { body, .. } => (body, None),
                 crate::body_query::CanonicalBody::Specialization { identity, body, .. } => {
-                    (body, 0, Some(identity.base.clone()))
+                    (body, Some(identity.base.clone()))
                 }
             };
             if let Some(owner) = &owner
@@ -317,16 +307,7 @@ impl CompilerSession {
             {
                 declaration.analysed = true;
             }
-            let origin = match body.as_ref() {
-                crate::body_query::CanonicalBody::Anonymous { .. } => locator.body_start,
-                _ => crate::body_query::semantic_anchor_origin(
-                    locator,
-                    modules_by_file
-                        .get(&locator.file_id.0)
-                        .map(|module| module.as_ref()),
-                ),
-            };
-            let base = origin + anchor_base;
+            let base = body.anchor_base(locator);
             let resolved_body = ResolvedBody {
                 owner: owner.as_ref().map(ResolvedDefinitionId::from_key),
                 file: locator.file_id.0,
