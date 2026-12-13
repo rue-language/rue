@@ -1,6 +1,6 @@
 # Experimental Rue compiler
 
-**Language design trial.** Start with [owning records, moves and invariants](design/README.md). This isolated prototype adds modules, named capabilities and bounded behavioral comparisons. Try `python3 -m design run design/examples/echo.ruex`. Its syntax and Python-to-C compiler are separate from the self-hosted language described below.
+**Language design trial.** Start with [a buffer of tracks](design/COLLECTIONS.md) or run `python3 -m design run design/examples/handoff.ruex`. [The design guide](design/README.md) covers moves, invariants, modules and capabilities. Its syntax and Python-to-C compiler are separate from the self-hosted language described below.
 
 **Borrow one value.** Follow [a borrowed reading from source to machine code](formal/data/LOANS.md), including why a `u8` takes eight argument bytes. The [MIDI analyzer](applications/midi/README.md#count-overlapping-notes-with-scoped-borrows) counts overlapping notes with borrowed frames. [Measured costs](evals/loan_cost.md) compare borrowing, passing a copy and accessing fields directly.
 

@@ -1,6 +1,8 @@
 # Who owns a value after a call?
 
-Try [the room booking program](examples/booking/README.md). The calendar module owns its buffers. The billing module knows how to request a summary and has no access to the representation. A caller can see the point where responsibility for both buffers changes hands.
+Start with [a queue of tracks](COLLECTIONS.md). Every track owns its notes. Try moving the first track to another queue, then check the exact cleanup order in Lean. [The MIDI application](examples/tracks/README.md) uses the same operations to select two takes from five tracks.
+
+Or try [the room booking program](examples/booking/README.md). The calendar module owns its buffers. The billing module knows how to request a summary and has no access to the representation. A caller can see the point where responsibility for both buffers changes hands.
 
 ```rue
 pub fn main!(borrow input: [u64], using rate: Tariff, using out: Report) -> u64 {
@@ -40,13 +42,14 @@ Expect 7, 1 and 5, with return value 2. Verification checks 1,555 inputs defined
 
 ### Transfer, loans and cleanup
 
-A `Buffer<T>` owns storage for unsigned elements. A record owns every buffer it contains, including through nested records. Unsigned scalars, Booleans and records with no owning fields copy implicitly. There is no implicit deep copy.
+A `Buffer<T>` owns its storage and every element in it. Elements may include records and other buffers. A record owns every buffer it contains, including through nested records. Unsigned scalars, Booleans and records with no owning fields copy implicitly. There is no implicit deep copy.
 
-* An existing owner transfers with `move name` in an argument, binding, field initializer or return. Construction and an owning call give fresh results. The new owner may be passed onward. The previous binding is dead. Moving a single field out of a record is illegal.
+* An existing owner transfers with `move name` in an argument, binding, field initializer or return. Construction, removal and an owning call give fresh results. The new owner may be passed onward. The previous binding is dead. Moving a single field out of a record is illegal.
 * A `borrow` parameter receives read access for this call. It can pass an element or field onward. Borrowed storage cannot escape. A scalar read gives an independent value. The source checker reserves all directly borrowed roots before checking any argument, including index expressions.
 * Declare `let mut xs: Buffer<u64> = [];` to build a buffer. Use `xs.push!(n);` and `xs.set!(i,n);` on mutable owners. Fields are immutable. Construct the whole record once its invariants hold. Mutating borrowed storage and assigning over an owner are both forbidden.
-* On a normal exit, unused owners in that scope are dropped in reverse binding order. A record releases its fields in reverse declaration order, recursively. A transfer changes the responsible binding. An early return cleans up every enclosing scope in that function. A panic preserves prior output and completed drops and aborts without unwinding.
-* Both continuing arms of an `if` must leave the same owners live. A returning arm imposes no join obligation. A loop must preserve its incoming owners on each back edge. Its local owners are cleaned up on every iteration.
+* For owning elements `xs[i]` lends read access and `xs.remove!(i)` takes the element, preserving sibling order. `set!` releases the displaced subtree immediately. `for t in borrow xs` visits without moving. `for t in move xs` consumes the collection and makes each item available for transfer.
+* On a normal exit, unused owners in that scope are dropped in reverse binding order. A record releases its fields in reverse declaration order, recursively. A buffer releases remaining elements in reverse slot order before its own storage. A transfer changes the responsible binding. An early return cleans up every enclosing scope in that function. A panic preserves prior output and completed drops and aborts without unwinding.
+* Both continuing arms of an `if` must leave the same owners live at the join. When a final conditional exits a lexical block, each arm first cleans up that block's locals. A returning arm imposes no join obligation. A loop must preserve its incoming owners on each back edge. Its local owners are cleaned up on every iteration.
 
 Read [Echo](examples/echo.ruex) alongside its [instruction plan](formal/echo.json). Replace `move first` with `first` to see the transfer diagnostic. The alternative `--implicit` mode accepts bare owner names and rejects the marker. [The trials](trials/README.md) explain why the default remains explicit.
 
@@ -65,7 +68,7 @@ A range name denotes an inclusive refinement of `u64`. It can widen to `u64` and
 
 Facts follow immutable values and projections. After a guard returns, its negation holds on the continuing path. Mutable scalar assignments and collection updates cannot reuse a fact about a stale value. Bind a snapshot first. A positive guard such as `if hi <= 240 && lo < hi { ... }` checks each condition using earlier facts and short-circuits. It lowers to nested branches. A conjunction with an `else` still requires explicit nesting.
 
-Arithmetic is checked unsigned 64-bit arithmetic. `no_panic` checks arithmetic obligations and requires safe callees. The prototype conservatively rejects indexing and `set!` inside `no_panic` functions. Allocation failure, I/O, stack usage and termination are outside this guarantee. Functions end with explicit `return expression;` on every path.
+Arithmetic is checked unsigned 64-bit arithmetic. `no_panic` checks arithmetic obligations and requires safe callees. The prototype conservatively rejects direct indexing, `remove!` and `set!` inside `no_panic` functions. Both traversal forms are allowed. Allocation failure, I/O, stack usage and termination are outside this guarantee. Functions end with explicit `return expression;` on every path.
 
 ### Modules and capabilities
 
@@ -85,7 +88,7 @@ A function with `using` parameters carries `!`. Each call explicitly delegates t
 ## Evidence and boundaries
 
 ```sh
-python3 -m unittest design.test_design
+python3 -m unittest design.test_design design.test_collections
 python3 -m design.audit --lean-only
 python3 -m design.audit
 ```
@@ -96,8 +99,9 @@ The full audit needs Linux, `cc` and a linker supporting GNU `--wrap`. It compar
 | --- | --- | --- |
 | Can a checked path lose an owner? | [Ownership](formal/Ownership.lean) proves every finite returning path through an accepted action tree balances issuance against transfers and releases. A consumed binding cannot be read again before reissuance. | [Projection](formal/OwnershipCheck.lean) reconstructs actions from typed instructions. The general theorem begins at the action tree. |
 | Does destruction release the right fields? | [Machine](formal/Machine.lean) proves recursive drop succeeds exactly for distinct live resource IDs. The release log follows reverse field order. | Logical heap, no allocator addresses. |
+| Can a returned track outlive the queue? | [Traversal](formal/Traversal.lean) covers discarded prefixes, early selection and filtering. [Handoff](formal/Handoff.lean) proves exact results and release orders for both selections over all pairs of 64-bit inputs. | General traversal proofs start at cleanup schedules. Handoff starts at the instruction plan. |
 | Can the return value hide a leak? | [Echo](formal/Echo.lean) proves identity for all 64-bit inputs. Deleting one drop gives the same answer for every input while leaving a live allocation. [EchoCheck](formal/EchoCheck.lean) proves the validator accepts the original JSON and rejects this exact mutation. | The audit compares source compilation to the pinned JSON. The parser and lowering are trusted. |
 | Are refinement and delegation decisions sound? | [Rules](formal/Rules.lean) proves interval containment, comparison implications and transitive delegation for the supplied obligations and graph. | The frontend supplies path facts, call edges and grants. The checker assumes this evidence is complete and accurate. |
 | Is the sensor algorithm correct? | [Sensor](formal/Sensor.lean) proves a one-pass algorithm equivalent to filtering then collapsing runs for every list. It also proves idempotence, range and accounting laws. | The two submitted Rue programs have bounded comparisons with that algorithm. |
 
-The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and generated machine code remain outside the proofs. This prototype explores a deliberately small intersection of the language. It has no owned enum payloads, buffers of owning records, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.
+The interpreter has a two-million-step budget and depth limit 256. A native execution has the host's resource limits. The C compiler and generated machine code remain outside the proofs. This prototype explores a deliberately small intersection of the language. It has no owned enum payloads, mutable loans, user destructors, recursion, general generics, escaping views or separate native object files. The earlier experiments continue to test the wider copyable language.

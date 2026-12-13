@@ -326,4 +326,13 @@ We deferred register arguments and isolated [a language trial](design/README.md)
 * [Agent review](design/test_design.py) caught stale cache entries after a change in a transitive dependency. A new range could admit an illegal value. A new buffer field could lose a cleanup. Imported interface fingerprints now propagate through intermediate modules.
 * In one run the three-module booking example took 2.93 ms with a new workspace and 1.81 ms reusing checked bodies. These are medians of 31 in-process CPU measurements using the Python prototype. They include parsing and plan construction and exclude disk access, Lean, C emission and linking. [Reproduce the measurement](design/audit.py) before drawing performance conclusions.
 
-**Open question.** Can a generic container own records that themselves own storage? Try a buffer of tracks. What should indexing, removal and early exit do? Compare borrowing an element with consuming iteration. Require the release trace and a counterexample before extending the default rules.
+## Can an owning container hold other owners?
+
+The [track experiment](design/COLLECTIONS.md) supports both borrowing and consuming loops. Keep both for now. Indexing lends access to an owning value. Explicit removal takes it. A final conditional can clean up per arm, so a filter can keep some elements without writing an explicit discard branch.
+
+* [Two independent agents](design/trials/playlist/task.txt) solved the same task on their first submissions. All 596 inputs per program matched an independent result and cleanup prediction. The traces distinguish keeping all tracks until the end from releasing tracks during playback.
+* [Lean](design/formal/Traversal.lean) checks heap equivalence for arbitrary nested values and arbitrary traversal prefixes. It also checks survival of returned and filtered elements. The [two-track program](design/formal/Handoff.lean) has a stronger proof at the instruction level. Changing one index preserves ownership and changes the selected payload.
+* A [format 1 MIDI program](design/examples/tracks/README.md) replaced an earlier take, retained two winning tracks and released the rest. A one-character tie-break change still returns two and chooses the wrong second track. An independent decoder and ranking oracle caught it.
+* A reviewer changed a raw plan to assign to a loop index. Lean executed three iterations, C only one. Index bindings are now read-only in the plan checker. The source already had this constraint.
+
+**Open question.** Can a closed enum own the success or error payload? The MIDI decoder currently fabricates a track numbered zero on failure. Try replacing that convention with an exhaustive match. Check what happens to partial results on every exit before considering special propagation syntax.

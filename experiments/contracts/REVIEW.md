@@ -2,7 +2,7 @@
 
 ## Review the ownership experiment
 
-Run `python3 -m design.audit` for the new experiment alone, or `python3 -m design.audit --lean-only` without C compilation. It requires Lean 4.33.1 and Lake. The native tests use `cc` and a linker supporting GNU `--wrap`. [The design guide](design/README.md) shows how to inspect the pinned program that returns the right value even after removing its cleanup. [The booking example](design/examples/booking/README.md) shows a pricing mistake that passes the ownership checks. The quick review below checks the source tests and Echo pin. The longer reviews include the design audit.
+Run `python3 -m design.audit` for the new experiment alone, or `python3 -m design.audit --lean-only` without C compilation. It requires Lean 4.33.1 and Lake. The native tests use `cc` and a linker supporting GNU `--wrap`. [The design guide](design/README.md) shows how to inspect the pinned program that returns the right value even after removing its cleanup. [The booking example](design/examples/booking/README.md) shows a pricing mistake that passes the ownership checks. For a short check, [change one index in a queue](design/COLLECTIONS.md). The quick review checks the source tests and pinned Echo and Handoff plans. The longer reviews include the design audit.
 
 Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
 

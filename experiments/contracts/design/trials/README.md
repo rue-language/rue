@@ -1,5 +1,7 @@
 # Should a transfer require a marker?
 
+See also [the playlist trial](../COLLECTIONS.md#what-the-agents-tried) comparing borrowing and consuming loops.
+
 Four independent agents wrote code from two prompts. Each had the shared task, syntax examples and a short rule for one dialect. Each supplied a single submission without reading the compiler, the alternatives or the hidden tests. The files here preserve those submissions. The checker and tests evolved during the experiment. This is a small usability pilot with one agent per cell.
 
 | Task | Explicit transfers | Implicit transfers | Inputs per submission |

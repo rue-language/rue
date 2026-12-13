@@ -1,5 +1,9 @@
 # Behavioral evaluations
 
+## Playlist traversal
+
+Compare [borrowed and consuming traversal](../design/COLLECTIONS.md#what-the-agents-tried) on the same playlist. Two independent submissions agree on results. The audit also predicts and checks the different release orders. Try [a MIDI ranking mutation](../design/examples/tracks/README.md#check-the-ranking-rule) that satisfies ownership and returns the correct count while choosing the wrong track.
+
 ## Ownership and representation changes
 
 Compare [four independent submissions](../design/trials/README.md) to two tasks, one per transfer rule. Run `python3 -m design.audit` from the parent directory to replay the programs and the deliberate failures.
