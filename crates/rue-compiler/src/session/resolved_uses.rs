@@ -136,6 +136,9 @@ pub struct ResolvedDeclaration {
     pub location: Option<(u32, u32, u32)>,
     /// Whether at least one body of this declaration was analysed.
     pub analysed: bool,
+    /// For a module binding (`const m = @import("m.rue")`), the logical path
+    /// of the module it binds.
+    pub imports: Option<Arc<str>>,
 }
 
 /// One module of the program.
@@ -251,6 +254,12 @@ impl CompilerSession {
                     is_public: declaration.is_public,
                     location,
                     analysed: false,
+                    imports: match &declaration.payload {
+                        crate::durable_semantics::DurableDeclarationPayload::ModuleBinding {
+                            target,
+                        } => Some(Arc::from(target.logical_path())),
+                        _ => None,
+                    },
                 },
             );
         }
@@ -310,11 +319,12 @@ impl CompilerSession {
             }
             let origin = match body.as_ref() {
                 crate::body_query::CanonicalBody::Anonymous { .. } => locator.body_start,
-                _ => modules_by_file
-                    .get(&locator.file_id.0)
-                    .map_or(locator.body_start, |module| {
-                        semantic_anchor_origin(module, locator.body_start, locator.body_end)
-                    }),
+                _ => crate::body_query::semantic_anchor_origin(
+                    locator,
+                    modules_by_file
+                        .get(&locator.file_id.0)
+                        .map(|module| module.as_ref()),
+                ),
             };
             let base = origin + anchor_base;
             let resolved_body = ResolvedBody {
@@ -333,48 +343,6 @@ impl CompilerSession {
             collect_body_uses(semantic, locator.file_id.0, base, body_index, &mut out.uses);
         }
         Ok(())
-    }
-}
-
-/// Where a body's instruction anchors are measured from.
-///
-/// Anchors are relative to the span of the body's RIR instruction, and AstGen
-/// lowers a block with no statements to its tail expression alone
-/// (`gen_block_contents`), so for `{ if c { a } else { b } }` the anchors
-/// start at `if`, not at the brace the body locator records. This mirrors
-/// that rule over the module's syntax tree.
-fn semantic_anchor_origin(
-    module: &crate::parsed_modules::ParsedModule,
-    body_start: u32,
-    body_end: u32,
-) -> u32 {
-    use rue_parser::syntax::{SyntaxElement, SyntaxKind};
-    let Some(tree) = module.ast().syntax.tree() else {
-        return body_start;
-    };
-    let Some(block) = tree.covering_node(body_start..body_end) else {
-        return body_start;
-    };
-    if block.kind() != SyntaxKind::Block || block.text_range() != (body_start..body_end) {
-        return body_start;
-    }
-    let mut children = block.children().filter_map(|child| match child {
-        SyntaxElement::Node(node) => Some(node),
-        SyntaxElement::Token(_) => None,
-    });
-    match (children.next(), children.next()) {
-        (Some(tail), None)
-            if !matches!(
-                tail.kind(),
-                SyntaxKind::Let
-                    | SyntaxKind::Assign
-                    | SyntaxKind::ExprStatement
-                    | SyntaxKind::ErrorStatement
-            ) =>
-        {
-            tail.text_range().start
-        }
-        _ => body_start,
     }
 }
 

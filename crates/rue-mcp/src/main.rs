@@ -706,6 +706,7 @@ fn tools_result() -> Value {
             ("newName", json!({"type": "string", "minLength": 1})),
             ("commit", json!({"type": "boolean", "description": "Write the files (default false: dry run)."})),
             ("diff", json!({"type": "boolean", "description": "Return the full unified diff instead of only the changed line numbers."})),
+            ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "Same-named tokens the compiler does not resolve: refuse (default), rename them too, or leave them. The result is still checked."})),
         ])),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Query schema-v1 compiler/specification metadata produced by rue-spec.", json!({
@@ -848,7 +849,7 @@ fn call_tool(
         "rename" => program_tool(
             &id,
             arguments,
-            &["newName", "commit"],
+            &["newName", "commit", "diff", "unverified"],
             semantic::rename_tool,
         ),
         "error-metadata" => error_metadata_tool(&id, arguments),
@@ -1721,6 +1722,9 @@ mod tests {
                 "compile",
                 "check",
                 "explain-error",
+                "definition",
+                "references",
+                "rename",
                 "error-metadata",
                 "spec"
             ]
