@@ -10,8 +10,9 @@ lean -DwarningAsError=true -o "$tmp/Correspondence.olean" Correspondence.lean > 
     exit 1
 }
 cat "$tmp/log"
-for theorem in remove_agrees trap_agrees; do
+for theorem in remove_agrees trap_agrees track_ids buffer_ids drop_agrees drop_after_remove remove_then_drop; do
     grep -Eq "^'Kernel.Buffer.Model.$theorem' depends on axioms: \[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\]$" "$tmp/log"
 done
 leanchecker -v Correspondence
 echo "PASS native removal and bounds trap agree with the ownership interpreter"
+echo "PASS native destruction releases the exact interpreter IDs in order and skips the transferred track"
