@@ -4476,3 +4476,427 @@ fn main() -> i32 {
 """
 compile_fail = true
 error_contains = ["E0259", "as an accessor receiver"]
+
+[[case]]
+name = "accessor_result_as_view_coerced_borrow_argument_is_legal"
+spec = ["6.6:10", "4.10:4"]
+description = "An accessor result, shared or exclusive, passed to a `borrow str` or `borrow [T]` parameter is the place the view is materialized from and uses that result's loan, not a new shared access of the root (RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    @dbg(ln(borrow p.sm()));
+    @dbg(ln(borrow p.sr()));
+    @dbg(sl(borrow p.am()));
+    @dbg(sl(borrow p.ar()));
+    @dbg(mixs(borrow p.n, borrow p.sr()));
+    @dbg(two(borrow p.sr(), borrow p.sr()));
+    @dbg(twos(borrow p.ar(), borrow p.ar()));
+    0
+}
+"""
+expected_stdout = "5\n5\n2\n2\n5\n10\n2\n"
+exit_code = 0
+
+[[case]]
+name = "view_coerced_exclusive_str_result_conflicts_with_sibling_field"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = two(borrow p.sb, borrow p.sm());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_str_result_conflicts_with_earlier_sibling_field"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = two(borrow p.sm(), borrow p.sb);
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_slice_result_conflicts_with_sibling_field"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = twos(borrow p.arr, borrow p.am());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_slice_result_conflicts_with_earlier_sibling_field"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = twos(borrow p.am(), borrow p.arr);
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_str_result_conflicts_with_sibling_shared_result"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = two(borrow p.sr(), borrow p.sm());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_slice_result_conflicts_with_sibling_shared_result"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = twos(borrow p.ar(), borrow p.am());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_str_results_conflict"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = two(borrow p.sm(), borrow p.sm());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_slice_results_conflict"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = twos(borrow p.am(), borrow p.am());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_str_result_conflicts_with_unrelated_field_borrow"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = mixs(borrow p.n, borrow p.sm());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
+
+[[case]]
+name = "view_coerced_exclusive_slice_result_conflicts_with_unrelated_field_borrow"
+spec = ["6.6:10", "4.10:4"]
+description = "A sibling argument on the same root conflicts with an exclusive accessor result passed to a view-coerced `borrow` parameter: the argument's exemption covers only its own result (E0259, RUE-2664)."
+real_std = true
+source = """
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+struct P {
+    sb: StrBuf,
+    arr: [i64; 3],
+    n: i64,
+
+    fn sm(inout self) -> inout StrBuf { yield self.sb; }
+    fn sr(borrow self) -> borrow StrBuf { yield self.sb; }
+    fn am(inout self) -> inout [i64; 3] { yield self.arr; }
+    fn ar(borrow self) -> borrow [i64; 3] { yield self.arr; }
+}
+fn ln(borrow s: str) -> i32 { @intCast(s.len()) }
+fn sl(borrow xs: [i64]) -> i64 { xs[1] }
+fn two(borrow a: str, borrow b: str) -> i32 { ln(borrow a) + ln(borrow b) }
+fn twos(borrow a: [i64], borrow b: [i64]) -> i64 { a[0] + b[0] }
+fn mixs(borrow a: i64, borrow b: str) -> i32 { ln(borrow b) }
+fn mixa(borrow a: i64, borrow b: [i64]) -> i64 { b[0] }
+fn mk() -> P {
+    let mut s = StrBuf.new();
+    s.push_str("hello");
+    P { sb: s, arr: [1, 2, 3], n: 9 }
+}
+fn main() -> i32 {
+    let mut p = mk();
+    let r = mixa(borrow p.n, borrow p.am());
+    @intCast(r)
+}
+"""
+compile_fail = true
+error_contains = ["E0259"]
