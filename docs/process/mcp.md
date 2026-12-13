@@ -4,14 +4,18 @@ Rue provides a local stdio Model Context Protocol server for coding agents. It
 is a thin adapter over the compiler's existing machine-readable interfaces: it
 runs the real filesystem driver with `--error-format json`, reads explanations
 and error metadata from `rue-error`, and runs the schema-v1 specification index
-producer. It does not host a daemon or add another compiler frontend.
+producer. Its program-aware tools (below) hold a retained compiler host per
+root in process. It does not host a daemon or add another compiler frontend.
 
 Run it through Buck so the canonical producer binaries, standard library, and
 specification inputs are supplied explicitly:
 
 ```console
-./buck2 run //crates/rue-mcp:server
+./buck2 run //crates/rue-mcp:server --target-platforms //platforms:release
 ```
+
+The release platform matters for the program-aware tools: an unoptimized build
+analyses a large program about ten times more slowly.
 
 The Buck target supplies the repository's `//std:std` directory as
 `RUE_STD_PATH`, so standard-library imports work without ambient configuration.
@@ -29,8 +33,16 @@ The tools are:
   executable, retaining only the result and canonical diagnostics.
 - `explain-error`: query a compiler-owned structured E-code explanation.
 - `error-metadata`: query the complete compiler-owned error inventory.
-- `spec`: query the canonical schema-v1 specification index, with
-  optional exact `specId` and `errorCode` filters.
+- `spec`: query the canonical schema-v1 specification index. With no
+  argument it returns a short index (sections with titles and rule counts,
+  error codes with titles); `section`, `specId` and `errorCode` filter it, and
+  `full: true` returns the complete index.
+- `definition`, `references`: where a name is declared and every use of it.
+- `rename`: rename a function, method, field, variant, local, parameter,
+  struct, enum or module binding everywhere it is used.
+- `change-signature`: reorder, add or remove function parameters and rewrite
+  every call site.
+- `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
 bounded build environment should always pass it. Module discovery remains the
@@ -65,3 +77,51 @@ Unix, descendant teardown closes inherited writers before the readers finish;
 on other hosts, reader supervision times out rather than hanging if a
 descendant retains a writer. Requests over those bounds fail deterministically
 instead of accumulating unbounded memory or process handles.
+
+## Program-aware tools
+
+`definition`, `references`, `rename`, `change-signature`, `find` and `rewrite`
+(ADR-0099) take the program's `root` and work on the module closure the
+driver would compile. The server keeps one `FilesystemCompilerHost` per root,
+so a call after the first re-observes the files and reuses the session's
+memoized work; each result reports its latency in `time`.
+
+Every fact comes from the compiler:
+
+- Which declaration a use resolves to comes from
+  `rue_compiler::unstable::resolved_uses`, a projection of the analysed bodies
+  of the executable roots (`main` and exports) and the test roots. It covers
+  calls, function references, struct literals and their field initialisers,
+  field reads and writes, enum-variant construction and match-arm variants,
+  locals and parameters. Type names come from the resolved types of
+  signatures, fields, enum payloads, constants (including type aliases and
+  generic arguments) and annotated locals. Module-binding qualifiers (`m.f`)
+  count when the qualified name resolved into the module the binding imports.
+- Where a declaration is written comes from the parser's declaration locator.
+- The lossless syntax tree only narrows a use to its name token and checks
+  that a written name is the declaration's own.
+
+Uses the compiler does not record are never reported as references. Same-named
+identifier tokens in positions where a use of the target could be written, but
+that the compiler did not resolve (bodies no root reaches, named constants,
+casts), are listed separately as `unverified`. Strings and comments are never
+matched. `rename` and `change-signature` refuse when any unverified site
+exists unless the caller passes `unverified: "include"` or `"skip"`.
+
+Edits are checked before anything is written. A dry run (the default) applies
+them to a private copy of the program's own files, analyses the executable and
+test roots there, and reports only the diagnostics the change introduces, with
+the changed lines (or the full diff on request). `commit: true` writes the
+files, each through a temporary file and a rename, only when no new
+diagnostic appears and no file changed since the analysis. Every refusal is a
+normal result with a `refused` code, a `message` and, where useful, `detail`.
+
+A `find`/`rewrite` pattern is a Rue snippet with `$name` holes. Matching
+compares tokens, so layout and comments are ignored; the whole match and every
+hole capture must each be exactly one syntax node, and a repeated hole must
+capture the same tokens. A match inside another match's hole capture is
+rewritten inside that capture.
+
+These tools add no work to compilation: the projection runs only when a tool
+asks for it.
+
