@@ -10,6 +10,9 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 RUE_TEST=1 sh build.sh "$work/ruec"
+sh build.sh "$work/second"
+cmp "$work/ruec" "$work/second"
+echo "PASS compiler rebuilds identically across independent temporary directories"
 sh test_runtime.sh "$work/runtime"
 sh proof/audit.sh
 sh producer/build.sh "$stage" "$work/choosec"

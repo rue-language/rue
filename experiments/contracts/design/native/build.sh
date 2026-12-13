@@ -9,7 +9,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 sh runtime.sh "$work"
 export RUE_RUNTIME="$work"
-rustc --edition 2021 -C opt-level=2 -C overflow-checks=yes main.rs -o "$output"
+# The generated symbol lookup has a panic location. Do not embed a
+# randomly named temporary directory in the compiler's diagnostic.
+rustc --edition 2021 --remap-path-prefix "$work=runtime" \
+    -C opt-level=2 -C overflow-checks=yes main.rs -o "$output"
 if [ "${RUE_TEST:-0}" = 1 ]; then
     rustc --edition 2021 --test main.rs -o "$work/tests"
     "$work/tests"
