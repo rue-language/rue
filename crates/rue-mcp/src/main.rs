@@ -6,6 +6,9 @@
 //! queries execute `rue-spec --machine-index`; and explanations project the
 //! compiler-owned `rue-error` records directly.
 
+mod edits;
+mod semantic;
+
 use rue_error::{ErrorCode, VERSION, error_code_explanation, error_code_metadata};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -694,6 +697,15 @@ fn tools_result() -> Value {
         tool("explain-error", "Return the compiler-owned explanation for an E-code.", json!({
             "type": "object", "properties": {"code": {"type": "string", "pattern": "^E[0-9]{4}$"}}, "required": ["code"], "additionalProperties": false
         })),
+        tool("definition", "Find the declaration a name resolves to, using the compiler's own name resolution. Select by path plus offset or line/column, or by name (`f`, `Type::method`, `Type.field`, `mod.rue::f`).", program_schema(&[])),
+        tool("references", "Every compiler-resolved use of a declaration, field, variant, local or parameter across the program reached from root (executable and test roots), grouped by file as [line, column, start, end, role]. Same-named tokens the compiler does not resolve are listed separately under `unverified`, never as references.", program_schema(&[
+            ("limit", json!({"type": "integer", "minimum": 1, "description": "Maximum sites returned (default 200); the rest are counted in `more`."})),
+            ("verbose", json!({"type": "boolean", "description": "Add each site's source line."})),
+        ])),
+        tool("rename", "Rename a declaration, field, variant, local or parameter everywhere the compiler resolves it. Dry run by default: returns the diff and only the diagnostics the change introduces, checked in a private copy. With commit: true, writes the files only if no new diagnostics appear and no file changed since analysis. Refuses with a reason when any same-named token is in a place the compiler does not resolve.", program_schema(&[
+            ("newName", json!({"type": "string", "minLength": 1})),
+            ("commit", json!({"type": "boolean"})),
+        ])),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Query schema-v1 compiler/specification metadata produced by rue-spec.", json!({
             "type": "object",
@@ -706,12 +718,65 @@ fn tools_result() -> Value {
     ]})
 }
 
+/// Input schema of the program-aware tools: a root, a selection by position
+/// or by name, and `extra` properties.
+fn program_schema(extra: &[(&str, Value)]) -> Value {
+    let mut properties = Map::from_iter([
+        (
+            "root".to_string(),
+            json!({"type": "string", "minLength": 1, "description": "Path to the program's single root .rue source."}),
+        ),
+        (
+            "path".to_string(),
+            json!({"type": "string", "minLength": 1, "description": "File containing the position."}),
+        ),
+        (
+            "offset".to_string(),
+            json!({"type": "integer", "minimum": 0, "description": "Byte offset in path."}),
+        ),
+        ("line".to_string(), json!({"type": "integer", "minimum": 1})),
+        (
+            "column".to_string(),
+            json!({"type": "integer", "minimum": 1, "description": "1-based, in characters."}),
+        ),
+        (
+            "name".to_string(),
+            json!({"type": "string", "minLength": 1, "description": "Instead of a position: `f`, `Type::method`, `Type.field`, `Enum::Variant`, or `mod.rue::f`."}),
+        ),
+    ]);
+    let mut required = vec![json!("root")];
+    for (key, schema) in extra {
+        properties.insert((*key).to_string(), schema.clone());
+        if *key == "newName" {
+            required.push(json!("newName"));
+        }
+    }
+    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+}
+
+fn program_tool(
+    id: &Value,
+    arguments: Map<String, Value>,
+    allowed: &[&str],
+    run: fn(&Map<String, Value>) -> semantic::ToolResult,
+) -> Value {
+    let mut keys = vec!["root", "path", "offset", "line", "column", "name"];
+    keys.extend_from_slice(allowed);
+    if let Err(message) = reject_unknown(&arguments, &keys) {
+        return rpc_error(id.clone(), INVALID_PARAMS, message);
+    }
+    match run(&arguments) {
+        Ok(value) => tool_success(value),
+        Err(refusal) => tool_result(refusal.into_value(), false),
+    }
+}
+
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
-        "annotations": {"readOnlyHint": name != "compile", "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+        "annotations": {"readOnlyHint": !matches!(name, "compile" | "rename"), "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
     })
 }
 
@@ -772,6 +837,19 @@ fn call_tool(
         "compile" => compile_tool(&id, arguments, true, control, shutting_down),
         "check" => compile_tool(&id, arguments, false, control, shutting_down),
         "explain-error" => explain_tool(&id, arguments),
+        "definition" => program_tool(&id, arguments, &[], semantic::definition_tool),
+        "references" => program_tool(
+            &id,
+            arguments,
+            &["limit", "verbose"],
+            semantic::references_tool,
+        ),
+        "rename" => program_tool(
+            &id,
+            arguments,
+            &["newName", "commit"],
+            semantic::rename_tool,
+        ),
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
         _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),

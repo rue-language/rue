@@ -1,0 +1,1473 @@
+//! Program-aware tools: definition, references, rename (ADR-0099 P1 to P5).
+//!
+//! These tools hold one retained compiler host per root, so a call after the
+//! first re-observes the files and reuses the session's memoized work instead
+//! of compiling from scratch. Every fact comes from the compiler:
+//!
+//! - which declaration a use resolves to comes from
+//!   `rue_compiler::unstable::resolved_uses`, a projection of the analysed
+//!   bodies of the executable and test roots;
+//! - where a declaration is written comes from the parser's declaration
+//!   locator, in the same projection;
+//! - the lossless syntax tree only narrows a use's expression range to its
+//!   name token and finds a declaration's name inside its known range.
+//!
+//! Nothing here resolves a name. Uses the compiler does not record (type
+//! names, named constants, module bindings, match patterns, unanalysed
+//! bodies) are reported separately as unverified textual matches of the
+//! name's identifier tokens, never as references.
+
+use rue_compiler::unstable::{
+    ResolvedDefinitionId, ResolvedUseRole, ResolvedUseTarget, ResolvedUses, syntax_tree,
+};
+use rue_compiler::{CompileErrors, CompileOptions, CompilerSessionConfig, RootSelection};
+use rue_driver::{FilesystemCompilerHost, HostOpenRequest, HostPathContext};
+use rue_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTree};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+/// Sites returned per call before the result is cut with a `more` count.
+const DEFAULT_LIMIT: usize = 200;
+
+/// Retained programs, one per root path. A request holds the lock for its
+/// whole run: the compiler session is not shareable between threads.
+fn programs() -> &'static Mutex<HashMap<PathBuf, Program>> {
+    static PROGRAMS: OnceLock<Mutex<HashMap<PathBuf, Program>>> = OnceLock::new();
+    PROGRAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) struct Program {
+    pub(crate) host: FilesystemCompilerHost,
+    analysis: Option<Arc<Analysis>>,
+    /// A private mirror of the program's own files, used to check edits
+    /// without touching the caller's files, with its own retained host.
+    pub(crate) overlay: Option<Overlay>,
+}
+
+pub(crate) struct Overlay {
+    pub(crate) dir: tempfile::TempDir,
+    /// The program directory this overlay mirrors.
+    pub(crate) source_base: PathBuf,
+    pub(crate) host: Option<FilesystemCompilerHost>,
+}
+
+/// Structured refusal: a stable reason code and a human message.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    reason: &'static str,
+    message: String,
+    detail: Value,
+}
+
+impl Refusal {
+    pub(crate) fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+            detail: Value::Null,
+        }
+    }
+    pub(crate) fn with(mut self, detail: Value) -> Self {
+        self.detail = detail;
+        self
+    }
+    pub(crate) fn into_value(self) -> Value {
+        let mut value = json!({"refused": self.reason, "message": self.message});
+        if !self.detail.is_null() {
+            value["detail"] = self.detail;
+        }
+        value
+    }
+}
+
+pub(crate) type ToolResult = Result<Value, Refusal>;
+
+// --- Analysis --------------------------------------------------------------
+
+pub(crate) struct FileInfo {
+    pub(crate) file: u32,
+    /// Path as the caller should write it: relative to the working
+    /// directory when the file is under it.
+    pub(crate) path: String,
+    pub(crate) physical: PathBuf,
+    pub(crate) is_std: bool,
+    module: rue_compiler::SyntaxModuleView,
+    line_starts: Vec<u32>,
+}
+
+impl FileInfo {
+    fn tree(&self) -> Option<&SyntaxTree> {
+        syntax_tree(&self.module)
+    }
+    pub(crate) fn text(&self) -> &str {
+        self.module.source()
+    }
+    pub(crate) fn line_col(&self, offset: u32) -> (u32, u32) {
+        let line = self.line_starts.partition_point(|start| *start <= offset);
+        let start = self.line_starts[line - 1];
+        let column = self.text()[start as usize..offset as usize].chars().count() as u32;
+        (line as u32, column + 1)
+    }
+    fn offset_of(&self, line: u32, column: u32) -> Option<u32> {
+        let start = *self.line_starts.get(line.checked_sub(1)? as usize)?;
+        let rest = &self.text()[start as usize..];
+        let mut offset = start;
+        for (index, ch) in rest.chars().enumerate() {
+            if index as u32 + 1 == column {
+                return Some(offset);
+            }
+            if ch == '\n' {
+                break;
+            }
+            offset += ch.len_utf8() as u32;
+        }
+        (column as usize == rest.lines().next().unwrap_or("").chars().count() + 1).then_some(offset)
+    }
+    fn line_text(&self, line: u32) -> &str {
+        let start = self.line_starts[line as usize - 1] as usize;
+        self.text()[start..].lines().next().unwrap_or("")
+    }
+}
+
+/// One use narrowed to its name token.
+#[derive(Debug, Clone)]
+struct Site {
+    file: u32,
+    start: u32,
+    end: u32,
+    target: ResolvedUseTarget,
+    role: &'static str,
+    /// False when the name token could not be located inside the use's
+    /// expression; `start..end` is then the whole expression.
+    exact: bool,
+    /// For a shorthand field initializer (`P { x }`), the one token is both
+    /// the field's name and a read of the local.
+    shorthand: bool,
+}
+
+pub(crate) struct Analysis {
+    resolved: ResolvedUses,
+    /// Rejections of a root selection, with the selection's name. A rejected
+    /// selection contributes no uses.
+    pub(crate) rejected: Vec<(&'static str, Vec<String>)>,
+    pub(crate) files: Vec<FileInfo>,
+    file_index: HashMap<u32, usize>,
+    sites: Vec<Site>,
+    /// Name token of each declaration, field and variant.
+    declaration_names: BTreeMap<ResolvedUseTarget, (u32, u32, u32)>,
+    analysed_ms: u128,
+    revision: Option<rue_compiler::SourceRevision>,
+}
+
+impl Analysis {
+    fn file(&self, file: u32) -> Option<&FileInfo> {
+        self.file_index.get(&file).map(|index| &self.files[*index])
+    }
+    fn file_by_path(&self, path: &str) -> Option<&FileInfo> {
+        let wanted = std::fs::canonicalize(path).ok();
+        self.files.iter().find(|info| {
+            info.path == path
+                || wanted.as_ref().is_some_and(|wanted| {
+                    std::fs::canonicalize(&info.physical).ok().as_ref() == Some(wanted)
+                })
+        })
+    }
+}
+
+fn display_path(physical: &Path) -> String {
+    let cwd = std::env::current_dir().ok();
+    cwd.as_ref()
+        .and_then(|cwd| physical.strip_prefix(cwd).ok())
+        .unwrap_or(physical)
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(crate) fn open_host(root: &str) -> Result<FilesystemCompilerHost, Refusal> {
+    let path_context = HostPathContext::capture().map_err(|error| Refusal::new("io", error))?;
+    let std_root = std::env::var_os("RUE_STD_PATH").map(PathBuf::from);
+    FilesystemCompilerHost::open(HostOpenRequest {
+        root_source: root,
+        source_manifest_path: None,
+        std_root: std_root.as_deref(),
+        compiler_config: CompilerSessionConfig::default(),
+        path_context: &path_context,
+    })
+    .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))
+}
+
+pub(crate) fn render_errors(errors: &CompileErrors, files: &[FileInfo]) -> Vec<String> {
+    errors
+        .iter()
+        .take(20)
+        .map(|error| {
+            let location = error
+                .span()
+                .and_then(|span| {
+                    let info = files.iter().find(|info| info.file == span.file_id.0)?;
+                    let (line, column) = info.line_col(span.start.min(info.text().len() as u32));
+                    Some(format!("{}:{line}:{column}: ", info.path))
+                })
+                .unwrap_or_default();
+            format!("{location}{}: {error}", error.kind.code())
+        })
+        .collect()
+}
+
+/// Run (or reuse) the analysis of `host`'s current revision.
+pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Refusal> {
+    let started = Instant::now();
+    if let Some(errors) = host.discovery_refusal() {
+        return Err(Refusal::new(
+            "imports-unresolved",
+            "the program's @import graph did not close",
+        )
+        .with(json!(
+            errors
+                .iter()
+                .take(10)
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+        )));
+    }
+    let syntax = host
+        .syntax()
+        .ok_or_else(|| Refusal::new("not-parsed", "no published syntax for the program"))?;
+    let mut files = Vec::new();
+    for module in syntax.modules() {
+        let physical = PathBuf::from(module.path());
+        let mut line_starts = vec![0u32];
+        for (index, byte) in module.source().bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(index as u32 + 1);
+            }
+        }
+        files.push(FileInfo {
+            file: module.file_id().0,
+            path: display_path(&physical),
+            physical,
+            is_std: false,
+            module,
+            line_starts,
+        });
+    }
+    let root_dir = host
+        .root_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let options = CompileOptions::default();
+    let mut resolved = ResolvedUses::default();
+    let mut rejected = Vec::new();
+    for (name, selection) in [
+        ("executable", RootSelection::Executable),
+        ("tests", RootSelection::Tests),
+    ] {
+        match host.unstable_resolved_uses(&options, &[selection]) {
+            Ok(uses) => merge(&mut resolved, uses),
+            Err(errors) => rejected.push((name, render_errors(&errors, &files))),
+        }
+    }
+    for module in &resolved.modules {
+        if let Some(info) = files.iter_mut().find(|info| info.file == module.file) {
+            let physical = PathBuf::from(&*module.physical_path);
+            info.physical = if physical.is_absolute() {
+                physical
+            } else {
+                // Module paths are relative to the root's directory.
+                let beside_root = root_dir.join(&physical);
+                if beside_root.exists() {
+                    beside_root
+                } else {
+                    host.resolve_path(&physical)
+                }
+            };
+            info.path = display_path(&info.physical);
+        }
+    }
+    let std_files = resolved
+        .modules
+        .iter()
+        .filter(|module| module.is_standard_library)
+        .map(|module| module.file)
+        .collect::<BTreeSet<_>>();
+    for info in &mut files {
+        info.is_std = std_files.contains(&info.file);
+    }
+    let file_index = files
+        .iter()
+        .enumerate()
+        .map(|(index, info)| (info.file, index))
+        .collect::<HashMap<_, _>>();
+    let mut analysis = Analysis {
+        resolved,
+        rejected,
+        files,
+        file_index,
+        sites: Vec::new(),
+        declaration_names: BTreeMap::new(),
+        analysed_ms: 0,
+        revision: None,
+    };
+    narrow_sites(&mut analysis);
+    locate_declaration_names(&mut analysis);
+    analysis.analysed_ms = started.elapsed().as_millis();
+    Ok(analysis)
+}
+
+/// Merge a second selection's uses. Body indices are re-based.
+fn merge(into: &mut ResolvedUses, from: ResolvedUses) {
+    for module in from.modules {
+        if !into.modules.iter().any(|known| known.file == module.file) {
+            into.modules.push(module);
+        }
+    }
+    for declaration in from.declarations {
+        match into
+            .declarations
+            .iter_mut()
+            .find(|known| known.id == declaration.id)
+        {
+            Some(known) => known.analysed |= declaration.analysed,
+            None => into.declarations.push(declaration),
+        }
+    }
+    let mut remap = Vec::with_capacity(from.bodies.len());
+    for body in from.bodies {
+        let index = match into.bodies.iter().position(|known| *known == body) {
+            Some(index) => index,
+            None => {
+                into.bodies.push(body);
+                into.bodies.len() - 1
+            }
+        };
+        remap.push(index as u32);
+    }
+    let mut uses = into.uses.iter().cloned().collect::<BTreeSet<_>>();
+    for mut resolved in from.uses {
+        match &mut resolved.target {
+            ResolvedUseTarget::Local { body, .. } | ResolvedUseTarget::Param { body, .. } => {
+                *body = remap[*body as usize];
+            }
+            _ => {}
+        }
+        uses.insert(resolved);
+    }
+    into.uses = uses.into_iter().collect();
+}
+
+// --- Narrowing a use to its name token -------------------------------------
+
+fn is_ident(token: &rue_parser::syntax::SyntaxToken<'_>) -> bool {
+    matches!(token.kind(), rue_lexer::TokenKind::Ident(_))
+        || matches!(
+            token.kind(),
+            rue_lexer::TokenKind::SelfValue | rue_lexer::TokenKind::SelfType
+        )
+}
+
+/// The node whose text range is exactly `start..end`, preferring the outermost.
+fn node_at<'t>(tree: &'t SyntaxTree, start: u32, end: u32) -> Option<SyntaxNode<'t>> {
+    let mut node = tree.covering_node(start..end)?;
+    if node.text_range() != (start..end) {
+        return None;
+    }
+    while let Some(parent) = node.parent() {
+        if parent.text_range() != (start..end) {
+            break;
+        }
+        node = parent;
+    }
+    Some(node)
+}
+
+fn child_nodes<'t>(node: SyntaxNode<'t>) -> impl Iterator<Item = SyntaxNode<'t>> {
+    node.children().filter_map(|child| match child {
+        SyntaxElement::Node(node) => Some(node),
+        SyntaxElement::Token(_) => None,
+    })
+}
+
+fn direct_tokens<'t>(
+    node: SyntaxNode<'t>,
+) -> impl Iterator<Item = rue_parser::syntax::SyntaxToken<'t>> {
+    node.children().filter_map(|child| match child {
+        SyntaxElement::Token(token) => Some(token),
+        SyntaxElement::Node(_) => None,
+    })
+}
+
+fn last_ident(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
+    node.tokens()
+        .filter(is_ident)
+        .last()
+        .map(|token| (token.text_range().start, token.text_range().end))
+}
+
+fn first_ident(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
+    node.tokens()
+        .find(is_ident)
+        .map(|token| (token.text_range().start, token.text_range().end))
+}
+
+/// Descend through wrappers that share the range (an expression statement
+/// around a call, a parenthesised operand) to the node of `kinds`.
+fn find_kind<'t>(node: SyntaxNode<'t>, kinds: &[SyntaxKind]) -> Option<SyntaxNode<'t>> {
+    let mut current = node;
+    loop {
+        if kinds.contains(&current.kind()) {
+            return Some(current);
+        }
+        let range = current.text_range();
+        current = child_nodes(current).find(|child| child.text_range() == range)?;
+    }
+}
+
+/// The last identifier before the first direct child that `stop` accepts:
+/// the name in `path::to::name(` or `module.Name {`.
+fn name_before(
+    node: SyntaxNode<'_>,
+    stop: impl Fn(&SyntaxElement<'_>) -> bool,
+) -> Option<(u32, u32)> {
+    let mut name = None;
+    for child in node.children() {
+        if stop(&child) {
+            break;
+        }
+        match child {
+            SyntaxElement::Token(token) if is_ident(&token) => {
+                name = Some((token.text_range().start, token.text_range().end))
+            }
+            SyntaxElement::Node(child) => {
+                if let Some(found) = last_ident(child) {
+                    name = Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    name
+}
+
+fn is_arg_list(element: &SyntaxElement<'_>) -> bool {
+    matches!(element, SyntaxElement::Node(node) if node.kind() == SyntaxKind::ArgList)
+}
+
+fn is_open_brace(element: &SyntaxElement<'_>) -> bool {
+    matches!(element, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LBrace)
+}
+
+/// The callee name of a call: the last identifier of its path, or the method
+/// name after the final `.`.
+fn callee_name(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
+    let node = find_kind(
+        node,
+        &[SyntaxKind::Call, SyntaxKind::MethodCall, SyntaxKind::Path],
+    )?;
+    match node.kind() {
+        SyntaxKind::Path => last_ident(node),
+        SyntaxKind::Call | SyntaxKind::MethodCall => name_before(node, is_arg_list),
+        _ => None,
+    }
+}
+
+/// The field names of a place expression, innermost first: `a.b[i].c` gives
+/// `b`, `c`.
+fn field_names(node: SyntaxNode<'_>) -> Vec<(u32, u32)> {
+    let mut names = Vec::new();
+    let mut current = find_kind(node, &[SyntaxKind::FieldAccess, SyntaxKind::Index]);
+    while let Some(node) = current {
+        match node.kind() {
+            SyntaxKind::FieldAccess => {
+                if let Some(token) = direct_tokens(node).filter(is_ident).last() {
+                    names.push((token.text_range().start, token.text_range().end));
+                }
+            }
+            SyntaxKind::Index => {}
+            _ => break,
+        }
+        current = child_nodes(node)
+            .next()
+            .and_then(|base| find_kind(base, &[SyntaxKind::FieldAccess, SyntaxKind::Index]))
+            .filter(|_| true);
+        if current.is_none() {
+            break;
+        }
+    }
+    names.reverse();
+    names
+}
+
+fn narrow(
+    tree: &SyntaxTree,
+    start: u32,
+    end: u32,
+    role: ResolvedUseRole,
+) -> Option<(u32, u32, bool)> {
+    let node = node_at(tree, start, end)?;
+    match role {
+        ResolvedUseRole::Call | ResolvedUseRole::FunctionReference => {
+            callee_name(node).map(|r| (r.0, r.1, false))
+        }
+        ResolvedUseRole::VariantConstruction => {
+            let node = find_kind(
+                node,
+                &[SyntaxKind::Call, SyntaxKind::Path, SyntaxKind::StructLit],
+            )?;
+            match node.kind() {
+                SyntaxKind::Call => name_before(node, is_arg_list),
+                SyntaxKind::StructLit => name_before(node, is_open_brace),
+                _ => last_ident(node),
+            }
+            .map(|r| (r.0, r.1, false))
+        }
+        ResolvedUseRole::StructLiteral => {
+            let node = find_kind(node, &[SyntaxKind::StructLit])?;
+            name_before(node, is_open_brace).map(|r| (r.0, r.1, false))
+        }
+        ResolvedUseRole::FieldInit { position } => {
+            let node = find_kind(node, &[SyntaxKind::StructLit])?;
+            let init = child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::FieldInit)
+                .nth(position as usize)?;
+            let shorthand = init.tokens().count() == 1;
+            first_ident(init).map(|r| (r.0, r.1, shorthand))
+        }
+        ResolvedUseRole::FieldRead { position } | ResolvedUseRole::FieldWrite { position } => {
+            field_names(node)
+                .get(position as usize)
+                .map(|r| (r.0, r.1, false))
+        }
+        ResolvedUseRole::LocalDeclaration => {
+            let node = find_kind(
+                node,
+                &[SyntaxKind::Let, SyntaxKind::LetPattern, SyntaxKind::For],
+            )?;
+            let pattern = if node.kind() == SyntaxKind::LetPattern {
+                node
+            } else {
+                child_nodes(node).find(|child| child.kind() == SyntaxKind::LetPattern)?
+            };
+            let idents = pattern.tokens().filter(is_ident).collect::<Vec<_>>();
+            (idents.len() == 1).then(|| {
+                let range = idents[0].text_range();
+                (range.start, range.end, false)
+            })
+        }
+        ResolvedUseRole::Read | ResolvedUseRole::Write => {
+            // A shorthand field initializer `P { x }` reads the local `x`.
+            if node.kind() == SyntaxKind::FieldInit && node.tokens().count() == 1 {
+                return first_ident(node).map(|r| (r.0, r.1, true));
+            }
+            // A bare name, or the target of an assignment.
+            let node = match node.kind() {
+                SyntaxKind::Assign | SyntaxKind::ExprStatement => child_nodes(node).next()?,
+                _ => node,
+            };
+            let node = find_kind(
+                node,
+                &[
+                    SyntaxKind::Path,
+                    SyntaxKind::FieldAccess,
+                    SyntaxKind::Index,
+                    SyntaxKind::MethodCall,
+                    SyntaxKind::Call,
+                ],
+            )?;
+            // The base of a place: its first identifier.
+            first_ident(node).map(|r| (r.0, r.1, false))
+        }
+    }
+}
+
+fn role_name(role: ResolvedUseRole) -> &'static str {
+    match role {
+        ResolvedUseRole::Call => "call",
+        ResolvedUseRole::FunctionReference => "fnref",
+        ResolvedUseRole::StructLiteral => "literal",
+        ResolvedUseRole::FieldRead { .. } => "read",
+        ResolvedUseRole::FieldWrite { .. } => "write",
+        ResolvedUseRole::FieldInit { .. } => "init",
+        ResolvedUseRole::VariantConstruction => "construct",
+        ResolvedUseRole::LocalDeclaration => "decl",
+        ResolvedUseRole::Read => "read",
+        ResolvedUseRole::Write => "write",
+    }
+}
+
+fn narrow_sites(analysis: &mut Analysis) {
+    let mut sites = Vec::with_capacity(analysis.resolved.uses.len());
+    let mut seen = BTreeSet::new();
+    for resolved in &analysis.resolved.uses {
+        let Some(info) = analysis.file(resolved.file) else {
+            continue;
+        };
+        let narrowed = info
+            .tree()
+            .and_then(|tree| narrow(tree, resolved.start, resolved.end, resolved.role));
+        let (start, end, exact, shorthand) = match narrowed {
+            Some((start, end, shorthand)) => (start, end, true, shorthand),
+            None => (resolved.start, resolved.end, false, false),
+        };
+        if seen.insert((resolved.file, start, end, resolved.target.clone())) {
+            sites.push(Site {
+                file: resolved.file,
+                start,
+                end,
+                target: resolved.target.clone(),
+                role: role_name(resolved.role),
+                exact,
+                shorthand,
+            });
+        }
+    }
+    analysis.sites = sites;
+}
+
+/// The declaration's own name: the first identifier directly under its node,
+/// skipping directives.
+fn declaration_name(tree: &SyntaxTree, start: u32, end: u32) -> Option<(SyntaxNode<'_>, u32, u32)> {
+    let node = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))?;
+    let token = direct_tokens(node).find(is_ident)?;
+    Some((node, token.text_range().start, token.text_range().end))
+}
+
+fn locate_declaration_names(analysis: &mut Analysis) {
+    let mut names = BTreeMap::new();
+    for declaration in &analysis.resolved.declarations {
+        let Some((file, start, end)) = declaration.location else {
+            continue;
+        };
+        let Some(info) = analysis.file(file) else {
+            continue;
+        };
+        let Some(tree) = info.tree() else { continue };
+        let Some((node, name_start, name_end)) = declaration_name(tree, start, end) else {
+            continue;
+        };
+        names.insert(
+            ResolvedUseTarget::Definition(declaration.id.clone()),
+            (file, name_start, name_end),
+        );
+        let member_kind = match declaration.id.kind {
+            "struct" => Some(SyntaxKind::Field),
+            "enum" => Some(SyntaxKind::Variant),
+            _ => None,
+        };
+        if let Some(member_kind) = member_kind {
+            for (index, member) in child_nodes(node)
+                .filter(|child| child.kind() == member_kind)
+                .enumerate()
+            {
+                if let Some((member_start, member_end)) = first_ident(member) {
+                    let target = if member_kind == SyntaxKind::Field {
+                        ResolvedUseTarget::Field {
+                            owner: declaration.id.clone(),
+                            index: index as u32,
+                        }
+                    } else {
+                        ResolvedUseTarget::Variant {
+                            owner: declaration.id.clone(),
+                            index: index as u32,
+                        }
+                    };
+                    names.insert(target, (file, member_start, member_end));
+                }
+            }
+        }
+    }
+    // Locals are declared by their own `decl` site; parameters by the
+    // signature parameter of the analysed body's function with the same name.
+    for site in &analysis.sites {
+        if site.role == "decl" && site.exact {
+            names.insert(site.target.clone(), (site.file, site.start, site.end));
+        }
+    }
+    let mut params = Vec::new();
+    for site in &analysis.sites {
+        let ResolvedUseTarget::Param { body, .. } = &site.target else {
+            continue;
+        };
+        if names.contains_key(&site.target) || !site.exact {
+            continue;
+        }
+        let Some(info) = analysis.file(site.file) else {
+            continue;
+        };
+        let name = &info.text()[site.start as usize..site.end as usize];
+        let Some(body) = analysis.resolved.bodies.get(*body as usize) else {
+            continue;
+        };
+        let Some(owner) = &body.owner else { continue };
+        let Some((file, start, end)) = analysis
+            .resolved
+            .declarations
+            .iter()
+            .find(|declaration| declaration.id == *owner)
+            .and_then(|declaration| declaration.location)
+        else {
+            continue;
+        };
+        let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
+            continue;
+        };
+        let Some(node) = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))
+        else {
+            continue;
+        };
+        let found = child_nodes(node)
+            .filter(|child| child.kind() == SyntaxKind::Param)
+            .filter_map(first_ident)
+            .find(|(s, e)| &tree.text()[*s as usize..*e as usize] == name)
+            .or_else(|| {
+                (name == "self").then(|| {
+                    node.tokens()
+                        .find(|token| token.kind() == rue_lexer::TokenKind::SelfValue)
+                        .map(|token| (token.text_range().start, token.text_range().end))
+                })?
+            });
+        if let Some((start, end)) = found {
+            params.push((site.target.clone(), (file, start, end)));
+        }
+    }
+    names.extend(params);
+    analysis.declaration_names = names;
+}
+
+// --- Target selection ------------------------------------------------------
+
+fn target_label(target: &ResolvedUseTarget, analysis: &Analysis) -> Value {
+    match target {
+        ResolvedUseTarget::Definition(id) => definition_label(id),
+        ResolvedUseTarget::Field { owner, index } => {
+            json!({"kind": "field", "owner": &*owner.name, "index": index, "module": &*owner.module, "name": member_name(target, analysis)})
+        }
+        ResolvedUseTarget::Variant { owner, index } => {
+            json!({"kind": "variant", "owner": &*owner.name, "index": index, "module": &*owner.module, "name": member_name(target, analysis)})
+        }
+        ResolvedUseTarget::Local { .. } => {
+            json!({"kind": "local", "name": member_name(target, analysis)})
+        }
+        ResolvedUseTarget::Param { .. } => {
+            json!({"kind": "param", "name": member_name(target, analysis)})
+        }
+    }
+}
+
+fn definition_label(id: &ResolvedDefinitionId) -> Value {
+    let mut value = json!({"kind": id.kind, "name": &*id.name, "module": &*id.module});
+    if let Some(owner) = &id.owner {
+        value["owner"] = json!(&**owner);
+    }
+    value
+}
+
+fn target_name(target: &ResolvedUseTarget, analysis: &Analysis) -> Option<String> {
+    match target {
+        ResolvedUseTarget::Definition(id) => Some(id.name.to_string()),
+        _ => member_name(target, analysis),
+    }
+}
+
+fn member_name(target: &ResolvedUseTarget, analysis: &Analysis) -> Option<String> {
+    if let Some((file, start, end)) = analysis.declaration_names.get(target) {
+        let info = analysis.file(*file)?;
+        return Some(info.text()[*start as usize..*end as usize].to_owned());
+    }
+    let site = analysis
+        .sites
+        .iter()
+        .find(|site| site.target == *target && site.exact)?;
+    let info = analysis.file(site.file)?;
+    Some(info.text()[site.start as usize..site.end as usize].to_owned())
+}
+
+/// Resolve the tool's position or name arguments to one target.
+fn select_target(
+    arguments: &Map<String, Value>,
+    analysis: &Analysis,
+) -> Result<ResolvedUseTarget, Refusal> {
+    if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+        let info = analysis.file_by_path(path).ok_or_else(|| {
+            Refusal::new(
+                "not-in-program",
+                format!("{path} is not a module reached from the root"),
+            )
+            .with(json!(
+                analysis
+                    .files
+                    .iter()
+                    .filter(|info| !info.is_std)
+                    .take(20)
+                    .map(|info| info.path.clone())
+                    .collect::<Vec<_>>()
+            ))
+        })?;
+        let offset = if let Some(offset) = arguments.get("offset").and_then(Value::as_u64) {
+            offset as u32
+        } else {
+            let line = arguments.get("line").and_then(Value::as_u64);
+            let column = arguments.get("column").and_then(Value::as_u64).unwrap_or(1);
+            let Some(line) = line else {
+                return Err(Refusal::new(
+                    "bad-arguments",
+                    "give offset, or line (and column)",
+                ));
+            };
+            info.offset_of(line as u32, column as u32)
+                .ok_or_else(|| Refusal::new("bad-position", "line/column is outside the file"))?
+        };
+        // A cursor touching a name, on either edge, selects it.
+        let hit = |start: u32, end: u32| start <= offset && offset <= end;
+        if let Some(site) = analysis
+            .sites
+            .iter()
+            .find(|site| site.file == info.file && site.exact && hit(site.start, site.end))
+        {
+            return Ok(site.target.clone());
+        }
+        if let Some((target, _)) = analysis
+            .declaration_names
+            .iter()
+            .find(|(_, (file, start, end))| *file == info.file && hit(*start, *end))
+        {
+            return Ok(target.clone());
+        }
+        let token = info
+            .tree()
+            .and_then(|tree| tree.token_at_offset(offset))
+            .map(|token| token.text().to_owned())
+            .unwrap_or_default();
+        return Err(Refusal::new(
+            "no-resolved-name",
+            format!("the compiler records no resolved name at {path}:{offset} (token `{token}`)"),
+        )
+        .with(json!({"hint": "type names, named constants, module bindings and match-pattern variants are not yet resolved by these tools; unanalysed bodies (not reached from main or a test) have no resolution"})));
+    }
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Refusal::new(
+                "bad-arguments",
+                "give path with offset or line/column, or name",
+            )
+        })?;
+    // `Owner::member`, `Type.field`, or a plain name; `module.rue::name`
+    // narrows the module.
+    let (module, rest) = match name.rsplit_once(".rue::") {
+        Some((module, rest)) => (Some(format!("{module}.rue")), rest),
+        None => (None, name),
+    };
+    let (owner, member) = match rest.rsplit_once("::").or_else(|| rest.rsplit_once('.')) {
+        Some((owner, member)) => (Some(owner), member),
+        None => (None, rest),
+    };
+    let mut candidates = Vec::new();
+    for declaration in &analysis.resolved.declarations {
+        let id = &declaration.id;
+        if module
+            .as_deref()
+            .is_some_and(|module| !id.module.ends_with(module))
+        {
+            continue;
+        }
+        if id.name.as_ref() == member && id.owner.as_deref() == owner {
+            candidates.push(ResolvedUseTarget::Definition(id.clone()));
+        }
+        if let Some(owner) = owner
+            && id.name.as_ref() == owner
+            && matches!(id.kind, "struct" | "enum")
+        {
+            for (target, _) in analysis.declaration_names.range(
+                ResolvedUseTarget::Field {
+                    owner: id.clone(),
+                    index: 0,
+                }..,
+            ) {
+                let (ResolvedUseTarget::Field { owner: o, .. }
+                | ResolvedUseTarget::Variant { owner: o, .. }) = target
+                else {
+                    continue;
+                };
+                if o == id && member_name(target, analysis).as_deref() == Some(member) {
+                    candidates.push(target.clone());
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    let user = candidates
+        .iter()
+        .filter(|target| !target_is_std(target, analysis))
+        .cloned()
+        .collect::<Vec<_>>();
+    let candidates = if user.is_empty() { candidates } else { user };
+    match candidates.len() {
+        0 => Err(Refusal::new(
+            "not-found",
+            format!("no declaration named `{name}`"),
+        )),
+        1 => Ok(candidates.into_iter().next().unwrap()),
+        _ => Err(Refusal::new(
+            "ambiguous",
+            format!(
+                "`{name}` names {} declarations; qualify it",
+                candidates.len()
+            ),
+        )
+        .with(json!(
+            candidates
+                .iter()
+                .map(|c| target_label(c, analysis))
+                .collect::<Vec<_>>()
+        ))),
+    }
+}
+
+fn target_is_std(target: &ResolvedUseTarget, analysis: &Analysis) -> bool {
+    analysis
+        .declaration_names
+        .get(target)
+        .and_then(|(file, ..)| analysis.file(*file))
+        .is_some_and(|info| info.is_std)
+}
+
+// --- Reference collection ----------------------------------------------------
+
+struct References<'a> {
+    target: ResolvedUseTarget,
+    definition: Option<(u32, u32, u32)>,
+    sites: Vec<&'a Site>,
+    unverified: Vec<(u32, u32, u32, &'static str)>,
+    not_covered: Vec<&'static str>,
+}
+
+fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
+    match target {
+        ResolvedUseTarget::Definition(id) => match id.kind {
+            "struct" | "enum" => vec!["type names in signatures, annotations and casts"],
+            "const" => vec!["every use: named constants are inlined by analysis"],
+            "module" => vec!["every use: module bindings leave no instruction"],
+            _ => vec![],
+        },
+        ResolvedUseTarget::Variant { .. } => vec!["match-arm patterns"],
+        ResolvedUseTarget::Field { .. } => vec!["struct patterns"],
+        _ => vec![],
+    }
+}
+
+fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> References<'a> {
+    let sites = analysis
+        .sites
+        .iter()
+        .filter(|site| site.target == target && site.role != "decl")
+        .collect::<Vec<_>>();
+    let definition = analysis.declaration_names.get(&target).copied();
+    let not_covered = not_covered(&target);
+    let mut unverified = Vec::new();
+    let name = target_name(&target, analysis);
+    if let Some(name) = name {
+        let declared = analysis
+            .declaration_names
+            .values()
+            .map(|(file, start, _)| (*file, *start))
+            .collect::<BTreeSet<_>>();
+        let confirmed = sites
+            .iter()
+            .map(|site| (site.file, site.start))
+            .chain(definition.map(|(file, start, _)| (file, start)))
+            .collect::<BTreeSet<_>>();
+        let scope = match &target {
+            ResolvedUseTarget::Local { body, .. } | ResolvedUseTarget::Param { body, .. } => {
+                analysis
+                    .resolved
+                    .bodies
+                    .get(*body as usize)
+                    .map(|body| (body.file, body.start, body.end))
+            }
+            _ => None,
+        };
+        for info in analysis.files.iter().filter(|info| !info.is_std) {
+            let Some(tree) = info.tree() else { continue };
+            let bodies = analysis
+                .resolved
+                .bodies
+                .iter()
+                .filter(|body| body.file == info.file)
+                .map(|body| (body.start, body.end))
+                .collect::<Vec<_>>();
+            for token in tree.root().tokens() {
+                if !is_ident(&token) || token.text() != name {
+                    continue;
+                }
+                let range = token.text_range();
+                // Another declaration's own name is never a use of this one.
+                if confirmed.contains(&(info.file, range.start))
+                    || declared.contains(&(info.file, range.start))
+                {
+                    continue;
+                }
+                if let Some((file, start, end)) = scope {
+                    if file != info.file || range.start < start || range.end > end {
+                        continue;
+                    }
+                }
+                let in_analysed = bodies
+                    .iter()
+                    .any(|(start, end)| *start <= range.start && range.end <= *end);
+                let parent = token.parent().kind();
+                let reason = match &target {
+                    // Inside an analysed body the compiler resolved every
+                    // call, place and literal; a same-named token there that
+                    // is not one of this target's sites is something else,
+                    // unless it sits where analysis records nothing.
+                    ResolvedUseTarget::Definition(id)
+                        if matches!(id.kind, "function" | "method" | "associated-function") =>
+                    {
+                        if in_analysed {
+                            continue;
+                        } else {
+                            "unanalysed"
+                        }
+                    }
+                    ResolvedUseTarget::Field { .. } => {
+                        if in_analysed
+                            && !matches!(
+                                parent,
+                                SyntaxKind::StructPattern | SyntaxKind::StructPatternField
+                            )
+                        {
+                            continue;
+                        }
+                        if in_analysed { "pattern" } else { "unanalysed" }
+                    }
+                    ResolvedUseTarget::Variant { .. } => {
+                        if in_analysed
+                            && !matches!(
+                                parent,
+                                SyntaxKind::Pattern
+                                    | SyntaxKind::PatternElement
+                                    | SyntaxKind::MatchArm
+                            )
+                        {
+                            continue;
+                        }
+                        if in_analysed { "pattern" } else { "unanalysed" }
+                    }
+                    ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. } => continue,
+                    ResolvedUseTarget::Definition(_) => {
+                        if in_analysed {
+                            "not-recorded"
+                        } else {
+                            "unanalysed-or-signature"
+                        }
+                    }
+                };
+                unverified.push((info.file, range.start, range.end, reason));
+            }
+        }
+    }
+    References {
+        target,
+        definition,
+        sites,
+        unverified,
+        not_covered,
+    }
+}
+
+fn site_row(info: &FileInfo, start: u32, end: u32, role: &str, verbose: bool) -> Value {
+    let (line, column) = info.line_col(start);
+    if verbose {
+        json!([line, column, start, end, role, info.line_text(line).trim()])
+    } else {
+        json!([line, column, start, end, role])
+    }
+}
+
+fn grouped(
+    analysis: &Analysis,
+    rows: impl Iterator<Item = (u32, u32, u32, String)>,
+    limit: usize,
+    verbose: bool,
+) -> (Value, usize, usize) {
+    let mut files: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut total = 0;
+    let mut shown = 0;
+    for (file, start, end, role) in rows {
+        total += 1;
+        if shown >= limit {
+            continue;
+        }
+        let Some(info) = analysis.file(file) else {
+            continue;
+        };
+        files
+            .entry(info.path.clone())
+            .or_default()
+            .push(site_row(info, start, end, &role, verbose));
+        shown += 1;
+    }
+    (json!(files), total, total - shown)
+}
+
+fn location(analysis: &Analysis, (file, start, end): (u32, u32, u32)) -> Value {
+    let Some(info) = analysis.file(file) else {
+        return Value::Null;
+    };
+    let (line, column) = info.line_col(start);
+    json!({"path": info.path, "line": line, "column": column, "start": start, "end": end, "text": info.line_text(line).trim()})
+}
+
+fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
+    let unanalysed = analysis
+        .resolved
+        .declarations
+        .iter()
+        .filter(|declaration| {
+            !declaration.analysed
+                && matches!(
+                    declaration.id.kind,
+                    "function" | "method" | "associated-function" | "test"
+                )
+                && declaration
+                    .location
+                    .and_then(|(file, ..)| analysis.file(file))
+                    .is_some_and(|info| !info.is_std)
+        })
+        .count();
+    let mut value = json!({"unanalysedFunctions": unanalysed});
+    if !references.not_covered.is_empty() {
+        value["notCovered"] = json!(references.not_covered);
+    }
+    if references.sites.iter().any(|site| !site.exact) {
+        // Sites whose name token could not be located are reported with the
+        // whole expression range, so a caller can still see them.
+        value["inexact"] = json!(
+            references
+                .sites
+                .iter()
+                .filter(|site| !site.exact)
+                .take(10)
+                .filter_map(|site| {
+                    let info = analysis.file(site.file)?;
+                    Some(json!([
+                        info.path,
+                        site_row(info, site.start, site.end, site.role, true)
+                    ]))
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    if !analysis.rejected.is_empty() {
+        value["rejected"] = json!(
+            analysis
+                .rejected
+                .iter()
+                .map(|(name, errors)| json!({"roots": name, "errors": errors}))
+                .collect::<Vec<_>>()
+        );
+    }
+    value
+}
+
+// --- Program access ----------------------------------------------------------
+
+/// Run `work` against the retained program for `root`, re-observing its files
+/// first and re-analysing only when they changed.
+fn with_program<T>(
+    root: &str,
+    work: impl FnOnce(&mut Program, &Arc<Analysis>, Timing) -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    let started = Instant::now();
+    let key = std::fs::canonicalize(root)
+        .map_err(|error| Refusal::new("io", format!("{root}: {error}")))?;
+    let mut programs = programs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cold = false;
+    if !programs.contains_key(&key) {
+        let host = open_host(root)?;
+        programs.insert(
+            key.clone(),
+            Program {
+                host,
+                analysis: None,
+                overlay: None,
+            },
+        );
+        cold = true;
+    } else {
+        let program = programs.get_mut(&key).expect("present");
+        program
+            .host
+            .reobserve()
+            .map_err(|error| Refusal::new("load-failed", format!("{error:?}")))?;
+    }
+    let program = programs.get_mut(&key).expect("present");
+    let revision = program
+        .host
+        .syntax()
+        .map(|syntax| syntax.source_revision().clone());
+    let reuse = revision.is_some()
+        && program
+            .analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.revision == revision);
+    if !reuse {
+        let mut analysis = analyse(&mut program.host)?;
+        analysis.revision = revision;
+        program.analysis = Some(Arc::new(analysis));
+    }
+    let analysis = program.analysis.clone().expect("analysed");
+    let timing = Timing {
+        started,
+        cold,
+        reused: reuse,
+    };
+    work(program, &analysis, timing)
+}
+
+#[derive(Clone, Copy)]
+struct Timing {
+    started: Instant,
+    cold: bool,
+    reused: bool,
+}
+
+impl Timing {
+    fn value(&self, analysis: &Analysis) -> Value {
+        json!({"ms": self.started.elapsed().as_millis(), "analysisMs": if self.reused { 0 } else { analysis.analysed_ms }, "cold": self.cold, "reusedAnalysis": self.reused})
+    }
+}
+
+fn string_arg<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str, Refusal> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| Refusal::new("bad-arguments", format!("{key} must be a string")))
+}
+
+// --- Tools -------------------------------------------------------------------
+
+pub(crate) fn definition_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    with_program(root, |_, analysis, timing| {
+        let target = select_target(arguments, analysis)?;
+        let definition = analysis.declaration_names.get(&target).copied();
+        Ok(json!({
+            "target": target_label(&target, analysis),
+            "definition": definition.map(|location_| location(analysis, location_)),
+            "time": timing.value(analysis),
+        }))
+    })
+}
+
+pub(crate) fn references_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_LIMIT, |limit| limit as usize);
+    let verbose = arguments
+        .get("verbose")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    with_program(root, |_, analysis, timing| {
+        let target = select_target(arguments, analysis)?;
+        let references = collect_references(analysis, target);
+        let (sites, count, more) = grouped(
+            analysis,
+            references
+                .sites
+                .iter()
+                .map(|site| (site.file, site.start, site.end, site.role.to_owned())),
+            limit,
+            verbose,
+        );
+        let mut result = json!({
+            "target": target_label(&references.target, analysis),
+            "definition": references.definition.map(|location_| location(analysis, location_)),
+            "count": count,
+            "sites": sites,
+        });
+        if more > 0 {
+            result["more"] = json!(more);
+        }
+        if !references.unverified.is_empty() {
+            let (rows, count, more) = grouped(
+                analysis,
+                references
+                    .unverified
+                    .iter()
+                    .map(|(file, start, end, reason)| (*file, *start, *end, (*reason).to_owned())),
+                limit,
+                verbose,
+            );
+            result["unverified"] = json!({"count": count, "sites": rows});
+            if more > 0 {
+                result["unverified"]["more"] = json!(more);
+            }
+        }
+        result["coverage"] = coverage(analysis, &references);
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}
+
+/// One text replacement in a file.
+#[derive(Debug, Clone)]
+pub(crate) struct TextEdit {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) text: String,
+}
+
+fn valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !rue_lexer::is_keyword(name)
+}
+
+pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let new_name = string_arg(arguments, "newName")?;
+    let commit = arguments
+        .get("commit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !valid_identifier(new_name) {
+        return Err(Refusal::new(
+            "bad-name",
+            format!("`{new_name}` is not an identifier"),
+        ));
+    }
+    with_program(root, |program, analysis, timing| {
+        let target = select_target(arguments, analysis)?;
+        if target_is_std(&target, analysis) {
+            return Err(Refusal::new(
+                "standard-library",
+                "the declaration is in the standard library",
+            ));
+        }
+        let references = collect_references(analysis, target.clone());
+        if !references.not_covered.is_empty()
+            && matches!(&target, ResolvedUseTarget::Definition(id) if matches!(id.kind, "const" | "module"))
+        {
+            return Err(Refusal::new(
+                "not-covered",
+                "the compiler records no uses of this kind of declaration yet",
+            )
+            .with(json!(references.not_covered)));
+        }
+        if !references.unverified.is_empty() {
+            let (rows, count, _) = grouped(
+                analysis,
+                references
+                    .unverified
+                    .iter()
+                    .map(|(f, s, e, r)| (*f, *s, *e, (*r).to_owned())),
+                50,
+                false,
+            );
+            return Err(Refusal::new(
+                "unverified-sites",
+                format!("{count} same-named tokens are in places the compiler does not resolve; rename them by hand with `edit` or confirm they are unrelated"),
+            )
+            .with(json!({"count": count, "sites": rows, "notCovered": references.not_covered})));
+        }
+        if let Some(inexact) = references.sites.iter().find(|site| !site.exact) {
+            let info = analysis.file(inexact.file);
+            return Err(
+                Refusal::new("inexact-site", "a use's name token could not be located").with(
+                    info.map(|info| site_row(info, inexact.start, inexact.end, inexact.role, true))
+                        .unwrap_or(Value::Null),
+                ),
+            );
+        }
+        let old_name = target_name(&target, analysis).unwrap_or_default();
+        let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
+        if let Some((file, start, end)) = references.definition {
+            edits.entry(file).or_default().push(TextEdit {
+                start,
+                end,
+                text: new_name.to_owned(),
+            });
+        }
+        for site in &references.sites {
+            let text = if site.shorthand {
+                // `P { x }`: the token names both the field and the local.
+                match &site.target {
+                    ResolvedUseTarget::Field { .. } => format!("{new_name}: {old_name}"),
+                    _ => format!("{old_name}: {new_name}"),
+                }
+            } else {
+                new_name.to_owned()
+            };
+            edits.entry(site.file).or_default().push(TextEdit {
+                start: site.start,
+                end: site.end,
+                text,
+            });
+        }
+        // A shorthand initializer is also a local read at the same token.
+        for site in analysis.sites.iter().filter(|site| site.shorthand) {
+            if matches!(
+                &target,
+                ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }
+            ) {
+                let reads = references
+                    .sites
+                    .iter()
+                    .any(|s| s.file == site.file && s.start == site.start);
+                if reads {
+                    if let Some(list) = edits.get_mut(&site.file) {
+                        for edit in list.iter_mut().filter(|e| e.start == site.start) {
+                            edit.text = format!(
+                                "{}: {new_name}",
+                                &analysis
+                                    .file(site.file)
+                                    .map(|i| i.text()[site.start as usize..site.end as usize]
+                                        .to_owned())
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let changes = edits
+            .into_iter()
+            .map(|(file, mut list)| {
+                list.sort_by_key(|edit| edit.start);
+                list.dedup_by_key(|edit| edit.start);
+                let info = analysis.file(file).expect("file of a site");
+                (
+                    info.physical.clone(),
+                    info.path.clone(),
+                    info.text().to_owned(),
+                    list,
+                )
+            })
+            .collect::<Vec<_>>();
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit)?;
+        let mut result = json!({
+            "target": target_label(&target, analysis),
+            "from": old_name,
+            "to": new_name,
+        });
+        for (key, value) in outcome {
+            result[key] = value;
+        }
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}

@@ -3882,7 +3882,10 @@ pub(crate) enum TestClosureAnalysisOutcome {
 /// at semantic analysis. `context` names the stage and reaches the reader only
 /// through an internal-error diagnostic; a park and a compile failure carry
 /// their own.
-pub(super) fn semantic_control_errors(context: &str, control: SemanticRequestControl) -> CompileErrors {
+pub(super) fn semantic_control_errors(
+    context: &str,
+    control: SemanticRequestControl,
+) -> CompileErrors {
     match control {
         SemanticRequestControl::Compile(errors) => errors,
         SemanticRequestControl::Abort(abort) => pipeline_abort_errors(context, abort),
