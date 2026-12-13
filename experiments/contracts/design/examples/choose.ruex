@@ -1,0 +1,27 @@
+module Choose;
+
+struct Track { events: Buffer<u64> }
+
+// Return the first track with a high byte, or an empty track.
+// The caller can use its storage after the source has been released.
+fn choose(tracks: Buffer<Track>) -> Track {
+    for t in move tracks {
+        if t.events[0] >= 128 {
+            return move t;
+        }
+    }
+    let mut empty: Buffer<u64> = [];
+    return Track { events: move empty };
+}
+
+pub fn main(borrow input: [u64]) -> u64 {
+    let mut tracks: Buffer<Track> = [];
+    for b in borrow input {
+        let mut events: Buffer<u64> = [];
+        events.push!(b);
+        tracks.push!(Track { events: move events });
+    }
+    let picked = choose(move tracks);
+    if picked.events.len() == 0 { return 0; }
+    return picked.events[0];
+}

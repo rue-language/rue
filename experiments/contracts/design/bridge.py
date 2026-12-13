@@ -76,7 +76,12 @@ def native_build(plan, output, flags=()):
 
 
 def balanced(trace):
-    if not trace["trap"] and sorted(trace["drops"]) != list(range(trace["created"])):
+    drops = trace["drops"]
+    count = trace["created"]
+    # A trap can strand live owners but cannot excuse an invalid past release.
+    if count < 0 or any(i < 0 or i >= count for i in drops) or len(set(drops)) != len(drops):
+        raise Error(f"invalid release history: {trace}")
+    if not trace["trap"] and len(drops) != count:
         raise Error(f"missing or duplicate releases: {trace}")
 
 
@@ -155,3 +160,29 @@ def verify(candidate, path):
     if i != len(rows):
         raise Error("incomplete specification comparison")
     return dict(verdict, status="equal", checked=i)
+
+
+def require(ok, message):
+    if not ok:
+        raise Error(str(message))
+
+
+def executable(pair, work, rows, wrap=True, flags=()):
+    validate(pair)
+    traces = list(model(pair[0], rows))
+    require(len(traces) == len(rows), "missing model result")
+    if work:
+        path = work / "test"
+        if wrap:
+            # GCC may otherwise rewrite realloc(NULL,n) as an unobserved malloc.
+            flags += (
+                "-fno-builtin-realloc",
+                "-Wl,--wrap=realloc",
+                "-Wl,--wrap=free",
+                HERE / "balance.c",
+            )
+        native_build(pair[0], path, flags)
+        for data, trace in zip(rows, traces):
+            actual = native_run(path, data)
+            require(actual == trace, (data[:30], trace, actual))
+    return traces

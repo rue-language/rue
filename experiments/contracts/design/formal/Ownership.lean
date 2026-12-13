@@ -1,9 +1,10 @@
 /-!
 A per-function model of whole-owner lifetimes. The bridge in OwnershipCheck.lean
 turns a *typed* program into these actions. An issue creates a live owner
-binding (including a parameter or move destination). A take ends it by
-drop, return, pack, move or a consuming call. An observation needs the
-binding to be live. One binding can represent several owned allocations.
+binding (including a parameter, move or removal destination). A take ends
+it by drop, return, pack, move, insertion, replacement or a consuming call.
+An observation needs the binding to be live. One binding can represent
+several owned allocations.
 
 The checker makes no assumptions about comparisons or loop bounds. The
 path theorem quantifies over either choice of each branch and any finite

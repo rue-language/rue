@@ -1,0 +1,23 @@
+module Handoff;
+
+struct Track { events: Buffer<u64> }
+
+fn handoff(a: u64, b: u64) -> u64 {
+    let mut pending: Buffer<Track> = [];
+    let mut ready: Buffer<Track> = [];
+
+    let mut first: Buffer<u64> = [];
+    first.push!(a);
+    pending.push!(Track { events: move first });
+
+    let mut second: Buffer<u64> = [];
+    second.push!(b);
+    pending.push!(Track { events: move second });
+
+    ready.push!(pending.remove!(0));
+    return ready[0].events[0];
+}
+
+pub fn main() -> u64 {
+    return handoff(60, 67);
+}

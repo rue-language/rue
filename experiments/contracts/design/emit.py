@@ -1,9 +1,9 @@
-"""Emit C11 for a checked Rue plan. No implicit cleanup or reference counting.
+"""Emit C11 for a checked Rue plan.
 
 An immutable view is a shallow copy of a descriptor. The ownership rules
 prevent invalidating a view before its last use and supply explicit drops
-on every returning path. Only a drop frees storage. IDs count logical
-buffers, including empty ones, independently of physical reallocations.
+on every returning path. Replacement also drops the overwritten value.
+IDs count logical buffers, including empty ones, independently of reallocations.
 """
 
 import re
@@ -11,10 +11,15 @@ import re
 RUNTIME = r"""#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+typedef void (*Drop)(const void *);
 
 typedef struct {
     uint64_t id, len, cap;
-    uint64_t *data;
+    size_t width;
+    Drop drop_element;
+    unsigned char *data;
 } Buffer;
 static uint64_t created;
 
@@ -28,32 +33,54 @@ _Noreturn void exhausted(void) {
     exit(102);
 }
 
-Buffer create(void) {
+Buffer create(size_t width, Drop drop_element) {
     if (created == UINT64_MAX) exhausted();
-    return (Buffer){.id = created++};
+    return (Buffer){.id = created++, .width = width, .drop_element = drop_element};
 }
 
-void release(Buffer b) {
+// Slots hold the C object representation of the checked element type.
+// Always memcpy into a typed local, including in a destructor.
+void drop_buffer(const void *item) {
+    Buffer b;
+    memcpy(&b, item, sizeof b);
+    if (b.drop_element) {
+        while (b.len > 0) b.drop_element(b.data + (--b.len) * b.width);
+    }
     free(b.data);
     fprintf(stderr, "drop %" PRIu64 "\n", b.id);
 }
 
-void push(Buffer *b, uint64_t x) {
+void push(Buffer *b, const void *item) {
     if (b->len == b->cap) {
         if (b->cap > UINT64_MAX / 2) exhausted();
         uint64_t cap = b->cap ? 2 * b->cap : 8;
-        if (cap > SIZE_MAX / sizeof(uint64_t)) exhausted();
-        uint64_t *data = realloc(b->data, (size_t)cap * sizeof(uint64_t));
+        if (cap > SIZE_MAX / b->width) exhausted();
+        unsigned char *data = realloc(b->data, (size_t)cap * b->width);
         if (!data) exhausted();
         b->data = data;
         b->cap = cap;
     }
-    b->data[b->len++] = x;
+    memcpy(b->data + b->len * b->width, item, b->width);
+    ++b->len;
 }
 
-uint64_t *at(Buffer b, uint64_t i) {
+unsigned char *at(Buffer b, uint64_t i) {
     if (i >= b.len) trap();
-    return b.data + i;
+    return b.data + i * b.width;
+}
+
+void put(Buffer b, uint64_t i, const void *item) {
+    unsigned char *slot = at(b, i);
+    if (b.drop_element) b.drop_element(slot);
+    memcpy(slot, item, b.width);
+}
+
+void take(Buffer *b, uint64_t i, void *result) {
+    unsigned char *slot = at(*b, i);
+    memcpy(result, slot, b->width);
+    // The old last slot ceases to be live. Removal transfers, never drops.
+    --b->len;
+    if (i < b->len) memmove(slot, slot + b->width, (b->len - i) * b->width);
 }
 
 uint64_t add(uint64_t a, uint64_t b) {
@@ -112,12 +139,12 @@ def emit(plan: dict) -> str:
             return "Buffer"
         return "struct t_" + ident(ty)
 
-    def drop(ty, value):
+    def destructor(ty):
         if ty.startswith("Buffer<"):
-            return f"release({value});"
+            return "drop_buffer"
         if ty in owning:
-            return f"drop_{ident(ty)}({value});"
-        return ""
+            return f"drop_record_{ident(ty)}"
+        return None
 
     # Declarations are ordered by dependency. A helper per owning record
     # keeps the emitted code linear even with many occurrences of a type.
@@ -129,11 +156,17 @@ def emit(plan: dict) -> str:
         if not fields:
             code.append("    uint64_t empty;")
         code.append("};")
-        cleanup = [drop(ty, f"x.m_{ident(field)}") for field, ty in reversed(fields)]
-        if any(cleanup):
+        cleanup = [
+            f"    {callback}(&x.m_{ident(field)});"
+            for field, ty in reversed(fields)
+            if (callback := destructor(ty))
+        ]
+        if cleanup:
             owning.add(name)
-            code.append(f"void drop_{ident(name)}({ctype(name)} x) {{")
-            code.extend("    " + line for line in cleanup if line)
+            code.append(f"void {destructor(name)}(const void *item) {{")
+            code.append(f"    {ctype(name)} x;")
+            code.append("    memcpy(&x, item, sizeof x);")
+            code.extend(cleanup)
             code.append("}")
 
     def block(instructions, depth):
@@ -143,20 +176,32 @@ def emit(plan: dict) -> str:
             code.append(indent + s)
 
         for op, d, *args in instructions:
+            if op == "scope":
+                line("{")
+                block(d, depth + 1)
+                line("}")
+                continue
             v = var(d)
             if op == "ret":
                 line(f"return {v};")
             elif op == "drop":
-                action = drop(types[d], v)
-                if not action:
+                callback = destructor(types[d])
+                if not callback:
                     raise ValueError(f"dropping non-owner {d}")
-                line(action)
+                line(f"{callback}(&{v});")
             elif op == "out":
                 line(f'printf("%" PRIu64 "\\n", {v});')
             elif op == "push":
-                line(f"push(&{v}, {var(args[0])});")
+                line(f"push(&{v}, &{var(args[0])});")
             elif op == "put":
-                line(f"*at({v}, {var(args[0])}) = {var(args[1])};")
+                line(f"put({v}, {var(args[0])}, &{var(args[1])});")
+            elif op in ("at", "remove"):
+                buf, idx = map(var, args)
+                line(f"{ctype(types[d])} {v};")
+                if op == "remove":
+                    line(f"take(&{buf}, {idx}, &{v});")
+                else:
+                    line(f"memcpy(&{v}, at({buf}, {idx}), sizeof {v});")
             elif op == "set":
                 line(f"{v} = {var(args[0])};")
             elif op == "if":
@@ -181,7 +226,8 @@ def emit(plan: dict) -> str:
                         raise ValueError(f"invalid literal {n!r}")
                     rhs = f"UINT64_C({int(n)})"
                 elif op == "new":
-                    rhs = "create()"
+                    elem = types[d][len("Buffer<") : -1]
+                    rhs = f"create(sizeof({ctype(elem)}), {destructor(elem) or 'NULL'})"
                 elif op in ("copy", "move"):
                     rhs = var(args[0])
                 elif op == "pack":
@@ -190,8 +236,6 @@ def emit(plan: dict) -> str:
                     rhs = f"{var(args[0])}.m_{ident(args[1])}"
                 elif op == "len":
                     rhs = f"{var(args[0])}.len"
-                elif op == "at":
-                    rhs = f"*at({var(args[0])}, {var(args[1])})"
                 elif op == "bin":
                     rhs = binary(*args)
                 elif op == "call":
@@ -216,9 +260,12 @@ def emit(plan: dict) -> str:
     if arg:
         code.extend(
             (
-                "    Buffer input = {0};",
+                "    Buffer input = {.width = sizeof(uint64_t)};",
                 "    int c;",
-                "    while ((c = getchar()) != EOF) push(&input, (uint64_t)c);",
+                "    while ((c = getchar()) != EOF) {",
+                "        uint64_t byte = (uint64_t)c;",
+                "        push(&input, &byte);",
+                "    }",
                 "    if (ferror(stdin)) exhausted();",
             )
         )

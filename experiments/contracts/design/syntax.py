@@ -213,6 +213,11 @@ class Parser:
         if self.accept("for"):
             name = self.name()
             self.need("in")
+            if self.tok in ("borrow", "move"):
+                mode = self.tok
+                self.i += 1
+                source = self.expr()
+                return Node(at, "each", (name, mode, source, self.block()))
             lo = self.expr()
             self.need("..")
             return Node(at, "for", (name, lo, self.expr(), self.block()))
@@ -280,7 +285,12 @@ class Parser:
         while True:
             if self.accept("."):
                 field = self.name()
-                if field == "len" and self.tok == "(" and self.tokens[self.i + 1][0] == ")":
+                if field == "remove" and self.accept("!"):
+                    self.need("(")
+                    index = self.expr()
+                    self.need(")")
+                    e = Node(at, "remove", (e, index))
+                elif field == "len" and self.tok == "(" and self.tokens[self.i + 1][0] == ")":
                     self.need("(")
                     self.need(")")
                     e = Node(at, "len", (e,))

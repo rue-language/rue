@@ -51,6 +51,7 @@ def instruction (schema : Schema) (locals : Json) (child : Json → Decode (List
   | #[.str "get", .str d, .str x, .str f] => return .project d x f
   | #[.str "len", .str d, .str x] => return .len d x
   | #[.str "at", .str d, .str x, .str i] => return .read d x i
+  | #[.str "remove", .str d, .str x, .str i] => return .remove d x i
   | #[.str "bin", .str d, .str k, .str x, .str y] => return .bin d (← op k) x y
   | #[.str "call", .str d, .str name, .arr args] =>
     return .call d name (← args.toList.mapM Json.getStr?)
@@ -59,6 +60,7 @@ def instruction (schema : Schema) (locals : Json) (child : Json → Decode (List
   | #[.str "put", .str x, .str i, .str y] => return .put x i y
   | #[.str "out", .str x] => return .out x
   | #[.str "drop", .str x] => return .drop x
+  | #[.str "scope", body] => return .scope (← child body)
   | #[.str "if", .str x, yes, no] => return .branch x (← child yes) (← child no)
   | #[.str "for", .str i, .str lo, .str hi, body] => return .loop i lo hi (← child body)
   | #[.str "ret", .str x] => return .ret x

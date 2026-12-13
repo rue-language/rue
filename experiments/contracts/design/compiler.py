@@ -162,9 +162,13 @@ class Workspace:
     def validate_type(self, d, ty, mode="value", local=False):
         at = d["at"]
         check(mode == "borrow" or not ty.startswith("["), at, "a slice can only be borrowed")
-        base = element(ty) or ty
-        if element(ty):
-            check(base in self.ranges, at, "collections require an unsigned element")
+        # The outermost collection may be a borrowed slice. All stored
+        # elements must be self-contained values, recursively.
+        base = ty
+        if mode != "using":
+            while element(base):
+                base = element(base)
+                check(not base.startswith("["), at, "cannot store borrowed slices")
         if mode != "using" and base in ("u64", "bool"):
             return
         kind = "capability" if mode == "using" else "type" if base in self.ranges else "struct"
@@ -299,10 +303,14 @@ class Function:
             self.require(v, expected)
         check(not v.ty.startswith("["), e.at, "cannot store or return a slice")
         if self.w.owned(v.ty):
-            check(not v.root and v.id in self.live, e.at, "cannot move a loan or part of an owner")
+            check(
+                not v.root and v.id in self.live,
+                e.at,
+                "cannot move a loan or part of an owner; use remove!(index) to take an element",
+            )
             check(v.id not in self.held, e.at, "cannot transfer while borrowed by another argument")
             check(
-                not self.w.explicit or e.op in ("move", "call", "pack"),
+                not self.w.explicit or e.op in ("move", "call", "pack", "remove"),
                 e.at,
                 f"ownership transfer requires move {e.args[0]}",
             )
@@ -345,6 +353,14 @@ class Function:
             )
         return self.temp(ty, "pack", [v.id for v in values.values()])
 
+    def place_root(self, arg):
+        root = arg
+        while root.op in ("field", "at"):
+            root = root.args[0]
+        check(root.op == "name", arg.at, "borrow a named place")
+        v = self.name(root.args[0], arg.at)
+        return v.root or v.id
+
     def call(self, e):
         name, bang, args = e.args
         fn = self.w.lookup(self.mod, name, "fn", e.at)
@@ -360,12 +376,7 @@ class Function:
         # hide that the source call also transfers its owner.
         for mode, arg in args:
             if mode == "borrow":
-                root = arg
-                while root.op in ("field", "at"):
-                    root = root.args[0]
-                check(root.op == "name", arg.at, "borrow a named place")
-                v = self.name(root.args[0], arg.at)
-                self.held.add(v.root or v.id)
+                self.held.add(self.place_root(arg))
         operands, grants = [], []
         for (mode, arg), (want, _, t) in zip(args, fn["params"]):
             check(mode == want, e.at, f"{name} expects {want} argument")
@@ -424,6 +435,15 @@ class Function:
                 self.fact(f"{v.path}.{a}", rel, f"{v.path}.{b}")
             root = (v.root or v.id) if self.w.owned(t) else ""
             return self.temp(t, "get", v.id, name, path=p, root=root, bounds=self.narrow.get(p))
+        if op == "remove":
+            source, index = args
+            check(source.op == "name", e.at, "remove! needs a named mutable buffer")
+            check(not self.fn["safe"], e.at, "unchecked removal in no_panic")
+            v = self.writer(source.args[0])
+            self.held.add(v.id)
+            i = self.number(self.eval(index))
+            self.held.remove(v.id)
+            return self.temp(element(v.ty), "remove", v.id, i.id)
         if op in ("at", "len"):
             v = self.eval(args[0])
             ty = element(v.ty)
@@ -435,7 +455,7 @@ class Function:
             self.held.add(v.root or v.id)
             index = self.number(self.eval(args[1]))
             self.held = prior
-            return self.temp(ty, "at", v.id, index.id)
+            return self.indexed(v, index)
         if op == "bin":
             rel, x, y = self.binary(e)
             if self.fn["safe"] and rel not in RELATION:
@@ -466,6 +486,20 @@ class Function:
         check(name not in self.env and name not in self.grants, self.at, f"shadowed binding {name}")
         self.env[name] = v
 
+    def indexed(self, v, index):
+        ty = element(v.ty)
+        root = (v.root or v.id) if self.w.owned(ty) else ""
+        return self.temp(ty, "at", v.id, index.id, root=root)
+
+    def writer(self, name):
+        v = self.name(name, self.at)
+        check(
+            v.mutable and not v.root and v.ty.startswith("Buffer<") and v.id not in self.held,
+            self.at,
+            f"{name} is not an available mutable buffer",
+        )
+        return v
+
     def effect(self, name, method, args):
         if name in self.grants:
             grant = self.grants[name]
@@ -479,12 +513,7 @@ class Function:
             self.code.append(["out", self.number(self.eval(args[0])).id])
             self.effects["outputs"].append(grant)
             return
-        v = self.name(name, self.at)
-        check(
-            v.mutable and v.ty.startswith("Buffer<") and v.id not in self.held,
-            self.at,
-            f"{name} is not an available mutable buffer",
-        )
+        v = self.writer(name)
         check(
             (method, len(args)) in (("push", 1), ("set", 2)),
             self.at,
@@ -492,12 +521,12 @@ class Function:
         )
         check(not self.fn["safe"] or method != "set", self.at, "unchecked update in no_panic")
         self.held.add(v.id)
-        operands = [self.eval(a) for a in args]
+        operands = []
+        if method == "set":
+            operands.append(self.number(self.eval(args[0])).id)
+        operands.append(self.consume(args[-1], element(v.ty)).id)
         self.held.remove(v.id)
-        if len(args) == 2:
-            self.number(operands[0])
-        self.require(operands[-1], element(v.ty))
-        self.code.append(["push" if method == "push" else "put", v.id, *[x.id for x in operands]])
+        self.code.append(["push" if method == "push" else "put", v.id, *operands])
 
     def let(self, name, mutable, ty, expr):
         if ty:
@@ -515,14 +544,14 @@ class Function:
             if self.w.owned(ty):
                 # A fresh result has a unique temporary already. A named transfer
                 # gets a new binding to make invalidation explicit to the verifier.
-                if expr.op in ("call", "pack"):
+                if expr.op in ("call", "pack", "remove"):
                     v = rhs
                     self.live[v.id] = None
                 else:
                     v = self.temp(ty, "move", rhs.id)
             else:
                 bounds = None if mutable else rhs.bounds
-                v = self.temp(ty, "copy", rhs.id, bounds=bounds)
+                v = self.temp(ty, "copy", rhs.id, bounds=bounds, path=rhs.path or None)
         if mutable:
             check(
                 ty in self.w.ranges or ty == "bool" or ty.startswith("Buffer<"),
@@ -547,6 +576,11 @@ class Function:
                 hi = min(hi, b.bounds[1] - (op == "<"))
             if op in (">", ">=", "=="):
                 lo = max(lo, b.bounds[0] + (op == ">"))
+            if op == "!=" and b.bounds[0] == b.bounds[1]:
+                if lo == b.bounds[0]:
+                    lo += 1
+                if hi == b.bounds[0]:
+                    hi -= 1
             if lo <= hi:
                 self.narrow[a.path] = (lo, hi)
 
@@ -556,7 +590,7 @@ class Function:
                 self.code.append(["drop", name])
                 del self.live[name]
 
-    def nested(self, body, test=None, positive=True, index=None):
+    def nested(self, body, test=None, positive=True, binding=None, keep=None):
         # Preserve the enclosing environment. Only the set of surviving
         # owners flows out of a child on fallthrough.
         saved = self.env, self.live, self.facts, self.narrow, self.code
@@ -564,16 +598,18 @@ class Function:
         self.facts = {k: v.copy() for k, v in self.facts.items()}
         self.narrow, self.code = self.narrow.copy(), []
         self.assume(test, positive)
-        if index:
-            self.bind(*index)
-        done = self.block(body)
+        if binding:
+            name, make = binding
+            self.bind(name, make())
+        keep = saved[1] if keep is None else keep
+        done = self.block(body, keep)
         if not done:
-            self.cleanup(saved[1])
+            self.cleanup(keep)
         code, live = self.code, self.live
         self.env, self.live, self.facts, self.narrow, self.code = saved
         return code, None if done else live
 
-    def branch(self, cond, yes, no):
+    def branch(self, cond, yes, no, keep):
         test = None
         if cond.op == "bin" and cond.args[0] in RELATION:
             test = self.binary(cond)
@@ -582,8 +618,8 @@ class Function:
         else:
             v = self.eval(cond)
             self.require(v, "bool")
-        a, left = self.nested(yes, test, True)
-        b, right = self.nested(no, test, False)
+        a, left = self.nested(yes, test, True, keep=keep)
+        b, right = self.nested(no, test, False, keep=keep)
         self.code.append(["if", v.id, a, b])
         if left is None and right is None:
             return True
@@ -594,9 +630,51 @@ class Function:
         self.live = right if left is None else left
         return False
 
-    def block(self, statements):
+    def loop(self, body, name, lo, hi, make_item):
+        index = self.temp("u64")
+        code, rest = self.nested(body, binding=(name, lambda: make_item(index)))
+        check(rest is None or rest == self.live, self.at, "loop would consume an outer owner")
+        self.code.append(["for", index.id, lo.id, hi.id, code])
+
+    def each(self, name, mode, source, body):
+        # Lower both forms to a fixed trip count. Only a shared traversal
+        # permits access to the source inside the loop. The hidden owner in
+        # a consuming traversal cannot be named or borrowed by user code.
+        prior = self.held.copy()
+        if mode == "borrow":
+            self.held.add(self.place_root(source))
+            owner = self.eval(source)
+            check(element(owner.ty), source.at, "expected a collection")
+        else:
+            check(source.op == "name", source.at, "consume a named buffer")
+            v = self.name(source.args[0], source.at)
+            check(v.ty.startswith("Buffer<") and not v.root, source.at, "need an owned buffer")
+            check(v.id not in self.held, source.at, "cannot consume a borrowed collection")
+            del self.live[v.id]
+            outer, self.code = self.code, []
+            owner = self.temp(v.ty, "move", v.id)
+
+        zero = self.temp("u64", "lit", 0)
+        length = self.temp("u64", "len", owner.id)
+
+        def next_item(index):
+            if mode == "borrow":
+                return self.indexed(owner, index)
+            # Stable front removal yields source order. No exposed operation
+            # can change the remaining length between these removals.
+            return self.temp(element(owner.ty), "remove", owner.id, zero.id)
+
+        self.loop(body, name, zero, length, next_item)
+        if mode == "move":
+            self.code.append(["drop", owner.id])
+            del self.live[owner.id]
+            outer.append(["scope", self.code])
+            self.code = outer
+        self.held = prior
+
+    def block(self, statements, keep=None):
         done = False
-        for stmt in statements:
+        for position, stmt in enumerate(statements):
             self.at = stmt.at
             check(not done, stmt.at, "statement after return")
             op, a = stmt.op, stmt.args
@@ -611,17 +689,17 @@ class Function:
             elif op == "effect":
                 self.effect(*a)
             elif op == "if":
-                done = self.branch(*a)
+                # At a block's final conditional both arms exit this scope.
+                # Clean up dying locals before joining. This lets a filter
+                # transfer its item on one arm and release it on the other.
+                done = self.branch(*a, keep=keep if position + 1 == len(statements) else None)
             elif op == "for":
                 name, lo, hi, body = a
                 x = self.number(self.eval(lo))
                 y = self.number(self.eval(hi))
-                i = self.temp("u64")
-                code, rest = self.nested(body, index=(name, i))
-                check(
-                    rest is None or rest == self.live, stmt.at, "loop would consume an outer owner"
-                )
-                self.code.append(["for", i.id, x.id, y.id, code])
+                self.loop(body, name, x, y, lambda index: index)
+            elif op == "each":
+                self.each(*a)
             elif op == "return":
                 v = self.consume(a[0], self.fn["result"])
                 self.cleanup({})

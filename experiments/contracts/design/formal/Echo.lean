@@ -73,16 +73,16 @@ private theorem invokeNext {p : Program} {depth : Nat} {s t : State} {f : Fn} {l
     MonadStateOf.get, EStateM.get, modify, modifyGet, MonadStateOf.modifyGet, EStateM.modifyGet,
     set, MonadStateOf.set, EStateM.set, found, ok]
 
-private def packet : Value := .record [("data",.buffer 0)]
+private def packet (n : Nat) : Value := .record [("data", .buffer 0 #[.atom n])]
 def arg (n : Nat) : Store := [("v0", ⟨.atom n, false⟩)]
 private def slot (n : Nat) (f : Nat) : State :=
-  {locals := ("v2", ⟨packet,false⟩) :: arg n, heap := #[some #[n]], fuel := f}
+  {locals := ("v2", ⟨packet n,false⟩) :: arg n, heap := #[true], fuel := f}
 
 private theorem packBody (n f depth : Nat) :
     eval program (depth+1) pack.body {locals := arg n, fuel := f+4} =
-      .ok (some packet) {locals := arg n, heap := #[some #[n]], fuel := f} := by
-  let t₁ : State := {locals := ("v1", ⟨.buffer 0,false⟩) :: arg n, heap := #[some #[]], fuel := f+3}
-  let t₂ : State := {t₁ with heap := #[some #[n]], fuel := f+2}
+      .ok (some (packet n)) {locals := arg n, heap := #[true], fuel := f} := by
+  let t₁ : State := {locals := ("v1", ⟨.buffer 0 #[],false⟩) :: arg n, heap := #[true], fuel := f+3}
+  let t₂ : State := {locals := ("v1", ⟨.buffer 0 #[.atom n],false⟩) :: arg n, heap := #[true], fuel := f+2}
   refine Eq.trans (next (t := t₁) ?_) ?_
   · rfl
   refine Eq.trans (next (t := t₂) ?_) ?_
@@ -93,17 +93,17 @@ private theorem packBody (n f depth : Nat) :
 
 private theorem packCall (n f depth : Nat) :
     invoke (eval program (depth+1)) pack ["v0"] {locals := arg n, fuel := f+4} =
-      .ok packet {locals := arg n, heap := #[some #[n]], fuel := f} :=
+      .ok (packet n) {locals := arg n, heap := #[true], fuel := f} :=
   called (caller := arg n) rfl (packBody n f depth)
 
 private theorem probeBody (n f depth : Nat) :
     eval program (depth+1) probe.body
-        {locals := [("v0",⟨packet,true⟩)], heap := #[some #[n]], fuel := f+4} =
+        {locals := [("v0",⟨packet n,true⟩)], heap := #[true], fuel := f+4} =
       .ok (some (.atom n))
         {locals := [("v3",⟨.atom n,false⟩),("v2",⟨.atom 0,false⟩),
-          ("v1",⟨.buffer 0,true⟩),("v0",⟨packet,true⟩)], heap := #[some #[n]], fuel := f} := by
+          ("v1",⟨.buffer 0 #[.atom n],true⟩),("v0",⟨packet n,true⟩)], heap := #[true], fuel := f} := by
   let t₁ : State :=
-    {locals := [("v1",⟨.buffer 0,true⟩),("v0",⟨packet,true⟩)], heap := #[some #[n]], fuel := f+3}
+    {locals := [("v1",⟨.buffer 0 #[.atom n],true⟩),("v0",⟨packet n,true⟩)], heap := #[true], fuel := f+3}
   let t₂ : State := {t₁ with locals := ("v2",⟨.atom 0,false⟩) :: t₁.locals, fuel := f+2}
   let t₃ : State := {t₂ with locals := ("v3",⟨.atom n,false⟩) :: t₂.locals, fuel := f+1}
   refine Eq.trans (next (t := t₁) ?_) ?_
@@ -120,7 +120,7 @@ private theorem probeCall (n f depth : Nat) :
   called (caller := (slot n f).locals) rfl (probeBody n f depth)
 
 private def finished (n f : Nat) : State :=
-  {locals := ("v3",⟨.atom n,false⟩) :: arg n, heap := #[none], drops := #[0], fuel := f}
+  {locals := ("v3",⟨.atom n,false⟩) :: arg n, heap := #[false], drops := #[0], fuel := f}
 
 -- Make the kernel check each call against its lemma. Unfolding every
 -- instruction through three nested calls at once is needlessly expensive.
@@ -145,13 +145,13 @@ borrow and dropping the new owner, exactly one heap slot has been created
 and released. The program finishes without output or panic. -/
 theorem packed_echo (n f depth : Nat) :
     invoke (eval program (depth+2)) echo ["v0"] {locals := arg n, fuel := f+13} =
-      .ok (.atom n) {locals := arg n, heap := #[none], drops := #[0], fuel := f} :=
+      .ok (.atom n) {locals := arg n, heap := #[false], drops := #[0], fuel := f} :=
   called (caller := arg n) rfl (echoBody n f depth)
 
 private theorem entryBody :
     eval program 256 entry.body {} =
       .ok (some (.atom 42))
-        {locals := ("v1",⟨.atom 42,false⟩) :: arg 42, heap := #[none], drops := #[0], fuel := 1999984} := by
+        {locals := ("v1",⟨.atom 42,false⟩) :: arg 42, heap := #[false], drops := #[0], fuel := 1999984} := by
   refine Eq.trans (next (depth := 255) (t := {locals := arg 42, fuel := 1999999}) ?_) ?_
   · rfl
   refine Eq.trans (invokeNext (p := program) (f := echo) (label := "echo") (d := "v1") rfl
@@ -159,9 +159,9 @@ private theorem entryBody :
   rw [eval]; rfl
 
 theorem entrypoint :
-    run program "main" #[] {} = .ok 42 {heap := #[none], drops := #[0], fuel := 1999984} := by
+    run program "main" #[] {} = .ok 42 {heap := #[false], drops := #[0], fuel := 1999984} := by
   have h : invoke (eval program 256) entry [] {} =
-      .ok (.atom 42) {heap := #[none], drops := #[0], fuel := 1999984} :=
+      .ok (.atom 42) {heap := #[false], drops := #[0], fuel := 1999984} :=
     called (caller := []) rfl entryBody
   have found : program.lookup "main" = some entry := rfl
   simp only [run, found, Bind.bind, EStateM.bind, show entry.params = [] from rfl,
@@ -174,7 +174,7 @@ def missingDrop : Fn := {echo with body := echo.body.take 3 ++ echo.body.drop 4}
 argument. The heap slot and the release trace expose it immediately. -/
 theorem lost_cleanup (n f depth : Nat) :
     invoke (eval program (depth+2)) missingDrop ["v0"] {locals := arg n, fuel := f+12} =
-      .ok (.atom n) {locals := arg n, heap := #[some #[n]], drops := #[], fuel := f} := by
+      .ok (.atom n) {locals := arg n, heap := #[true], drops := #[], fuel := f} := by
   let last := {slot n f with locals := ("v3",⟨.atom n,false⟩) :: (slot n f).locals}
   refine called (caller := arg n) (t := {locals := arg n, fuel := f+12}) (u := last) rfl ?_
   refine Eq.trans (invokeNext (p := program) (f := pack) (label := "pack") (d := "v1") rfl

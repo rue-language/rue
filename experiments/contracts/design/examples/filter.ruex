@@ -1,0 +1,28 @@
+module Filter;
+
+struct Track { events: Buffer<u64> }
+
+// Only the kept tracks change owners. The others die on this iteration.
+fn audible(tracks: Buffer<Track>) -> Buffer<Track> {
+    let mut kept: Buffer<Track> = [];
+    for t in move tracks {
+        if t.events[0] < 128 {
+            kept.push!(move t);
+        }
+    }
+    return move kept;
+}
+
+capability Log { fn emit!(n: u64) }
+
+pub fn main!(borrow input: [u64], using out: Log) -> u64 {
+    let mut tracks: Buffer<Track> = [];
+    for b in borrow input {
+        let mut events: Buffer<u64> = [];
+        events.push!(b);
+        tracks.push!(Track { events: move events });
+    }
+    let kept = audible(move tracks);
+    for t in borrow kept { out.emit!(t.events[0]); }
+    return kept.len();
+}
