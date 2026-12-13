@@ -582,6 +582,18 @@ impl Unifier {
     /// a literal variable that cannot take `ty` reports the mismatch in the
     /// constraint's direction rather than always naming the literal as
     /// expected.
+    /// Reject an integer-literal class at a slot that cannot hold an integer
+    /// (`found` is the slot's type). A class that met an erroneous sibling is
+    /// left free instead: the sibling's own error is the root cause, and
+    /// naming the literal would hide it (RUE-2581, RUE-2669). Every bind arm
+    /// that refuses an integer literal goes through here.
+    fn reject_int_literal(&self, var: TypeVarId, found: InferType, side: VarSide) -> UnifyResult {
+        if self.error_joined_int_literal_vars.contains(&var) {
+            return UnifyResult::Ok;
+        }
+        Self::int_literal_mismatch(found, side)
+    }
+
     fn bind(&mut self, var: TypeVarId, ty: &InferType, side: VarSide) -> UnifyResult {
         // If binding to itself, it's a no-op
         if let InferType::Var(id) = ty {
@@ -636,20 +648,14 @@ impl Unifier {
                         return UnifyResult::Ok;
                     }
                     if !t.is_integer() && !t.is_never() {
-                        // A literal whose class met an erroneous sibling
-                        // stays free for the same reason: the sibling's own
-                        // error is the one to report (RUE-2581).
-                        if self.error_joined_int_literal_vars.contains(&var) {
-                            return UnifyResult::Ok;
-                        }
-                        return Self::int_literal_mismatch(ty.clone(), side);
+                        return self.reject_int_literal(var, ty.clone(), side);
                     }
                 }
                 // An integer literal is never an array. Binding the literal's
                 // variable to one would type the literal itself as the array
                 // and surface later as a bogus out-of-range literal (E0800).
                 InferType::Array { .. } => {
-                    return Self::int_literal_mismatch(self.render_for_error(ty), side);
+                    return self.reject_int_literal(var, self.render_for_error(ty), side);
                 }
                 // IntLiteral keeps the variable a literal.
                 InferType::IntLiteral => {}

@@ -341,6 +341,52 @@ fn main() -> i32 {
 compile_fail = true
 error_contains = ["E0201", "undefined_thing"]
 
+# The same holds at an array slot, which rejects an integer literal in its
+# own bind arm (RUE-2669).
+[[case]]
+name = "undefined_call_sibling_of_literal_at_array_local"
+source = """
+fn main() -> i32 {
+    let a: [i32; 2] = if true { 5 } else { nope() };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "undefined_name_first_arm_before_literal_at_array_local"
+source = """
+fn main() -> i32 {
+    let a: [i32; 2] = if true { undefined_thing } else { 5 };
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0201", "undefined_thing"]
+
+[[case]]
+name = "undefined_call_sibling_of_literal_at_array_argument"
+source = """
+fn f(a: [i32; 2]) -> i32 { 0 }
+fn main() -> i32 {
+    f(if true { 5 } else { nope() })
+}
+"""
+compile_fail = true
+error_contains = ["E0202", "nope"]
+
+[[case]]
+name = "integer_literal_at_array_local_still_names_the_literal"
+source = """
+fn main() -> i32 {
+    let a: [i32; 2] = 5;
+    0
+}
+"""
+compile_fail = true
+error_contains = ["E0206", "expected [i32; 2], found {integer}"]
+
 [[case]]
 name = "integer_local_typed_later_at_str_argument"
 description = "A literal local that another use types keeps that type's name."
