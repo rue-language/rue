@@ -1,0 +1,140 @@
+// ELF64 ET_REL for Linux x86-64. Lay out the section table first so the
+// whole file can be streamed once to a pipe. All offsets are file offsets.
+fn elf_le!(borrow out:Console, value:u64, bytes:u64)->u64 no_panic {
+    if bytes == 0 { return 0; }
+    out.write!(value % 256);
+    elf_le!(borrow out, value / 256, bytes - 1)
+}
+
+fn elf_header!(borrow out:Console)->u64 no_panic {
+    out.write!(127);
+    out.write!("ELF");
+    out.write!(2);
+    out.write!(1);
+    out.write!(1);
+    let padding = elf_le!(borrow out, 0, 9);
+    let relocatable = elf_le!(borrow out, 1, 2);
+    let machine = elf_le!(borrow out, 62, 2);
+    let version = elf_le!(borrow out, 1, 4);
+    let empty = elf_le!(borrow out, 0, 16);
+    let section_table = elf_le!(borrow out, 64, 8);
+    let flags = elf_le!(borrow out, 0, 4);
+    let header_size = elf_le!(borrow out, 64, 2);
+    let segments = elf_le!(borrow out, 0, 4);
+    let section_size = elf_le!(borrow out, 64, 2);
+    let sections = elf_le!(borrow out, 7, 2);
+    elf_le!(borrow out, 5, 2)
+}
+
+fn elf_section!(borrow out:Console, name:u64, kind:u64, flags:u64, offset:u64, size:u64,
+                link:u64, info:u64, alignment:u64, stride:u64)->u64 no_panic {
+    let a = elf_le!(borrow out, name, 4);
+    let b = elf_le!(borrow out, kind, 4);
+    let c = elf_le!(borrow out, flags, 8);
+    let address = elf_le!(borrow out, 0, 8);
+    let d = elf_le!(borrow out, offset, 8);
+    let e = elf_le!(borrow out, size, 8);
+    let f = elf_le!(borrow out, link, 4);
+    let g = elf_le!(borrow out, info, 4);
+    let h = elf_le!(borrow out, alignment, 8);
+    elf_le!(borrow out, stride, 8)
+}
+
+fn elf_sections!(borrow out:Console, layout:ElfLayout)->u64 no_panic {
+    // 64-byte header and seven 64-byte section headers precede .symtab.
+    let symbols = 24 * (layout.externs + 3);
+    let relocs = 24 * layout.relocations;
+    let body = 512 + symbols + relocs;
+    let data = body + layout.text;
+    let names = data + layout.data;
+    let null = elf_le!(borrow out, 0, 64);
+    let text = elf_section!(borrow out, 1, 1, 6, body, layout.text, 0, 0, 1, 0);
+    let rodata = elf_section!(borrow out, 7, 1, 2, data, layout.data, 0, 0, 1, 0);
+    let rela = elf_section!(borrow out, 15, 4, 64, 512 + symbols, relocs, 4, 1, 8, 24);
+    let sym = elf_section!(borrow out, 26, 2, 0, 512, symbols, 5, 2, 8, 24);
+    let strings = elf_section!(borrow out, 34, 3, 0, names, 155, 0, 0, 1, 0);
+    elf_section!(borrow out, 42, 1, 0, names, 0, 0, 0, 1, 0)
+}
+
+fn elf_symbol!(borrow out:Console, name:u64, info:u64, section:u64, size:u64)->u64 no_panic {
+    let n = elf_le!(borrow out, name, 4);
+    let binding = elf_le!(borrow out, info, 2);
+    let index = elf_le!(borrow out, section, 2);
+    let value = elf_le!(borrow out, 0, 8);
+    elf_le!(borrow out, size, 8)
+}
+
+fn elf_externs!(borrow out:Console, borrow names:[u64], i:u64, count:u64)->u64 no_panic {
+    if i >= count { return 0; }
+    if i >= names.len() { return 0; }
+    let symbol = elf_symbol!(borrow out, names[i], 16, 0, 0);
+    elf_externs!(borrow out, borrow names, i + 1, count)
+}
+
+fn elf_symbols!(borrow out:Console, layout:ElfLayout)->u64 no_panic {
+    let null = elf_le!(borrow out, 0, 24);
+    let rodata = elf_symbol!(borrow out, 0, 3, 2, 0);
+    let function = elf_symbol!(borrow out, layout.entry, 18, 1, layout.wrapper);
+    let names: [u64] = [84, 91, 98, 104, 111, 118, 123, 130, 137, 143, 148];
+    elf_externs!(borrow out, borrow names, 0, layout.externs)
+}
+
+// .strtab doubles as the section name table. Only the selected wrapper
+// and the runtime's actual libc dependencies have global symbols.
+fn elf_names!(borrow out:Console)->u64 no_panic {
+    out.write!(0);
+    out.write!(".text"); out.write!(0);
+    out.write!(".rodata"); out.write!(0);
+    out.write!(".rela.text"); out.write!(0);
+    out.write!(".symtab"); out.write!(0);
+    out.write!(".strtab"); out.write!(0);
+    out.write!(".note.GNU-stack"); out.write!(0);
+    out.write!("main"); out.write!(0);
+    out.write!("rue_stream"); out.write!(0);
+    out.write!("rue_apply"); out.write!(0);
+    out.write!("printf"); out.write!(0);
+    out.write!("fflush"); out.write!(0);
+    out.write!("fputc"); out.write!(0);
+    out.write!("fwrite"); out.write!(0);
+    out.write!("stdout"); out.write!(0);
+    out.write!("free"); out.write!(0);
+    out.write!("malloc"); out.write!(0);
+    out.write!("memcpy"); out.write!(0);
+    out.write!("fputs"); out.write!(0);
+    out.write!("exit"); out.write!(0);
+    out.write!("stderr"); out.write!(0);
+    0
+}
+
+fn elf_relocations!(borrow out:Console, borrow relocs:[Relocation], i:u64)->u64 no_panic {
+    if i >= relocs.len() { return 0; }
+    let r = relocs[i];
+    let offset = elf_le!(borrow out, r.offset, 8);
+    let info = elf_le!(borrow out, r.info, 8);
+    let addend = elf_le!(borrow out, r.addend, 8);
+    elf_relocations!(borrow out, borrow relocs, i + 1)
+}
+
+fn elf_text!(borrow out:Console, borrow code:[Piece], i:u64)->u64 no_panic {
+    if i >= code.len() { return 0; }
+    let p = code[i];
+    let field = elf_le!(borrow out, p.bits, p.size);
+    elf_text!(borrow out, borrow code, i + 1)
+}
+
+fn elf_data!(borrow out:Console, borrow data:[u64], i:u64)->u64 no_panic {
+    if i >= data.len() { return 0; }
+    out.write!(data[i] % 256);
+    elf_data!(borrow out, borrow data, i + 1)
+}
+
+fn elf_write!(borrow out:Console, layout:ElfLayout, borrow code:[Piece],
+              borrow data:[u64], borrow relocs:[Relocation])->u64 no_panic {
+    let header = elf_header!(borrow out);
+    let table = elf_sections!(borrow out, layout);
+    let symbols = elf_symbols!(borrow out, layout);
+    let fixups = elf_relocations!(borrow out, borrow relocs, 0);
+    let text = elf_text!(borrow out, borrow code, 0);
+    let rodata = elf_data!(borrow out, borrow data, 0);
+    elf_names!(borrow out)
+}

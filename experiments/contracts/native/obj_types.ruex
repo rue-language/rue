@@ -1,0 +1,12 @@
+// End is the byte position *after* the fragment. A label occupies zero
+// bytes. Other fragments carry either literal bits or an index to resolve.
+// kind 0 raw, 1 label, 2 rel32, 3 PLT32, 4 GOTPCREL, 5 literal, 6 length,
+// 7 unresolved hole or failed encoding. The writer rejects kind 7.
+struct Piece { end:u64 <= 2147483648, kind:u64 <= 7, bits:u64, size:u64 <= 8 }
+struct Literal { start:u64, size:u64 }
+struct Relocation { offset:u64, info:u64, addend:u64 }
+enum Fixup { Invalid, Value(u64) }
+struct ElfLayout {
+    entry:u64, wrapper:u64, externs:u64 <= 11,
+    relocations:u64 < 2147483648, text:u64 < 2147483648, data:u64 < 2147483648
+}

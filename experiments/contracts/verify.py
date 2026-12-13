@@ -31,9 +31,7 @@ def sweep(compiler, source, name, domain, count):
     """Private runner. The caller has checked arity and domain inclusion."""
     driver = Path(__file__).with_name("sweep.c")
     binary = source.parent / "sweep.bin"
-    asm = compiler.request("export", source, name)
-    subprocess.run(["cc", "-std=c11", "-O2", f"-DARITY={len(domain)}", driver,
-                    "-x", "assembler", "-", "-o", binary], input=asm, text=True, check=True)
+    compiler.link_harness(source, binary, ["-std=c11", "-O2", f"-DARITY={len(domain)}", driver], name)
     bounds = array("Q", (v for pair in domain for v in pair))
     try:
         run = subprocess.run([binary.resolve()], cwd=source.parent, input=bounds.tobytes(),
@@ -105,7 +103,7 @@ def compare(compiler, source, spec, name, *, oracle=False):
     baseline, expected = evaluate(compiler, spec, name, oracle=oracle)
     _, actual = evaluate(compiler, source, name, baseline, oracle=oracle)
     domain = baseline["requires"]
-    report = {"function": name, "domain": domain, "backend": "x64", "cases": len(expected),
+    report = {"function": name, "domain": domain, "backend": compiler.verification_backend, "cases": len(expected),
               "mismatches": 0, "first": None,
               "expected_sha256": sha256(expected).hexdigest(),
               "actual_sha256": sha256(actual).hexdigest()}

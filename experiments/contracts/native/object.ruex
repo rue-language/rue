@@ -1,0 +1,134 @@
+// Runtime symbols occupy 1..17. Function s with shape k uses 18*s+k.
+// The exported wrapper precedes every private label, leaving offset 0
+// available as the sentinel for an undefined symbol.
+fn obj_empty!(inout labels:Buffer<u64>, count:u64)->u64 no_panic {
+    if labels.len() >= count { return 0; }
+    labels.push!(0);
+    obj_empty!(inout labels, count)
+}
+
+fn obj_labels!(inout labels:Buffer<u64>, borrow code:[Piece], i:u64)->u64 no_panic {
+    if i >= code.len() { return 0; }
+    let p = code[i];
+    if p.kind != 1 { return obj_labels!(inout labels, borrow code, i + 1); }
+    let symbol = p.bits;
+    if symbol >= labels.len() { return 1; }
+    if labels[symbol] != 0 { return 1; }
+    labels.set!(symbol, p.end);
+    obj_labels!(inout labels, borrow code, i + 1)
+}
+
+// An x86 RIP-relative operand is relative to the end of the field.
+// ELF PC-relative relocations use its start, hence the addend of -4.
+fn obj_addend(n:u64)->u64 no_panic {
+    if n >= 4 { return n - 4; }
+    18446744073709551612 + n
+}
+
+fn obj_fixup!(inout relocs:Buffer<Relocation>, borrow strings:[Literal], borrow labels:[u64],
+              externs:u64, p:Piece)->Fixup no_panic {
+    let id = p.bits;
+    let end = p.end;
+    if p.size != 4 { return Fixup.Invalid; }
+    if end < 4 { return Fixup.Invalid; }
+    if p.kind == 2 {
+        if id >= labels.len() { Fixup.Invalid } else {
+            let target = labels[id];
+            if target == 0 { Fixup.Invalid } else {
+                if target > 2147483647 { Fixup.Invalid } else {
+                    Fixup.Value((4294967296 + target - end) % 4294967296)
+                }
+            }
+        }
+    } else {
+        if p.kind >= 5 {
+            if id >= strings.len() { Fixup.Invalid } else {
+                if p.kind == 6 { Fixup.Value(strings[id].size) } else {
+                    // R_X86_64_PC32 against local section symbol 1.
+                    let addend = obj_addend(strings[id].start);
+                    relocs.push!(Relocation { offset:end - 4, info:4294967298, addend:addend });
+                    Fixup.Value(0)
+                }
+            }
+        } else { obj_external!(inout relocs, end - 4, externs, id, p.kind) }
+    }
+}
+
+fn obj_external!(inout relocs:Buffer<Relocation>, offset:u64, externs:u64, id:u64, kind:u64)->Fixup no_panic {
+    if id == 0 { return Fixup.Invalid; }
+    if id > externs { return Fixup.Invalid; }
+    if id > 11 { return Fixup.Invalid; }
+    // R_X86_64_PLT32 calls and R_X86_64_GOTPCREL data references.
+    let relocation = if kind == 3 { 4 } else { 9 };
+    let info = (id + 2) * 4294967296 + relocation;
+    relocs.push!(Relocation { offset:offset, info:info, addend:obj_addend(0) });
+    Fixup.Value(0)
+}
+
+fn obj_resolve!(inout code:Buffer<Piece>, inout relocs:Buffer<Relocation>, borrow labels:[u64],
+                borrow strings:[Literal], externs:u64, i:u64)->u64 no_panic {
+    if i >= code.len() { return 0; }
+    let p = code[i];
+    if p.kind >= 7 { return 1; }
+    if p.kind < 2 {
+        return obj_resolve!(inout code, inout relocs, borrow labels, borrow strings, externs, i + 1);
+    }
+    match obj_fixup!(inout relocs, borrow strings, borrow labels, externs, p) {
+        Fixup.Invalid => { 1 },
+        Fixup.Value(bits) => {
+            code.set!(i, Piece { end:p.end, kind:0, bits:bits, size:4 });
+            obj_resolve!(inout code, inout relocs, borrow labels, borrow strings, externs, i + 1)
+        }
+    }
+}
+
+fn obj_failure!(borrow out:Console)->u64 no_panic {
+    out.write!("error 501 at byte 0, cannot resolve object layout\n");
+    1
+}
+
+fn obj_finish!(borrow out:Console, inout code:Buffer<Piece>, borrow strings:[Literal],
+               borrow data:[u64], count:u64, entry:u64, wrapper:u64, buffers:u64)->u64 no_panic {
+    let mut labels:Buffer<u64> = [];
+    let mut relocs:Buffer<Relocation> = [];
+    let text = obj_here(borrow code);
+    let bytes = data.len();
+    if bytes > 2147483647 { return obj_failure!(borrow out); }
+    if text > 2147483647 { return obj_failure!(borrow out); }
+    if text + bytes > 2147483647 { return obj_failure!(borrow out); }
+    // There cannot be more declarations than input bytes.
+    if count > 16777216 { return obj_failure!(borrow out); }
+    let init = obj_empty!(inout labels, 18 * (count + 1));
+    if obj_labels!(inout labels, borrow code, 0) != 0 { return obj_failure!(borrow out); }
+    let externs = if buffers == 1 { 11 } else { 5 };
+    if obj_resolve!(inout code, inout relocs, borrow labels, borrow strings, externs, 0) != 0 {
+        return obj_failure!(borrow out);
+    }
+    let count_relocs = relocs.len();
+    if count_relocs > 2147483647 { return obj_failure!(borrow out); }
+    let layout = ElfLayout { entry:entry, wrapper:wrapper, externs:externs,
+                             relocations:count_relocs, text:text, data:bytes };
+    elf_write!(borrow out, layout, borrow code, borrow data, borrow relocs)
+}
+
+fn object!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node], target:u64)->u64 {
+    let mut starts:Buffer<u64> = [];
+    let mut plan:Buffer<AsmInstance> = [];
+    let mut emitted:Buffer<u64> = [];
+    let mut code:Buffer<Piece> = [];
+    let mut data:Buffer<u64> = [];
+    let mut strings:Buffer<Literal> = [];
+    if asm_plan!(borrow db, inout starts, inout plan) != 0 { return asm_limit!(borrow out); }
+    let buffers = obj_data!(inout data, inout strings, borrow source, borrow tokens, borrow db, 0, 0);
+    let entry = if target == 0 {
+        let body = obj_entry!(inout code, borrow db);
+        if db[db[0].y].y == 1 { 63 } else { 58 }
+    } else {
+        let export = obj_export!(inout code, target, db[target].y);
+        74
+    };
+    let wrapper = obj_here(borrow code);
+    let functions = obj_functions!(inout code, borrow db, borrow starts, borrow plan, inout emitted, 0);
+    let runtime = obj_runtime!(inout code, buffers);
+    obj_finish!(borrow out, inout code, borrow strings, borrow data, db[0].x, entry, wrapper, buffers)
+}

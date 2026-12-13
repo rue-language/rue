@@ -12,11 +12,13 @@ from native import NATIVE, sources
 from ruex import Compiler
 
 MODULES = (
-    "model", "arena_types", "body_types", "verify_types", "assembly_types",
+    "model", "arena_types", "body_types", "verify_types", "assembly_types", "obj_types",
     "scan", "delimiters", "declarations", "arena", "module", "signature",
     "body", "resolve", "interval", "guard", "verify", "specs", "contracts",
     "asm_frame", "asm_plan", "asm_inventory", "asm_output", "asm_runtime",
-    "asm_sequences", "asm_values", "asm_expr", "assembly", "diagnostic", "driver",
+    "asm_sequences", "asm_values", "asm_expr", "assembly",
+    "obj_code", "obj_frame", "obj_sequences", "obj_values", "obj_expr", "obj_output",
+    "obj_functions", "obj_runtime", "elf", "object", "diagnostic", "driver",
 )
 
 
@@ -38,23 +40,34 @@ def translate(compiler, source):
 
 def adapter(path):
     subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
-                    NATIVE / "frontend.c", "-o", path], timeout=30, check=True)
+                    NATIVE / "frontend.c", "-o", path], stdout=subprocess.PIPE, timeout=30, check=True)
 
 
 def link(assembly, obj, binary):
     # File adapter compiled once. The only input that changes between
     # generations is the GNU assembly produced by that generation.
     subprocess.run(["cc", obj, "-x", "assembler", "-", "-o", binary],
-                   input=assembly, check=True, timeout=60)
+                   input=assembly, stdout=subprocess.PIPE, check=True, timeout=60)
 
 
-def build(compiler, out):
+def link_object(program, adapter, binary):
+    # The object already contains all code and runtime helpers. The
+    # system driver only needs to link it with the adapter and libc.
+    subprocess.run(["cc", adapter, program, "-o", binary], check=True,
+                   stdout=subprocess.PIPE, timeout=60)
+
+
+def build(compiler, out, *, objects=False, object_seed=False):
     compiler.require_x64()
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     source = source_bytes()
+    if object_seed:
+        objects = True
+    suffix = ".o" if objects else ".s"
+    products = [".o" if object_seed else ".s", suffix, suffix]
     files = ["compiler.ruex", "adapter.o", "report.json",
-             *(name for n in (1, 2, 3) for name in (f"stage{n}", f"stage{n}.s"))]
+             *(name for n, ext in enumerate(products, 1) for name in (f"stage{n}", f"stage{n}{ext}"))]
     if out in (NATIVE, NATIVE.parent):
         raise RuntimeError("choose a distinct build directory")
     for name in files:
@@ -74,18 +87,29 @@ def build(compiler, out):
 
     obj = out / "adapter.o"
     timed("adapter", adapter, obj)
-    assembly = timed("seed_translate", compiler.request, "asm", path).encode("ascii")
-    seed_assembly = assembly
-    # The initial translation is the only operation that needs a previous
-    # compiler. All later compilers receive exactly the same bytes on stdin.
-    for n in (1, 2, 3):
+    if object_seed:
+        product = timed("seed_translate", compiler.object_bytes, path)
+    else:
+        product = timed("seed_translate", compiler.request, "asm", path).encode("ascii")
+    seed_size = len(product)
+    kind = "object" if objects else "assembly"
+    # Only stage 1 depends on a previous compiler. Reuse the exact same
+    # source and adapter for the two subsequent self-compilations.
+    for n, ext in enumerate(products, 1):
         stage = out / f"stage{n}"
-        stage.with_suffix(".s").write_bytes(assembly)
-        timed(f"stage{n}_link", link, assembly, obj, stage)
-        generated = timed(f"stage{n}_translate", translate, stage, source)
-        if n > 1 and generated != assembly:
-            raise RuntimeError(f"stage {n} did not reproduce its own assembly")
-        assembly = generated
+        program = stage.with_suffix(ext)
+        program.write_bytes(product)
+        if ext == ".o":
+            timed(f"stage{n}_link", link_object, program, obj, stage)
+        else:
+            timed(f"stage{n}_link", link, product, obj, stage)
+        if objects:
+            generated = timed(f"stage{n}_translate", Compiler(out, stage).object_bytes, path)
+        else:
+            generated = timed(f"stage{n}_translate", translate, stage, source)
+        if n > 1 and generated != product:
+            raise RuntimeError(f"stage {n} did not reproduce its own {kind}")
+        product = generated
 
     if (out / "stage2").read_bytes() != (out / "stage3").read_bytes():
         raise RuntimeError("stage 2 and 3 executables differ")
@@ -99,8 +123,8 @@ def build(compiler, out):
             raise RuntimeError(f"stage {n} disagrees with its seed on its own declarations")
     report = {"source_bytes": len(source), "source_sha256": hash_bytes(source),
               "functions": len(checked), "no_panic_functions": sum(f["no_panic"] for f in checked.values()),
-              "seed_assembly_bytes": len(seed_assembly), "assembly_bytes": len(assembly),
-              "assembly_sha256": hash_bytes(assembly), "binary_sha256": hash_bytes(final.read_bytes()),
+              "seed_object_bytes" if object_seed else "seed_assembly_bytes": seed_size,
+              f"{kind}_bytes": len(product), f"{kind}_sha256": hash_bytes(product), "binary_sha256": hash_bytes(final.read_bytes()),
               "fixed_point": True, "compiler": str(final), "ms": times}
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
@@ -110,9 +134,15 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--frontend", type=Path, help="existing seed or previous native compiler")
     cli.add_argument("--out", type=Path, required=True, help="build directory for the three generations")
+    cli.add_argument("--object", action="store_true", help="self-build through direct ELF objects")
+    cli.add_argument("--object-seed", action="store_true",
+                     help="use a previous ELF-capable frontend for the first object too")
     args = cli.parse_args()
+    if args.object_seed and not args.frontend:
+        cli.error("--object-seed requires an ELF-capable --frontend")
     with tempfile.TemporaryDirectory(prefix="rue-rebuild-") as temp:
-        report = build(Compiler(temp, args.frontend), args.out)
+        report = build(Compiler(temp, args.frontend), args.out,
+                       objects=args.object, object_seed=args.object_seed)
     print(json.dumps(report, indent=2))
 
 

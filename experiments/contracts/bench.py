@@ -27,6 +27,10 @@ def measure(operation):
         start = time.perf_counter_ns()
         operation()
         samples.append((time.perf_counter_ns() - start) / 1e6)
+    return summarize(samples)
+
+
+def summarize(samples):
     median = statistics.median(samples)
     mad = statistics.median(abs(t - median) for t in samples)
     return f"{median:8.2f} ± {mad:5.2f}"
@@ -221,12 +225,76 @@ def native_cost(compiler, work):
     print("Native with stream.c rebuild", measure(lambda: current.build(core / "compiler.ruex", binary, "x64")))
 
 
+def object_cost(compiler, work):
+    """Hold the translating compiler, input file and cached file adapter fixed."""
+    import rebuild
+
+    out = work / "native"
+    full = rebuild.build(compiler, out, objects=True)
+    current = Compiler(work, out / "stage3")
+    path = out / "compiler.ruex"
+    adapter = out / "adapter.o"
+    binary = work / "measured"
+    obj = work / "compiler.o"
+
+    def assembly():
+        return subprocess.check_output([current.frontend, "asm", path], timeout=30)
+
+    def assemble():
+        rebuild.link(assembly(), adapter, binary)
+
+    def direct():
+        obj.write_bytes(current.object_bytes(path))
+        rebuild.link_object(obj, adapter, binary)
+
+    def fresh():
+        rebuild.adapter(adapter)
+        direct()
+
+    asm = assembly()
+    reference = (out / "stage3.o").read_bytes()
+    print(f"{full['source_bytes']} bytes, {full['functions']} functions, "
+          f"{len(asm)} assembly bytes, {len(reference)} object bytes")
+    print("Same stage 3, median ± MAD in ms, 11 runs per path after one warmup")
+    print("Check only                  ", measure(lambda: current.request("check", path)))
+    print("Through assembly            ", measure(assembly))
+    print("Through ELF object          ", measure(lambda: current.object_bytes(path)))
+    print("Assemble and link cached asm", measure(lambda: rebuild.link(asm, adapter, binary)))
+    print("Link cached ELF object      ",
+          measure(lambda: rebuild.link_object(out / "stage3.o", adapter, binary)))
+    # Alternate the order to reduce bias from changes in system load.
+    # Check output identity outside the measured interval.
+    samples = {"assembly": [], "object": []}
+    products = {"object": current.frontend.read_bytes()}
+    order = [("assembly", assemble), ("object", direct)]
+    for i in range(12):
+        for kind, build in order:
+            start = time.perf_counter_ns()
+            build()
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            if i:
+                samples[kind].append(elapsed)
+            result = binary.read_bytes()
+            if products.setdefault(kind, result) != result:
+                raise RuntimeError(f"{kind} build changed between iterations")
+        order.reverse()
+    print("Self-build via assembly     ", summarize(samples["assembly"]))
+    print("Self-build via ELF object   ", summarize(samples["object"]))
+    binary.write_bytes(products["assembly"])
+    if Compiler(work, binary).object_bytes(path) != reference:
+        raise RuntimeError("assembly-built compiler emitted a different object")
+    print("ELF with adapter rebuild    ", measure(fresh))
+    if binary.read_bytes() != current.frontend.read_bytes() or obj.read_bytes() != reference:
+        raise RuntimeError("measured compiler failed to reproduce itself")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--buffers", action="store_true", help="compare streaming and retained tokens")
     mode.add_argument("--specs", action="store_true", help="measure compiling and running embedded specs")
+    mode.add_argument("--object", action="store_true", help="compare ELF and assembly self-builds")
     mode.add_argument("--native", action="store_true", help="time native self-hosting against the C path")
     mode.add_argument("--selfhost", action="store_true", help="time the compiler rebuilding itself")
     mode.add_argument("--generics", action="store_true",
@@ -239,6 +307,8 @@ def main():
             return buffer_cost(compiler, Path(temp))
         if args.specs:
             return spec_cost(compiler, Path(temp))
+        if args.object:
+            return object_cost(compiler, Path(temp))
         if args.native:
             return native_cost(compiler, Path(temp))
         if args.selfhost:

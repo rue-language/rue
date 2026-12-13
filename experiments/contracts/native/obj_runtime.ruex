@@ -1,0 +1,238 @@
+// Private calls can arrive with either stack alignment. Save the incoming
+// frame before aligning for libc so leave restores the original stack.
+fn obj_rt_align!(inout code:Buffer<Piece>)->u64 no_panic {
+    let frame = x4!(inout code, 85, 72, 137, 229);     // push %rbp, mov %rsp,%rbp
+    x4!(inout code, 72, 131, 228, 240)                 // and $-16,%rsp
+}
+
+// The descriptor in %rcx holds (allocation base, count, end). Preserve
+// the result in %rax across the call to free.
+fn obj_rt_drop!(inout code:Buffer<Piece>)->u64 no_panic {
+    let release = obj_label!(inout code, 8);
+    let base = x3!(inout code, 72, 139, 57);           // mov (%rcx),%rdi
+    let test = x3!(inout code, 72, 133, 255);          // test %rdi,%rdi
+    let skip = x2!(inout code, 15, 132);               // jz empty
+    let empty = obj_hole!(inout code);
+    let save = x1!(inout code, 80);                    // push %rax
+    let frame = obj_rt_align!(inout code);
+    let free = obj_plt!(inout code, 6);                // call free
+    let restore = x2!(inout code, 201, 88);            // leave, pop %rax
+    let done = obj_patch!(inout code, empty);
+    x1!(inout code, 195)                               // ret
+}
+
+// Start with eight elements. Later allocations double the byte size
+// subject to PTRDIFF_MAX. Keep descriptor, used bytes and new size in
+// %r12, %r13 and %r14 across the call to malloc.
+fn obj_rt_capacity!(inout code:Buffer<Piece>)->u64 no_panic {
+    let frame = obj_rt_align!(inout code);
+    let save = x4!(inout code, 65, 84, 65, 85);        // push %r12, push %r13
+    let more = x4!(inout code, 65, 86, 65, 87);        // push %r14, push %r15
+    let desc = x3!(inout code, 73, 137, 252);          // mov %rdi,%r12
+    let used = x3!(inout code, 73, 137, 197);          // mov %rax,%r13
+    let scale = x4!(inout code, 76, 141, 52, 245);     // lea (,%rsi,8),%r14
+    let disp = obj_raw!(inout code, 0, 4);
+    let test = x3!(inout code, 77, 133, 237);          // test %r13,%r13
+    let start = x2!(inout code, 15, 132);              // jz allocate
+    let first = obj_hole!(inout code);
+    let bytes = x3!(inout code, 77, 137, 238);         // mov %r13,%r14
+    let double = x3!(inout code, 77, 1, 246);          // add %r14,%r14
+    let check = x2!(inout code, 15, 128);              // jo oom
+    let overflow = obj_ref!(inout code, 14);
+
+    obj_patch!(inout code, first)
+}
+
+// Copy live elements to the high end of the new allocation before
+// freeing the old one. An empty descriptor has nothing to copy or free.
+fn obj_rt_grow!(inout code:Buffer<Piece>, ready:u64)->u64 no_panic {
+    let capacity = obj_rt_capacity!(inout code);
+    let size = x3!(inout code, 76, 137, 247);          // mov %r14,%rdi
+    let malloc = obj_plt!(inout code, 7);              // call malloc
+    let result = x3!(inout code, 72, 133, 192);        // test %rax,%rax
+    let failed = x2!(inout code, 15, 132);             // jz oom
+    let oom = obj_ref!(inout code, 14);
+    let base = x3!(inout code, 73, 137, 199);          // mov %rax,%r15
+    let end = x3!(inout code, 73, 1, 198);             // add %rax,%r14
+    let count = x3!(inout code, 77, 133, 237);         // test %r13,%r13
+    let skip = x2!(inout code, 15, 132);               // jz commit
+    let empty = obj_hole!(inout code);
+    let high = x3!(inout code, 76, 137, 247);          // mov %r14,%rdi
+    let dest = x3!(inout code, 76, 41, 239);           // sub %r13,%rdi
+    let source = x4!(inout code, 73, 139, 52, 36);     // mov (%r12),%rsi
+    let length = x3!(inout code, 76, 137, 234);        // mov %r13,%rdx
+    let copy = obj_plt!(inout code, 8);                // call memcpy
+    let old = x4!(inout code, 73, 139, 60, 36);        // mov (%r12),%rdi
+    let free = obj_plt!(inout code, 6);                // call free
+
+    let commit = obj_patch!(inout code, empty);
+    let low = x4!(inout code, 77, 137, 60, 36);        // mov %r15,(%r12)
+    let top = x5!(inout code, 77, 137, 116, 36, 16);   // mov %r14,16(%r12)
+    let reload = x3!(inout code, 76, 137, 231);        // mov %r12,%rdi
+    let limit = x3!(inout code, 76, 137, 241);         // mov %r14,%rcx
+    let next = x3!(inout code, 76, 41, 233);           // sub %r13,%rcx
+    let restore = x4!(inout code, 65, 95, 65, 94);     // pop %r15, pop %r14
+    let last = x4!(inout code, 65, 93, 65, 92);        // pop %r13, pop %r12
+    let resume = x2!(inout code, 201, 233);            // leave, jmp ready
+    obj_back!(inout code, ready)
+}
+
+// Append takes the descriptor in %rdi and stride in %rsi. Return the
+// address of the new element's highest word in %rcx.
+fn obj_rt_append!(inout code:Buffer<Piece>)->u64 no_panic {
+    let append = obj_label!(inout code, 7);
+    let count = x4!(inout code, 72, 139, 71, 8);       // mov 8(%rdi),%rax
+    let used = x4!(inout code, 72, 15, 175, 198);      // imul %rsi,%rax
+    let end = x4!(inout code, 72, 139, 79, 16);        // mov 16(%rdi),%rcx
+    let next = x3!(inout code, 72, 41, 193);           // sub %rax,%rcx
+    let test = x3!(inout code, 72, 59, 15);            // cmp (%rdi),%rcx
+    let full = x2!(inout code, 15, 132);               // je grow
+    let grow = obj_hole!(inout code);
+    let ready = obj_here(borrow code);
+    let bump = x4!(inout code, 72, 255, 71, 8);        // incq 8(%rdi)
+    let word = x4!(inout code, 72, 131, 233, 8);       // sub $8,%rcx
+    let done = x1!(inout code, 195);                   // ret
+    let slow = obj_patch!(inout code, grow);
+    let alloc = obj_rt_grow!(inout code, ready);
+
+    let oom = obj_label!(inout code, 14);
+    let load = x3!(inout code, 72, 139, 53);           // mov stderr@GOTPCREL(%rip),%rsi
+    let stderr = obj_got!(inout code, 11);
+    let file = x3!(inout code, 72, 139, 54);           // mov (%rsi),%rsi
+    let address = x3!(inout code, 72, 141, 61);        // lea oom_msg(%rip),%rdi
+    let message = obj_ref!(inout code, 15);
+    let report = obj_plt!(inout code, 9);              // call fputs
+    let status = x5!(inout code, 191, 1, 0, 0, 0);     // mov $1,%edi
+    let exit = obj_plt!(inout code, 10);               // call exit
+    x2!(inout code, 15, 11)                            // ud2
+}
+
+fn obj_rt_flush!(inout code:Buffer<Piece>)->u64 no_panic {
+    let load = x3!(inout code, 72, 139, 61);           // mov stdout@GOTPCREL(%rip),%rdi
+    let stdout = obj_got!(inout code, 5);
+    let file = x3!(inout code, 72, 139, 63);           // mov (%rdi),%rdi
+    obj_plt!(inout code, 2)                            // call fflush
+}
+
+// Decimal and byte output take %rax. Text takes the address in %rdi
+// and the byte count in %rsi. All output uses the same buffered stream.
+fn obj_rt_print!(inout code:Buffer<Piece>)->u64 no_panic {
+    let decimal = obj_label!(inout code, 4);
+    let frame = obj_rt_align!(inout code);
+    let value = x3!(inout code, 72, 137, 198);         // mov %rax,%rsi
+    let address = x3!(inout code, 72, 141, 61);        // lea format(%rip),%rdi
+    let format = obj_ref!(inout code, 13);
+    let args = x2!(inout code, 49, 192);               // xor %eax,%eax
+    let printf = obj_plt!(inout code, 1);              // call printf
+    let flush = obj_rt_flush!(inout code);
+    x2!(inout code, 201, 195)                          // leave, ret
+}
+
+fn obj_rt_write!(inout code:Buffer<Piece>)->u64 no_panic {
+    let byte = obj_label!(inout code, 5);
+    let test = x6!(inout code, 72, 61, 255, 0, 0, 0);  // cmp $255,%rax
+    let above = x2!(inout code, 15, 135);              // ja overflow
+    let overflow = obj_ref!(inout code, 1);
+    let align = obj_rt_align!(inout code);
+    let char = x2!(inout code, 137, 199);              // mov %eax,%edi
+    let stream = x3!(inout code, 72, 139, 53);         // mov stdout@GOTPCREL(%rip),%rsi
+    let stdout = obj_got!(inout code, 5);
+    let file = x3!(inout code, 72, 139, 54);           // mov (%rsi),%rsi
+    let fputc = obj_plt!(inout code, 3);               // call fputc
+    let written = x2!(inout code, 201, 195);           // leave, ret
+
+    let text = obj_label!(inout code, 6);
+    let aligned = obj_rt_align!(inout code);
+    let count = x3!(inout code, 72, 137, 242);         // mov %rsi,%rdx
+    let size = x5!(inout code, 190, 1, 0, 0, 0);       // mov $1,%esi
+    let load = x3!(inout code, 72, 139, 13);           // mov stdout@GOTPCREL(%rip),%rcx
+    let pointer = obj_got!(inout code, 5);
+    let target = x3!(inout code, 72, 139, 9);          // mov (%rcx),%rcx
+    let fwrite = obj_plt!(inout code, 4);              // call fwrite
+    x2!(inout code, 201, 195)                          // leave, ret
+}
+
+fn obj_rt_error!(inout code:Buffer<Piece>, entry:u64, message:u64, size:u64)->u64 no_panic requires size <= 255 {
+    let label = obj_label!(inout code, entry);
+    let address = x3!(inout code, 72, 141, 53);        // lea message(%rip),%rsi
+    let text = obj_ref!(inout code, message);
+    let length = x5!(inout code, 186, size, 0, 0, 0);  // mov $size,%edx
+    if entry == 3 { return 0; }                        // bounds falls through
+    let jump = x1!(inout code, 233);                   // jmp panic
+    obj_ref!(inout code, 12)
+}
+
+// Panics bypass all returns and drops. Preserve the diagnostic across
+// fflush, write it to stderr and terminate the process with status 101.
+fn obj_rt_panic!(inout code:Buffer<Piece>)->u64 no_panic {
+    let overflow = obj_rt_error!(inout code, 1, 9, 24);
+    let zero = obj_rt_error!(inout code, 2, 10, 24);
+    let bounds = obj_rt_error!(inout code, 3, 11, 27);
+    let panic = obj_label!(inout code, 12);
+    let message = x3!(inout code, 73, 137, 244);       // mov %rsi,%r12
+    let length = x3!(inout code, 73, 137, 213);        // mov %rdx,%r13
+    let align = x4!(inout code, 72, 131, 228, 240);    // and $-16,%rsp
+    let flush = obj_rt_flush!(inout code);
+    let text = x3!(inout code, 76, 137, 230);          // mov %r12,%rsi
+    let size = x3!(inout code, 76, 137, 234);          // mov %r13,%rdx
+    let write = x5!(inout code, 184, 1, 0, 0, 0);      // mov $1,%eax
+    let stderr = x5!(inout code, 191, 2, 0, 0, 0);     // mov $2,%edi
+    let report = x2!(inout code, 15, 5);               // syscall write
+    let exit = x5!(inout code, 184, 231, 0, 0, 0);     // mov $231,%eax
+    let status = x5!(inout code, 191, 101, 0, 0, 0);   // mov $101,%edi
+    x4!(inout code, 15, 5, 15, 11)                     // syscall exit_group, ud2
+}
+
+// RIP-relative data follows the runtime in .text. Only the two strings
+// passed to libc need a terminating zero.
+fn obj_rt_message!(inout code:Buffer<Piece>, symbol:u64)->u64 no_panic {
+    let label = obj_label!(inout code, symbol);
+    x7!(inout code, 101, 114, 114, 111, 114, 58, 32)                   // "error: "
+}
+
+fn obj_rt_overflow_msg!(inout code:Buffer<Piece>)->u64 no_panic {
+    let overflow = obj_rt_message!(inout code, 9);
+    let integer = x7!(inout code, 105, 110, 116, 101, 103, 101, 114);  // "integer"
+    let over = x5!(inout code, 32, 111, 118, 101, 114);                // " over"
+    x5!(inout code, 102, 108, 111, 119, 10)                            // "flow\n"
+}
+
+fn obj_rt_zero_msg!(inout code:Buffer<Piece>)->u64 no_panic {
+    let zero = obj_rt_message!(inout code, 10);
+    let div = x4!(inout code, 100, 105, 118, 105);                     // "divi"
+    let sion = x4!(inout code, 115, 105, 111, 110);                    // "sion"
+    let by = x4!(inout code, 32, 98, 121, 32);                         // " by "
+    x5!(inout code, 122, 101, 114, 111, 10)                            // "zero\n"
+}
+
+fn obj_rt_bounds_msg!(inout code:Buffer<Piece>)->u64 no_panic {
+    let bounds = obj_rt_message!(inout code, 11);
+    let index = x6!(inout code, 105, 110, 100, 101, 120, 32);          // "index "
+    let outside = x7!(inout code, 111, 117, 116, 32, 111, 102, 32);    // "out of "
+    x7!(inout code, 98, 111, 117, 110, 100, 115, 10)                   // "bounds\n"
+}
+
+fn obj_rt_oom_msg!(inout code:Buffer<Piece>)->u64 no_panic {
+    let oom = obj_rt_message!(inout code, 15);
+    let buffer = x7!(inout code, 98, 117, 102, 102, 101, 114, 32);     // "buffer "
+    let alloc = x5!(inout code, 97, 108, 108, 111, 99);                // "alloc"
+    let ation = x6!(inout code, 97, 116, 105, 111, 110, 32);           // "ation "
+    let failed = x7!(inout code, 102, 97, 105, 108, 101, 100, 10);     // "failed\n"
+    x1!(inout code, 0)
+}
+
+fn obj_runtime!(inout code:Buffer<Piece>, buffers:u64)->u64 no_panic {
+    let allocation = if buffers == 0 { 0 } else {
+        let release = obj_rt_drop!(inout code);
+        obj_rt_append!(inout code)
+    };
+    let output = obj_rt_print!(inout code);
+    let write = obj_rt_write!(inout code);
+    let panic = obj_rt_panic!(inout code);
+    let format = obj_label!(inout code, 13);
+    let digits = x5!(inout code, 37, 108, 117, 10, 0); // "%lu\n"
+    let overflow = obj_rt_overflow_msg!(inout code);
+    let zero = obj_rt_zero_msg!(inout code);
+    let bounds = obj_rt_bounds_msg!(inout code);
+    if buffers == 0 { 0 } else { obj_rt_oom_msg!(inout code) }
+}

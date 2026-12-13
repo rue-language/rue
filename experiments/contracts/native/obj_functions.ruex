@@ -1,0 +1,64 @@
+// The last argument word lives at 16(%rbp). Return scalars in %rax and
+// aggregates in the caller's reserved space above the argument words.
+fn obj_function!(inout code:Buffer<Piece>, borrow db:[Node], symbol:u64, start:u64)->u64 {
+    let f = db[symbol / 18];
+    let shape = symbol % 18;
+    let args = asm_parameters(borrow db, f.x, f.x + f.y, shape, 0);
+    let frame = AsmFrame { symbol:symbol, shape:shape, start:start, args:args };
+    let name = obj_label!(inout code, symbol);
+    let prologue = x4!(inout code, 85, 72, 137, 229); // push %rbp, mov %rsp,%rbp
+    let space = obj_reserve!(inout code, asm_locals(borrow db, start, f.z + 1, shape, 0));
+    let body = obj_expr!(inout code, borrow db, frame, f.z, 1);
+    let aggregate = asm_shape(borrow db, f.ty, shape);
+    let result = if aggregate == 0 { x1!(inout code, 88) } else {
+        let place = AsmPlace { above:1, distance:args + aggregate + 1 };
+        obj_store!(inout code, place, aggregate)
+    };
+    x2!(inout code, 201, 195) // leave, ret
+}
+
+fn obj_functions!(inout code:Buffer<Piece>, borrow db:[Node], borrow starts:[u64],
+                  borrow plan:[AsmInstance], inout emitted:Buffer<u64>, i:u64)->u64 {
+    if i == plan.len() { return 0; }
+    let item = plan[i];
+    let symbol = asm_symbol(borrow db, item);
+    let unique = if db[item.id].other == 0 { 1 } else { asm_unique!(inout emitted, symbol) };
+    let body = if unique == 0 { 0 } else { obj_function!(inout code, borrow db, symbol, starts[item.id]) };
+    obj_functions!(inout code, borrow db, borrow starts, borrow plan, inout emitted, i + 1)
+}
+
+// The public wrapper comes first in .text. A stream receives (base,len)
+// in %rdi and %rsi. A scalar main prints the result and returns zero.
+fn obj_entry!(inout code:Buffer<Piece>, borrow db:[Node])->u64 {
+    let id = db[0].y;
+    if db[id].y == 1 {
+        let inputs = x2!(inout code, 87, 86); // push %rdi, push %rsi
+        let stream = obj_call!(inout code, id * 18);
+        let cleanup = obj_release!(inout code, 2);
+        x1!(inout code, 195)
+    } else {
+        let result = obj_call!(inout code, id * 18);
+        let print = obj_call!(inout code, 4);
+        x3!(inout code, 49, 192, 195) // xor %eax,%eax, ret
+    }
+}
+
+// Push each word of the verification harness's argument vector at %rdi.
+fn obj_inputs!(inout code:Buffer<Piece>, i:u64, arity:u64)->u64 {
+    if i == arity { return 0; }
+    let offset = i * 8;
+    let push = if i == 0 { x2!(inout code, 255, 55) } else {
+        if offset <= 127 { x3!(inout code, 255, 119, offset) } else {
+            let prefix = x2!(inout code, 255, 183);
+            obj_raw!(inout code, offset, 4)
+        }
+    };
+    obj_inputs!(inout code, i + 1, arity)
+}
+
+fn obj_export!(inout code:Buffer<Piece>, target:u64, arity:u64)->u64 {
+    let inputs = obj_inputs!(inout code, 0, arity);
+    let result = obj_call!(inout code, target * 18);
+    let cleanup = obj_release!(inout code, arity);
+    x1!(inout code, 195) // ret
+}

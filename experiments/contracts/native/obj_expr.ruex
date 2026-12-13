@@ -1,0 +1,71 @@
+// The piece indices for forward branches stay on the compiler's stack.
+// Patch each rel32 once its target has been reached.
+fn obj_if!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    let condition = obj_expr!(inout code, borrow db, frame, e.x, 0);
+    let branch = x6!(inout code, 88, 72, 133, 192, 15, 132); // pop %rax, test %rax,%rax, jz
+    let to_else = obj_hole!(inout code);
+    let yes = obj_expr!(inout code, borrow db, frame, e.y, tail);
+    let jump = x1!(inout code, 233); // jmp
+    let to_end = obj_hole!(inout code);
+    let otherwise = obj_patch!(inout code, to_else);
+    let no = obj_expr!(inout code, borrow db, frame, e.z, tail);
+    obj_patch!(inout code, to_end)
+}
+
+// Discard padding, bind any payload and consume the discriminant.
+fn obj_unpack!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, words:u64, slot:u64)->u64 {
+    if slot == 0 { return obj_release!(inout code, words); }
+    let padding = obj_release!(inout code, words - width(borrow db, db[slot].ty) - 1);
+    let binding = obj_bind!(inout code, borrow db, frame, slot);
+    obj_release!(inout code, 1)
+}
+
+fn obj_arms!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64, arm:u64, tail:u64)->u64 {
+    let a = db[arm];
+    // The imm8 comparison sign extends. Current enums have at most
+    // 16 variants. Refuse a wider tag if that rule changes.
+    if a.aux > 127 { return obj_piece!(inout code, 7, 0, 0); }
+    // Exhaustiveness makes the final arm unconditional.
+    let skip = if a.z == 0 { 0 } else {
+        let branch = x6!(inout code, 72, 131, 248, a.aux, 15, 133); // cmp $tag,%rax, jne
+        obj_hole!(inout code)
+    };
+    let payload = obj_unpack!(inout code, borrow db, frame, width(borrow db, db[id].z), a.x);
+    let body = obj_expr!(inout code, borrow db, frame, a.y, tail);
+    if a.z == 0 { return 0; }
+    let jump = x1!(inout code, 233); // jmp over remaining arms
+    let done = obj_hole!(inout code);
+    let next = obj_patch!(inout code, skip);
+    let rest = obj_arms!(inout code, borrow db, frame, id, a.z, tail);
+    obj_patch!(inout code, done)
+}
+
+fn obj_match!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    let subject = obj_expr!(inout code, borrow db, frame, e.x, 0);
+    let tag = obj_peek!(inout code, 8 * (width(borrow db, e.z) - 1));
+    obj_arms!(inout code, borrow db, frame, id, e.y, tail)
+}
+
+fn obj_statement!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    if e.op == 22 { return obj_buffer!(inout code, borrow db, frame, e); }
+    let action = if e.op >= 23 { obj_mutate!(inout code, borrow db, frame, e) } else {
+        let value = if e.op == 20 { obj_expr!(inout code, borrow db, frame, e.y, 0) } else {
+            obj_arguments!(inout code, borrow db, frame, e.y)
+        };
+        obj_bind!(inout code, borrow db, frame, e.x)
+    };
+    obj_expr!(inout code, borrow db, frame, e.z, tail)
+}
+
+fn obj_expr!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    if e.op <= 15 { return obj_value!(inout code, borrow db, frame, e, tail); }
+    if e.op == 17 { return obj_if!(inout code, borrow db, frame, id, tail); }
+    if e.op == 18 { return obj_match!(inout code, borrow db, frame, id, tail); }
+    if e.op <= 24 { return obj_statement!(inout code, borrow db, frame, e, tail); }
+    if e.op <= 29 { return obj_sequence!(inout code, borrow db, frame, id); }
+    if e.op <= 32 { return obj_output!(inout code, borrow db, frame, id, tail); }
+    obj_binary!(inout code, borrow db, frame, e)
+}

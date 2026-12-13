@@ -83,11 +83,12 @@ def compare(seed, native, programs, path):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--frontend", type=Path, help="built seed compiler")
+    cli.add_argument("--object", action="store_true", help="use the ELF self-build")
     args = cli.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         compiler = Compiler(temp, args.frontend)
         work = Path(temp)
-        build = rebuild.build(compiler, work / "native")
+        build = rebuild.build(compiler, work / "native", objects=args.object)
         count, programs = collect(compiler.frontend)
         result = compare(compiler.frontend, build["compiler"], programs, work / "probe.ruex")
         print(json.dumps(dict(result, tests=count, native_sha256=build["binary_sha256"])))

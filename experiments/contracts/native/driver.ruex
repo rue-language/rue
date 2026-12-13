@@ -59,16 +59,19 @@ fn emit_program!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     if mode == 2 { return contracts!(borrow out, borrow source, borrow tokens, borrow defs, borrow db); }
     if mode == 3 { return manifest!(borrow out, borrow source, borrow tokens, borrow defs, db[0].x); }
     if mode == 5 { return instances!(borrow out, borrow source, borrow tokens, borrow db); }
-    if mode == 4 {
+    let export = if mode == 4 { 1 } else { if mode == 7 { 1 } else { 0 } };
+    if export == 1 {
         let id = find_export(borrow source, borrow tokens, borrow db, 1);
         if pure_signature(borrow db, id) == 0 {
             report!(borrow out, borrow source, borrow tokens, 0, 106)
         } else {
-            export_assembly!(borrow out, borrow source, borrow tokens, borrow db, id)
+            if mode == 7 { object!(borrow out, borrow source, borrow tokens, borrow db, id) }
+            else { export_assembly!(borrow out, borrow source, borrow tokens, borrow db, id) }
         }
     } else {
         if db[0].y == 0 { report!(borrow out, borrow source, borrow tokens, 0, 105) } else {
-            assembly!(borrow out, borrow source, borrow tokens, borrow db)
+            if mode == 6 { object!(borrow out, borrow source, borrow tokens, borrow db, 0) }
+            else { assembly!(borrow out, borrow source, borrow tokens, borrow db) }
         }
     }
 }

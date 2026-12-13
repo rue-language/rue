@@ -14,7 +14,8 @@ ROOT = HERE.parents[1]
 
 
 class Compiler:
-    def __init__(self, work, frontend=None):
+    def __init__(self, work, frontend=None, *, verification_backend="x64"):
+        self.verification_backend = verification_backend
         self.work = Path(work)
         self.env = dict(os.environ, RUE_STD_PATH=str(ROOT / "std"))
         self.host = os.environ.get("RUE")
@@ -46,12 +47,46 @@ class Compiler:
             raise SystemExit(result.returncode)
         return result.stdout
 
+    def object_bytes(self, source, *export):
+        self.require_x64()
+        command = "export-obj" if export else "obj"
+        run = subprocess.run([self.frontend, command, source, *export], capture_output=True,
+                             timeout=30)
+        if run.returncode or not run.stdout.startswith(b"\x7fELF"):
+            reason = (run.stderr or run.stdout)[:600].decode(errors="replace").strip()
+            raise SystemExit(f"{source}: {reason or 'expected an ELF object from a native frontend'}")
+        return run.stdout
+
+    def link_harness(self, source, output, options, *export):
+        """Use the verification backend for either a scalar or stream sweep."""
+        if self.verification_backend == "obj":
+            obj = output.with_suffix(".o")
+            obj.write_bytes(self.object_bytes(source, *export))
+            subprocess.run(["cc", *options, obj, "-o", output], check=True)
+        elif self.verification_backend == "x64":
+            asm = self.request("export" if export else "asm", source, *export)
+            subprocess.run(["cc", *options, "-x", "assembler", "-", "-o", output],
+                           input=asm, text=True, check=True)
+        else:
+            raise ValueError(f"unknown verification backend: {self.verification_backend}")
+
     @staticmethod
     def require_x64():
         if sys.platform != "linux" or platform.machine() != "x86_64":
             raise SystemExit("x64 requires x86-64 Linux")
 
     def build(self, source, output, backend="host"):
+        if backend == "obj":
+            with tempfile.TemporaryDirectory(dir=self.work) as temp:
+                obj = Path(temp) / "program.o"
+                obj.write_bytes(self.object_bytes(source))
+                # Discover the actual exported symbol, independent of how
+                # the compiler chooses to lay out the ELF string table.
+                names = subprocess.check_output(["nm", "-g", "--defined-only", "-P", obj])
+                stream = any(row.split()[:1] == [b"rue_stream"] for row in names.splitlines())
+                adapter = [HERE / "stream.c"] if stream else []
+                subprocess.run(["cc", obj, *adapter, "-o", output], check=True)
+            return
         if backend == "x64":
             self.require_x64()
             asm = self.request("asm", source)
@@ -129,13 +164,15 @@ def main():
     streams.add_argument("--against", type=Path, required=True)
     streams.add_argument("--alphabet-hex", type=bytes.fromhex, required=True, help="distinct bytes in hex")
     streams.add_argument("--max-length", type=int, required=True)
-    for mode in ("check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
+    for cmd in (verify, streams):
+        cmd.add_argument("--backend", choices=["x64", "obj"], default="x64")
+    for mode in ("obj", "check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
         if mode == "diff":
             cmd.add_argument("candidate", type=Path)
         if mode in ("build", "run"):
-            cmd.add_argument("--backend", choices=["host", "x64"], default="host")
+            cmd.add_argument("--backend", choices=["host", "x64", "obj"], default="host")
         if mode == "build":
             cmd.add_argument("-o", required=True, type=Path)
     args = parser.parse_args()
@@ -148,10 +185,20 @@ def main():
         if args.mode == "bootstrap" and args.frontend:
             parser.error("bootstrap always builds from source")
         compiler = Compiler(work, args.frontend)
+        if not args.frontend and (args.mode == "obj" or getattr(args, "backend", None) == "obj"):
+            # The original Rue seed emits assembly. Bootstrap the native
+            # compiler on demand unless a previous one was supplied.
+            from rebuild import build
+            report = build(compiler, Path(work) / "native", objects=True)
+            compiler = Compiler(work, report["compiler"])
+        if args.mode == "obj":
+            sys.stdout.buffer.write(compiler.object_bytes(args.source))
+            return 0
         if args.mode == "bootstrap":
             shutil.copy2(compiler.frontend, args.o)
             return 0
         if args.mode in ("verify", "verify-stream"):
+            compiler.verification_backend = args.backend
             from verify import compare, Inconclusive
             try:
                 if args.mode == "verify-stream":

@@ -1,0 +1,117 @@
+// The instruction encoder works in pieces so that a forward jump can
+// keep a single stable index while its target is still being compiled.
+fn obj_here(borrow code:[Piece])->u64 no_panic ensures result <= 2147483648 {
+    let n = code.len();
+    if n == 0 { return 0; }
+    code[n - 1].end
+}
+
+fn obj_piece!(inout code:Buffer<Piece>, kind:u64, bits:u64, size:u64)->u64 no_panic
+    requires kind <= 7 requires size <= 8
+{
+    // Saturate at the first size outside the rel32 budget. obj_finish!
+    // rejects it before any file bytes or displacements are published.
+    let next = obj_here(borrow code) + size;
+    let end = if next > 2147483647 { 2147483648 } else { next };
+    code.push!(Piece { end:end, kind:kind, bits:bits, size:size });
+    0
+}
+
+fn obj_raw!(inout code:Buffer<Piece>, bits:u64, size:u64)->u64 no_panic requires size <= 8 {
+    obj_piece!(inout code, 0, bits, size)
+}
+
+// Operands in instruction order, least significant byte first.
+fn x1!(inout code:Buffer<Piece>, a:u64)->u64 no_panic
+    requires a <= 255
+{
+    obj_raw!(inout code, a, 1)
+}
+
+fn x2!(inout code:Buffer<Piece>, a:u64, b:u64)->u64 no_panic
+    requires a <= 255 requires b <= 255
+{
+    obj_raw!(inout code, a + b * 256, 2)
+}
+
+fn x3!(inout code:Buffer<Piece>, a:u64, b:u64, c:u64)->u64 no_panic
+    requires a <= 255 requires b <= 255 requires c <= 255
+{
+    obj_raw!(inout code, a + (b + c * 256) * 256, 3)
+}
+
+fn x4!(inout code:Buffer<Piece>, a:u64, b:u64, c:u64, d:u64)->u64 no_panic
+    requires a <= 255 requires b <= 255 requires c <= 255 requires d <= 255
+{
+    obj_raw!(inout code, a + (b + (c + d * 256) * 256) * 256, 4)
+}
+
+fn x5!(inout code:Buffer<Piece>, a:u64, b:u64, c:u64, d:u64, e:u64)->u64 no_panic
+    requires a <= 255 requires b <= 255 requires c <= 255 requires d <= 255
+    requires e <= 255
+{
+    obj_raw!(inout code, a + (b + (c + (d + e * 256) * 256) * 256) * 256, 5)
+}
+
+fn x6!(inout code:Buffer<Piece>, a:u64, b:u64, c:u64, d:u64, e:u64, f:u64)->u64 no_panic
+    requires a <= 255 requires b <= 255 requires c <= 255 requires d <= 255
+    requires e <= 255 requires f <= 255
+{
+    obj_raw!(inout code, a + (b + (c + (d + (e + f * 256) * 256) * 256) * 256) * 256, 6)
+}
+
+fn x7!(inout code:Buffer<Piece>, a:u64, b:u64, c:u64, d:u64, e:u64, f:u64, g:u64)->u64 no_panic
+    requires a <= 255 requires b <= 255 requires c <= 255 requires d <= 255
+    requires e <= 255 requires f <= 255 requires g <= 255
+{
+    let high = e + (f + g * 256) * 256;
+    obj_raw!(inout code, a + (b + (c + (d + high * 256) * 256) * 256) * 256, 7)
+}
+
+fn obj_hole!(inout code:Buffer<Piece>)->u64 no_panic {
+    let index = code.len();
+    let displacement = obj_piece!(inout code, 7, 0, 4);
+    index
+}
+
+fn obj_patch!(inout code:Buffer<Piece>, index:u64)->u64 no_panic {
+    if index >= code.len() { return obj_piece!(inout code, 7, 0, 0); }
+    let hole = code[index];
+    if hole.kind != 7 { return obj_piece!(inout code, 7, 0, 0); }
+    if hole.size != 4 { return obj_piece!(inout code, 7, 0, 0); }
+    let end = hole.end;
+    let here = obj_here(borrow code);
+    if end > here { return obj_piece!(inout code, 7, 0, 0); }
+    let delta = here - end;
+    code.set!(index, Piece { end:end, kind:0, bits:delta, size:4 });
+    0
+}
+
+fn obj_back!(inout code:Buffer<Piece>, offset:u64)->u64 no_panic {
+    let after = obj_here(borrow code) + 4;
+    if offset > after { return obj_piece!(inout code, 7, 0, 0); }
+    let distance = after - offset;
+    obj_raw!(inout code, 4294967296 - distance, 4)
+}
+
+fn obj_label!(inout code:Buffer<Piece>, symbol:u64)->u64 no_panic {
+    obj_piece!(inout code, 1, symbol, 0)
+}
+
+fn obj_ref!(inout code:Buffer<Piece>, symbol:u64)->u64 no_panic {
+    obj_piece!(inout code, 2, symbol, 4)
+}
+
+fn obj_call!(inout code:Buffer<Piece>, symbol:u64)->u64 no_panic {
+    let call = x1!(inout code, 232);
+    obj_ref!(inout code, symbol)
+}
+
+fn obj_plt!(inout code:Buffer<Piece>, id:u64)->u64 no_panic {
+    let call = x1!(inout code, 232);
+    obj_piece!(inout code, 3, id, 4)
+}
+
+fn obj_got!(inout code:Buffer<Piece>, id:u64)->u64 no_panic {
+    obj_piece!(inout code, 4, id, 4)
+}

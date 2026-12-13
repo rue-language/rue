@@ -1,26 +1,40 @@
 # Native compiler in experimental Rue
 
-[Rebuild the compiler](../README.md#rebuild-the-compiler) from `experiments/contracts`. The native compiler accepts a complete experimental Rue file. It parses, type checks, verifies contracts, specializes generic functions and emits GNU assembly. It can compile its own [combined source](../rebuild.py) or any sample with a checked entry point.
+[Rebuild the compiler](../README.md#rebuild-the-compiler) from `experiments/contracts`. The native compiler accepts a complete experimental Rue file. It parses, type checks, verifies contracts, specializes generic functions and emits ELF64 relocatable objects or GNU assembly. It can compile its own [combined source](../rebuild.py) or any sample with a checked entry point.
 
 ```sh
-python3 rebuild.py --frontend /tmp/ruex --out /tmp/rue-native
+python3 rebuild.py --frontend /tmp/ruex --object --out /tmp/rue-native
 /tmp/rue-native/stage3 check samples/divide.ruex
 /tmp/rue-native/stage3 contracts samples/divide.ruex
-/tmp/rue-native/stage3 asm samples/divide.ruex > /tmp/divide.s
-cc /tmp/divide.s stream.c -o /tmp/divide
+/tmp/rue-native/stage3 obj samples/divide.ruex > /tmp/divide.o &&
+    cc /tmp/divide.o stream.c -o /tmp/divide
 printf '84/2' | /tmp/divide
 ```
 
-The command prints 42. A non-stream program supplies its own main and links without `stream.c`. Check the translation status before assembling its output. A failed translation writes a diagnostic to stdout and exits 1. For instance, `check samples/rejected.ruex` reports `error 402 at byte 52, divisor may be zero`. The offset is zero-based.
+The command prints 42. A non-stream program supplies its own main and links without `stream.c`. Check the translation status before using its output. A failed translation writes a diagnostic to stdout and exits 1. For instance, `check samples/rejected.ruex` reports `error 402 at byte 52, divisor may be zero`. The offset is zero-based.
 
 ### What rebuild means
 
-1. The seed compiles the checked experimental source to assembly. The system toolchain assembles it and links a [file and argument adapter](frontend.c). This produces stage 1.
-2. Stage 1 reads the same source through stdin and emits assembly with its own backend. That assembly and the same adapter produce stage 2. Stage 2 then builds stage 3.
-3. All three native generations must emit identical assembly. The last two executables must be byte-identical. The build also checks the public contracts for every compiler function against the input compiler. `report.json` contains the sizes, hashes, stage timings and result.
-4. [Tests](../test_rebuild.py) translate the compiler with an empty PATH, start another rebuild from stage 3 and change the text of one diagnostic in the compiler source. Only the rebuilt program should report the changed wording.
+1. The original Rue seed emits assembly for stage 1. The system toolchain assembles it and links a [file and argument adapter](frontend.c). A previous native compiler can also start a rebuild. With `--object-seed` it emits the first compiler object directly.
+2. Each native generation reads the same source. With `--object` or `--object-seed` the compiler writes a relocatable object and the system toolchain links it with the same adapter. The default rebuild uses the assembly emitter and system assembler for every generation.
+3. All three native compilers must emit identical code in the chosen format. The last two executables must be byte-identical. Each compiler must agree with its seed on its own public contracts. `report.json` records sizes, hashes, stage timings and the result.
+4. The [assembly tests](../test_rebuild.py) and [object tests](../test_object.py) translate with an empty PATH, start another rebuild from stage 3 and change compiler source to test whether the changes take effect.
 
-With no arguments, the compiler reads source from stdin. File modes are `check`, `contracts`, `specs`, `instances`, `asm` and `export FILE NAME`. The last exports a checked scalar function for the sweep harness. The adapter supplies the file bytes in the stream ABI with a mode word above 255, an export-name length and optional name bytes before the source. The input limit is 16 MiB. The adapter contains no language parser, verifier or code generator.
+With no arguments the compiler reads stdin and writes assembly. File modes include `check`, `contracts`, `specs`, `instances`, `asm` and `obj`. The modes `export FILE NAME` and `export-obj FILE NAME` export a checked scalar signature for the verification harness. The adapter supplies file bytes in the stream ABI, with a mode word above 255, an export-name length and optional name bytes before the source. The input limit is 16 MiB. The adapter contains no language parser, verifier or code generator.
+
+### Direct objects
+
+The [object driver](object.ruex) shares the checked tree, specialization planner and frame layout calculations with the assembly printer. The two paths implement expression lowering separately. The direct path never parses assembly. [Instructions](obj_code.ruex) become fragments of up to eight bytes. Forward branches retain the index of a displacement to fill when the destination becomes known. A second pass resolves calls against private labels and collects relocations. All fixups finish before the first byte of the ELF header is written.
+
+[elf.ruex](elf.ruex) writes a little-endian x86-64 `ET_REL` file. The public wrapper at offset zero defines `main`, `rue_stream` or `rue_apply`. The generated [runtime](obj_runtime.ruex) contains private helpers for checked arithmetic, output and optional buffer allocation. Runtime messages follow their instructions in `.text`. String literals from the application go in `.rodata`. RIP-relative references use `R_X86_64_PC32`, external calls use `R_X86_64_PLT32`, and libc stream addresses use `R_X86_64_GOTPCREL`. The object requests a non-executable stack. Its symbol and section names share one string table.
+
+```sh
+readelf -W -h -S -r -s /tmp/divide.o
+python3 bench.py --frontend /tmp/ruex --object
+python3 evals/conformance.py --frontend /tmp/ruex --object
+```
+
+Code and literal data together must fit in 2,147,483,647 bytes. The fragment buffer and compiler arena can exhaust memory well before that limit. There is no linker, optimizer, debug information or cross-target support in this backend. Keep the assembly printer for inspection and behavioral comparisons.
 
 ### How the passes fit
 
@@ -28,7 +42,7 @@ With no arguments, the compiler reads source from stdin. File modes are `check`,
 
 The [specialization plan](asm_plan.ruex) counts nominal instantiations and then shares equal native layouts. [assembly.ruex](assembly.ruex) drives stack-based code generation, the C ABI entry points and the [runtime printer](asm_runtime.ruex). Executables retain arithmetic checks. The panic path flushes previous output, reports the failure and exits 101 without unwinding.
 
-**Trust and limits.** The native compiler depends on the initial seed or a prior executable, the file adapter, assembler, linker, libc and operating system. The rebuild script orders modules, compares artifacts and invokes tools. It never lowers Rue expressions. C remains in the file and stream adapters and verification harnesses. No C program is generated along the native path. The compiler itself contains unmarked functions which can trap on a compiler bug. It is single-file, single-threaded and targets Linux x86-64. A fixed point alone cannot detect a shared compiler error. See [conformance testing](../evals/README.md#native-compiler-conformance) for the independent checks.
+**Trust and limits.** The native compiler depends on the initial seed or a prior executable, the file adapter, linker, libc and operating system. Building the adapter from C and translating generated assembly still require the system toolchain. The rebuild script orders modules, compares artifacts and invokes tools. It never lowers Rue expressions. C remains in the file and stream adapters and verification harnesses. No C program is generated along the native path. The [checked compiler passes](PANIC.md) include the contract verifier itself. Unmarked functions can still trap on a compiler bug. It is single-file, single-threaded and targets Linux x86-64. A fixed point alone cannot detect a shared compiler error. See [conformance testing](../evals/README.md#native-compiler-conformance) for the independent checks.
 
 ## Scanner and declaration index
 

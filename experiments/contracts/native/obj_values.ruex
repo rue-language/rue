@@ -1,0 +1,135 @@
+// Evaluate left to right. An expression's first word is the highest on
+// the stack, including each argument in a staged tail call.
+fn obj_arguments!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, arg:u64)->u64 {
+    if arg == 0 { return 0; }
+    let a = db[arg];
+    let value = obj_expr!(inout code, borrow db, frame, a.x, 0);
+    obj_arguments!(inout code, borrow db, frame, a.y)
+}
+
+fn obj_jump!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, first:u64)->u64 {
+    let staged = obj_arguments!(inout code, borrow db, frame, first);
+    let parameters = AsmPlace { above:1, distance:frame.args + 1 };
+    let copy = obj_store!(inout code, parameters, frame.args);
+    let jump = x2!(inout code, 201, 233); // leave, jmp to the same prologue
+    obj_ref!(inout code, frame.symbol)
+}
+
+fn obj_invoke!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    let target = asm_target(borrow db, e, frame.shape);
+    let reuse = if tail == 0 { 0 } else {
+        if target != frame.symbol { 0 } else { asm_reusable(borrow db, e.y) }
+    };
+    if reuse == 1 { return obj_jump!(inout code, borrow db, frame, e.y); }
+    let f = db[e.x];
+    let result = asm_shape(borrow db, f.ty, target % 18);
+    let space = obj_reserve!(inout code, result);
+    let values = obj_arguments!(inout code, borrow db, frame, e.y);
+    let call = obj_call!(inout code, target);
+    let release = obj_release!(inout code, asm_parameters(borrow db, f.x, f.x + f.y, target % 18, 0));
+    if result == 0 { x1!(inout code, 80) } else { 0 } // push %rax
+}
+
+// Both push immediates sign-extend. movl into %eax zero-extends instead.
+fn obj_literal!(inout code:Buffer<Piece>, n:u64)->u64 no_panic {
+    let high = 18446744073709551615 - n;
+    if n <= 127 { return x2!(inout code, 106, n); }
+    if high <= 127 { return x2!(inout code, 106, n % 256); }
+    let fits = if n <= 2147483647 { 1 } else { if high <= 2147483647 { 1 } else { 0 } };
+    if fits == 1 {
+        let push = x1!(inout code, 104);
+        obj_raw!(inout code, n % 4294967296, 4)
+    } else {
+        let value = if n <= 4294967295 {
+            let mov = x1!(inout code, 184);
+            obj_raw!(inout code, n, 4)
+        } else {
+            let movabs = x2!(inout code, 72, 184);
+            obj_raw!(inout code, n, 8)
+        };
+        x1!(inout code, 80)
+    }
+}
+
+fn obj_field!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let base = db[e.x];
+    if base.op == 11 {
+        return obj_mem!(inout code, 255, 53, asm_place(borrow db, frame, base.x), e.y);
+    }
+    if base.op == 28 {
+        // Project just one word after checking the index.
+        let address = obj_index!(inout code, borrow db, frame, base);
+        obj_element_load!(inout code, e.y, e.y + 1)
+    } else {
+        let value = obj_expr!(inout code, borrow db, frame, e.x, 0);
+        let words = width(borrow db, base.ty);
+        let field = obj_peek!(inout code, 8 * (words - e.y - 1));
+        let release = obj_release!(inout code, words);
+        x1!(inout code, 80) // push %rax
+    }
+}
+
+fn obj_pad!(inout code:Buffer<Piece>, words:u64)->u64 {
+    if words == 0 { return 0; }
+    let zero = x2!(inout code, 106, 0); // push $0
+    obj_pad!(inout code, words - 1)
+}
+
+fn obj_tagged!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let tag = obj_literal!(inout code, e.y);
+    let payload = if e.z == 0 { 0 } else {
+        let value = obj_expr!(inout code, borrow db, frame, e.z, 0);
+        width(borrow db, db[e.z].ty)
+    };
+    obj_pad!(inout code, width(borrow db, e.x) - payload - 1)
+}
+
+fn obj_value!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    if e.op == 10 { return obj_literal!(inout code, e.x); }
+    if e.op == 11 {
+        return obj_load!(inout code, asm_place(borrow db, frame, e.x), 0, asm_width(borrow db, e.ty, frame.shape));
+    }
+    if e.op == 12 { return obj_field!(inout code, borrow db, frame, e); }
+    if e.op == 13 { return obj_arguments!(inout code, borrow db, frame, e.y); }
+    if e.op == 14 { return obj_tagged!(inout code, borrow db, frame, e); }
+    obj_invoke!(inout code, borrow db, frame, e, tail)
+}
+
+fn obj_compare(op:u64)->u64 no_panic ensures result <= 255 {
+    if op == 60 { return 146; } // setb
+    if op == 62 { return 151; } // seta
+    if op == 260 { return 148; } // sete
+    if op == 261 { return 149; } // setne
+    if op == 262 { return 150; } // setbe
+    147 // setae
+}
+
+fn obj_arithmetic!(inout code:Buffer<Piece>, op:u64)->u64 no_panic {
+    if op == 37 { return obj_divide!(inout code, op); }
+    if op == 47 { return obj_divide!(inout code, op); }
+    // Unsigned add, subtract and multiply all report overflow in CF.
+    let math = if op == 42 { x3!(inout code, 72, 247, 225) } else {
+        let opcode = if op == 43 { 1 } else { 41 };
+        x3!(inout code, 72, opcode, 200)
+    };
+    let carry = x2!(inout code, 15, 130); // jc overflow
+    obj_ref!(inout code, 1)
+}
+
+fn obj_divide!(inout code:Buffer<Piece>, op:u64)->u64 no_panic {
+    let test = x5!(inout code, 72, 133, 201, 15, 132); // test %rcx,%rcx, jz zero
+    let zero = obj_ref!(inout code, 2);
+    let divide = x5!(inout code, 49, 210, 72, 247, 241); // xor %edx,%edx, div %rcx
+    if op == 37 { x3!(inout code, 72, 137, 208) } else { 0 } // mov %rdx,%rax
+}
+
+fn obj_binary!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let left = obj_expr!(inout code, borrow db, frame, e.x, 0);
+    let right = obj_expr!(inout code, borrow db, frame, e.y, 0);
+    let args = x2!(inout code, 89, 88); // pop %rcx, pop %rax
+    let operation = if e.op < 60 { obj_arithmetic!(inout code, e.op) } else {
+        let compare = x6!(inout code, 72, 57, 200, 15, obj_compare(e.op), 192); // cmp %rcx,%rax, setcc %al
+        x3!(inout code, 15, 182, 192) // movzbl %al,%eax
+    };
+    x1!(inout code, 80) // push %rax
+}

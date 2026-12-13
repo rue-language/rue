@@ -1,0 +1,168 @@
+// An inout parameter points at its caller's (base, length, end) words.
+// For an owned buffer the descriptor starts at the lowest local word.
+fn obj_descriptor!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let place = asm_place(borrow db, frame, slot);
+    let rex = x1!(inout code, 72);
+    if place.above == 1 {
+        obj_mem!(inout code, 139, 13, place, 0) // movq slot,%rcx
+    } else {
+        obj_mem!(inout code, 141, 13, place, 2) // leaq slot[2],%rcx
+    }
+}
+
+fn obj_length!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let n = db[slot];
+    if n.ty >= 200000000 {
+        let base = obj_descriptor!(inout code, borrow db, frame, slot);
+        x4!(inout code, 72, 139, 73, 8) // movq 8(%rcx),%rcx
+    } else {
+        if n.op == 6 {
+            let rex = x1!(inout code, 72);
+            obj_mem!(inout code, 139, 13, asm_place(borrow db, frame, slot), 1)
+        } else {
+            let mov = x1!(inout code, 185); // movl $extent,%ecx
+            obj_raw!(inout code, n.y, 4)
+        }
+    }
+}
+
+// A descending slice starts at the highest word. Preserve a null base
+// for unallocated buffers and empty arrays.
+fn obj_base!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let n = db[slot];
+    if n.ty >= 200000000 {
+        let base = obj_descriptor!(inout code, borrow db, frame, slot);
+        let end = x4!(inout code, 72, 139, 73, 16); // movq 16(%rcx),%rcx
+        let first = x4!(inout code, 72, 141, 81, 248); // leaq -8(%rcx),%rdx
+        let test = x3!(inout code, 72, 133, 201); // testq %rcx,%rcx
+        x4!(inout code, 72, 15, 69, 202) // cmovneq %rdx,%rcx
+    } else {
+        let empty = if n.op == 6 { 0 } else { if n.y == 0 { 1 } else { 0 } };
+        if empty == 1 { x2!(inout code, 49, 201) } else {
+            let opcode = if n.op == 6 { 139 } else { 141 }; // movq slice or leaq array
+            let rex = x1!(inout code, 72);
+            obj_mem!(inout code, opcode, 13, asm_place(borrow db, frame, slot), 0)
+        }
+    }
+}
+
+fn obj_view!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let argument = if e.op == 26 {
+        obj_descriptor!(inout code, borrow db, frame, e.x)
+    } else {
+        let base = if e.op == 25 {
+            let address = obj_base!(inout code, borrow db, frame, e.x);
+            x1!(inout code, 81) // pushq %rcx
+        } else { 0 };
+        obj_length!(inout code, borrow db, frame, e.x)
+    };
+    x1!(inout code, 81)
+}
+
+// Push words starting at (%rcx) and pop them in reverse order.
+fn obj_element_load!(inout code:Buffer<Piece>, i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    let word_at = if i == 0 { x2!(inout code, 255, 49) } else {
+        obj_down!(inout code, 255, 49, i * 8)
+    };
+    obj_element_load!(inout code, i + 1, end)
+}
+
+fn obj_element_store!(inout code:Buffer<Piece>, words:u64)->u64 {
+    if words == 0 { return 0; }
+    if words == 1 { return x2!(inout code, 143, 1); }
+    let word_at = obj_down!(inout code, 143, 1, (words - 1) * 8);
+    obj_element_store!(inout code, words - 1)
+}
+
+// imulq $stride,%rax. The signed byte form is too small for a
+// sixteen-word record or a tagged value containing one.
+fn obj_stride!(inout code:Buffer<Piece>, stride:u64)->u64 {
+    if stride <= 127 { return x4!(inout code, 72, 107, 192, stride); }
+    let opcode = x3!(inout code, 72, 105, 192);
+    obj_raw!(inout code, stride, 4)
+}
+
+fn obj_element!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, slot:u64)->u64 {
+    let scale = obj_stride!(inout code, asm_element_width(borrow db, slot) * 8);
+    let base = obj_base!(inout code, borrow db, frame, slot);
+    x3!(inout code, 72, 41, 193) // subq %rax,%rcx
+}
+
+fn obj_index!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let index = obj_expr!(inout code, borrow db, frame, e.y, 0);
+    let length = obj_length!(inout code, borrow db, frame, e.x);
+    // popq %rax, cmpq %rcx,%rax, jae bounds
+    let check = x6!(inout code, 88, 72, 57, 200, 15, 131);
+    let bounds = obj_ref!(inout code, 3);
+    obj_element!(inout code, borrow db, frame, e.x)
+}
+
+fn obj_count!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64)->u64 {
+    let e = db[id];
+    // Keep count and index on the stack through calls in the predicate.
+    let init = x4!(inout code, 106, 0, 106, 0);
+    let begin = obj_here(borrow code);
+    let index = obj_peek!(inout code, 0);
+    let length = obj_length!(inout code, borrow db, frame, e.x);
+    let check = x5!(inout code, 72, 57, 200, 15, 131); // cmpq %rcx,%rax, jae done
+    let stop = obj_hole!(inout code);
+    let address = obj_element!(inout code, borrow db, frame, e.x);
+    let words = obj_element_load!(inout code, 0, asm_element_width(borrow db, e.x));
+    let store = obj_bind!(inout code, borrow db, frame, e.y);
+    let condition = obj_expr!(inout code, borrow db, frame, e.z, 0);
+    let count = x6!(inout code, 88, 72, 1, 68, 36, 8); // popq %rax, addq %rax,8(%rsp)
+    let next = x5!(inout code, 72, 255, 4, 36, 233); // incq (%rsp), jmp begin
+    let repeat = obj_back!(inout code, begin);
+    let done = obj_patch!(inout code, stop);
+    obj_release!(inout code, 1)
+}
+
+fn obj_sequence!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64)->u64 {
+    let e = db[id];
+    if e.op < 28 { return obj_view!(inout code, borrow db, frame, e); }
+    if e.op == 29 { return obj_count!(inout code, borrow db, frame, id); }
+    let address = obj_index!(inout code, borrow db, frame, e);
+    obj_element_load!(inout code, 0, asm_element_width(borrow db, e.x))
+}
+
+fn obj_buffer!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    let owned = obj_descriptor!(inout code, borrow db, frame, e.x);
+    let base = x5!(inout code, 49, 192, 72, 137, 1); // xorl %eax,%eax, movq %rax,(%rcx)
+    let length = x4!(inout code, 72, 137, 65, 8);
+    let end = x4!(inout code, 72, 137, 65, 16);
+    // Suppress tail reuse so cleanup runs with the result on the stack.
+    let body = obj_expr!(inout code, borrow db, frame, e.z, 0);
+    let release = obj_descriptor!(inout code, borrow db, frame, e.x);
+    obj_call!(inout code, 8) // buffer_drop
+}
+
+fn obj_set!(inout code:Buffer<Piece>, stride:u64)->u64 {
+    let index = obj_peek!(inout code, stride);
+    let check = x6!(inout code, 72, 59, 65, 8, 15, 131); // cmpq 8(%rcx),%rax, jae bounds
+    let bounds = obj_ref!(inout code, 3);
+    let scale = obj_stride!(inout code, stride);
+    let end = x4!(inout code, 72, 139, 73, 16);
+    let offset = x3!(inout code, 72, 41, 193); // subq %rax,%rcx
+    x4!(inout code, 72, 131, 233, 8) // subq $8,%rcx
+}
+
+fn obj_mutate!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
+    // Evaluate the index before the value, then check the destination.
+    // For append, use the address returned after any buffer growth.
+    let value = if e.op == 23 { e.y } else {
+        let pair = db[e.y];
+        let index = obj_expr!(inout code, borrow db, frame, pair.x, 0);
+        pair.y
+    };
+    let operand = obj_expr!(inout code, borrow db, frame, value, 0);
+    let words = asm_element_width(borrow db, e.x);
+    let base = obj_descriptor!(inout code, borrow db, frame, e.x);
+    let address = if e.op == 23 {
+        let descriptor = x4!(inout code, 72, 137, 207, 190); // movq %rcx,%rdi, movl $stride,%esi
+        let stride = obj_raw!(inout code, words * 8, 4);
+        obj_call!(inout code, 7) // buffer_append
+    } else { obj_set!(inout code, words * 8) };
+    let store = obj_element_store!(inout code, words);
+    if e.op == 24 { obj_release!(inout code, 1) } else { 0 }
+}

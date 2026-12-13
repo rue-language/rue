@@ -10,12 +10,14 @@ extern uint64_t rue_stream(const uint64_t *first, uint64_t length);
 enum { LIMIT = 16 * 1024 * 1024 };
 
 int main(int argc, char **argv) {
-    static const char *modes[] = {"asm", "check", "contracts", "specs", "export", "instances"};
+    static const char *modes[] = {"asm", "check", "contracts", "specs", "export", "instances",
+                                  "obj", "export-obj"};
+    const size_t count = sizeof modes / sizeof modes[0];
     size_t mode = 0;
     if (argc != 1) {
         if (argc != 3 && argc != 4) goto usage;
-        while (mode < 6 && strcmp(argv[1], modes[mode])) ++mode;
-        if (mode == 6 || ((mode == 4) != (argc == 4))) goto usage;
+        while (mode < count && strcmp(argv[1], modes[mode])) ++mode;
+        if (mode == count || ((mode == 4 || mode == 7) != (argc == 4))) goto usage;
     }
     FILE *file = argc == 1 ? stdin : fopen(argv[2], "rb");
     if (!file) { perror("open"); return 2; }
@@ -43,6 +45,6 @@ int main(int argc, char **argv) {
     if (fflush(stdout) || ferror(stdout)) return 2;
     return result <= 255 ? (int)result : 2;
 usage:
-    fputs("usage: ruec [check|asm|contracts|specs|instances FILE] or ruec export FILE NAME\n", stderr);
+    fputs("usage: ruec [check|asm|obj|contracts|specs|instances FILE] or ruec (export|export-obj) FILE NAME\n", stderr);
     return 2;
 }

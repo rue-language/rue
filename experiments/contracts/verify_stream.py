@@ -32,13 +32,11 @@ def domain(alphabet, length):
 
 
 def native(compiler, source, cases):
-    asm = compiler.request("asm", source)
     harness = Path(__file__).with_name("stream_sweep.c")
     binary = source.with_suffix(".bin")
-    subprocess.run(["cc", "-std=c11", "-O2", f"-DMAX_LENGTH={MAX_LENGTH}",
-                    f"-DMAX_OUTPUT={MAX_OUTPUT}", f"-DMAX_TRANSCRIPT={MAX_TRANSCRIPT}",
-                    harness, "-x", "assembler", "-", "-o", binary],
-                   input=asm, text=True, check=True)
+    compiler.link_harness(source, binary,
+                          ["-std=c11", "-O2", f"-DMAX_LENGTH={MAX_LENGTH}",
+                           f"-DMAX_OUTPUT={MAX_OUTPUT}", f"-DMAX_TRANSCRIPT={MAX_TRANSCRIPT}", harness])
     inputs = b"".join(bytes([len(data)]) + data for data in cases)
     with tempfile.TemporaryFile(dir=source.parent) as output:
         try:
@@ -124,7 +122,7 @@ def compare_streams(compiler, source, spec, alphabet, length):
     with tempfile.TemporaryDirectory(dir=compiler.work) as work:
         base, expected = evaluate(compiler, Path(work) / "spec.ruex", reference, cases)
         _, actual = evaluate(compiler, Path(work) / "candidate.ruex", candidate, cases, base)
-    report = {"function": "main", "backend": "x64", "oracle": True,
+    report = {"function": "main", "backend": compiler.verification_backend, "oracle": True,
               "domain": {"alphabet_hex": bytes(sorted(alphabet)).hex(), "max_length": length},
               "cases": len(cases), "mismatches": 0, "first": None,
               "expected_sha256": digest(expected), "actual_sha256": digest(actual)}

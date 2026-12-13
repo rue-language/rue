@@ -1,0 +1,42 @@
+// The literal index is its node ID. A generic specialization can reuse
+// the same decoded bytes, even if several concrete layouts are emitted.
+fn obj_decode!(inout data:Buffer<u64>, borrow source:[u64], i:u64, end:u64)->u64 {
+    if i >= end { return 0; }
+    if source[i] == 92 {
+        data.push!(asm_escaped(source[i + 1]));
+        obj_decode!(inout data, borrow source, i + 2, end)
+    } else {
+        data.push!(source[i]);
+        obj_decode!(inout data, borrow source, i + 1, end)
+    }
+}
+
+fn obj_data!(inout data:Buffer<u64>, inout strings:Buffer<Literal>, borrow source:[u64],
+             borrow tokens:[Token], borrow db:[Node], i:u64, buffers:u64)->u64 {
+    if i == db.len() { return buffers; }
+    let e = db[i];
+    let start = data.len();
+    let copied = if e.op != 32 { 0 } else {
+        let t = tokens[e.x];
+        obj_decode!(inout data, borrow source, t.start + 1, t.end - 1)
+    };
+    strings.push!(Literal { start:start, size:data.len() - start });
+    let needed = if e.op == 22 { 1 } else { if e.op == 23 { 1 } else { buffers } };
+    obj_data!(inout data, inout strings, borrow source, borrow tokens, borrow db, i + 1, needed)
+}
+
+fn obj_output!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    let printed = if e.op == 32 {
+        let lea = x3!(inout code, 72, 141, 61); // lea .rodata+offset(%rip),%rdi
+        let pointer = obj_piece!(inout code, 5, id, 4);
+        let mov = x1!(inout code, 190); // mov $size,%esi
+        let size = obj_piece!(inout code, 6, id, 4);
+        obj_call!(inout code, 6)
+    } else {
+        let operand = obj_expr!(inout code, borrow db, frame, e.x, 0);
+        let pop = x1!(inout code, 88); // pop %rax
+        obj_call!(inout code, if e.op == 30 { 4 } else { 5 })
+    };
+    obj_expr!(inout code, borrow db, frame, e.y, tail)
+}
