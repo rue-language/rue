@@ -118,7 +118,10 @@ files, each through a temporary file and a rename, only when no new
 diagnostic appears and no file changed since the analysis. When a root
 already fails to analyse, its errors can hide what the edit breaks: the result
 reports `checked: "partial"` (otherwise `"full"`), and a commit is refused as
-`baseline-errors` unless the caller passes `allowUnchecked: true`. Every refusal is a
+`baseline-errors` unless the caller passes `allowUnchecked: true`. A commit of
+exactly the edits the previous dry run checked, to files that have not
+changed, reuses that check (`reusedCheck: true`). A request cancelled before
+its write writes nothing. Every refusal is a
 normal result with a `refused` code, a `message` and, where useful, `detail`.
 
 A `find`/`rewrite` pattern is a Rue snippet with `$name` holes. Matching

@@ -42,16 +42,10 @@ fn programs() -> &'static Mutex<HashMap<PathBuf, Program>> {
 pub(crate) struct Program {
     pub(crate) host: FilesystemCompilerHost,
     analysis: Option<Arc<Analysis>>,
-    /// A private mirror of the program's own files, used to check edits
-    /// without touching the caller's files, with its own retained host.
-    pub(crate) overlay: Option<Overlay>,
-}
-
-pub(crate) struct Overlay {
-    pub(crate) dir: tempfile::TempDir,
-    /// The program directory this overlay mirrors.
-    pub(crate) source_base: PathBuf,
-    pub(crate) host: Option<FilesystemCompilerHost>,
+    /// The last edit set checked in an overlay and the new diagnostics it
+    /// found, so a commit of the same edits to unchanged files need not
+    /// check them again.
+    pub(crate) last_check: Option<(u64, Vec<String>)>,
 }
 
 /// Structured refusal: a stable reason code and a human message.
@@ -1707,7 +1701,7 @@ pub(crate) fn with_program<T>(
             Program {
                 host,
                 analysis: None,
-                overlay: None,
+                last_check: None,
             },
         );
         cold = true;

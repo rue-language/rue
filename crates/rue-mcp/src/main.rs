@@ -65,6 +65,21 @@ type Requests = Arc<Mutex<HashMap<String, Arc<RequestControl>>>>;
 thread_local! {
     /// The id of the request this worker thread is handling.
     static CURRENT_REQUEST: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    /// That request's cancellation state.
+    static CURRENT_CONTROL: std::cell::RefCell<Option<Arc<RequestControl>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Claim the current request's response before a tool writes the caller's
+/// files: false when the request was already cancelled, in which case
+/// nothing may be written. Once claimed, a later cancellation no longer
+/// applies, and the response reports the write.
+pub(crate) fn claim_current_request() -> bool {
+    CURRENT_CONTROL.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_none_or(|control| claim_response_for_dispatch(control))
+    })
 }
 
 /// The workspace builds with `panic = "abort"`, so a panic in any request
@@ -220,6 +235,7 @@ fn main() {
         workers.push(thread::spawn(move || {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             CURRENT_REQUEST.with(|current| *current.borrow_mut() = Some(id));
+            CURRENT_CONTROL.with(|current| *current.borrow_mut() = Some(Arc::clone(&control)));
             dispatch(message, output, control, shutting_down);
             requests
                 .lock()
