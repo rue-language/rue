@@ -17,6 +17,7 @@ generic traversal. The client can then release both and reuse the address.
 | Start here | What to look for |
 | --- | --- |
 | [Phase Zero extension](EXTENSION.md) | The four decisions, evidence that changed the proposal, limits and the minimum to carry forward |
+| [SSA research and two-byte test](trials/ssa/README.md) | Lexical blocks, continuations, ownership, and what it means to transform a program as data |
 | [Extension trials](trials/extension/README.md) | Five blind tasks and two reviews, including a hidden ownership counterexample |
 | [First decision and challenge matrix](DECISION.md) | The candidate mathematical core, which alternatives failed, open risks and Phase One proposal |
 | [Human review guide](REVIEW.md) | A five-minute example, a negative control, exact theorem names and trust assumptions |
