@@ -706,6 +706,7 @@ fn tools_result() -> Value {
         tool("rename", "Rename a function, method, field, variant, local or parameter everywhere in one call. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
             ("newName", json!({"type": "string"})),
             ("commit", json!({"type": "boolean"})),
+            ("allowUnchecked", json!({"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."})),
             ("diff", json!({"type": "boolean", "description": "Return the diff, not just changed lines."})),
             ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For same-named tokens the compiler cannot resolve. Default refuse."})),
         ])),
@@ -719,6 +720,7 @@ fn tools_result() -> Value {
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "Parameters to drop (omitting one without this is refused)."}
                 }, "required": ["name", "params"]}},
                 "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
             "required": ["root", "changes"],
@@ -744,6 +746,7 @@ fn tools_result() -> Value {
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these."},
                 "exclude": {"type": "array", "items": {"type": "string"}},
                 "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
             "required": ["root", "rules"],
@@ -886,12 +889,14 @@ fn call_tool(
         "rename" => program_tool(
             &id,
             arguments,
-            &["newName", "commit", "diff", "unverified"],
+            &["newName", "commit", "allowUnchecked", "diff", "unverified"],
             semantic::rename_tool,
         ),
         "change-signature" => {
-            if let Err(message) = reject_unknown(&arguments, &["root", "changes", "commit", "diff"])
-            {
+            if let Err(message) = reject_unknown(
+                &arguments,
+                &["root", "changes", "commit", "allowUnchecked", "diff"],
+            ) {
                 return rpc_error(id, INVALID_PARAMS, message);
             }
             match semantic::change_signature_tool(&arguments) {
@@ -903,7 +908,15 @@ fn call_tool(
             let allowed: &[&str] = if name == "find" {
                 &["root", "rules", "paths", "exclude", "limit"]
             } else {
-                &["root", "rules", "paths", "exclude", "commit", "diff"]
+                &[
+                    "root",
+                    "rules",
+                    "paths",
+                    "exclude",
+                    "commit",
+                    "allowUnchecked",
+                    "diff",
+                ]
             };
             if let Err(message) = reject_unknown(&arguments, allowed) {
                 return rpc_error(id, INVALID_PARAMS, message);

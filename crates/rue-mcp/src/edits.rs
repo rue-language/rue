@@ -7,7 +7,7 @@
 //! never touched by a dry run.
 
 use crate::semantic::{Analysis, Overlay, Program, Refusal, TextEdit, analyse, open_host};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -284,16 +284,51 @@ fn resolution_change(
     None
 }
 
+/// How a writing tool's edits are checked and applied.
+pub(crate) struct ApplyOptions {
+    pub(crate) commit: bool,
+    pub(crate) full_diff: bool,
+    /// Commit even though the program already had errors, so that the
+    /// check covered only part of it.
+    pub(crate) allow_unchecked: bool,
+    /// Refuse an edit that changes what an existing name refers to.
+    pub(crate) preserve_resolution: bool,
+}
+
+impl ApplyOptions {
+    pub(crate) fn from_arguments(
+        arguments: &Map<String, Value>,
+        preserve_resolution: bool,
+    ) -> Self {
+        let flag = |name| {
+            arguments
+                .get(name)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        Self {
+            commit: flag("commit"),
+            full_diff: flag("diff"),
+            allow_unchecked: flag("allowUnchecked"),
+            preserve_resolution,
+        }
+    }
+}
+
 /// Check `changes` in the overlay and, with `commit`, write them when the
 /// check finds no new diagnostics and no file changed since `analysis`.
 pub(crate) fn check_and_apply(
     program: &mut Program,
     analysis: &Analysis,
     changes: Vec<FileChange>,
-    commit: bool,
-    full_diff: bool,
-    preserve_resolution: bool,
+    options: ApplyOptions,
 ) -> Result<Vec<(&'static str, Value)>, Refusal> {
+    let ApplyOptions {
+        commit,
+        full_diff,
+        allow_unchecked,
+        preserve_resolution,
+    } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
     // standard library and files outside the root's directory are protected.
@@ -456,8 +491,25 @@ pub(crate) fn check_and_apply(
     // anyway, so dropping it costs little and halves resident memory.
     program.overlay = None;
 
+    // When a root does not analyse, its errors can hide what the edit
+    // breaks: the check is partial, and committing on it must be explicit.
+    let checked = if analysis.rejected.is_empty() {
+        "full"
+    } else {
+        "partial"
+    };
     let mut committed = false;
     if commit {
+        if checked == "partial" && !allow_unchecked {
+            return Err(Refusal::new(
+                "baseline-errors",
+                "the program already has errors, so the check could not cover all of it; fix them or pass allowUnchecked: true; nothing was written",
+            )
+            .with(json!({
+                "rejected": analysis.rejected.iter().map(|(roots, errors)| json!({"roots": roots, "errors": errors})).collect::<Vec<_>>(),
+                "newDiagnostics": new_diagnostics,
+            })));
+        }
         if !new_diagnostics.is_empty() {
             return Err(Refusal::new(
                 "new-diagnostics",
@@ -488,6 +540,7 @@ pub(crate) fn check_and_apply(
         ("files", json!(edited.len())),
         ("edits", json!(edit_count)),
         ("newDiagnostics", json!(new_diagnostics)),
+        ("checked", json!(checked)),
         ("committed", json!(committed)),
         // The full diff costs tokens in proportion to the change; by default
         // only the changed lines are listed, and `diff: true` adds the diff.
