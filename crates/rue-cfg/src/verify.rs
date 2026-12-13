@@ -784,21 +784,38 @@ impl<'a> Verifier<'a> {
         // block. The peak path-state memory is O(B), never O(B * F). Root
         // provenance uses a dependency worklist whose nodes change at most
         // twice, so its time is O(P + A), where A is incoming phi arguments.
-        // Storage lifetime facts use one sparse, ordered index of S reachable
-        // markers and local accesses; each key visits only its own events in
-        // transfer and validation. The index uses O(S + F + B) auxiliary
-        // memory, with no per-key block matrix.
-        // If O is the number of instruction operand references and T is the
-        // number of terminator operand references (including edge arguments),
-        // overall semantic time is
-        // O(B + E + I + P + A + F * (B + E + I + O + T)); the drop-flag guard
-        // scan and the second check it enables run only for a consumption
-        // fact that fails without them, and are within its share plus a
-        // lookup per cleared flag slot at each of the fact's drops.
+        //
+        // Let O be the instruction operand references and T the terminator
+        // operand references (including edge arguments). The facts cost:
+        // - Storage keys: one sparse, ordered index of the S reachable
+        //   markers and local accesses, O(B + I), then per key a solve,
+        //   O(B + E), that visits only that key's events.
+        // - Raw-init keys (compiler-owned slots, such as drop flags): per
+        //   key, a solve and a validation that scan every reachable
+        //   instruction, O(B + E + I).
+        // - Exact-drop values: one event index, O(B + I + O + T), then per
+        //   value a solve over the blocks reachable from its definition,
+        //   O(B + E) at worst, that visits only that value's events.
+        // - Owner roots: one event index, O(B + I + O + T), then per root a
+        //   solve from the entry over the whole CFG, O(B + E), that visits
+        //   only that root's events (RUE-2365).
+        // - Move facts (`moves.rs`): one shared event table, O(B + I), then
+        //   per moved place that a dropped read overlaps a solve, O(B + E + M),
+        //   M the move events.
+        // So with F facts, semantic time is
+        // O(B + E + I + O + T + P + A + F * (B + E) + K * I + G * M), K the
+        // raw-init keys and G the checked moved places: still F times the
+        // block count whenever many facts live in a branchy body. Batching
+        // facts into one bit-parallel solve per class is RUE-1841.
+        // The drop-flag guard scan and the second check it enables run only
+        // for a consumption fact that fails without them; each costs a scan
+        // of the reachable instructions, O(B + E + I), plus a lookup per
+        // cleared flag slot at each of the fact's drops.
         // The target-independent flag facts are shared: one scan, and one
         // O(B + E + W) solve per cleared slot, W the flag writes. Auxiliary
-        // memory is O(B + V + P + A + F) plus the entry-edge table, O(E), and
-        // O(W + B) per solved flag slot; no state dimension is multiplied by F.
+        // memory is O(B + V + P + A + F) plus the event indexes and the
+        // entry-edge table, O(E), and O(W + B) per solved flag slot; no state
+        // dimension is multiplied by F.
         for key in storage_keys {
             self.verify_storage_fact(key, &storage_events)?;
         }
@@ -6407,17 +6424,22 @@ mod tests {
             assert!(work.root_updates <= PHIS * 2);
             assert!(work.root_dependency_visits <= (PHIS - 1) * 2);
             assert!(work.validation_instruction_visits <= work.fact_solves * 9);
-            // The owner-root fact visits only its indexed events: no operand
-            // of an unrelated value is checked (RUE-2365).
+            // The owner-root fact visits only its indexed events (RUE-2365):
+            // one scan of the chain to build the index, then the root's
+            // parameter and edge-argument events, a few per chain block.
             assert!(work.owner_root_event_visits > 0);
-            assert!(work.instruction_operand_visits <= work.fact_solves * 3);
-            // The dropped phi's exact-value fact scans only the blocks its
-            // definition reaches (the tail), not the whole chain: fewer
-            // terminator operands than one chain walk would visit, and at
-            // least the tail's four instructions.
-            assert!(work.terminator_operand_visits < PHIS);
+            assert!(
+                work.owner_root_event_visits <= PHIS * 5,
+                "owner-root visits={}, work={work:?}",
+                work.owner_root_event_visits
+            );
+            // No instruction operand carries the root (the chain passes it
+            // only as edge arguments and the tail drops it). Validation runs
+            // in block order and the tail is block 1, so only the entry's
+            // edge argument is checked before the tail fails.
+            assert_eq!(work.instruction_operand_visits, 0);
+            assert!(work.terminator_operand_visits <= 2);
             assert!(work.validation_instruction_visits >= 4);
-            assert!(work.terminator_operand_visits <= work.fact_solves * PHIS);
         });
     }
 
@@ -8454,6 +8476,328 @@ mod tests {
         assert!(
             error.to_string().contains("consumes") && error.to_string().contains("already dropped")
         );
+    }
+
+    // Each owner-root error variant keeps its exact message and location now
+    // that the fact checks indexed events (RUE-2365).
+    struct OwnerRootFixture {
+        cfg: Cfg,
+        entry: BlockId,
+        owner: Type,
+        owner_id: StructId,
+        pool: FrozenTypeInternPool,
+    }
+
+    /// A function whose entry makes slot 0 a live, initialized owner. It
+    /// returns the owner when `returns_owner` is set, and unit otherwise.
+    fn owner_root_fixture(name: &str, returns_owner: bool) -> OwnerRootFixture {
+        let types = TypeInternPool::new();
+        let interner = ThreadedRodeo::default();
+        let owner = register_nonzero_droppable_struct(&types, &interner, name);
+        let owner_id = match owner.kind() {
+            TypeKind::Struct(id) => id,
+            _ => unreachable!(),
+        };
+        let pool = types.freeze();
+        let return_type = if returns_owner { owner } else { Type::UNIT };
+        let mut cfg = Cfg::new(return_type, 1, 0, name.to_string(), vec![]);
+        let entry = cfg.new_block();
+        cfg.entry = entry;
+        push(
+            &mut cfg,
+            entry,
+            CfgInstData::StorageLive {
+                slot: 0,
+                local_ty: owner,
+            },
+            Type::UNIT,
+        );
+        let init = init_nonzero_owner(&mut cfg, entry, owner, 1);
+        push(
+            &mut cfg,
+            entry,
+            CfgInstData::Alloc { slot: 0, init },
+            Type::UNIT,
+        );
+        OwnerRootFixture {
+            cfg,
+            entry,
+            owner,
+            owner_id,
+            pool,
+        }
+    }
+
+    fn drop_slot_zero(cfg: &mut Cfg, block: BlockId, owner: Type) {
+        let dropped = push(cfg, block, CfgInstData::Load { slot: 0 }, owner);
+        push(cfg, block, CfgInstData::Drop { value: dropped }, Type::UNIT);
+    }
+
+    fn slot_zero_root(owner: Type) -> String {
+        format!("{:?}", super::OwnerRoot::Local { slot: 0, ty: owner })
+    }
+
+    #[test]
+    fn owner_root_reports_read_through_consumed_root() {
+        let OwnerRootFixture {
+            mut cfg,
+            entry,
+            owner,
+            owner_id,
+            pool,
+        } = owner_root_fixture("ReadThroughOwner", false);
+        drop_slot_zero(&mut cfg, entry, owner);
+        let place = cfg
+            .make_place(
+                PlaceBase::Local(0),
+                owner,
+                [Projection::Field {
+                    struct_id: owner_id,
+                    field_index: 0,
+                }],
+            )
+            .unwrap();
+        let read = push(&mut cfg, entry, CfgInstData::PlaceRead { place }, Type::I64);
+        push(
+            &mut cfg,
+            entry,
+            CfgInstData::StorageDead {
+                slot: 0,
+                local_ty: owner,
+            },
+            Type::UNIT,
+        );
+        cfg.set_terminator(entry, Terminator::Return { value: None });
+
+        let error = cfg.finish(&pool).unwrap_err();
+        assert_eq!(
+            error.location(),
+            CfgVerificationLocation::Instruction {
+                block: entry,
+                value: read,
+            }
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "instruction {read} in block {entry} reads through already-consumed owner root {}",
+                slot_zero_root(owner)
+            )
+        );
+    }
+
+    #[test]
+    fn owner_root_reports_drop_of_consumed_root() {
+        let OwnerRootFixture {
+            mut cfg,
+            entry,
+            owner,
+            pool,
+            ..
+        } = owner_root_fixture("DropConsumedOwner", false);
+        // Both loads read the fresh root; the second Drop consumes it again.
+        let stale = push(&mut cfg, entry, CfgInstData::Load { slot: 0 }, owner);
+        drop_slot_zero(&mut cfg, entry, owner);
+        let second = push(
+            &mut cfg,
+            entry,
+            CfgInstData::Drop { value: stale },
+            Type::UNIT,
+        );
+        push(
+            &mut cfg,
+            entry,
+            CfgInstData::StorageDead {
+                slot: 0,
+                local_ty: owner,
+            },
+            Type::UNIT,
+        );
+        cfg.set_terminator(entry, Terminator::Return { value: None });
+
+        let error = cfg.finish(&pool).unwrap_err();
+        assert_eq!(
+            error.location(),
+            CfgVerificationLocation::Instruction {
+                block: entry,
+                value: second,
+            }
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "Drop instruction {second} in block {entry} consumes already-consumed owner root {}",
+                slot_zero_root(owner)
+            )
+        );
+    }
+
+    #[test]
+    fn owner_root_reports_terminator_carrying_consumed_root() {
+        let OwnerRootFixture {
+            mut cfg,
+            entry,
+            owner,
+            pool,
+            ..
+        } = owner_root_fixture("ReturnConsumedOwner", true);
+        let stale = push(&mut cfg, entry, CfgInstData::Load { slot: 0 }, owner);
+        drop_slot_zero(&mut cfg, entry, owner);
+        push(
+            &mut cfg,
+            entry,
+            CfgInstData::StorageDead {
+                slot: 0,
+                local_ty: owner,
+            },
+            Type::UNIT,
+        );
+        cfg.set_terminator(entry, Terminator::Return { value: Some(stale) });
+
+        let error = cfg.finish(&pool).unwrap_err();
+        assert_eq!(
+            error.location(),
+            CfgVerificationLocation::Terminator { block: entry }
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "return value {stale} in terminator of block {entry} carries already-consumed owner root {}",
+                slot_zero_root(owner)
+            )
+        );
+    }
+
+    #[test]
+    fn owner_root_reports_block_parameter_carrying_consumed_root() {
+        let OwnerRootFixture {
+            mut cfg,
+            entry,
+            owner,
+            pool,
+            ..
+        } = owner_root_fixture("ParameterConsumedOwner", false);
+        // header(p) loops through a body that drops the slot and passes p
+        // back. The header precedes the body in block order, so its
+        // parameter is the first consumed occurrence validation reaches.
+        let header = cfg.new_block();
+        let body = cfg.new_block();
+        let exit = cfg.new_block();
+        let parameter = cfg.add_block_param(header, owner);
+        let initial = push(&mut cfg, entry, CfgInstData::Load { slot: 0 }, owner);
+        cfg.set_goto(entry, header, [initial]);
+        let cond = push(&mut cfg, header, CfgInstData::BoolConst(true), Type::BOOL);
+        cfg.set_branch(header, cond, body, [], exit, []);
+        drop_slot_zero(&mut cfg, body, owner);
+        cfg.set_goto(body, header, [parameter]);
+        push(
+            &mut cfg,
+            exit,
+            CfgInstData::StorageDead {
+                slot: 0,
+                local_ty: owner,
+            },
+            Type::UNIT,
+        );
+        cfg.set_terminator(exit, Terminator::Return { value: None });
+
+        let error = cfg.finish(&pool).unwrap_err();
+        assert_eq!(error.location(), CfgVerificationLocation::Artifact);
+        assert_eq!(
+            error.message,
+            format!(
+                "block parameter {parameter} in block {header} carries already-consumed owner root {}",
+                slot_zero_root(owner)
+            )
+        );
+    }
+
+    #[test]
+    fn owner_root_events_scale_with_relevant_events_in_branchy_body() {
+        // Each owner gets its own diamond: a branch whose then arm drops the
+        // owner and whose else arm drops it too, joined before the next
+        // owner. Index construction and event visits stay linear in the
+        // body; the per-root solve over the blocks is not counted here.
+        for count in [16usize, 32, 64, 128] {
+            let types = TypeInternPool::new();
+            let interner = ThreadedRodeo::default();
+            let owner =
+                register_nonzero_droppable_struct(&types, &interner, "BranchyOwnerRootOwner");
+            let pool = types.freeze();
+            let mut cfg = Cfg::new(
+                Type::UNIT,
+                count as u32,
+                1,
+                "branchy_owner_roots".to_string(),
+                vec![false],
+            );
+            let mut current = cfg.new_block();
+            cfg.entry = current;
+            let mut items = 0usize;
+            for slot in 0..count as u32 {
+                push(
+                    &mut cfg,
+                    current,
+                    CfgInstData::StorageLive {
+                        slot,
+                        local_ty: owner,
+                    },
+                    Type::UNIT,
+                );
+                let init = init_nonzero_owner(&mut cfg, current, owner, slot as i64);
+                push(
+                    &mut cfg,
+                    current,
+                    CfgInstData::Alloc { slot, init },
+                    Type::UNIT,
+                );
+                let cond = push(
+                    &mut cfg,
+                    current,
+                    CfgInstData::Param { index: 0 },
+                    Type::BOOL,
+                );
+                let then_arm = cfg.new_block();
+                let else_arm = cfg.new_block();
+                let join = cfg.new_block();
+                cfg.set_branch(current, cond, then_arm, [], else_arm, []);
+                for arm in [then_arm, else_arm] {
+                    let loaded = push(&mut cfg, arm, CfgInstData::Load { slot }, owner);
+                    push(
+                        &mut cfg,
+                        arm,
+                        CfgInstData::Drop { value: loaded },
+                        Type::UNIT,
+                    );
+                    cfg.set_goto(arm, join, []);
+                }
+                push(
+                    &mut cfg,
+                    join,
+                    CfgInstData::StorageDead {
+                        slot,
+                        local_ty: owner,
+                    },
+                    Type::UNIT,
+                );
+                // Six instructions and a terminator before the arms, two
+                // instructions and a terminator in each arm.
+                items += 13;
+                current = join;
+            }
+            cfg.set_terminator(current, Terminator::Return { value: None });
+
+            super::SEMANTIC_WORK.with(|work| *work.borrow_mut() = Default::default());
+            cfg.finish(&pool).unwrap();
+            super::SEMANTIC_WORK.with(|work| {
+                let work = *work.borrow();
+                assert!(
+                    work.owner_root_event_visits <= items * 4,
+                    "count={count}, items={items}, owner-root visits={}, work={work:?}",
+                    work.owner_root_event_visits
+                );
+            });
+        }
     }
 
     /// Value defined in a loop header, dropped in the body, then dropped again
