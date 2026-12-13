@@ -1033,12 +1033,13 @@ impl BodyTransactionEvaluator {
                                 Ok(_),
                                 Ok(produced_anonymous_nominals),
                                 Ok(transfer_requirements),
-                            ) => {
+                            ) if ordinary_anchor_origin.is_some() => {
                                 collect_published_body_references(&body, &mut references);
                                 crate::body_query::BodyTransaction::Success {
                                     body: Arc::new(crate::body_query::CanonicalBody::Ordinary {
                                         owner: definition.clone(),
-                                        anchor_origin: ordinary_anchor_origin,
+                                        anchor_origin: ordinary_anchor_origin
+                                            .expect("guarded by the match arm"),
                                         body,
                                     }),
                                     references: crate::body_query::BodyReferences(
@@ -1052,6 +1053,19 @@ impl BodyTransactionEvaluator {
                                         crate::body_query::BodyLookupObservations::default(),
                                 }
                             }
+                            (Ok(_), Ok(_), Ok(_), Ok(_)) => crate::body_query::BodyTransaction::DeterministicFailure {
+                                    diagnostic_basis: None,
+                                    errors: crate::CompileErrors::from(
+                                        crate::CompileError::without_span(
+                                            rue_error::ErrorKind::OutputPublication(
+                                                "provider body instruction lies outside its located body".to_owned(),
+                                            ),
+                                        ),
+                                    ),
+                                    references: crate::body_query::BodyReferences(Arc::from([])),
+                                    lookup_observations:
+                                        crate::body_query::BodyLookupObservations::default(),
+                                },
                             (Err(failure), _, _, _) => {
                                 crate::body_query::BodyTransaction::DeterministicFailure {
                                     diagnostic_basis: None,
@@ -1427,7 +1441,7 @@ impl BodyTransactionEvaluator {
                                 Ok(nested),
                                 Ok(locally_produced),
                                 Ok(transfer_requirements),
-                            ) => {
+                            ) if specialized_anchor_origin.is_some() => {
                                 // The durable comptime projection is the
                                 // authoritative producer fact for an
                                 // anonymous type constructor. Specialized AIR
@@ -1507,7 +1521,8 @@ impl BodyTransactionEvaluator {
                                         body: Arc::new(
                                             crate::body_query::CanonicalBody::Specialization {
                                                 identity,
-                                                anchor_origin: specialized_anchor_origin,
+                                                anchor_origin: specialized_anchor_origin
+                                                    .expect("guarded by the match arm"),
                                                 body,
                                                 dependencies: dependencies.into(),
                                                 dependency_boundary_complete: analyzed
@@ -1530,6 +1545,19 @@ impl BodyTransactionEvaluator {
                                     }
                                 }
                             }
+                            (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => crate::body_query::BodyTransaction::DeterministicFailure {
+                                    diagnostic_basis: None,
+                                    errors: crate::CompileErrors::from(
+                                        crate::CompileError::without_span(
+                                            rue_error::ErrorKind::OutputPublication(
+                                                "provider specialization body instruction lies outside its located body".to_owned(),
+                                            ),
+                                        ),
+                                    ),
+                                    references: crate::body_query::BodyReferences(Arc::from([])),
+                                    lookup_observations:
+                                        crate::body_query::BodyLookupObservations::default(),
+                                },
                             _ => crate::body_query::BodyTransaction::DeterministicFailure {
                                 diagnostic_basis: None,
                                 errors: crate::CompileErrors::from(
@@ -2278,22 +2306,17 @@ impl RevisionedQueryDatabase {
 }
 
 /// `body_span`'s start relative to `source`'s body start: the anchor origin a
-/// transaction records. The body instruction always lies inside the located
-/// body; anything else is reported as a zero origin and asserted in debug
-/// builds.
+/// transaction records. `None` when the body instruction does not lie inside
+/// the located body; the transaction then refuses to publish, as the
+/// anonymous path does for its `body_anchor`.
 fn relative_anchor_origin(
     body_span: rue_span::Span,
     source: &crate::body_query::BodySourceLocator,
-) -> u32 {
-    let origin = body_span
-        .start
-        .checked_sub(source.body_start)
-        .filter(|_| body_span.file_id == source.file_id && body_span.end <= source.body_end);
-    debug_assert!(
-        origin.is_some(),
-        "body instruction span {body_span:?} lies outside its located body {}..{}",
-        source.body_start,
-        source.body_end
-    );
-    origin.unwrap_or(0)
+) -> Option<u32> {
+    body_span.start.checked_sub(source.body_start).filter(|_| {
+        body_span.file_id == source.file_id
+            && body_span.start <= body_span.end
+            && body_span.end <= source.body_end
+    })
 }
+
