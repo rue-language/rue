@@ -61,6 +61,45 @@ enum RequestPhase {
 }
 
 type Requests = Arc<Mutex<HashMap<String, Arc<RequestControl>>>>;
+
+thread_local! {
+    /// The id of the request this worker thread is handling.
+    static CURRENT_REQUEST: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The workspace builds with `panic = "abort"`, so a panic in any request
+/// ends the server. Before it does, answer the panicking request with an
+/// error, so the client is not left waiting, and stop every in-flight
+/// request's child process, so none outlives the server.
+fn install_panic_hook(output: Output, requests: Requests) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_owned());
+        if let Some(id) = CURRENT_REQUEST.with(|current| current.borrow().clone())
+            && let Ok(mut output) = output.try_lock()
+        {
+            let response = rpc_error(
+                id,
+                INTERNAL_ERROR,
+                format!("rue-mcp panicked while handling this request and is exiting: {message}"),
+            );
+            let _ = serde_json::to_writer(&mut *output, &response);
+            let _ = output.write_all(b"\n");
+            let _ = output.flush();
+        }
+        if let Ok(active) = requests.try_lock() {
+            for control in active.values() {
+                cancel_control(control);
+            }
+        }
+        default(info);
+    }));
+}
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
 enum IncomingMessage {
@@ -75,6 +114,7 @@ fn main() {
     let shutting_down = Arc::new(AtomicBool::new(false));
     let mut workers = Vec::new();
     let mut input = io::stdin().lock();
+    install_panic_hook(Arc::clone(&output), Arc::clone(&requests));
 
     loop {
         reap_finished(&mut workers);
@@ -178,6 +218,8 @@ fn main() {
         let requests = Arc::clone(&requests);
         let shutting_down = Arc::clone(&shutting_down);
         workers.push(thread::spawn(move || {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            CURRENT_REQUEST.with(|current| *current.borrow_mut() = Some(id));
             dispatch(message, output, control, shutting_down);
             requests
                 .lock()
@@ -262,6 +304,14 @@ fn dispatch(
             "server/discover" => rpc_result(id, discover_result()),
             "tools/list" => rpc_result(id, tools_result()),
             "tools/call" => {
+                // Debug builds only: lets the protocol test exercise the
+                // panic hook.
+                if cfg!(debug_assertions)
+                    && env::var("RUE_MCP_TEST_PANIC_TOOL").ok().as_deref()
+                        == request.pointer("/params/name").and_then(Value::as_str)
+                {
+                    panic!("RUE_MCP_TEST_PANIC_TOOL");
+                }
                 let result = call_tool(&request, id.clone(), &control, &shutting_down);
                 // A cancelled request is no longer awaited by its sender. MCP
                 // 2026-07-28 forbids any later response for that request.

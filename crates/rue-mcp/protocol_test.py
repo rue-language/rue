@@ -758,6 +758,37 @@ def baseline_error_tests(process, directory):
     assert result["checked"] == "full" and result["committed"] is True, result
 
 
+PATTERN_SOURCE = """fn wrap(x: i32) -> i32 {
+    x + 1
+}
+
+fn main() -> i32 {
+    let a = 2;
+    let __rue_hole_0 = 3;
+    wrap(a) + wrap(__rue_hole_0) + a + __rue_hole_0
+}
+"""
+
+
+def pattern_tests(process, directory):
+    """find/rewrite pattern parsing and rendering edge cases."""
+    root = str(write_program(directory, "patterns", {"main.rue": PATTERN_SOURCE}) / "main.rue")
+
+    def find(request_id, pattern):
+        return program_call(process, request_id, "find", {"root": root, "rules": [{"pattern": pattern}]})
+
+    # The placeholder spelling written in a pattern is ordinary text: it
+    # neither panics the server nor stands for a hole.
+    result = find("placeholder-out-of-range", "wrap(__rue_hole_7)")
+    assert result["count"] == 0, result
+    result = find("placeholder-literal", "wrap(__rue_hole_0)")
+    assert result["count"] == 1, result
+    result = find("placeholder-with-hole", "$x + __rue_hole_0")
+    assert result["count"] == 1, result
+    holes = next(iter(result["matches"].values()))[0][-1]
+    assert holes == {"x": "wrap(a) + wrap(__rue_hole_0) + a"}, holes
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -765,13 +796,27 @@ def program_tool_tests():
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
         baseline_error_tests(process, directory)
+        pattern_tests(process, directory)
         std_copy_tests(directory)
     close(process)
+
+
+def panic_response_test():
+    """A panicking request is answered with an error before the server exits."""
+    process = server({"RUE_MCP_TEST_PANIC_TOOL": "find"})
+    send(process, tool_call("panics", "find", {"root": "unused.rue", "rules": [{"pattern": "f()"}]}))
+    response = receive_id(process, "panics")
+    assert_rpc_error(response, -32603)
+    assert "panicked" in response["error"]["message"], response
+    process.stdin.close()
+    assert process.wait(timeout=10) != 0
+    process.stderr.read()
 
 
 def main():
     protocol_and_real_producer_tests()
     program_tool_tests()
+    panic_response_test()
     cancellation_and_cleanup_tests()
     output_limit_test()
 
