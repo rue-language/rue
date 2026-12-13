@@ -1,0 +1,462 @@
+// Transform a UTF-8 CSV table with named columns into compact JSON Lines.
+// An invalid table produces just a diagnostic, even if the last row fails.
+
+// [start, end) excludes the surrounding quotes, keeps doubled quotes and
+// points into the immutable input. next skips the comma or line ending.
+struct Cell {
+    start: u64, end: u64, stop: u64, next: u64, more: u64 <= 1
+}
+
+enum Field {
+    Found(Cell), StrayQuote(u64), UnclosedQuote(u64), AfterQuote(u64)
+}
+
+struct Key {
+    at: u64, start: u64, end: u64, overhead: u64 <= 67108871
+}
+
+enum Table {
+    Ready(u64), StrayQuote(u64), UnclosedQuote(u64), AfterQuote(u64),
+    EmptyKey(u64), DuplicateKey(u64), TooFew(u64), TooMany(u64), TooLarge(u64)
+}
+
+// 0 means no Unicode scalar can start here. For widths 3 and 4 the
+// remaining continuation bytes are checked separately by utf8_end.
+fn utf8_width(first: u64, second: u64) -> u64 no_panic
+    requires first <= 255 requires second <= 255 ensures result <= 4
+{
+    if first < 128 { return 1; }
+    if first < 194 { return 0; }
+    if second < 128 { return 0; }
+    if second > 191 { return 0; }
+    if first < 224 { return 2; }
+    if first == 224 { return if second < 160 { 0 } else { 3 }; }
+    if first == 237 { return if second >= 160 { 0 } else { 3 }; }
+    if first < 240 { return 3; }
+    if first == 240 { return if second < 144 { 0 } else { 4 }; }
+    if first == 244 { return if second >= 144 { 0 } else { 4 }; }
+    if first < 244 { 4 } else { 0 }
+}
+
+fn continuation(b: u64) -> u64 no_panic ensures result <= 1 {
+    if b < 128 { return 0; }
+    if b <= 191 { 1 } else { 0 }
+}
+
+// Return the first byte of the first malformed sequence, or input.len().
+fn utf8_end(borrow input: [u64], i: u64) -> u64 no_panic {
+    if i >= input.len() { return i; }
+    let first = input[i];
+    if first < 128 { return utf8_end(borrow input, i + 1); }
+    if first > 255 { return i; }
+    let left = input.len() - i;
+    if left < 2 { return i; }
+    let second = input[i + 1];
+    if second > 255 { return i; }
+    let n = utf8_width(first, second);
+    if n == 0 { return i; }
+    if n == 2 { return utf8_end(borrow input, i + 2); }
+    if left < 3 { return i; }
+    if continuation(input[i + 2]) == 0 { return i; }
+    if n == 3 { return utf8_end(borrow input, i + 3); }
+    if left < 4 { return i; }
+    if continuation(input[i + 3]) == 0 { return i; }
+    utf8_end(borrow input, i + 4)
+}
+
+fn skip_bom(borrow input: [u64]) -> u64 no_panic ensures result <= 3 {
+    if input.len() < 3 { return 0; }
+    if input[0] != 239 { return 0; }
+    if input[1] != 187 { return 0; }
+    if input[2] == 191 { 3 } else { 0 }
+}
+
+// States: 0 at field start, 1 plain, 2 quoted, 3 after a quote.
+// Actions: 4 complete, 5 stray quote, 6 text after quote, 7 unterminated.
+// Byte 256 stands for EOF. Only doubled quotes resume a quoted field.
+fn transition(state: u64, b: u64) -> u64 no_panic
+    requires state <= 3 requires b <= 256 ensures result <= 7
+{
+    if b == 34 {
+        return if state == 1 { 5 } else { if state == 2 { 3 } else { 2 } };
+    }
+    if state == 2 { return if b == 256 { 7 } else { 2 }; }
+    if b == 44 { return 4; }
+    if b == 10 { return 4; }
+    if b == 13 { return 4; }
+    if b == 256 { return 4; }
+    if state == 3 { 6 } else { 1 }
+}
+
+fn after_separator(borrow input: [u64], i: u64) -> u64 no_panic {
+    if i >= input.len() { return i; }
+    if input[i] != 13 { return i + 1; }
+    if input.len() - i < 2 { return i + 1; }
+    if input[i + 1] == 10 { i + 2 } else { i + 1 }
+}
+
+fn scan(borrow input: [u64], start: u64, i: u64, state: u64) -> Field no_panic
+    requires state <= 3
+{
+    let b = if i >= input.len() { 256 } else { input[i] };
+    if b > 256 { return Field.AfterQuote(i); }
+    let action = transition(state, b);
+    if action == 7 { return Field.UnclosedQuote(i); }
+    if action == 6 { return Field.AfterQuote(i); }
+    if action == 5 { return Field.StrayQuote(i); }
+    if action == 4 {
+        return Field.Found(Cell {
+            start: start,
+            end: if state == 3 { if i > 0 { i - 1 } else { 0 } } else { i },
+            stop: i,
+            next: after_separator(borrow input, i),
+            more: if b == 44 { 1 } else { 0 }
+        });
+    }
+    if i >= input.len() { return Field.UnclosedQuote(i); }
+    let opening = if state == 0 { action } else { 0 };
+    let from = if opening == 2 { i + 1 } else { start };
+    scan(borrow input, from, i + 1, action)
+}
+
+// Return 0 to copy a byte, 'u' for a hex escape, or the suffix of a
+// two-byte JSON escape. Preserve the UTF-8 bytes of non-ASCII scalars.
+fn escape(b: u64) -> u64 no_panic requires b <= 255 ensures result <= 117 {
+    if b == 34 { return 34; }
+    if b == 92 { return 92; }
+    if b >= 32 { return 0; }
+    if b == 8 { return 98; }
+    if b == 9 { return 116; }
+    if b == 10 { return 110; }
+    if b == 12 { return 102; }
+    if b == 13 { return 114; }
+    117
+}
+
+fn advance(borrow input: [u64], i: u64) -> u64 no_panic {
+    if i >= input.len() { return i; }
+    if input[i] != 34 { return i + 1; }
+    if input.len() - i < 2 { return i + 1; }
+    i + 2
+}
+
+// Saturate one byte beyond 64 MiB. A wide header repeated over many
+// empty rows could otherwise produce terabytes from a 16 MiB input.
+fn measured(borrow input: [u64], i: u64, end: u64, size: u64) -> u64 no_panic
+    ensures result <= 67108865
+{
+    if size > 67108864 { return 67108865; }
+    if i >= end { return size; }
+    if i >= input.len() { return size; }
+    let b = input[i];
+    if b > 255 { return 67108865; }
+    let code = escape(b);
+    let width = if code == 0 { 1 } else { if code == 117 { 6 } else { 2 } };
+    measured(borrow input, advance(borrow input, i), end, size + width)
+}
+
+fn header!(borrow input: [u64], inout keys: Buffer<Key>, inout slots: Buffer<u64>,
+           at: u64) -> Table no_panic {
+    match scan(borrow input, at, at, 0) {
+        Field.StrayQuote(i) => { Table.StrayQuote(i) },
+        Field.UnclosedQuote(i) => { Table.UnclosedQuote(i) },
+        Field.AfterQuote(i) => { Table.AfterQuote(i) },
+        Field.Found(c) => {
+            if c.start == c.end { Table.EmptyKey(at) } else {
+                // Four quotes, a colon and either an opening brace or comma.
+                let cost = measured(borrow input, c.start, c.end, 0) + 6;
+                keys.push!(Key { at: at, start: c.start, end: c.end, overhead: cost });
+                slots.push!(0);
+                slots.push!(0);
+                if c.more == 1 { header!(borrow input, inout keys, inout slots, c.next) }
+                else { distinct!(borrow input, borrow keys, inout slots, 0, c.next) }
+            }
+        }
+    }
+}
+
+// Removing just the outer quotes gives a unique spelling of every
+// decoded name. A literal quote can only be written as a doubled quote.
+fn hash(borrow input: [u64], i: u64, end: u64, h: u64) -> u64 no_panic
+    requires h < 4294967291 ensures result < 4294967291
+{
+    if i >= end { return h; }
+    if i >= input.len() { return h; }
+    let b = input[i];
+    if b > 255 { return h; }
+    hash(borrow input, i + 1, end, (h * 257 + b) % 4294967291)
+}
+
+fn equal(borrow input: [u64], a: u64, end_a: u64, b: u64, end_b: u64) -> u64 no_panic
+    ensures result <= 1
+{
+    if a >= end_a { return if b >= end_b { 1 } else { 0 }; }
+    if b >= end_b { return 0; }
+    if a >= input.len() { return 0; }
+    if b >= input.len() { return 0; }
+    if input[a] != input[b] { return 0; }
+    equal(borrow input, a + 1, end_a, b + 1, end_b)
+}
+
+// Open addressing at half load. Zero is free, nonzero slots store the
+// one-based position in keys. Always compare bytes on a collision.
+fn probe(borrow input: [u64], borrow keys: [Key], borrow slots: [u64],
+         key: Key, i: u64) -> u64 no_panic {
+    if i >= slots.len() { return slots.len(); }
+    let id = slots[i];
+    if id == 0 { return i; }
+    let index = id - 1;
+    if index >= keys.len() { return slots.len(); }
+    let other = keys[index];
+    if equal(borrow input, key.start, key.end, other.start, other.end) == 1 {
+        return slots.len();
+    }
+    let next = if i + 1 == slots.len() { 0 } else { i + 1 };
+    probe(borrow input, borrow keys, borrow slots, key, next)
+}
+
+fn distinct!(borrow input: [u64], borrow keys: [Key], inout slots: Buffer<u64>,
+             k: u64, rows: u64) -> Table no_panic {
+    if k >= keys.len() { return validate(borrow input, borrow keys, rows, rows, 0, 67108864); }
+    let key = keys[k];
+    let capacity = slots.len();
+    if capacity == 0 { return Table.DuplicateKey(key.at); }
+    // Scatter adjacent suffixes such as key10, key11 before reducing
+    // modulo the capacity, which is often a power of two.
+    let mixed = (hash(borrow input, key.start, key.end, 0) * 2654435761) % 4294967291;
+    let start = mixed % capacity;
+    let pos = probe(borrow input, borrow keys, borrow slots, key, start);
+    if pos >= slots.len() { return Table.DuplicateKey(key.at); }
+    slots.set!(pos, k + 1);
+    distinct!(borrow input, borrow keys, inout slots, k + 1, rows)
+}
+
+// Only end-of-file *between* records is a clean stop. After a comma,
+// even EOF means one more (empty) field. Charge the closing brace and LF
+// to the final field of each row. Retain no storage for data records.
+fn validate(borrow input: [u64], borrow keys: [Key], rows: u64, at: u64,
+            k: u64, left: u64) -> Table no_panic {
+    if k >= keys.len() { return Table.TooMany(at); }
+    let done = if k == 0 { at } else { 0 };
+    if done >= input.len() { return Table.Ready(rows); }
+    let key = keys[k];
+    match scan(borrow input, at, at, 0) {
+        Field.StrayQuote(i) => { Table.StrayQuote(i) },
+        Field.UnclosedQuote(i) => { Table.UnclosedQuote(i) },
+        Field.AfterQuote(i) => { Table.AfterQuote(i) },
+        Field.Found(c) => {
+            let size = measured(borrow input, c.start, c.end, 0) + key.overhead;
+            let cost = if c.more == 0 { size + 2 } else { size };
+            if cost > left { Table.TooLarge(at) } else {
+                if c.more == 1 {
+                    validate(borrow input, borrow keys, rows, c.next, k + 1, left - cost)
+                } else {
+                    if k + 1 != keys.len() { Table.TooFew(c.stop) } else {
+                        validate(borrow input, borrow keys, rows, c.next, 0, left - cost)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hex_digit(n: u64) -> u64 no_panic requires n < 16 ensures result <= 102 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn string!(borrow out: Console, borrow input: [u64], i: u64, end: u64) -> u64 no_panic
+    ensures result <= 1
+{
+    if i >= end { return 0; }
+    if i >= input.len() { return 1; }
+    let b = input[i];
+    if b > 255 { return 1; }
+    let code = escape(b);
+    let written = if code == 0 { out.write!(b); 1 } else {
+        if code == 117 {
+            out.write!("\\u00");
+            out.write!(hex_digit(b / 16));
+            out.write!(hex_digit(b % 16));
+            6
+        } else {
+            out.write!(92);
+            out.write!(code);
+            2
+        }
+    };
+    string!(borrow out, borrow input, advance(borrow input, i), end)
+}
+
+fn pair!(borrow out: Console, borrow input: [u64], key: Key, c: Cell, k: u64) -> u64 no_panic
+    ensures result <= 1
+{
+    let prefix = if k == 0 { 123 } else { 44 };
+    out.write!(prefix);
+    out.write!(34);
+    if string!(borrow out, borrow input, key.start, key.end) != 0 { return 1; }
+    out.write!("\":\"");
+    if string!(borrow out, borrow input, c.start, c.end) != 0 { return 1; }
+    out.write!(34);
+    0
+}
+
+// Replay the same scanner over immutable, validated input. The only
+// failure arms here would indicate a mismatch between passes.
+fn emit!(borrow out: Console, borrow input: [u64], borrow keys: [Key],
+         at: u64, k: u64) -> u64 no_panic ensures result <= 1 {
+    if k >= keys.len() { return 1; }
+    let done = if k == 0 { at } else { 0 };
+    if done >= input.len() { return 0; }
+    let key = keys[k];
+    match scan(borrow input, at, at, 0) {
+        Field.StrayQuote(i) => { 1 },
+        Field.UnclosedQuote(i) => { 1 },
+        Field.AfterQuote(i) => { 1 },
+        Field.Found(c) => {
+            if pair!(borrow out, borrow input, key, c, k) != 0 { 1 } else {
+                if c.more == 1 {
+                    emit!(borrow out, borrow input, borrow keys, c.next, k + 1)
+                } else {
+                    out.write!("}\n");
+                    emit!(borrow out, borrow input, borrow keys, c.next, 0)
+                }
+            }
+        }
+    }
+}
+
+fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic ensures result <= 6 {
+    let bad = utf8_end(borrow input, 0);
+    if bad < input.len() {
+        out.write!("invalid UTF-8 at byte ");
+        out.print!(bad);
+        5
+    } else {
+        let mut keys: Buffer<Key> = [];
+        let mut slots: Buffer<u64> = [];
+        match header!(borrow input, inout keys, inout slots, skip_bom(borrow input)) {
+            Table.Ready(at) => { emit!(borrow out, borrow input, borrow keys, at, 0) },
+            Table.StrayQuote(i) => { out.write!("quote inside plain field at byte "); out.print!(i); 2 },
+            Table.UnclosedQuote(i) => { out.write!("unterminated quote at byte "); out.print!(i); 2 },
+            Table.AfterQuote(i) => { out.write!("text after closing quote at byte "); out.print!(i); 2 },
+            Table.EmptyKey(i) => { out.write!("empty header at byte "); out.print!(i); 3 },
+            Table.DuplicateKey(i) => { out.write!("duplicate header at byte "); out.print!(i); 3 },
+            Table.TooFew(i) => { out.write!("missing field at byte "); out.print!(i); 4 },
+            Table.TooMany(i) => { out.write!("extra field at byte "); out.print!(i); 4 },
+            Table.TooLarge(i) => { out.write!("output exceeds 64 MiB at byte "); out.print!(i); 6 }
+        }
+    }
+}
+
+// Compare the interval implementation with the scalar-value definition.
+// Reconstruct the candidate code point, using zero for trailing groups.
+// All Unicode cutoffs below align with the unknown groups.
+spec utf8_width {
+    fn utf8_width(lead: u64, trail: u64) -> u64 no_panic
+        requires lead <= 255 requires trail <= 255 ensures result <= 4
+    {
+        if lead / 128 == 0 { return 1; }
+        if trail / 64 != 2 { return 0; }
+        let low = trail % 64;
+        if lead / 32 == 6 {
+            return if (lead % 32) * 64 + low >= 128 { 2 } else { 0 };
+        }
+        if lead / 16 == 14 {
+            return three(((lead % 16) * 64 + low) * 64);
+        }
+        if lead / 8 != 30 { return 0; }
+        let scalar = ((lead % 8) * 64 + low) * 4096;
+        if scalar < 65536 { return 0; }
+        if scalar <= 1114111 { 4 } else { 0 }
+    }
+
+    fn three(scalar: u64) -> u64 no_panic ensures result <= 3 {
+        if scalar < 2048 { return 0; }
+        if scalar < 55296 { return 3; }
+        if scalar <= 57343 { 0 } else { 3 }
+    }
+}
+
+// Four rows for start, plain, quoted and after a closing quote.
+// Columns are ordinary text, quote, separator and end of input.
+spec transition {
+    fn transition(state: u64, byte: u64) -> u64 no_panic
+        requires state <= 3 requires byte <= 256 ensures result <= 7
+    {
+        let table: [u64] = [
+            1, 2, 4, 4,
+            1, 5, 4, 4,
+            2, 3, 2, 7,
+            6, 2, 4, 4
+        ];
+        table[state * 4 + column(byte)] % 8
+    }
+
+    fn column(b: u64) -> u64 no_panic ensures result <= 3 {
+        if b == 256 { return 3; }
+        if b == 34 { return 1; }
+        let delimiters: [u64] = [10, 13, 44];
+        if delimiters.count_where(|d| d == b) == 0 { 0 } else { 2 }
+    }
+}
+
+spec escape {
+    fn escape(b: u64) -> u64 no_panic requires b <= 255 ensures result <= 117 {
+        let controls: [u64] = [
+            117, 117, 117, 117, 117, 117, 117, 117,
+             98, 116, 110, 117, 102, 114, 117, 117,
+            117, 117, 117, 117, 117, 117, 117, 117,
+            117, 117, 117, 117, 117, 117, 117, 117
+        ];
+        if b < 32 { return controls[b] % 118; }
+        if b == 92 { return b; }
+        if b == 34 { b } else { 0 }
+    }
+}
+
+// Check the complete command on one-column tables containing NUL, tab,
+// LF, A and backslash. This reference splits lines and repeats the first
+// one as a key, without a CSV parser, lookup table or validation pass.
+spec main over [0, 9, 10, 65, 92] through 5 {
+    fn line_end(borrow input: [u64], i: u64) -> u64 no_panic {
+        if i >= input.len() { return i; }
+        if input[i] == 10 { return i; }
+        line_end(borrow input, i + 1)
+    }
+
+    fn text!(borrow out: Console, borrow input: [u64], i: u64, end: u64) -> u64 no_panic {
+        if i >= end { return 0; }
+        if i >= input.len() { return 0; }
+        let b = input[i];
+        let written = if b == 0 { out.write!("\\u0000"); 6 } else {
+            if b == 9 { out.write!("\\t"); 2 } else {
+                if b == 92 { out.write!("\\\\"); 2 } else { out.write!("A"); 1 }
+            }
+        };
+        text!(borrow out, borrow input, i + 1, end)
+    }
+
+    fn rows!(borrow out: Console, borrow input: [u64], key_end: u64, i: u64) -> u64 no_panic
+        ensures result == 0
+    {
+        if i >= input.len() { return 0; }
+        let end = line_end(borrow input, i);
+        out.write!("{\"");
+        let key = text!(borrow out, borrow input, 0, key_end);
+        out.write!("\":\"");
+        let value = text!(borrow out, borrow input, i, end);
+        out.write!("\"}\n");
+        if end >= input.len() { return 0; }
+        rows!(borrow out, borrow input, key_end, end + 1)
+    }
+
+    fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic ensures result <= 6 {
+        let end = line_end(borrow input, 0);
+        if end == 0 {
+            out.write!("empty header at byte 0\n");
+            3
+        } else {
+            if end >= input.len() { 0 } else { rows!(borrow out, borrow input, end, end + 1) }
+        }
+    }
+}

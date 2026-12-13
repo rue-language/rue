@@ -2,9 +2,11 @@
 
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
 
-The **[native compiler](native/README.md)** is written in experimental Rue. It checks its own contracts, emits x86-64 assembly and rebuilds itself byte for byte on Linux. It supports the experimental language in this guide. The original Rue language has a larger and different feature set.
+The **[native compiler](native/README.md)** is written in experimental Rue. It checks its own contracts, emits x86-64 ELF objects or assembly and rebuilds itself byte for byte on Linux. It supports the experimental language in this guide. The original Rue language has a larger and different feature set.
 
 The **seed frontend** is written in the repository's existing Rue language and built with the Rust compiler. Its two backends emit native assembly or ordinary Rue. The separate [C bootstrap](bootstrap/README.md) implements a smaller language and remains available as an independent comparison.
+
+The [CSV to JSON Lines application](applications/README.md) is a complete example of a filter with checked panic guarantees, typed errors and executable specifications. The [experiment log](EXPERIMENTS.md#direct-elf-and-a-larger-application) compares compiler paths on the same inputs.
 
 ## Try it
 
@@ -176,6 +178,26 @@ fn main() -> u64 no_panic ensures result <= 3 {
 The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be u64, a concrete record or an enum. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
 
 `count_where` visits every element once in order. Its scoped binding is visible only in the comparison. The predicate may capture surrounding values and call functions under the usual effect and panic rules. The count never exceeds the length. Indexing `xs[i]` checks the bound at runtime and aborts with status 101 on failure. In a `no_panic` function, use a guard such as `if i >= xs.len() { return 0; }` or an index known to fit a local array. A guard for a different view does not suffice.
+
+Save a length in an immutable binding to reuse it across checks. After a checked subtraction by a positive literal, the result is strictly below the original length. The rule also works after a buffer grows, since no operation can shrink it. A saved length never proves an upper bound on the current length of a mutable buffer.
+
+```rue
+fn last_or_zero(borrow xs:[u64])->u64 no_panic {
+    let n = xs.len();
+    if n == 0 { return 0; }
+    xs[n - 1]
+}
+```
+
+For multiplication the checker recognizes the usual unsigned limit test. The operands must be stable, such as immutable parameters or local fields. The condition must itself be safe. [The compiler](native/interval.ruex) uses this idiom to check product bounds.
+
+```rue
+fn saturating_product(x:u64, y:u64)->u64 no_panic {
+    if y == 0 { return 0; }
+    if x > 18446744073709551615 / y { return 18446744073709551615; }
+    x * y
+}
+```
 
 One postcondition can be relative to a named input slice. The checker proves `result <= xs.len()` for zero, lengths, counts and calls carrying the same guarantee. It follows immutable bindings and requires both branches to satisfy the promise. When the caller supplies a three-element array, the result has an upper bound of three. Summaries record the zero-based parameter position in `result_le_length_of`, excluding the console. The review command flags a removed bound or a change of the referenced argument.
 
@@ -354,16 +376,19 @@ The [native harness](stream_sweep.c) calls each program's `rue_stream` entry rep
 
 ## Rebuild the compiler
 
-Start with the seed from the quick start. The [native rebuild](rebuild.py) assembles and links three generations, compares their contract summaries and requires identical stage 2 and 3 assembly and executables. The second rebuild below uses only the newly built compiler for language processing.
+Start with the seed from the quick start. The [native rebuild](rebuild.py) checks each generation's contracts, compares generated code and requires identical stage 2 and 3 executables.
 
 ```sh
-python3 rebuild.py --frontend /tmp/ruex --out /tmp/rue-native
-python3 rebuild.py --frontend /tmp/rue-native/stage3 --out /tmp/rue-again
-python3 ruex.py --frontend /tmp/rue-native/stage3 verify samples/lines.ruex
-python3 ruex.py --frontend /tmp/rue-native/stage3 run samples/seconds.ruex --backend x64
+python3 rebuild.py --frontend /tmp/ruex --object --out /tmp/rue-native
+frontend=/tmp/rue-native/stage3
+python3 rebuild.py --frontend "$frontend" --object-seed --out /tmp/rue-again
+python3 ruex.py --frontend "$frontend" verify samples/lines.ruex --backend obj
+python3 ruex.py --frontend "$frontend" run samples/seconds.ruex --backend obj
 ```
 
-The last command prints 59. See [native/README.md](native/README.md) for the standalone compiler interface and trust boundary. Use `--backend x64` with a self-built frontend. Host lowering via `emit` remains a seed-only feature.
+The last command prints 59. With `--object` the seed generates assembly for the first compiler. The subsequent compilers generate ELF objects directly. With `--object-seed` a previous ELF-capable compiler can supply the first object too. Use the current seed when coming from a version without the new proof rules. Omit both switches to use the independent assembly path throughout.
+
+The self-built frontend accepts `--backend obj` and `--backend x64` for builds, runs and verification. The former uses `cc` for linking and `nm` for entry discovery on ordinary builds. Use `obj FILE` directly on [the standalone compiler](native/README.md) for binary output. The `host` backend and `emit` remain seed-only. With no `--frontend` the Python CLI bootstraps a temporary native compiler on demand for `obj`.
 
 ### Earlier C experiment
 

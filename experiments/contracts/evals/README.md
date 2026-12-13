@@ -138,3 +138,22 @@ python3 evals/specs.py --frontend /tmp/rue-native/stage3
 ```
 
 The self-built checker accepted 2,576 of 10,368 cursor programs. All 450,800 interpreter calls on accepted programs returned without a trap. The scanner matched 123,560 tokens on 1,087 inputs including 679 errors. The allocation checks, 20,118 division comparisons and six line-ending mutations also reproduced the earlier results. The compiler and seed share the intended language rules, which can themselves be wrong.
+
+## Direct object checks
+
+Run these commands with a rebuilt seed and its native compiler from the [guide](../README.md#rebuild-the-compiler).
+
+```sh
+python3 evals/conformance.py --frontend /tmp/ruex --object
+python3 evals/products.py --frontend /tmp/rue-native/stage3
+python3 evals/lookahead.py --frontend /tmp/rue-native/stage3 --snapshots
+python3 applications/evaluate.py --binary /tmp/csvjson --stress
+```
+
+The ELF self-build passed 206 tests. The native checker agreed with the seed on 429 accepted and 411 rejected programs. The corpus SHA-256 was `0808e3de0181a3815c01ff290cd2f8733050c697c1c9d4e94e7b4b397b3b8598`. The [object tests](../test_object.py) check deterministic emission without PATH, executable identity, ELF structure and stack permissions, sample behavior, panic output ordering, generic values spanning 17 words, specification transcripts and deliberate compiler defects.
+
+The [product probe](products.py) compiles the verifier's own interval code and exports a scalar test function through both native backends. It checks the error code and both result endpoints against Python integers for 134,404 input pairs per backend. The probe loads generated code into the Python process, so use a trusted compiler and source tree.
+
+The [saved-length sweep](lookahead.py) generated 1,776 new programs. Both compilers accepted 280. Each accepted set completed 49,000 concrete interpreter calls without a trap. The original cursor sweep again completed 450,800 calls. Finite runs can expose unsound acceptances and cannot establish soundness for every program.
+
+Build `/tmp/csvjson` using the [application instructions](../applications/README.md) before running its stress test. The application suite reports actual CLI behavior separately from finite specification sweeps.

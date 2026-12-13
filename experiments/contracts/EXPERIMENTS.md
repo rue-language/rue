@@ -181,3 +181,51 @@ An earlier 177,333-byte version before the diagnostic text landed measured 99.29
 **Decision.** Use direct assembly for the experimental self-build. Keep the earlier C generator as a cross-check for the subset it understands. Its toolchain cost is materially higher on the same source and it cannot compile the richer language. The adapter, test harnesses and system toolchain remain trusted. These runs establish neither production readiness nor the 250 ms release-quality Lattice target. They measure a different, much smaller input and an unoptimized backend.
 
 **Next experiment.** Profile the cost of assembly and linking separately from language checking. Compare direct object emission on the same compiler and a larger application. Add a frozen third-party corpus of valid and invalid programs, and broaden the compiler's own panic guarantees before trusting it on unattended builds.
+
+## Direct ELF and a larger application
+
+**Decision.** Use direct ELF objects for the experimental Linux x86-64 self-build. Keep assembly as a readable second code generator and retain checks in generated programs. Both compile the same checked program and use the same calling convention. A shared error in parsing, verification or layout can still affect both.
+
+The [object path](native/README.md#direct-objects) builds the 255,193-byte compiler in 462 functions. Stages 1, 2 and 3 each emitted the same 194,288-byte object. Its assembly counterpart was 935,904 bytes. Stages 2 and 3 linked to identical executables. Starting again with the ELF-capable stage 3 also reproduced that executable.
+
+| Artifact | SHA-256 on the measurement host |
+| --- | --- |
+| Combined source | `507dd396847609cf31dfc1641ccfa94aaff9067f1c32919e9714a17c7228ac08` |
+| ELF object | `ead2474f691bb2b5327ceb6829857abd5c7772e952ce5a54c83d770db70c173a` |
+| Stage 3 executable | `916b31a0fcbc2ead742c7605b1e73bf81570cda4837afaf6c7b6e6afdf032303` |
+
+### Build cost
+
+Run `python3 bench.py --frontend /tmp/ruex --object` after bootstrapping the current seed. Each column is a separate run on the same host. Times are medians in ms ± median absolute deviation over 11 fresh processes after a warmup. The full builds alternate order and use the same stage 3 compiler, input file and cached C adapter. The harness checks the executable bytes outside the timer. It reads the toolchain's stdout via a pipe so Python timeout polling has less influence on link timings. Use the comparisons within this table for this version.
+
+| Operation | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Check only | 43.85 ± 4.15 | 35.24 ± 0.85 |
+| Through assembly emission | 70.62 ± 13.26 | 47.77 ± 3.29 |
+| Through object emission | 65.27 ± 9.13 | 55.39 ± 6.91 |
+| Assemble and link existing assembly | 79.83 ± 6.86 | 74.84 ± 3.89 |
+| Link existing object | 26.77 ± 3.53 | 23.91 ± 1.25 |
+| Full build via assembly | 127.13 ± 6.27 | 138.20 ± 11.68 |
+| Full build via object | 77.01 ± 2.47 | 92.60 ± 8.39 |
+| Object path, including rebuilding the adapter | 145.13 ± 8.81 | 151.10 ± 14.55 |
+
+The measured reduction in self-build time was 33–39% with a cached adapter. Object emission itself sometimes cost more than printing assembly. Skipping the assembler gave the consistent saving. Rebuilding the C adapter and linking still cost enough to matter. These runs exclude executable specification sweeps. The release-quality Lattice target remains untested.
+
+### What changed in the language
+
+Using Rue to implement the verifier exposed two recurring proof obligations. [The rules](native/PANIC.md) now track a captured length as a lower bound on the same collection and recognize an unsigned multiplication guarded by the quotient limit. That let us replace a split-word multiplication workaround with three lines. The compiler checks 198 `no_panic` functions including the verifier, name index, instruction encoding helpers and ELF serialization. Parsing and type resolution still need work. The [conformance suite](evals/README.md#direct-object-checks) also tests incorrect guards, malformed instructions and missing fixups.
+
+### Application check
+
+[CSV to JSON Lines](applications/README.md) is a 17,892-byte program with 21 checked production functions. Both native paths matched all 70,726 embedded cases and the 2,603 CLI comparisons. The small whole-filter domain leaves many interactions to the differential tests. The filter validates a table before producing JSON, gives byte offsets for errors and rejects output above 64 MiB.
+
+Run `python3 applications/benchmark.py --frontend /tmp/rue-native/stage3` with the ELF-capable compiler. The build includes linking a cached stream adapter. Each execution processes 10,000 quoted records in 220,009 input bytes and compares 370,000 output bytes with a known result. Timings include process launch and pipes with the same median and deviation convention as above.
+
+| Operation | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Build with assembly | 47.87 ± 9.52 | 33.89 ± 1.51 |
+| Build with ELF | 34.68 ± 2.42 | 34.61 ± 2.44 |
+| Run assembly build | 26.83 ± 6.68 | 21.53 ± 0.36 |
+| Run ELF build | 22.17 ± 2.60 | 23.36 ± 1.21 |
+
+There is no consistent speed advantage on the smaller application. The system link cost is a large fraction of either build. Next, test whether a reviewed external corpus and independent, adversarial changes to the whole-filter specification expose disagreements the current checks miss.
