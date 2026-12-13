@@ -371,49 +371,28 @@ fn check_in_overlay(
     let overlay_root = overlay
         .path()
         .join(root.strip_prefix(&base).unwrap_or(&root));
-    let mut host = open_host(&overlay_root.to_string_lossy())?;
-    let check = analyse(&mut host);
-    let overlay_dir = overlay.path().to_path_buf();
-    // A rename or signature change must not change what any other name means:
-    // every site resolved before the edit must resolve to the same
-    // declaration after it (ADR-0099 Phase 4).
-    if preserve_resolution
-        && check.is_ok()
-        && let Some(problem) = unknowable_tokens(analysis, introduced, changes)
-    {
-        return Err(Refusal::new(
-            "capture",
-            "the edit binds a name that existing code may already use; nothing was written",
-        )
-        .with(problem));
-    }
-    if preserve_resolution && let Ok(after) = &check {
-        let edits_by_path = changes
-            .iter()
-            .map(|(physical, _, _, edits)| {
-                let mut edits = edits.clone();
-                edits.sort_by_key(|edit| edit.start);
-                (
-                    std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
-                    edits,
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        if let Some(problem) =
-            resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path)
-        {
-            return Err(Refusal::new(
-                "capture",
-                "the edit changes what an existing name refers to; nothing was written",
-            )
-            .with(problem));
+    // A program the edit leaves unparseable is the edit's fault: report
+    // the syntax errors of the edited files, with their locations.
+    let check = match open_host(&overlay_root.to_string_lossy()) {
+        Ok(mut host) => analyse(&mut host),
+        Err(refusal) => {
+            let errors = edited
+                .iter()
+                .zip(changes)
+                .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
+                .collect::<Vec<_>>();
+            if !errors.is_empty() {
+                return Ok(errors);
+            }
+            Err(refusal)
         }
-    }
-    let after = match check {
+    };
+    let overlay_dir = overlay.path().to_path_buf();
+    let after = match &check {
         Ok(after) => diagnostic_keys(&after.rejected),
         Err(refusal) => {
             let mut keys = BTreeMap::new();
-            keys.insert(refusal.into_value().to_string(), 1);
+            keys.insert(refusal.clone().into_value().to_string(), 1);
             keys
         }
     };
@@ -426,7 +405,66 @@ fn check_in_overlay(
             std::iter::repeat_n(key.replace(&overlay_prefix, ""), extra)
         })
         .collect::<Vec<_>>();
+    // An edit that breaks compilation is reported by its diagnostics; the
+    // capture gate compares meanings only in a program that still compiles.
+    if !new_diagnostics.is_empty() || !preserve_resolution {
+        return Ok(new_diagnostics);
+    }
+    let Ok(after) = &check else {
+        return Ok(new_diagnostics);
+    };
+    // A rename or signature change must not change what any other name means:
+    // every site resolved before the edit must resolve to the same
+    // declaration after it (ADR-0099 Phase 4).
+    if let Some(problem) = unknowable_tokens(analysis, introduced, changes) {
+        return Err(Refusal::new(
+            "capture",
+            "the edit binds a name that existing code may already use; nothing was written",
+        )
+        .with(problem));
+    }
+    let edits_by_path = changes
+        .iter()
+        .map(|(physical, _, _, edits)| {
+            let mut edits = edits.clone();
+            edits.sort_by_key(|edit| edit.start);
+            (
+                std::fs::canonicalize(physical).unwrap_or_else(|_| physical.clone()),
+                edits,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if let Some(problem) = resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path) {
+        return Err(Refusal::new(
+            "capture",
+            "the edit changes what an existing name refers to; nothing was written",
+        )
+        .with(problem));
+    }
     Ok(new_diagnostics)
+}
+
+/// `path:line:column: E0000: message` for each syntax error in `text`.
+fn syntax_errors(path: &str, text: &str) -> Vec<String> {
+    let Ok((tokens, interner)) = rue_lexer::Lexer::new(text).tokenize() else {
+        return vec![format!("{path}: the edited file does not lex")];
+    };
+    let Err(errors) = rue_parser::Parser::new(tokens, interner).parse() else {
+        return Vec::new();
+    };
+    errors
+        .iter()
+        .take(10)
+        .map(|error| {
+            let offset = error
+                .span()
+                .map_or(0, |span| span.start as usize)
+                .min(text.len());
+            let line = text[..offset].matches('\n').count() + 1;
+            let column = offset - text[..offset].rfind('\n').map_or(0, |at| at + 1) + 1;
+            format!("{path}:{line}:{column}: {}: {error}", error.kind.code())
+        })
+        .collect()
 }
 
 /// A name an edit binds, and the source ranges (file, start, end, in the

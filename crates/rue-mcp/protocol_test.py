@@ -1018,7 +1018,8 @@ def change_signature_tests(process, directory):
     result = program_call(process, "signature-used", "change-signature", {
         "root": str(used), "changes": [{"name": "Holder::get", "params": [], "remove": ["a"]}],
     })
-    assert result["refused"] == "capture" and result["detail"]["problem"] == "no longer resolves", result
+    # It breaks compilation, which is what the result reports.
+    assert "refused" not in result and any("E0" in line for line in result["newDiagnostics"]), result
 
 
 def definition_tests(process, directory):
@@ -1179,6 +1180,24 @@ def grouping_context_tests(process, directory):
     assert "        (a + b);" in lines and "    let n = a * 2;" in lines, lines
 
 
+def edit_fault_tests(process, directory):
+    """An edit that breaks the program reports its own diagnostics."""
+    root = write_program(directory, "edit-fault", {"main.rue": GROUPING_SOURCE}) / "main.rue"
+    # The rewrite leaves the file unparseable: the result names where.
+    result = program_call(process, "edit-unparseable", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "m = $v;", "template": "m = = $v;"}],
+    })
+    assert len(result["newDiagnostics"]) >= 1, result
+    assert result["newDiagnostics"][0].split(":")[1:3] == ["10", "9"], result
+    result = program_call(process, "edit-unparseable-commit", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "m = $v;", "template": "m = = $v;"}], "commit": True,
+    })
+    assert result["refused"] == "new-diagnostics" and result["detail"]["diff"], result
+    assert root.read_text(encoding="utf-8") == GROUPING_SOURCE
+    result = program_call(process, "rename-wildcard", "rename", {"root": str(root), "name": "id", "newName": "_"})
+    assert result["refused"] == "bad-name", result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1194,6 +1213,7 @@ def program_tool_tests():
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
         grouping_context_tests(process, directory)
+        edit_fault_tests(process, directory)
         argument_validation_tests(process, directory)
         alias_name_tests(process, directory)
         change_signature_tests(process, directory)

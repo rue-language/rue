@@ -49,7 +49,7 @@ pub(crate) struct Program {
 }
 
 /// Structured refusal: a stable reason code and a human message.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Refusal {
     reason: &'static str,
     message: String,
@@ -1928,6 +1928,8 @@ fn valid_identifier(name: &str) -> bool {
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !rue_lexer::is_keyword(name)
+        // `_` is the wildcard, not a name.
+        && name != "_"
 }
 
 pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
