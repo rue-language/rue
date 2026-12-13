@@ -16,6 +16,7 @@ inductive Value where
   | buffer (id : Nat) (xs : Array Value)
   | input (xs : Array Value)
   | record (fields : List (String × Value))
+  | variant (tag : Nat) (owned : Bool) (payload : Option Value)
   deriving Repr
 
 mutual
@@ -24,6 +25,8 @@ mutual
     | .atom _ | .input _ => []
     | .buffer id xs => id :: elementIds xs.toList
     | .record fs => fieldIds fs
+    | .variant _ _ none => []
+    | .variant _ _ (some v) => v.ids
   def fieldIds : List (String × Value) → List Nat
     | [] => []
     | (_,v) :: rest => v.ids ++ fieldIds rest
@@ -31,6 +34,48 @@ mutual
     | [] => []
     | v :: rest => v.ids ++ elementIds rest
 end
+
+/- A nullary variant can still be affine. Its declaration determines
+transfer, while only its active payload contributes allocation IDs.
+This propagates through records containing such values. -/
+mutual
+  def Value.affine : Value → Bool
+    | .atom _ | .input _ => false
+    | .buffer .. => true
+    | .record fs => fieldsAffine fs
+    | .variant _ owned none => owned
+    | .variant _ owned (some v) => owned || v.affine
+  def fieldsAffine : List (String × Value) → Bool
+    | [] => false
+    | (_,v) :: rest => v.affine || fieldsAffine rest
+end
+
+mutual
+  theorem Value.plain_empty (v : Value) (plain : v.affine = false) : v.ids = [] := by
+    cases v with
+    | buffer => simp [Value.affine] at plain
+    | record fs => exact fields_plain_empty fs plain
+    | variant tag owned payload =>
+      cases payload with
+      | none => rfl
+      | some u =>
+        rw [Value.affine, Bool.or_eq_false_iff] at plain
+        exact u.plain_empty plain.2
+    | _ => rfl
+  theorem fields_plain_empty (fs : List (String × Value)) (plain : fieldsAffine fs = false) :
+      fieldIds fs = [] := by
+    cases fs with
+    | nil => rfl
+    | cons pair rest =>
+      obtain ⟨_,v⟩ := pair
+      rw [fieldsAffine, Bool.or_eq_false_iff] at plain
+      rw [fieldIds, v.plain_empty plain.1, fields_plain_empty rest plain.2, List.nil_append]
+end
+
+theorem Value.affine_of_ids {v : Value} (h : v.ids ≠ []) : v.affine = true := by
+  cases hp : v.affine with
+  | false => exact False.elim (h (v.plain_empty hp))
+  | true => rfl
 
 inductive Op where
   | add | sub | mul | div | rem | lt | le | gt | ge | eq | ne
@@ -42,6 +87,8 @@ inductive Instr where
   | copy (d x : String)
   | move (d x : String)
   | pack (d : String) (fields : List (String × String))
+  | variant (d : String) (tag : Nat) (owned : Bool) (src : Option String)
+  | dispatch (x : String) (arms : List (Nat × Option String × List Instr))
   | project (d x field : String)
   | len (d x : String)
   | read (d x i : String)
@@ -115,11 +162,11 @@ def atom (x : String) : Run Nat := do
   let .atom n := (← lookup x).val | throw (.invalid "expected scalar")
   return n
 
-/-- Value contexts transfer owners and snapshot scalars and plain records.
+/-- Value contexts transfer affine values and snapshot plain values.
 Borrowing a scalar permits returning a copy of it. -/
 def consume (x : String) : Run Value := do
   let c ← lookup x
-  if !c.val.ids.isEmpty then
+  if c.val.affine then
     if c.borrowed then throw (.invalid s!"consumed loan {x}")
     modify fun s => {s with locals := erase x s.locals}
   return c.val
@@ -237,19 +284,31 @@ def step (p : Program) (child : Block) (op : Instr) : Run (Option Value) := do
   | .new d => allocate d
   | .copy d x =>
     let v := (← lookup x).val
-    save d v (!v.ids.isEmpty)
+    save d v v.affine
   | .move d x => save d (← consume x)
   | .pack d fs =>
     let values ← fs.mapM fun (field, x) => do pure (field, ← consume x)
     save d (.record values)
+  | .variant d tag owned src =>
+    match src with
+    | some x => save d (.variant tag owned (some (← consume x)))
+    | none => save d (.variant tag owned none)
+  | .dispatch x arms =>
+    let .variant tag _ payload ← consume x | throw (.invalid "expected enum")
+    let some (binder, body) := arms.lookup tag | throw (.invalid "uncovered tag")
+    match payload, binder with
+    | some v, some d => save d v
+    | none, none => pure ()
+    | _, _ => throw (.invalid "wrong binder for payload")
+    return ← child body
   | .project d x field =>
     let .record fs := (← lookup x).val | throw (.invalid "expected record")
     let some v := fs.lookup field | throw (.invalid "unknown field")
-    save d v (!v.ids.isEmpty)
+    save d v v.affine
   | .len d x => save d (.atom (← contents x).size)
   | .read d x i =>
     let some v := (← contents x)[← atom i]? | throw .trap
-    save d v (!v.ids.isEmpty)
+    save d v v.affine
   | .remove d x i => removeElement d x (← atom i)
   | .bin d k x y => save d (.atom (← binary k (← atom x) (← atom y)))
   | .call d name args =>
@@ -426,6 +485,19 @@ theorem lookup_erased (x : String) (locals : Store) : (erase x locals).lookup x 
 def moved (s : State) (x d : String) (v : Value) : State :=
   {s with locals := (d, ⟨v,false⟩) :: erase d (erase x s.locals)}
 
+theorem consume_affine {s : State} {x : String} {v : Value}
+    (found : s.locals.lookup x = some ⟨v,false⟩) (owned : v.affine = true) :
+    consume x s = .ok v {s with locals := erase x s.locals} := by
+  simp [consume, lookup, Bind.bind, EStateM.bind, Pure.pure, EStateM.pure, get, getThe,
+    MonadStateOf.get, EStateM.get, modify, modifyGet, MonadStateOf.modifyGet,
+    EStateM.modifyGet, found, owned]
+
+theorem moved_no_source {x d : String} (fresh : x ≠ d) (s : State) (v : Value) :
+    (moved s x d v).locals.lookup x = none := by
+  have h : erase d (erase x s.locals) = erase x (erase d s.locals) := by
+    simp [erase, List.filter_filter, Bool.and_comm]
+  simp [moved, List.lookup_cons, beq_eq_false_iff_ne.mpr fresh, h, lookup_erased]
+
 /-- A successful whole-value transfer preserves every heap identity,
 updates the destination and makes the source inaccessible. -/
 theorem move_effect (p : Program) (child : Block) (s : State) (x d : String) (v : Value)
@@ -434,14 +506,11 @@ theorem move_effect (p : Program) (child : Block) (s : State) (x d : String) (v 
     step p child (.move d x) {s with fuel := s.fuel + 1} = .ok none (moved s x d v) ∧
     (moved s x d v).locals.lookup d = some ⟨v,false⟩ ∧
     (moved s x d v).locals.lookup x = none := by
-  refine ⟨?_, List.lookup_cons_self, ?_⟩
-  · simp [step, tick, consume, lookup, save, moved, Bind.bind, EStateM.bind, Pure.pure,
-      EStateM.pure, get, getThe, MonadStateOf.get, EStateM.get, modify, modifyGet,
-      MonadStateOf.modifyGet, EStateM.modifyGet, set, MonadStateOf.set, EStateM.set,
-      found, owner]
-  · have h : erase d (erase x s.locals) = erase x (erase d s.locals) := by
-      simp [erase, List.filter_filter, Bool.and_comm]
-    simp [moved, List.lookup_cons, beq_eq_false_iff_ne.mpr fresh, h, lookup_erased]
+  refine ⟨?_, List.lookup_cons_self, moved_no_source fresh s v⟩
+  simp only [step, tick, Bind.bind, EStateM.bind, get, getThe, MonadStateOf.get,
+    EStateM.get, set, MonadStateOf.set, EStateM.set,
+    consume_affine found (Value.affine_of_ids owner)]
+  rfl
 
 /-- A return in a branch or a loop body skips the remaining instructions
 of the block. In particular they cannot emit output or run cleanup twice. -/

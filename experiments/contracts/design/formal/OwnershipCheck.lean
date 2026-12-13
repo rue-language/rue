@@ -24,34 +24,10 @@ structure Signature where
   params : List Param
   result : String
 
-structure Types where
-  scalars : List String := ["u64", "bool"]
-  fields : List (String × List (String × String)) := []
-  owners : List String := []
+open RueWire (buffer slice inner)
+
+structure Types extends RueWire.Schema where
   functions : List (String × Signature) := []
-
-def buffer (t : String) : Bool := t.startsWith "Buffer<" && t.endsWith ">"
-def slice (t : String) : Bool := t.startsWith "[" && t.endsWith "]"
-
-def inner (t : String) : String :=
-  ((t.drop (if buffer t then 7 else 1)).dropEnd 1).toString
-
-def Types.owner (g : Types) (t : String) : Bool := buffer t || g.owners.contains t
-
-/-- Peel just the buffer constructors. Only the outermost type of a
-borrow can be a slice, and every named element must already be declared.
-The size of the input spelling bounds the number of constructors. -/
-def Types.valueType (g : Types) : Nat → String → Bool
-  | 0, _ => false
-  | fuel+1, t =>
-    if buffer t then g.valueType fuel (inner t)
-    else g.scalars.contains t || (g.fields.lookup t).isSome
-
-def Types.known (g : Types) (t : String) : Bool :=
-  g.valueType (t.length + 1) (if slice t then inner t else t)
-
-def typeName (n : String) : Bool :=
-  !n.isEmpty && n != "Buffer" && n.toList.all fun c => c.isAlphanum || c == '_'
 
 /-- Compare storage modes. The independent type checker handles numeric
 constraints. Only a matching buffer can stand in for a slice. -/
@@ -59,25 +35,6 @@ def Types.compatible (g : Types) (expected actual : String) : Bool :=
   expected == actual ||
     (g.scalars.contains expected && g.scalars.contains actual && expected != "bool" && actual != "bool") ||
     (slice expected && buffer actual && inner expected == inner actual)
-
-def declarations (program : Json) : Check Types := do
-  let mut g : Types := {}
-  for alias in ← (← program.getObjVal? "ranges").getArr? do
-    let #[.str n, _, _] ← alias.getArr? | throw "bad range"
-    if !typeName n || g.known n then throw s!"invalid or duplicate type {n}"
-    g := {g with scalars := n :: g.scalars}
-  for j in ← (← program.getObjVal? "types").getArr? do
-    let name ← (← j.getObjVal? "name").getStr?
-    if !typeName name || g.known name then throw s!"invalid or duplicate type {name}"
-    let fs ← (← (← j.getObjVal? "fields").getArr?).toList.mapM fun pair => do
-      let #[.str field, .str t] ← pair.getArr? | throw "bad field"
-      if !g.known t || slice t then throw s!"invalid field type {t}"
-      pure (field, t)
-    if !(decide (fs.map Prod.fst).Nodup) then throw s!"duplicate field in {name}"
-    let owns := fs.any (fun kv => g.owner kv.2)
-    g := {g with fields := (name, fs) :: g.fields,
-                 owners := if owns then name :: g.owners else g.owners}
-  return g
 
 def signature (g : Types) (j : Json) : Check Signature := do
   let ps ← (← (← j.getObjVal? "params").getArr?).toList.mapM fun p => do
@@ -102,8 +59,14 @@ inductive Mode where
   | owner
   | plain
   | iterator
+  | fixed
+  | payload
   | borrowed (root : String)
   deriving BEq
+
+def Mode.isOwner : Mode → Bool
+  | .owner | .payload => true
+  | _ => false
 
 structure Slot where
   ty : String
@@ -134,11 +97,11 @@ def Scope.loan (s : Scope) (x : String) : Check (Scope × String × List Action)
   let v ← s.lookup x
   let root := match v.mode with | .borrowed r => r | _ => x
   let reads := if root == x then s.reads else s.reads.insert x
-  let observes := if (← s.lookup root).mode == .owner then [Action.observe root] else []
+  let observes := if (← s.lookup root).mode.isOwner then [Action.observe root] else []
   return ({s with reads}, root, observes)
 
 def Scope.own (s : Scope) (x : String) : Check Unit := do
-  if (← s.lookup x).mode != .owner then throw s!"requires ownership of {x}"
+  if !(← s.lookup x).mode.isOwner then throw s!"requires ownership of {x}"
 
 def Scope.scalar (s : Scope) (c : Context) (x : String) : Check Unit := do
   if !c.scalars.contains (← s.lookup x).ty then throw s!"expected scalar {x}"
@@ -148,8 +111,9 @@ def Scope.index (s : Scope) (c : Context) (x : String) : Check Unit := do
   if (← s.lookup x).ty == "bool" then throw s!"expected unsigned index {x}"
 
 def Scope.element (s : Scope) (x : String) (write := false) : Check String := do
-  let t := (← s.lookup x).ty
-  if write then s.own x
+  let slot ← s.lookup x
+  let t := slot.ty
+  if write && slot.mode != .owner then throw s!"expected writable owner {x}"
   if !buffer t && (write || !slice t) then throw s!"expected buffer {x}"
   return inner t
 
@@ -235,6 +199,38 @@ def insertElement (c : Context) (s : Scope) (x y : String) : Check Piece := do
 
 abbrev Child := Scope → List Instr → Check Piece
 
+/-- Exhaustiveness checks tags, independently of arm order. -/
+abbrev Arm := Nat × Option String × List Instr
+
+def covers (n : Nat) (arms : List Arm) : Bool :=
+  decide ((arms.map Prod.fst).Perm (List.range n))
+
+def fork (s : Scope) (l r : Piece) : Piece :=
+  ⟨join s l r, .fork l.flow r.flow, l.returned && r.returned⟩
+
+/-- A single-arm enum still creates a lexical scope. Every continuing
+arm must agree about live owners, as for a binary conditional. -/
+def branches (s : Scope) (first : Piece) : List Piece → Piece
+  | [] => {first with scope := join s first first}
+  | next :: rest => fork s first (branches s next rest)
+
+/-- Only the selected payload gets a fresh binding. An owned payload can
+move again or drop, but its binder gives no direct mutation permission. -/
+def arm (c : Context) (child : Child) (s : Scope)
+    (variants : List (String × Option String)) (a : Arm) : Check Piece := do
+  let (tag, binder, body) := a
+  let some (_, ty) := variants[tag]? | throw "unknown arm tag"
+  match binder, ty with
+  | none, none => child s body
+  | some d, some t =>
+    if (← c.typeOf d) != t then throw s!"invalid binder type {d}"
+    let owned := c.owner t
+    let env ← s.bind d t (if owned then .payload else .fixed)
+    let piece ← child env body
+    let issue := if owned then [Action.issue d] else []
+    return {piece with flow := .seq (.actions issue) piece.flow}
+  | _, _ => throw "wrong arm binder"
+
 def instruction (c : Context) (child : Child) (s : Scope) : Instr → Check Piece
   | .lit d _ => do return actions (← s.bindScalar c d)
   | .new d => do
@@ -260,6 +256,25 @@ def instruction (c : Context) (child : Child) (s : Scope) : Instr → Check Piec
       env := next
       takes := takes ++ xs
     store env c d ty takes
+  | .variant d tag owned src => do
+    let ty ← c.typeOf d
+    let some vs := c.sums.lookup ty | throw s!"unknown enum {ty}"
+    if c.owner ty != owned then throw s!"incorrect ownership for {ty}"
+    let some (_, payload) := vs[tag]? | throw "unknown variant tag"
+    match src, payload with
+    | none, none => store s c d ty []
+    | some x, some t =>
+      let (env, takes) ← s.consume c x t
+      store env c d ty takes
+    | _, _ => throw "wrong constructor arity"
+  | .dispatch x arms => do
+    let ty := (← s.lookup x).ty
+    let some vs := c.sums.lookup ty | throw s!"expected enum {x}"
+    if !covers vs.length arms then throw s!"missing or repeated arm for {ty}"
+    let (env, takes) ← s.consume c x ty
+    let first :: rest ← arms.mapM (arm c child env vs) | throw "empty match"
+    let piece := branches env first rest
+    return {piece with flow := .seq (.actions takes) piece.flow}
   | .project d x name => do
     let some fs := c.fields.lookup (← s.lookup x).ty | throw s!"expected record {x}"
     let some t := fs.lookup name | throw s!"unknown field {name}"
@@ -307,7 +322,7 @@ def instruction (c : Context) (child : Child) (s : Scope) : Instr → Check Piec
     s.scalar c x
     let left ← child s yes
     let right ← child s no
-    return ⟨join s left right, .fork left.flow right.flow, left.returned && right.returned⟩
+    return fork s left right
   | .loop i lo hi body => do
     s.index c lo
     s.index c hi
@@ -354,6 +369,8 @@ def blockWith (c : Context) : Nat → Option Scope → Child
       if current.returned then throw "instruction after return"
       let inherited := match i with
         | .branch .. => if pos + 1 == count then some boundary else none
+        -- Start cleanup *before* the payload binder, even for a non-final match.
+        | .dispatch .. => some (if pos + 1 == count then boundary else current.scope)
         | _ => none
       let next ← instruction c (blockWith c n inherited) current.scope i
       current := {next with flow := .seq current.flow next.flow}
@@ -375,13 +392,12 @@ def project (g : Types) (j : Json) (sig : Signature) : Check Flow := do
       let (next, xs) ← s.produce c p.name p.ty
       s := next
       issues := issues ++ xs
-  let schema := g.fields.map fun (name, fs) => (name, fs.map Prod.fst)
-  let code ← RueWire.block schema locals 256 (← j.getObjVal? "body")
+  let code ← RueWire.block g.toSchema locals 256 (← j.getObjVal? "body")
   let piece ← block c 256 s code
   return .seq (.actions issues) piece.flow
 
 def request (j : Json) : Check Unit := do
-  let mut g ← declarations j
+  let mut g : Types := {toSchema := ← RueWire.declarations j}
   for f in ← (← j.getObjVal? "functions").getArr? do
     let name ← (← f.getObjVal? "name").getStr?
     if (g.functions.lookup name).isSome then throw s!"duplicate function {name}"
@@ -453,7 +469,7 @@ theorem loan_root {s t : Scope} {d elem root nextRoot : String} {events : List A
 
 /-- An insertion or replacement that takes an owning element ends its
 binding and all loans of the moved value. -/
-private theorem consume_owner {s t : Scope} {c : Context} {x elem : String}
+theorem consume_owner {s t : Scope} {c : Context} {x elem : String}
     {events : List Action} (owned : c.owner elem = true)
     (ok : s.consume c x elem = .ok (t, events)) :
     t = s.invalidate x ∧ events = [.take x] := by

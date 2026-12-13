@@ -151,10 +151,8 @@ private theorem bind_other (h : x ≠ y) (s : State) (v : Value) :
 
 private theorem consume_owner (found : s.locals.lookup d = some ⟨old,false⟩)
     (owns : old.ids ≠ []) :
-    consume d s = .ok old {s with locals := erase d s.locals} := by
-  simp [consume, lookup, Bind.bind, EStateM.bind, Pure.pure, EStateM.pure, get, getThe,
-    MonadStateOf.get, EStateM.get, modify, modifyGet, MonadStateOf.modifyGet,
-    EStateM.modifyGet, found, owns]
+    consume d s = .ok old {s with locals := erase d s.locals} :=
+  consume_affine found (Value.affine_of_ids owns)
 
 /-- If two owners could be dropped together, replacing an in-bounds slot
 succeeds. Only the displaced subtree is released at this point. The
@@ -237,7 +235,7 @@ theorem transfer_effect (src : s.locals.lookup x = some ⟨.buffer a xs,false⟩
     rw [bind_other dx]
     exact List.lookup_cons_self
 
-/-- Reading an element containing any allocation produces a loan. This
+/-- Reading an affine element produces a loan, even for an empty variant. This
 applies both to the buffer owner and to views passed as parameters. -/
 theorem read_effect {k : String} {loan copy : Bool}
     (source : s.locals.lookup x = some ⟨.buffer a xs,loan⟩)
@@ -245,7 +243,7 @@ theorem read_effect {k : String} {loan copy : Bool}
     (index : s.locals.lookup k = some ⟨.atom i,copy⟩) (atIndex : xs[i]? = some old)
     (p : Program) (child : Block) (d : String) :
     step p child (.read d x k) {s with fuel := s.fuel + 1} =
-      .ok none {s with locals := (d, ⟨old,!old.ids.isEmpty⟩) :: erase d s.locals} := by
+      .ok none {s with locals := (d, ⟨old,old.affine⟩) :: erase d s.locals} := by
   simp only [step, tick, contents, atom, live, lookup, save,
     Bind.bind, EStateM.bind, Pure.pure, EStateM.pure, get, getThe,
     MonadStateOf.get, EStateM.get, set, MonadStateOf.set, EStateM.set,

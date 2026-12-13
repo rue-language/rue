@@ -48,8 +48,8 @@ def program (i : Nat) : Program := [("handoff", handoff i), ("main", entry)]
 set_option maxRecDepth 20000
 set_option maxHeartbeats 4000000
 
-theorem decoded : RueWire.program (encoded 0) = .ok (program 0, "main") := by rfl
-theorem decoded_second : RueWire.program (encoded 1) = .ok (program 1, "main") := by rfl
+theorem decoded : RueWire.program (encoded 0) = .ok (program 0, "main") := by rfl'
+theorem decoded_second : RueWire.program (encoded 1) = .ok (program 1, "main") := by rfl'
 theorem ownership_ok : OwnershipCheck.request (encoded 0) = .ok () := by rfl'
 theorem ownership_second_ok : OwnershipCheck.request (encoded 1) = .ok () := by rfl'
 

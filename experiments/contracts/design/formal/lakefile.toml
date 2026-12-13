@@ -3,7 +3,7 @@ defaultTargets = ["Design", "rue-run", "rue-check", "rue-policy", "rue-sensor"]
 
 [[lean_lib]]
 name = "Design"
-roots = ["Machine", "Wire", "Ownership", "Rules", "Sensor", "Echo", "OwnershipCheck", "EchoCheck", "Collections", "Traversal", "Handoff"]
+roots = ["Machine", "Wire", "Ownership", "Rules", "Sensor", "Echo", "OwnershipCheck", "EchoCheck", "Collections", "Traversal", "Handoff", "Enums", "Payload"]
 
 [[lean_exe]]
 name = "rue-run"

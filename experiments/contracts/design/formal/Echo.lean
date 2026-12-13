@@ -47,7 +47,7 @@ def program : Program := [("pack", pack), ("probe", probe), ("echo", echo), ("ma
 set_option maxRecDepth 20000
 set_option maxHeartbeats 2000000
 
-theorem decoded : RueWire.program encoded = .ok (program, "main") := by rfl
+theorem decoded : RueWire.program encoded = .ok (program, "main") := by rfl'
 
 -- Sequence calls using the explicit intermediate machine states.
 private theorem called {s t u : State} {f : Fn} {xs : List String} {child : Block}

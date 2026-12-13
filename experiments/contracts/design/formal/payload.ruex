@@ -1,0 +1,17 @@
+module Payload;
+
+enum Chunk { Data(Buffer<u64>), Missing }
+
+fn count(chunk: Chunk) -> u64 no_panic {
+    match move chunk {
+        Chunk::Missing => { return 0; }
+        Chunk::Data(bytes) => { return bytes.len(); }
+    }
+}
+
+pub fn main() -> u64 {
+    let mut data: Buffer<u64> = [];
+    data.push!(42);
+    let zero = count(Chunk::Missing);
+    return zero + count(Chunk::Data(move data));
+}
