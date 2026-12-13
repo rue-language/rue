@@ -9,7 +9,7 @@ accepted:
 implemented:
 spec-sections: []
 superseded-by:
-relates: ["RUE-2673", "RUE-2674", "RUE-2675", "RUE-2676", "RUE-2677", "RUE-2678", "RUE-2679", "RUE-2680", "RUE-505", "RUE-2118", "RUE-2124", "ADR-0061", "ADR-0062", "ADR-0063", "ADR-0071", "ADR-0083", "ADR-0085", "ADR-0086", "ADR-0087", "ADR-0090", "ADR-0092", "ADR-0093", "ADR-0096", "ADR-0097"]
+relates: ["RUE-2673", "RUE-2674", "RUE-2675", "RUE-2676", "RUE-2677", "RUE-2678", "RUE-2679", "RUE-2680", "RUE-2686", "RUE-505", "RUE-2118", "RUE-2124", "ADR-0061", "ADR-0062", "ADR-0063", "ADR-0071", "ADR-0083", "ADR-0085", "ADR-0086", "ADR-0087", "ADR-0090", "ADR-0092", "ADR-0093", "ADR-0096", "ADR-0097"]
 ---
 
 # ADR-0099: Agent-authored codemods: compiler primitives, Rue-first authoring, and a refactoring library
@@ -17,26 +17,29 @@ relates: ["RUE-2673", "RUE-2674", "RUE-2675", "RUE-2676", "RUE-2677", "RUE-2678"
 ## Status
 
 Proposal. This is a tooling and compiler-architecture design. Its core adds no
-language semantics. Three of its [Open Questions](#open-questions) could each
+language semantics. Some of its [Open Questions](#open-questions) could each
 lead to a language or specification change if answered one way: how the
-refactoring module is imported, compile-time-checked patterns, and a
-migration directive. None of those is decided here. Like the daemon
+refactoring module is imported, compile-time-checked patterns, a migration
+directive, and a rule against ignored results. None of those is decided
+here. Like the daemon
 (ADR-0085), the tooling surface would roll out behind a driver option, not a
 language `PreviewFeature`.
 
 The positions under [Decision](#decision) are the current direction, not
-accepted decisions. This proposal revisits parts of ADR-0061 and needs
-ADR-0071's feature-admission statement; both are set out under
+accepted decisions. This proposal revisits parts of ADR-0061, extends
+ADR-0085, and needs ADR-0071's feature-admission statement; these are set
+out under
 [Relationship to accepted decisions](#relationship-to-accepted-decisions).
 
 At a maintainer's request, a measurement prototype of Phase 2 (the
 parser-built lossless tree) is being built ahead of acceptance under
 RUE-2676, so that its performance impact is measured rather than estimated.
 The prototype exists to produce numbers. It does not merge to trunk unless
-this ADR is accepted and the ADR-0071 gate holds.
+this ADR is accepted and the ADR-0071 gate holds or the maintainers have
+ruled on open question 1.
 
 Tracked by the Linear project **Agent-authored codemods** under the RUE-2673
-epic. It ratifies the direction captured in RUE-505.
+epic. It would ratify the direction captured in RUE-505.
 
 ## Summary
 
@@ -248,8 +251,8 @@ illustrative, and so is the code being migrated: a project module `store`
 whose `open(path, mode)` takes an integer mode that should become a variant
 of `store.Mode`. The sketch has not been compiled. It leaves out argument
 mode markers and assumes `rf.Outcome` is a `Result` whose error type every
-`?` shares. RUE-2686 compiles these sketches against a stub module to find
-what else is wrong with them.
+`?` shares. RUE-2686 compiles this sketch against a stub module to find
+what else is wrong with it.
 
 ```rue
 const rf = @import("refactor");
@@ -273,8 +276,8 @@ fn run(inout s: rf.Session) -> rf.Outcome {
     }
 
     let fork = s.fork(edits)?;                          // P8
-    let checked = fork.check(rf.checks.standard())?;    // P9
-    s.commit(checked)                                   // only a checked fork commits
+    let verified = fork.check(rf.checks.standard())?;   // P9
+    s.commit(verified)                                  // only a checked fork commits
 }
 
 test "literal modes become variants" {
@@ -303,8 +306,8 @@ What Rue's rules give this API, and what they do not:
   not visitors with captured state.
 
 Patterns are strings checked when the codemod runs. Patterns checked when the
-codemod compiles are a planned follow-up, subject to the open question on
-ADR-0086 below; the pattern type is designed to allow it.
+codemod compiles are wanted but open (question 3); the pattern type is
+designed to allow it.
 
 **Behaviour-changing codemods.** A behaviour-preserving codemod and a
 behaviour-changing one take different paths through the API. The changing
@@ -322,9 +325,9 @@ not a language `PreviewFeature`.
 ### The refactoring library
 
 The toolchain ships the classic refactorings as annotated Rue source, in a
-toolchain module separate from `std`, written against the same public
-primitives any codemod uses. How a program imports that module is open
-question 10. Each entry states its purpose, its preconditions
+toolchain module with no privileged access, written against the same public
+primitives any codemod uses. Where that module lives and how a program
+imports it is open question 10. Each entry states its purpose, its preconditions
 as queries, its edits, the invariants it checks, and its tests. An agent can
 call an entry, read it as a worked example, or copy it and change one step.
 
@@ -386,12 +389,12 @@ Check layer.
 | Behaviour | Codemods may change behaviour, through declared deltas and output that leads with the change. Which checks gate a commit by default is open (question 2) |
 | Stability | Unstable tooling surface behind a driver option; stability is not a concern at this stage |
 | Trust | Dry run by default, with an explicit commit |
-| Library | Ships with the toolchain as annotated Rue source, separate from `std`, with no privileged access |
+| Library | Ships with the toolchain as annotated Rue source with no privileged access. A module of its own, separate from `std`, is preferred; where it lives and how it is imported is open (question 10) |
 | Tests | `rue test` is the fixture format and the execution tier of checking |
 
 ### Relationship to accepted decisions
 
-This proposal builds on accepted ADRs and, in three places, asks to revisit
+This proposal builds on accepted ADRs and, in some places, asks to revisit
 or extend one. Accepting this ADR would need each of these agreed.
 
 **ADR-0061 (compiler facade).** The 2026-08-12 amendment deleted
@@ -402,15 +405,16 @@ new name. The intended difference is that a relation is a per-key query
 answered from the canonical rooted body and CFG query graph on demand, and
 never a second assembled program model. Whether that distinction holds in
 practice is for the maintainers to judge, and Phase 3 should not start until
-it is agreed. ADR-0061 also says a client may cache IDs only with the
-artifact revision that authorized them. P2 handles are meant to be carried
+it is agreed. ADR-0061 also says of a future language server that it may
+cache IDs only with the artifact revision that authorized them. P2 handles are meant to be carried
 across revisions and re-resolved, which extends that rule: a handle is never
 trusted in a new revision without resolution, and resolution can answer
 "gone".
 
 **ADR-0071 (performance contract).** Section 5 says a clock regression is
 not acceptable and the limit is never relaxed automatically. P1 puts more
-work in parsing, which has a 25 ms planning budget. Open question 1 is
+work in parsing, which shares a 25 ms planning budget with source
+discovery, loading, and lexing. Open question 1 is
 therefore whether the lossless tree fits inside the existing gate, and if it
 does not, whether the side table does, or whether the maintainers want to
 grant an explicit exception. This proposal does not assume an exception.
@@ -551,7 +555,7 @@ Each phase ends in a gate the existing test machinery can check. Phases 2 and
     `"std"` as an import specifier (rule 10.2:1), so `@import("refactor")`
     resolves to a local directory today. The choices are a second reserved
     specifier, which is a specification change; a path under `std`; or
-    copying the module into the codemod's project.
+    the toolchain placing the module in the codemod's project.
 11. **Fact relations and ADR-0061.** Whether per-key relations are an
     acceptable projection under the ADR-0061 amendment, and whether handles
     may outlive the revision that issued them.
