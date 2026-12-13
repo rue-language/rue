@@ -53,6 +53,7 @@ PROOFS = {
     "branch_sound arithmetic_safe",
     "RueDerive.Indices": "loop_access read_step remove_step iterate_safe",
     "RueDivisor": "generated_checks verified_body decoded decoded_zero accepted rejected returns_five traps",
+    "Monitor": "adjacent invariant equivalent bounded",
     "Sensor": "readings idempotent one_pass accounting report_correct",
 }
 
@@ -80,6 +81,7 @@ def proofs():
         "Echo",
         "EchoCheck",
         "Sensor",
+        "Monitor",
     ]
     subprocess.run(
         ["lake", "env", "leanchecker", "-v", *modules],

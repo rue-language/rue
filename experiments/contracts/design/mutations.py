@@ -8,7 +8,16 @@ import json
 from copy import deepcopy
 from itertools import product
 
-from .bridge import HERE, request, require
+from .bridge import (
+    HERE,
+    model,
+    observation,
+    request,
+    require,
+    spec_file,
+    validate,
+    verify,
+)
 from .compiler import Workspace
 
 # Positions of scalar inputs, excluding destinations and declared names.
@@ -55,8 +64,31 @@ def edits(plan):
             row[pos] = original
 
 
+def behavior():
+    path = HERE / "examples" / "monitor.ruex"
+    spec = path.with_suffix(".spec")
+    candidate = Workspace().files([path])
+    reference, alphabet, depth = spec_file(spec)
+    validate(candidate)
+    validate(reference)
+    rows = [bytes(xs) for n in range(depth + 1) for xs in product(alphabet, repeat=n)]
+    correct = list(request("monitor", map(list, rows)))
+    require(len(correct) == len(rows), "missing algorithm results")
+    for plan, _ in (candidate, reference):
+        actual = list(model(plan, rows))
+        require(len(actual) == len(rows), "missing monitor results")
+        for row, want, got in zip(rows, correct, actual):
+            require(observation(got) == {"output": [], "result": want}, (row, want, got))
+    # Both denominators satisfy the nonzero refinement. Only the old
+    # reading gives the required percentage of the initial value.
+    mutant = path.read_text().replace("/ r.old", "/ r.new")
+    failure = verify(Workspace().build([(path, mutant)]), spec)
+    require(failure["status"] == "different" and failure["input"] == [1, 2], failure)
+    return candidate[0], dict(zip(rows, correct)), failure
+
+
 def audit():
-    plan, _ = Workspace().files([HERE / "examples" / "monitor.ruex"])
+    plan, correct, failure = behavior()
     candidates = list(edits(plan))
     ownership = list(request("ownership", candidates))
     require(len(ownership) == len(candidates), "missing ownership replies")
@@ -66,10 +98,9 @@ def audit():
     # Cover both orders, out-of-domain readings, the first iteration
     # and the first loop back edge without using the compiler's facts.
     rows = [list(xs) for n in range(3) for xs in product([0, 1, 2, 100, 101], repeat=n)]
-    queries = ({"program": p, "input": row} for p in [plan, *typed] for row in rows)
+    queries = ({"program": p, "input": row} for p in typed for row in rows)
     results = request("run", queries)
-    baseline = [next(results) for _ in rows]
-    require(all(t.get("trap") is False for t in baseline), baseline)
+    baseline = [{"output": [], "result": correct[bytes(row)]} for row in rows]
     trapped = accepted = different = unsafe = 0
     for changed, verdict in zip(typed, verdicts):
         traces = [next(results) for _ in rows]
@@ -80,9 +111,15 @@ def audit():
         unsafe += verdict["ok"] and witness is not None
         require(not unsafe, ("unsound no_panic", witness, changed))
         accepted += verdict["ok"]
-        different += verdict["ok"] and traces != baseline
+        different += verdict["ok"] and list(map(observation, traces)) != baseline
     require(trapped and different, "expected both traps and safe behavioral changes")
     return {
+        "oracle_inputs": len(correct),
+        "wrong_denominator": {
+            "input": failure["input"],
+            "expected": failure["expected"]["result"],
+            "actual": failure["actual"]["result"],
+        },
         "operand_edits": len(candidates),
         "ownership_accepted": len(typed),
         "certified": accepted,
