@@ -1,0 +1,14 @@
+// Wrap one minute forward on a 24-hour clock, preserving seconds.
+fn advance(seconds: u64) -> u64 no_panic
+    requires seconds < 86400 ensures result < 86400
+{
+    if seconds >= 86340 { seconds - 86340 } else { seconds + 60 }
+}
+
+fn main() -> u64 no_panic { advance(86399) }
+
+spec advance {
+    fn advance(t: u64) -> u64 no_panic requires t < 86400 ensures result < 86400 {
+        (t + 60) % 86400
+    }
+}

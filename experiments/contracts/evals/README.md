@@ -99,3 +99,24 @@ Run `python3 evals/failures.py`. The [driver](failures.py) compares the [divisio
 All five functions declare `no_panic`. Every error above returned through an enum and reached the program's ordinary output path. The distribution reflects a deliberately adversarial domain. It does not estimate a production error rate. The test covers neither resource exhaustion nor a failing output stream.
 
 The scanner comparison now checks which of three errors the program returned as well as its location. The typed version agreed on all 76,027 tokens over 1,060 inputs including 679 invalid inputs at this milestone.
+
+## Independent line-ending trial
+
+Run `python3 evals/specs.py` from `experiments/contracts`. The [driver](specs.py) checks a [paired implementation and reference](../samples/lines.ruex), changes one side at a time and then tests a weakened domain.
+
+Two fresh agents got the same byte-level brief and the language guide. They worked in separate directories without seeing the other program or its tests. Each pair of CR and LF becomes one LF. Any other CR or LF becomes one LF. Copy every other byte except NUL, which stops processing with exit 2 after emitting the normalized prefix. An immediately preceding CR must produce LF. On EOF exit 0 without appending anything extra.
+
+One agent used lookahead and one used a finite state machine. Both recorded a first attempt before testing. Both final programs were byte-identical to those attempts. The reference is indented inside the specification. The verifier compared all 9,331 strings of length zero through five over `00 0a 0d 41 80 ff`, including every prefix of each tested string. Both native executions agreed with their respective independent interpreter executions. The programs agreed with one another.
+
+| Changed side | Change | Differences | Shortest witness in hex |
+| --- | --- | ---: | --- |
+| Implementation | Return success on NUL | 5,425 | `00` |
+| Implementation | Emit an extra LF after CR LF | 757 | `0d0a` |
+| Implementation | Reject non-ASCII bytes | 5,978 | `80` |
+| Implementation | Invert the lookahead test | 3,452 | `0d00` |
+| Reference | Retain the CR state past an ordinary byte | 444 | `0d410a` |
+| Reference | Omit a bare LF | 3,509 | `0a` |
+
+A mismatch establishes a disagreement. It cannot identify which side is right. Both reference changes were first rejected by the pinned digest and then run without a pin to obtain the witnesses.
+
+**The false green.** Remove LF from the alphabet and the extra-LF mutant agrees on all 3,906 remaining cases. Pinning the original `spec_set_sha256` makes this run inconclusive before it executes a case. Even with a pin, an omitted case in the original brief can survive both implementations. One successful pair of agents does not establish a general success rate.

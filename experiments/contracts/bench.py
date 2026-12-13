@@ -143,11 +143,39 @@ fn main!(borrow out:Console, borrow s:[u64])->u64 {
             print(f"{name:17}", measure(lambda: run(name)))
 
 
+def spec_cost(compiler, work):
+    """Separate type checking and code generation from explicit enumeration."""
+    from evidence import run
+    from ruex import HERE
+
+    compiler.require_x64()
+    print("Check and build, median ± MAD in ms, 11 samples after one warmup")
+    for example in ("seconds", "lines"):
+        source = HERE / "samples" / (example + ".ruex")
+        code = work / "plain.ruex"
+        end = json.loads(compiler.request("specs", source))["production_end"]
+        code.write_bytes(source.read_bytes()[:end])
+        if compiler.request("asm", code) != compiler.request("asm", source):
+            raise RuntimeError("reference affected assembly")
+        print(example)
+        for label, path in (("plain", code), ("annotated", source)):
+            check = measure(lambda: compiler.request("check", path))
+            build = measure(lambda: compiler.build(path, work / "bin", "x64"))
+            print(f"{label:10} check {check}    build {build}")
+        start = time.perf_counter()
+        report = run(compiler, source)
+        elapsed = time.perf_counter() - start
+        if report["status"] != "equal":
+            raise RuntimeError(report)
+        print(f"One explicit verification, {report['cases']} inputs in {elapsed:.2f} s")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--buffers", action="store_true", help="compare streaming and retained tokens")
+    mode.add_argument("--specs", action="store_true", help="measure compiling and running embedded specs")
     mode.add_argument("--selfhost", action="store_true", help="time the compiler rebuilding itself")
     mode.add_argument("--generics", action="store_true",
                         help="measure generic instantiation with x64 cc and GNU size")
@@ -157,6 +185,8 @@ def main():
         source = Path(temp) / "scale.ruex"
         if args.buffers:
             return buffer_cost(compiler, Path(temp))
+        if args.specs:
+            return spec_cost(compiler, Path(temp))
         if args.selfhost:
             return selfhost_cost(compiler, Path(temp))
         if args.generics:

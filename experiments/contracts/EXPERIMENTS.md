@@ -128,3 +128,18 @@ The tag costs a word and every value reserves room for its largest payload. In t
 The 15,322-byte outline tool checked in 13.72 ± 1.81 ms and built through x64 linking in 94.49 ± 7.05 ms. Counting, retaining and outlining 360,000 tokens took 40.57 ± 4.99, 53.44 ± 9.15 and 88.77 ± 21.02 ms respectively. The scalar 1,000-function check and build took 101.45 ± 10.07 and 155.50 ± 10.31 ms. These are medians ± MAD of 11 fresh processes after warmup. Changes to both the program and emitted code, plus run-to-run variance, make a per-match cost hard to isolate. This remains a much smaller workload than release-quality Lattice.
 
 **Next question.** How much can a reviewer learn from a machine-checkable behavioral claim attached to a program? Require explicit input coverage, reproducible counterexamples and a way to distinguish a failed run from a passing comparison.
+
+## Review the claim and its domain
+
+[Source-level specs](README.md#executable-specifications-in-source) now name a target, carry an independently scoped reference and generate an explicit finite comparison. The [clock](samples/seconds.ruex) checks all valid seconds since midnight. Two agents separately wrote the [line-ending filter and state machine](samples/lines.ruex). A run records the exact source and specification commitments, coverage, result hashes, first counterexample and verification limits. The compiler and the independent parser must agree on the source boundaries.
+
+**Decision.** Keep static compatibility checks in ordinary compilation. Make execution a separate command and let a reviewer pin the reference and domain. All [six mutants](evals/README.md#independent-line-ending-trial) disagreed with their counterpart on the intended domain. A reduced alphabet hid the duplicate-LF bug on all 3,906 remaining inputs. The pinned comparison refused that run. A reviewer still needs to decide whether the reference and the original domain capture the intended behavior.
+
+`python3 bench.py --specs` compared the same production code without and with the appended spec. Rows show ms ± MAD of eleven fresh runs after warmup. The runner also compared generated assembly byte for byte. Both pairs matched.
+
+| Program | Check alone | Check with spec | Build alone | Build with spec |
+| --- | ---: | ---: | ---: | ---: |
+| Clock | 0.62 ± 0.06 | 0.95 ± 0.16 | 33.99 ± 6.10 | 28.50 ± 2.62 |
+| Line filter | 1.23 ± 0.11 | 2.33 ± 0.24 | 62.36 ± 2.21 | 71.12 ± 5.82 |
+
+A single explicit verification took 1.66 s for 86,400 clock inputs and 2.09 s for 9,331 filter inputs. The ordinary scalar workload took 85.32 ± 2.29 ms to check 1,000 functions and 140.12 ± 4.37 ms through x64 linking. The small build differences include linker noise. These experiments support separating verification from the edit and build path. They leave the release-quality 250 ms Lattice goal open.

@@ -82,6 +82,11 @@ def review(old, new):
             yield f"{name}: removed function"
             continue
         after = new[name]
+        if before.get("has_spec"):
+            if not after.get("has_spec"):
+                yield f"{name}: removed executable specification"
+            elif before.get("spec_sha256") != after.get("spec_sha256"):
+                yield f"{name}: changed executable specification or domain"
         if before.get("types") != after.get("types"):
             yield f"{name}: changed value types or field bounds"
         if before.get("capabilities", []) != after.get("capabilities", []):
@@ -111,10 +116,11 @@ def main():
     parser.add_argument("--frontend", type=Path, help="use an existing Rue experiment executable")
     sub = parser.add_subparsers(dest="mode", required=True)
     sub.add_parser("bootstrap").add_argument("-o", required=True, type=Path)
-    verify = sub.add_parser("verify", help="compare with an executable spec over every allowed input")
+    verify = sub.add_parser("verify", help="run embedded specs or compare with a separate specification")
     verify.add_argument("source", type=Path)
-    verify.add_argument("--against", type=Path, required=True)
-    verify.add_argument("--function", required=True)
+    verify.add_argument("--against", type=Path)
+    verify.add_argument("--function")
+    verify.add_argument("--expect-spec", help="require this reviewed spec_set_sha256 for embedded specs")
     verify.add_argument("--oracle", action="store_true",
                         help="also replay both functions through the independent interpreter")
     streams = sub.add_parser("verify-stream", help="compare exit status and stdout on bounded byte strings")
@@ -123,7 +129,7 @@ def main():
     streams.add_argument("--against", type=Path, required=True)
     streams.add_argument("--alphabet-hex", type=bytes.fromhex, required=True, help="distinct bytes in hex")
     streams.add_argument("--max-length", type=int, required=True)
-    for mode in ("check", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
+    for mode in ("check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
         if mode == "diff":
@@ -133,6 +139,11 @@ def main():
         if mode == "build":
             cmd.add_argument("-o", required=True, type=Path)
     args = parser.parse_args()
+    if args.mode == "verify":
+        if bool(args.function) != bool(args.against):
+            parser.error("use --function and --against together")
+        if args.against and args.expect_spec is not None:
+            parser.error("--expect-spec only applies to embedded specifications")
     with tempfile.TemporaryDirectory(prefix="ruex-") as work:
         if args.mode == "bootstrap" and args.frontend:
             parser.error("bootstrap always builds from source")
@@ -147,6 +158,9 @@ def main():
                     from verify_stream import compare_streams
                     report = compare_streams(compiler, args.source, args.against,
                                              args.alphabet_hex, args.max_length)
+                elif args.against is None:
+                    from evidence import run
+                    report = run(compiler, args.source, args.expect_spec)
                 else:
                     report = compare(compiler, args.source, args.against, args.function, oracle=args.oracle)
             except Inconclusive as error:
@@ -154,8 +168,13 @@ def main():
             print(json.dumps(report))
             return {"equal": 0, "different": 3, "inconclusive": 2}[report["status"]]
         if args.mode == "diff":
-            issues = list(review(compiler.interface(args.source),
-                                 compiler.interface(args.candidate)))
+            from evidence import inspect
+            from verify import Inconclusive
+            try:
+                issues = list(review(inspect(compiler, args.source), inspect(compiler, args.candidate)))
+            except (Inconclusive, OSError, ValueError) as error:
+                print(error, file=sys.stderr)
+                return 2
             for issue in issues:
                 print(issue)
             if not issues:

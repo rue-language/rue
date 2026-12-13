@@ -1,5 +1,6 @@
 """Compare complete byte filters on a finite alphabet, shortest input first."""
 from itertools import product
+from hashlib import sha256
 from pathlib import Path
 from struct import Struct
 import subprocess
@@ -73,6 +74,8 @@ def evaluate(compiler, source, snapshot, cases, baseline=None):
     except (UnicodeError, SourceError) as error:
         raise Inconclusive(f"cannot interpret {source.stem}: {error}") from None
     frames, transcript = native(compiler, source, cases)
+    if len(frames) != FRAME.size * len(cases):
+        raise Inconclusive(f"{source.stem} returned an incomplete stream transcript")
     deadline = monotonic() + ORACLE_SECONDS
     results = []
     start = 0
@@ -105,6 +108,14 @@ def evaluate(compiler, source, snapshot, cases, baseline=None):
     return interface, results
 
 
+def digest(results):
+    transcript = sha256()
+    for status, data in results:
+        transcript.update(FRAME.pack(status, len(data)))
+        transcript.update(data)
+    return transcript.hexdigest()
+
+
 def compare_streams(compiler, source, spec, alphabet, length):
     compiler.require_x64()
     cases = domain(alphabet, length)
@@ -115,7 +126,8 @@ def compare_streams(compiler, source, spec, alphabet, length):
         _, actual = evaluate(compiler, Path(work) / "candidate.ruex", candidate, cases, base)
     report = {"function": "main", "backend": "x64", "oracle": True,
               "domain": {"alphabet_hex": bytes(sorted(alphabet)).hex(), "max_length": length},
-              "cases": len(cases), "mismatches": 0, "first": None}
+              "cases": len(cases), "mismatches": 0, "first": None,
+              "expected_sha256": digest(expected), "actual_sha256": digest(actual)}
     for data, want, got in zip(cases, expected, actual):
         if want != got:
             report["mismatches"] += 1

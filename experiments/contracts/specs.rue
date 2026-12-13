@@ -1,0 +1,111 @@
+// Static validation never enumerates a domain or links reference code.
+// Each reference has its own symbol tables, type IDs and effect checks.
+const std = @import("std");
+const s = @import("syntax.rue");
+const typing = @import("typing.rue");
+const check = @import("check.rue");
+const Text = std.strbuf.StrBuf;
+
+fn compatible(borrow p: s.Program, desc: s.Spec, borrow model: s.Program, index: u64) -> Text {
+    let target = p.lookup(desc.name);
+    let actual = p.function(target);
+    let expected = model.function(index);
+    if !actual.checked_panic || !expected.checked_panic { return "both sides of a spec must be no_panic"; }
+    if desc.count != 0 {
+        if target != p.entry || !p.streaming() || !model.streaming() {
+            return "a byte alphabet needs two stream main functions";
+        }
+        if actual.console != expected.console || actual.writes != expected.writes {
+            return "spec and target need the same Console interface";
+        }
+    } else {
+        if actual.console || expected.console ||
+            !typing.scalar_signature(borrow p, actual) || !typing.scalar_signature(borrow model, expected) {
+            return "expected pure scalar functions or a stream spec with an alphabet";
+        }
+        if actual.arity != expected.arity { return "spec and target arity differ"; }
+        let mut i: u64 = 0;
+        while i < actual.arity {
+            let domain = model.param(expected.start + i).allowed;
+            if !domain.within(p.param(actual.start + i).allowed) {
+                return "target precondition excludes spec inputs";
+            }
+            i += 1;
+        }
+    }
+    if !actual.result.within(expected.result) { return "target weakens the spec result interval"; }
+    if expected.length_bound != s.MISSING && actual.length_bound != expected.length_bound {
+        return "target drops the spec length guarantee";
+    }
+    Text.new()
+}
+
+fn validate(borrow p: s.Program, desc: s.Spec) -> Text {
+    let mut model = s.parse(p.source.substring(desc.start, desc.end - desc.start));
+    if !model.error.is_empty() { return model.error.clone(); }
+    if !model.specs.is_empty() { return "nested specifications are not allowed"; }
+    typing.resolve(inout model);
+    if !model.error.is_empty() { return model.error.clone(); }
+    let why = check.verify(borrow model);
+    if !why.is_empty() { return why; }
+    let target = p.word(desc.name);
+    let mut i: u64 = 0;
+    while i < model.funcs.len() {
+        let name = model.word(model.function(i).name);
+        if target.equals(borrow name) { return compatible(borrow p, desc, borrow model, i); }
+        i += 1;
+    }
+    "spec must define its target independently"
+}
+
+pub fn verify(borrow p: s.Program) -> Text {
+    let mut i: u64 = 0;
+    while i < p.specs.len() {
+        let desc = p.spec(i);
+        let error = validate(borrow p, desc);
+        if !error.is_empty() {
+            let mut why = Text.new();
+            why.push_str("in spec ");
+            why.push_str(p.word(desc.name));
+            why.push_str(" (locations relative to block): ");
+            why.push_str(error);
+            return p.diagnostic(desc.keyword, why);
+        }
+        i += 1;
+    }
+    Text.new()
+}
+
+pub fn manifest(borrow p: s.Program) -> Text {
+    let mut out = Text.new();
+    out.push_str("{\"production_end\":");
+    let end = if p.specs.is_empty() { p.source.len() } else { p.token(p.spec(0).keyword).start };
+    out.push_str(@to_string(end));
+    out.push_str(",\"specs\":[");
+    let mut i: u64 = 0;
+    while i < p.specs.len() {
+        if i != 0 { out.push_str(","); }
+        let desc = p.spec(i);
+        out.push_str("{\"function\":\"");
+        out.push_str(p.word(desc.name));
+        out.push_str("\",\"start\":");
+        out.push_str(@to_string(desc.start));
+        out.push_str(",\"end\":");
+        out.push_str(@to_string(desc.end));
+        if desc.count != 0 {
+            out.push_str(",\"alphabet\":[");
+            let mut j: u64 = 0;
+            while j < desc.count {
+                if j != 0 { out.push_str(","); }
+                out.push_str(@to_string(p.alphabet.get_or(desc.alphabet + j, 0)));
+                j += 1;
+            }
+            out.push_str("],\"max_length\":");
+            out.push_str(@to_string(desc.max_length));
+        }
+        out.push_str("}");
+        i += 1;
+    }
+    out.push_str("]}\n");
+    out
+}

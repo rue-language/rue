@@ -1,5 +1,6 @@
 """Exhaustively compare one named function with an executable specification."""
 from array import array
+from hashlib import sha256
 import math
 from pathlib import Path
 import subprocess
@@ -90,6 +91,8 @@ def evaluate(compiler, source, name, baseline=None, *, oracle=False):
         if count > MAX_CASES:
             raise Inconclusive(f"input domain exceeds {MAX_CASES} cases")
         results = sweep(compiler, copy, name, domain, count)
+        if len(results) != count:
+            raise Inconclusive(f"{source} returned an incomplete scalar transcript")
         if oracle:
             cross_check(source, snapshot, name, domain, results)
         lo, hi = interface["ensures"]
@@ -103,7 +106,9 @@ def compare(compiler, source, spec, name, *, oracle=False):
     _, actual = evaluate(compiler, source, name, baseline, oracle=oracle)
     domain = baseline["requires"]
     report = {"function": name, "domain": domain, "backend": "x64", "cases": len(expected),
-              "mismatches": 0, "first": None}
+              "mismatches": 0, "first": None,
+              "expected_sha256": sha256(expected).hexdigest(),
+              "actual_sha256": sha256(actual).hexdigest()}
     if oracle:
         report["oracle"] = True
     for i, (want, got) in enumerate(zip(expected, actual)):

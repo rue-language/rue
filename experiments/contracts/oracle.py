@@ -6,6 +6,7 @@ Stream entry points read bytes from stdin and return an exit status.
 """
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import operator
 from pathlib import Path
@@ -100,9 +101,8 @@ def value_type(value):
 
 class Parser:
     def __init__(self, source):
-        tokens = (match.group() for match in TOKEN.finditer(source))
-        self.tokens = (token for token in tokens
-                       if not token.isspace() and not token.startswith("//"))
+        self.positions = deque()
+        self.tokens = self.lex(source)
         self.current = next(self.tokens, "")
         self.following = next(self.tokens, "")
         self.third = next(self.tokens, "")
@@ -111,9 +111,24 @@ class Parser:
         self.records = {}
         self.enums = {}
         self.scope = set()
+        self.spec_calls = None
+
+    def lex(self, source):
+        # Only potential spec sources need positions. Keep character offsets
+        # for the tokens in the lookahead window, including the current one.
+        located = "spec" in source
+        for match in TOKEN.finditer(source):
+            token = match.group()
+            if token.isspace() or token.startswith("//"):
+                continue
+            if located:
+                self.positions.append(match.start())
+            yield token
 
     def take(self):
         token = self.current
+        if self.positions:
+            self.positions.popleft()
         self.current, self.following = self.following, self.third
         self.third, self.fourth = self.fourth, next(self.tokens, "")
         return token
@@ -276,8 +291,7 @@ class Parser:
             else:
                 self.enum_declaration()
         functions = {}
-        while self.current:
-            self.expect("fn")
+        while self.accept("fn"):
             name = self.name()
             if name in functions or name in self.enums or name in self.records:
                 raise SourceError(f"duplicate function {name!r}")
@@ -337,6 +351,67 @@ class Parser:
         if not functions:
             raise SourceError("expected at least one function")
         return functions
+
+    def specifications(self, source, functions):
+        # Convert successive boundaries once, preserving every byte between
+        # the opening and closing braces, including comments and whitespace.
+        cursor = offset = 0
+
+        def byte_offset(after=0):
+            nonlocal cursor, offset
+            if not self.positions:
+                raise SourceError("unterminated specification")
+            position = self.positions[0] + after
+            offset += len(source[cursor:position].encode("utf-8"))
+            cursor = position
+            return offset
+
+        production_end = byte_offset()
+        specs = []
+        targets = set()
+        while self.current:
+            self.expect("spec")
+            name = self.name()
+            if len(specs) >= 8:
+                raise SourceError("at most 8 specifications per file")
+            if name not in functions or name in targets:
+                raise SourceError(f"unknown or duplicate spec target {name!r}")
+            targets.add(name)
+            spec = {"function": name}
+            if self.accept("over"):
+                self.expect("[")
+                alphabet = []
+                while not self.accept("]"):
+                    byte = self.number()
+                    if byte > 255 or byte in alphabet:
+                        raise SourceError("spec alphabet requires distinct bytes")
+                    alphabet.append(byte)
+                    if not self.accept(","):
+                        self.expect("]")
+                        break
+                if not alphabet:
+                    raise SourceError("empty spec alphabet")
+                self.expect("through")
+                spec.update(alphabet=alphabet, max_length=self.number())
+            spec["start"] = byte_offset(after=1)
+            self.expect("{")
+
+            # Reuse the token cursor, but no declarations from another
+            # program. Resolve forward references after reading all helpers.
+            self.records, self.enums = {}, {}
+            self.spec_calls = set()
+            model = self.declarations()
+            if self.current == "spec":
+                raise SourceError("nested specifications are not allowed")
+            if name not in model:
+                raise SourceError(f"spec must define {name!r}")
+            for called in self.spec_calls:
+                if called not in model:
+                    raise SourceError(f"unknown function {called!r} in spec for {name!r}")
+            spec["end"] = byte_offset()
+            self.expect("}")
+            specs.append(spec)
+        return production_end, specs
 
     def body(self, tail=False):
         outer_scope = self.scope.copy()
@@ -565,7 +640,18 @@ class Parser:
             if not self.accept(","):
                 self.expect(")")
                 break
+        if self.spec_calls is not None:
+            self.spec_calls.add(name)
         return ("call", name, args, writes, console)
+
+
+def split_specs(source: str) -> tuple[int, list[dict]]:
+    """Return the production end and each standalone spec's UTF-8 byte range."""
+    if "spec" in source:
+        program = Program(source)
+        if program.specs:
+            return program.production_end, program.specs
+    return len(source.encode("utf-8")), []
 
 
 class Program:
@@ -575,6 +661,11 @@ class Program:
             self.functions = parser.declarations()
             self.records = parser.records
             self.enums = parser.enums
+            self.specs = []
+            if parser.current == "spec":
+                self.production_end, self.specs = parser.specifications(source, self.functions)
+            elif parser.current:
+                raise SourceError(f"expected a function or spec, found {parser.current!r}")
         except RecursionError as exc:
             raise SourceError("input exceeds interpreter nesting limit") from exc
 

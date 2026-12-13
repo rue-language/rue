@@ -1,0 +1,69 @@
+fn normalize!(borrow out: Console, borrow input: [u64], i: u64) -> u64 no_panic
+    ensures result <= 2
+{
+    if i >= input.len() { return 0; }
+    let byte = input[i];
+    if byte == 0 { return 2; }
+    if byte > 255 { return 2; }
+
+    let next = if byte == 13 {
+        out.write!(10);
+        let remaining = input.len() - i;
+        if remaining < 2 {
+            i + 1
+        } else {
+            if input[i + 1] == 10 { i + 2 } else { i + 1 }
+        }
+    } else {
+        out.write!(byte);
+        i + 1
+    };
+    normalize!(borrow out, borrow input, next)
+}
+
+fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic
+    ensures result <= 2
+{
+    normalize!(borrow out, borrow input, 0)
+}
+
+spec main over [0, 10, 13, 65, 128, 255] through 5 {
+    enum State { Copy, AfterCR }
+
+    fn step!(borrow out: Console, state: State, byte: u64) -> State no_panic
+        requires byte >= 1
+        requires byte <= 255
+    {
+        if byte == 13 {
+            out.write!(10);
+            State.AfterCR
+        } else {
+            if byte == 10 {
+                match state {
+                    State.Copy => { out.write!(10); State.Copy },
+                    State.AfterCR => { State.Copy }
+                }
+            } else {
+                out.write!(byte);
+                State.Copy
+            }
+        }
+    }
+
+    fn scan!(borrow out: Console, borrow input: [u64], i: u64, state: State) -> u64 no_panic
+        ensures result <= 2
+    {
+        if i >= input.len() { return 0; }
+        let byte = input[i];
+        if byte == 0 { return 2; }
+        if byte > 255 { return 2; }
+        let next = step!(borrow out, state, byte);
+        scan!(borrow out, borrow input, i + 1, next)
+    }
+
+    fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic
+        ensures result <= 2
+    {
+        scan!(borrow out, borrow input, 0, State.Copy)
+    }
+}

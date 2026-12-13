@@ -287,6 +287,43 @@ Add `--oracle` for a second reading of both source files. The independent parser
 python3 ruex.py --frontend /tmp/ruex verify evals/line_total.ruex --against evals/expected.ruex --function line_total --oracle
 ```
 
+## Executable specifications in source
+
+```rue
+fn advance(seconds: u64) -> u64 no_panic requires seconds < 86400 {
+    if seconds >= 86340 { seconds - 86340 } else { seconds + 60 }
+}
+
+spec advance {
+    fn advance(t: u64) -> u64 no_panic requires t < 86400 {
+        (t + 60) % 86400
+    }
+}
+```
+
+A `spec` block contains its own program. Define the named function again, using any helpers and types declared inside the block. Neither program sees names from the other. The compiler checks the reference independently and the two signatures together. The implementation must accept the reference's whole input domain and keep its declared result guarantees. Both entry points need `no_panic`. This static check is part of an ordinary build. The reference is absent from emitted code. Only `verify` runs the comparisons.
+
+Place up to eight specs after all functions, one per target. Use pure u64 signatures for a scalar comparison. Each reference parameter's inclusive interval contributes a dimension of the domain. For byte filters use `spec main over [0, 10, 13, 65, 128, 255] through 5 { … }`, with a complete stream program inside. The alphabet is a nonempty list of distinct bytes. The length limit includes zero and the stated maximum.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex specs samples/seconds.ruex
+python3 ruex.py --frontend /tmp/ruex verify samples/seconds.ruex
+python3 ruex.py --frontend /tmp/ruex verify samples/lines.ruex
+python3 evals/specs.py --frontend /tmp/ruex
+python3 bench.py --frontend /tmp/ruex --specs
+```
+
+[The clock](samples/seconds.ruex) covers 86,400 inputs. [The line normalizer](samples/lines.ruex) covers 9,331. Use `specs` to inspect half-open byte ranges in the original file. `contracts` marks a target with `has_spec`, and `diff` flags a removed or changed specification. Neither is evidence that the program agrees with the reference.
+
+### Reviewing a verification report
+
+1. Review the reference and domain first. Save `spec_set_sha256` outside the implementation change. On later runs use `verify FILE --expect-spec DIGEST`. The digest covers each target, the exact reference bytes including comments and whitespace, and any stream alphabet and length. Moving a block or editing only implementation code leaves this digest unchanged.
+2. Require exit 0, schema `rue.spec.v1`, status `equal` and the intended `source_sha256`. [The runner](evidence.py) takes one source snapshot, compares compiler and interpreter byte boundaries, then checks both programs using native execution and independent interpreter replay. A report includes source, production, frontend and verifier hashes, the limits and one entry per comparison. `cases` counts input tuples or byte strings. It does not count internal replays.
+3. Exit 3 means a difference. Look at `checks[].first` for the first unequal tuple or shortest byte string, ordered lexicographically on ties. Stream observations include exit status and stdout in hex. Each entry hashes both complete result sequences. Scalar hashes use consecutive little-endian u64 values. Stream hashes use a little-endian u64 exit code, u64 output length and raw bytes per case.
+4. Exit 2 and `inconclusive` mean evidence is incomplete, including when there are no specs, the pin differs, an engine disagrees with its interpreter, a budget is exceeded, or checking fails. Reject partial, malformed or missing reports. Some setup errors may occur before the driver can emit JSON.
+
+Per spec the limit is 1,000,000 scalar cases or 100,000 stream cases. Stream inputs are at most 32 bytes, with at most 4,096 output bytes per case and 16 MiB per program. Each side gets ten seconds for native execution, thirty seconds for interpreted replay and 10,000 interpreter steps per call. Compilation, input parsing and host memory are outside these execution budgets. The runner executes native code locally and provides no sandbox. It trusts the machine, toolchain, harnesses and verifier. The digests identify inputs and results and provide no signature or proof of compiler correctness. The [mutation trial](evals/README.md#independent-line-ending-trial) shows how a reduced alphabet can hide an error.
+
 ## Compare complete filters
 
 The checked [percent decoder](samples/unescape.ruex) can look two bytes ahead. First it checks `i < input.len()`, making `input.len() - i` safe. If at least three bytes remain, it can advance by three or read at offsets zero through two.

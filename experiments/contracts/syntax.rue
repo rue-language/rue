@@ -11,6 +11,7 @@ const Variants = std.arraybuf.ArrayBuf(Variant);
 const Fields = std.arraybuf.ArrayBuf(Field);
 const Params = std.arraybuf.ArrayBuf(Param);
 const Functions = std.arraybuf.ArrayBuf(Function);
+const Specs = std.arraybuf.ArrayBuf(Spec);
 const Nodes = std.arraybuf.ArrayBuf(Node);
 pub const MISSING: u64 = 18446744073709551615;
 
@@ -47,6 +48,19 @@ pub struct Variant {
     name: u64,
     ty: u64, // MISSING for a variant without a payload
     allowed: bounds.Range,
+}
+
+// A specification is a separately scoped program in a byte range of
+// the same immutable source. No spec nodes enter executable functions.
+@copy
+pub struct Spec {
+    keyword: u64,
+    name: u64,
+    start: u64,
+    end: u64,
+    alphabet: u64,
+    count: u64,
+    max_length: u64,
 }
 
 @copy
@@ -143,6 +157,8 @@ pub struct Program {
     records_by_symbol: Index,
     params: Params,
     funcs: Functions,
+    specs: Specs,
+    alphabet: Index,
     functions_by_symbol: Index,
     entry: u64,
     error: Text,
@@ -251,6 +267,21 @@ pub struct Program {
 
     fn lookup(borrow self, name: u64) -> u64 {
         self.functions_by_symbol.get_or(self.token(name).value, MISSING)
+    }
+
+    fn spec(borrow self, i: u64) -> Spec {
+        self.specs.get_or(i, Spec {
+            keyword: 0, name: 0, start: 0, end: 0, alphabet: 0, count: 0, max_length: 0,
+        })
+    }
+
+    fn spec_for(borrow self, name: u64) -> u64 {
+        let mut i: u64 = 0;
+        while i < self.specs.len() {
+            if self.token(self.spec(i).name).value == self.token(name).value { return i; }
+            i += 1;
+        }
+        MISSING
     }
 
     fn diagnostic(borrow self, at: u64, message: Text) -> Text {
@@ -925,6 +956,55 @@ struct Parser {
         lhs
     }
 
+    fn specification(inout self) {
+        let keyword = self.pos;
+        self.pos += 1;
+        let name = self.need(t.IDENT, "expected a function name after spec");
+        if self.p.specs.len() >= 8 { self.fail(keyword, "at most 8 specifications per file"); }
+        if self.p.lookup(name) == MISSING { self.fail(name, "unknown spec target"); }
+        if self.p.spec_for(name) != MISSING { self.fail(name, "duplicate spec target"); }
+        let alphabet = self.p.alphabet.len();
+        let mut max_length: u64 = 0;
+        if self.p.named(self.pos, "over") {
+            self.pos += 1;
+            let _ = self.need(t.LBRACKET, "expected '[' before byte alphabet");
+            while self.kind() != t.RBRACKET && self.p.error.is_empty() {
+                let at = self.pos;
+                let byte = self.number();
+                if byte > 255 { self.fail(at, "alphabet elements must be bytes"); }
+                let mut i = alphabet;
+                while i < self.p.alphabet.len() {
+                    if self.p.alphabet.get_or(i, MISSING) == byte { self.fail(at, "duplicate alphabet byte"); }
+                    i += 1;
+                }
+                self.p.alphabet.push(byte);
+                if !self.eat(t.COMMA) { break; }
+            }
+            if self.p.alphabet.len() == alphabet { self.fail(self.pos, "empty byte alphabet"); }
+            let _ = self.need(t.RBRACKET, "expected ']' after byte alphabet");
+            if !self.p.named(self.pos, "through") { self.fail(self.pos, "expected 'through' and a maximum length"); }
+            self.pos += 1;
+            max_length = self.number();
+        }
+        let open = self.need(t.LBRACE, "expected '{' before specification program");
+        if !self.p.error.is_empty() { return; }
+        // The lexer already accounts for comments and strings.
+        let mut depth: u64 = 1;
+        while self.kind() != t.EOF {
+            if self.kind() == t.LBRACE { depth += 1; }
+            if self.kind() == t.RBRACE {
+                depth -= 1;
+                if depth == 0 { break; }
+            }
+            self.pos += 1;
+        }
+        let close = self.need(t.RBRACE, "unterminated specification");
+        self.p.specs.push(Spec {
+            keyword: keyword, name: name, start: self.p.token(open).end, end: self.p.token(close).start,
+            alphabet: alphabet, count: self.p.alphabet.len() - alphabet, max_length: max_length,
+        });
+    }
+
     fn declaration(inout self) {
         let _ = self.need(t.FN, "expected 'fn'");
         let name = self.need(t.IDENT, "expected function name");
@@ -1051,7 +1131,7 @@ pub fn parse(source: Text) -> Program {
             types: Index.new(), offsets: Index.new(), variable_counts: Index.new(), has_generics: false,
             has_bytes_output: false, has_buffers: false,
             records: Records.new(), fields: Fields.new(), variants: Variants.new(), records_by_symbol: Index.new(),
-            params: Params.new(), funcs: Functions.new(),
+            params: Params.new(), funcs: Functions.new(), specs: Specs.new(), alphabet: Index.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
         },
         pos: 0, scope: Index.new(), console: MISSING, type_name: MISSING, first_node: 0,
@@ -1062,7 +1142,9 @@ pub fn parse(source: Text) -> Program {
         else { break; }
     }
     while parser.kind() != t.EOF && parser.p.error.is_empty() {
-        parser.declaration();
+        if parser.p.named(parser.pos, "spec") { parser.specification(); }
+        else if !parser.p.specs.is_empty() { parser.fail(parser.pos, "place specs after all functions"); }
+        else { parser.declaration(); }
     }
     if parser.p.funcs.is_empty() { parser.fail(0, "expected at least one function"); }
     parser.p

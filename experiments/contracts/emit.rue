@@ -631,6 +631,7 @@ pub fn contracts(borrow p: s.Program) -> Text {
         out.push_str(p.word(f.name));
         out.push_str("\",\"no_panic\":");
         if f.checked_panic { out.push_str("true"); } else { out.push_str("false"); }
+        if p.spec_for(f.name) != s.MISSING { out.push_str(",\"has_spec\":true"); }
         if f.console { out.push_str(",\"capabilities\":[\"Console\"]"); }
         if f.mutates || (f.writes && f.console) {
             out.push_str(",\"effects\":[");

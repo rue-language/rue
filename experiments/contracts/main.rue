@@ -4,6 +4,7 @@ const syntax = @import("syntax.rue");
 const sp = @import("specialize.rue");
 const typing = @import("typing.rue");
 const check = @import("check.rue");
+const specs = @import("specs.rue");
 const x64 = @import("x64.rue");
 const emit = @import("emit.rue");
 const Text = std.strbuf.StrBuf;
@@ -35,7 +36,7 @@ fn flag(borrow mode: Text, expected: Text) -> bool { mode.equals(borrow expected
 fn main() -> i32 {
     let count = std.env.arg_count();
     if count != 3 && count != 4 {
-        println("usage: contracts check|contracts|instances|emit|asm FILE or export FILE NAME");
+        println("usage: contracts check|specs|contracts|instances|emit|asm FILE or export FILE NAME");
         return 2;
     }
     let mode = match std.env.arg(1) { Opt.Some(v) => v, Opt.None => { return 2; } };
@@ -53,6 +54,11 @@ fn main() -> i32 {
     if !p.error.is_empty() { println(p.error); return 1; }
     let error = check.verify(borrow p);
     if !error.is_empty() { println(error); return 1; }
+    if !p.specs.is_empty() {
+        let invalid = specs.verify(borrow p);
+        if !invalid.is_empty() { println(invalid); return 1; }
+    }
+    if flag(borrow mode, "specs") { print(specs.manifest(borrow p)); return 0; }
     if flag(borrow mode, "check") { return 0; }
     if flag(borrow mode, "contracts") {
         print(emit.contracts(borrow p));
@@ -91,7 +97,7 @@ fn main() -> i32 {
         if flag(borrow mode, "asm") { print(x64.lower(borrow p, borrow plan)); }
         else { print(emit.lower(borrow p, borrow plan)); }
     } else {
-        println("expected check, contracts, instances, emit or asm");
+        println("expected check, specs, contracts, instances, emit or asm");
         return 2;
     }
     0
