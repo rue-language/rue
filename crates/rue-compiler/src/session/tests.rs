@@ -7469,3 +7469,262 @@ fn constructor_bound_diagnostics_preserve_labels_across_source_edits() {
         }));
     }
 }
+
+const RESOLVED_USES_MAIN: &str = r#"const util = @import("util.rue");
+
+struct P { x: i32, y: i32 }
+
+struct W { p: P }
+
+enum E { A, B(i32) }
+
+fn unused() -> i32 { util.pick(1, 2) }
+
+fn main() -> i32 {
+    let mut p = P { x: 1, y: 2 };
+    p.x = util.pick(p.y, 3);
+    let w = W { p: p };
+    let e = E.B(w.p.x);
+    match e {
+        E.A => 0,
+        E.B(v) => v,
+    }
+}
+
+test "broken" {
+    let wrong: bool = 3;
+}
+"#;
+
+const RESOLVED_USES_UTIL: &str = "pub fn pick(a: i32, b: i32) -> i32 { a + b }\n";
+
+fn resolved_uses_snapshot() -> SourceSnapshot {
+    snapshot(
+        &[
+            (1, "/p/main.rue", "main.rue", RESOLVED_USES_MAIN),
+            (2, "/p/util.rue", "util.rue", RESOLVED_USES_UTIL),
+        ],
+        1,
+    )
+}
+
+fn definition_id(
+    module: &str,
+    kind: &'static str,
+    owner: Option<&str>,
+    name: &str,
+) -> ResolvedDefinitionId {
+    ResolvedDefinitionId {
+        module: Arc::from(module),
+        kind,
+        owner: owner.map(Arc::from),
+        name: Arc::from(name),
+    }
+}
+
+/// The text of a use's range in its file.
+fn use_text<'a>(resolved: &ResolvedUse) -> &'a str {
+    let source = if resolved.file == 1 {
+        RESOLVED_USES_MAIN
+    } else {
+        RESOLVED_USES_UTIL
+    };
+    &source[resolved.start as usize..resolved.end as usize]
+}
+
+fn executable_uses() -> ResolvedUses {
+    let mut session = CompilerSession::new();
+    publish_with_test_imports(&mut session, &resolved_uses_snapshot());
+    session
+        .resolved_uses(
+            &CompileOptions::default(),
+            &[crate::RootSelection::Executable],
+        )
+        .unwrap()
+}
+
+#[test]
+fn resolved_uses_reports_modules_declarations_and_analysed_bodies() {
+    let uses = executable_uses();
+    let mut modules = uses
+        .modules
+        .iter()
+        .map(|module| {
+            (
+                module.file,
+                &*module.logical_path,
+                module.is_standard_library,
+            )
+        })
+        .collect::<Vec<_>>();
+    modules.sort();
+    assert_eq!(modules, [(1, "main.rue", false), (2, "util.rue", false)]);
+
+    let declaration = |id: &ResolvedDefinitionId| {
+        uses.declarations
+            .iter()
+            .find(|declaration| declaration.id == *id)
+            .unwrap_or_else(|| panic!("no declaration {id:?}"))
+    };
+    let pick = declaration(&definition_id("util.rue", "function", None, "pick"));
+    assert!(pick.is_public && pick.analysed);
+    let (file, start, _) = pick.location.unwrap();
+    assert_eq!(file, 2);
+    assert!(RESOLVED_USES_UTIL[start as usize..].starts_with("pub fn pick"));
+    // A body no root reaches is declared but not analysed.
+    assert!(!declaration(&definition_id("main.rue", "function", None, "unused")).analysed);
+    assert!(
+        !uses
+            .uses
+            .iter()
+            .any(|resolved| resolved.file == 1 && use_text(resolved).contains("pick(1, 2)"))
+    );
+    // A module binding reports the module it imports.
+    let binding = declaration(&definition_id("main.rue", "module", None, "util"));
+    assert_eq!(binding.imports.as_deref(), Some("util.rue"));
+    // Only types that name a declaration are reported.
+    let p = definition_id("main.rue", "struct", None, "P");
+    let wrapper = declaration(&definition_id("main.rue", "struct", None, "W"));
+    assert_eq!(
+        wrapper.types,
+        [(ResolvedTypeSlot::Field(0), ResolvedTypeShape::Named(p))]
+    );
+    assert!(pick.types.is_empty());
+}
+
+#[test]
+fn resolved_uses_reports_each_resolved_instruction_with_its_role() {
+    let uses = executable_uses();
+    let find = |target: &ResolvedUseTarget, role: ResolvedUseRole| {
+        uses.uses
+            .iter()
+            .filter(|resolved| resolved.target == *target && resolved.role == role)
+            .map(use_text)
+            .collect::<Vec<_>>()
+    };
+    let pick = ResolvedUseTarget::Definition(definition_id("util.rue", "function", None, "pick"));
+    assert_eq!(find(&pick, ResolvedUseRole::Call), ["util.pick(p.y, 3)"]);
+
+    let p = definition_id("main.rue", "struct", None, "P");
+    let x = ResolvedUseTarget::Field {
+        owner: p.clone(),
+        index: 0,
+    };
+    let y = ResolvedUseTarget::Field {
+        owner: p.clone(),
+        index: 1,
+    };
+    assert_eq!(
+        find(
+            &ResolvedUseTarget::Definition(p.clone()),
+            ResolvedUseRole::StructLiteral
+        ),
+        ["P { x: 1, y: 2 }"]
+    );
+    assert_eq!(
+        find(&x, ResolvedUseRole::FieldInit { position: 0 }),
+        ["P { x: 1, y: 2 }"]
+    );
+    assert_eq!(
+        find(&y, ResolvedUseRole::FieldInit { position: 1 }),
+        ["P { x: 1, y: 2 }"]
+    );
+    assert_eq!(
+        find(&y, ResolvedUseRole::FieldRead { position: 0 }),
+        ["p.y"]
+    );
+    assert_eq!(
+        find(&x, ResolvedUseRole::FieldWrite { position: 0 }).len(),
+        1
+    );
+    // A nested place reports each field with its position along the path.
+    assert_eq!(
+        find(&x, ResolvedUseRole::FieldRead { position: 1 }),
+        ["w.p.x"]
+    );
+
+    let e = definition_id("main.rue", "enum", None, "E");
+    let a = ResolvedUseTarget::Variant {
+        owner: e.clone(),
+        index: 0,
+    };
+    let b = ResolvedUseTarget::Variant {
+        owner: e.clone(),
+        index: 1,
+    };
+    assert_eq!(
+        find(&b, ResolvedUseRole::VariantConstruction),
+        ["E.B(w.p.x)"]
+    );
+    assert_eq!(
+        find(&a, ResolvedUseRole::VariantPattern { arm: 0 }).len(),
+        1
+    );
+    assert_eq!(
+        find(&b, ResolvedUseRole::VariantPattern { arm: 1 }).len(),
+        1
+    );
+
+    // A local's declaration and reads share one target; a parameter is
+    // read through its index in its own body.
+    let local = uses
+        .uses
+        .iter()
+        .find(|resolved| {
+            resolved.role == ResolvedUseRole::LocalDeclaration
+                && use_text(resolved).starts_with("let mut p")
+        })
+        .expect("local declaration")
+        .target
+        .clone();
+    assert!(matches!(local, ResolvedUseTarget::Local { .. }));
+    assert!(
+        uses.uses
+            .iter()
+            .any(|resolved| resolved.target == local && resolved.role == ResolvedUseRole::Read)
+    );
+    let reads = uses
+        .uses
+        .iter()
+        .filter(|resolved| resolved.file == 2 && resolved.role == ResolvedUseRole::Read)
+        .map(|resolved| (&resolved.target, use_text(resolved)))
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            reads.as_slice(),
+            [
+                (ResolvedUseTarget::Param { index: 0, .. }, "a"),
+                (ResolvedUseTarget::Param { index: 1, .. }, "b"),
+            ]
+        ),
+        "{reads:?}"
+    );
+}
+
+#[test]
+fn resolved_uses_fails_when_a_selected_root_is_rejected() {
+    let mut session = CompilerSession::new();
+    publish_with_test_imports(&mut session, &resolved_uses_snapshot());
+    let options = CompileOptions::default();
+    assert!(
+        session
+            .resolved_uses(&options, &[crate::RootSelection::Tests])
+            .is_err()
+    );
+    assert!(
+        session
+            .resolved_uses(
+                &options,
+                &[
+                    crate::RootSelection::Executable,
+                    crate::RootSelection::Tests
+                ]
+            )
+            .is_err()
+    );
+    assert!(
+        session
+            .resolved_uses(&options, &[crate::RootSelection::Executable])
+            .is_ok()
+    );
+}
