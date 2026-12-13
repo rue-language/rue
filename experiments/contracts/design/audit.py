@@ -13,9 +13,9 @@ from pathlib import Path
 from statistics import median
 from time import process_time_ns
 
-from . import bridge, ownership_cases, test_design
-from .bridge import FORMAL, HERE, observation, request
-from .compiler import Error, Workspace, digest
+from . import bridge, collection_audit, ownership_cases, test_collections, test_design
+from .bridge import FORMAL, HERE, executable, observation, request, require
+from .compiler import Workspace, digest
 from .examples.booking import reference as booking
 
 EXAMPLES = HERE / "examples"
@@ -23,7 +23,14 @@ BOOKING = EXAMPLES / "booking"
 TRIALS = HERE / "trials"
 PROOFS = {
     "Ownership": "path_safe all_returns balanced exactly_one no_reuse",
-    "RueMachine": "allocate_fresh release_twice drop_effect drop_iff move_effect return_skips",
+    "RueMachine": "allocate_fresh release_twice drop_effect drop_iff move_effect return_skips "
+    "remove_effect remove_order remove_transfer transfer_effect transfer_drop_iff read_effect "
+    "replace_effect replace_order replace_ids replace_safe buffer_cleanup bounds_trap scope_effect",
+    "OwnershipCheck": "invalidate_lookup view_loan loan_root extract_issue insert_transfer "
+    "index_loan scope_stale fixed_index loop_backedge",
+    "Traversal": "finish_order visited_perm schedule_perm same_heap return_owner partition_ids filter_owner",
+    "RueHandoff": "decoded decoded_second ownership_ok ownership_second_ok "
+    "transfer_first transfer_second entrypoint entrypoint_second request request_second",
     "RueEcho": "decoded packed_echo entrypoint lost_cleanup ownership_ok decoded_leak rejected_leak",
     "RuePolicy": "fits_sound fits_complete separated_sound separated_complete entails_sound "
     "entails_complete relation_sound obligations_sound unique_name declared "
@@ -32,15 +39,13 @@ PROOFS = {
 }
 
 
-def require(ok, message):
-    if not ok:
-        raise Error(str(message))
-
-
 def proofs():
     bridge.build_lean()
     modules = [
         "Machine",
+        "Collections",
+        "Traversal",
+        "Handoff",
         "Wire",
         "Ownership",
         "OwnershipCheck",
@@ -57,14 +62,15 @@ def proofs():
         stdout=sys.stderr,
     )
     # Force a fresh read of the JSON even if a prebuilt .olean is present.
-    subprocess.run(
-        ["lake", "env", "lean", "-DwarningAsError=true", "./Echo.lean"],
-        check=True,
-        cwd=FORMAL,
-        timeout=90,
-    )
+    for fixture in ("Echo", "Handoff"):
+        subprocess.run(
+            ["lake", "env", "lean", "-DwarningAsError=true", f"./{fixture}.lean"],
+            check=True,
+            cwd=FORMAL,
+            timeout=120,
+        )
     names = [f"{ns}.{name}" for ns, items in PROOFS.items() for name in items.split()]
-    script = "import EchoCheck\nimport Rules\nimport Sensor\n"
+    script = "".join(f"import {m}\n" for m in modules)
     script += "".join(f"#print axioms {name}\n" for name in names)
     output = subprocess.check_output(
         ["lake", "env", "lean", "-DwarningAsError=true", "--stdin"],
@@ -90,7 +96,9 @@ def booking_sources():
 
 
 def quick():
-    suite = unittest.defaultTestLoader.loadTestsFromModule(test_design)
+    suite = unittest.TestSuite(
+        unittest.defaultTestLoader.loadTestsFromModule(m) for m in (test_design, test_collections)
+    )
     log = io.StringIO()
     result = unittest.TextTestRunner(stream=log).run(suite)
     require(result.wasSuccessful(), log.getvalue())
@@ -115,21 +123,8 @@ def quick():
         "submissions": trials,
         "comparisons": test_design.relations(),
         "pinned": digest(echo),
+        **collection_audit.quick(),
     }
-
-
-def executable(pair, work, rows, wrap=True):
-    bridge.validate(pair)
-    traces = list(bridge.model(pair[0], rows))
-    require(len(traces) == len(rows), "missing model result")
-    if work:
-        path = work / "test"
-        flags = ("-Wl,--wrap=realloc", "-Wl,--wrap=free", HERE / "balance.c") if wrap else ()
-        bridge.native_build(pair[0], path, flags)
-        for data, trace in zip(rows, traces):
-            actual = bridge.native_run(path, data)
-            require(actual == trace, (data[:30], trace, actual))
-    return traces
 
 
 def echo_check(work):
@@ -292,10 +287,16 @@ def compile_cost():
 
 def audit(native=True):
     summary = quick()
-    summary.update(native=native, theorems=proofs(), plans=ownership_cases.replay())
+    summary.update(
+        native=native,
+        theorems=proofs(),
+        plans=ownership_cases.replay(),
+        loan_matrix=ownership_cases.replay(ownership_cases.loan_matrix()),
+    )
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory) if native else None
         summary.update(
+            collections=collection_audit.audit(work),
             echo=echo_check(work),
             trials=trials(work),
             faults=faults(work),

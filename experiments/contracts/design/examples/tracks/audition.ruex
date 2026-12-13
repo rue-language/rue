@@ -1,0 +1,86 @@
+module Audition;
+use Midi;
+
+capability Report { fn emit!(n: u64) }
+
+// A new take on the same channel supersedes the old take at its
+// original position. Channel code zero groups silent tracks.
+fn slot(borrow takes: [Track], channel: u64) -> u64 {
+    let mut index: u64 = 0;
+    for t in borrow takes {
+        if t.channel == channel { return index; }
+        index = index + 1;
+    }
+    return index;
+}
+
+fn energy(borrow notes: [Attack]) -> u64 {
+    let mut total: u64 = 0;
+    for note in borrow notes {
+        total = total + note.velocity;
+    }
+    return total;
+}
+
+// Keep the earlier slot on an exact tie.
+fn best(borrow takes: [Track]) -> u64 {
+    let mut choice: u64 = 0;
+    let mut count: u64 = 0;
+    let mut strength: u64 = 0;
+    let mut index: u64 = 0;
+    for t in borrow takes {
+        let n = t.attacks.len();
+        let volume = energy(borrow t.attacks);
+        if n > count {
+            choice = index;
+            count = n;
+            strength = volume;
+        } else {
+            if n == count && volume > strength {
+                choice = index;
+                strength = volume;
+            }
+        }
+        index = index + 1;
+    }
+    return choice;
+}
+
+fn audition(tracks: Buffer<Track>) -> Buffer<Track> {
+    let mut latest: Buffer<Track> = [];
+    for t in move tracks {
+        let pos = slot(borrow latest, t.channel);
+        if pos == latest.len() {
+            latest.push!(move t);
+        } else {
+            latest.set!(pos, move t);
+        }
+    }
+
+    let mut picks: Buffer<Track> = [];
+    for rank in 0..2 {
+        if latest.len() == 0 { return move picks; }
+        let pos = best(borrow latest);
+        if latest[pos].attacks.len() == 0 { return move picks; }
+        picks.push!(latest.remove!(pos));
+    }
+    return move picks;
+}
+
+pub fn main!(borrow input: [u64], using out: Report) -> u64 {
+    let tracks = decode(borrow input);
+    if tracks.len() == 0 { return 3; }
+    let picks = audition(move tracks);
+    out.emit!(resolution(borrow input));
+    out.emit!(picks.len());
+    for t in borrow picks {
+        out.emit!(t.number);
+        out.emit!(t.channel);
+        out.emit!(t.attacks.len());
+        out.emit!(energy(borrow t.attacks));
+        out.emit!(t.attacks[0].tick);
+        out.emit!(t.attacks[0].key);
+        out.emit!(t.attacks[t.attacks.len() - 1].tick);
+    }
+    return picks.len();
+}

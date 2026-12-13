@@ -1,0 +1,136 @@
+module Midi;
+
+// A take owns just the note attacks. Zero channel means no attacks.
+// Zero track number denotes an invalid track.
+pub type MidiByte = u64 where 0 <= self <= 127;
+pub struct Attack { tick: u64, key: MidiByte, velocity: MidiByte }
+pub struct Track { number: u64, channel: u64, attacks: Buffer<Attack> }
+
+fn big16(borrow data: [u64], at: u64) -> u64 {
+    return data[at] * 256 + data[at + 1];
+}
+
+fn big32(borrow data: [u64], at: u64) -> u64 {
+    return big16(borrow data, at) * 65536 + big16(borrow data, at + 2);
+}
+
+pub fn resolution(borrow data: [u64]) -> u64 {
+    return big16(borrow data, 12);
+}
+
+// MIDI variable-length quantities carry seven bits per byte.
+// next == 0 rejects truncation, a leading zero group, or a fifth byte.
+struct Quantity { value: u64, next: u64 }
+
+fn quantity(borrow data: [u64], start: u64, stop: u64) -> Quantity {
+    let mut word: u64 = 0;
+    for i in start..start + 4 {
+        if i >= stop { return Quantity { value: 0, next: 0 }; }
+        let byte = data[i];
+        if i == start && byte == 128 { return Quantity { value: 0, next: 0 }; }
+        word = word * 128 + byte % 128;
+        if byte < 128 { return Quantity { value: word, next: i + 1 }; }
+    }
+    return Quantity { value: 0, next: 0 };
+}
+
+fn bad(notes: Buffer<Attack>) -> Track {
+    return Track { number: 0, channel: 0, attacks: move notes };
+}
+
+fn read_track(borrow data: [u64], number: u64, start: u64, stop: u64) -> Track {
+    let mut notes: Buffer<Attack> = [];
+    let mut cursor: u64 = start;
+    let mut tick: u64 = 0;
+    let mut running: u64 = 0;
+    let mut channel: u64 = 0;
+
+    // Each event consumes at least one byte. Only an exact end marker
+    // can successfully terminate this loop.
+    for step in start..stop {
+        let delta = quantity(borrow data, cursor, stop);
+        if delta.next == 0 { return bad(move notes); }
+        cursor = delta.next;
+        tick = tick + delta.value;
+        if cursor >= stop { return bad(move notes); }
+        let first = data[cursor];
+        if first == 255 {
+            running = 0;
+            if cursor + 1 >= stop { return bad(move notes); }
+            let kind = data[cursor + 1];
+            if kind > 127 { return bad(move notes); }
+            let size = quantity(borrow data, cursor + 2, stop);
+            if size.next == 0 { return bad(move notes); }
+            cursor = size.next + size.value;
+            if cursor > stop { return bad(move notes); }
+            if kind == 47 {
+                if size.value != 0 { return bad(move notes); }
+                if cursor != stop { return bad(move notes); }
+                return Track { number: number, channel: channel, attacks: move notes };
+            }
+        } else {
+            if first >= 240 { return bad(move notes); }
+            if first >= 128 {
+                running = first;
+                cursor = cursor + 1;
+            }
+            if running == 0 { return bad(move notes); }
+            let op = running / 16;
+            if cursor >= stop { return bad(move notes); }
+            let key = data[cursor];
+            if key > 127 { return bad(move notes); }
+            cursor = cursor + 1;
+            // Program change and channel pressure have one data byte.
+            if op != 12 && op != 13 {
+                if cursor >= stop { return bad(move notes); }
+                let value = data[cursor];
+                if value > 127 { return bad(move notes); }
+                cursor = cursor + 1;
+                if op == 9 && value > 0 {
+                    let incoming = running % 16 + 1;
+                    if channel != 0 && channel != incoming { return bad(move notes); }
+                    channel = incoming;
+                    notes.push!(Attack { tick: tick, key: key, velocity: value });
+                }
+            }
+        }
+    }
+    return bad(move notes);
+}
+
+fn rejected() -> Buffer<Track> {
+    let mut empty: Buffer<Track> = [];
+    return move empty;
+}
+
+// A valid file always has at least one track. An empty result signals
+// failure and the earlier tracks fall out of scope, even on a late error.
+pub fn decode(borrow data: [u64]) -> Buffer<Track> {
+    if data.len() < 14 { return rejected(); }
+    if data.len() > 8192 { return rejected(); }
+    if big32(borrow data, 0) != 1297377380 { return rejected(); } // MThd
+    if big32(borrow data, 4) != 6 { return rejected(); }
+    if big16(borrow data, 8) != 1 { return rejected(); }
+    let count = big16(borrow data, 10);
+    if count == 0 { return rejected(); }
+    if count > 128 { return rejected(); }
+    let ppqn = resolution(borrow data);
+    if ppqn == 0 { return rejected(); }
+    if ppqn >= 32768 { return rejected(); }
+
+    let mut tracks: Buffer<Track> = [];
+    let mut offset: u64 = 14;
+    for i in 0..count {
+        if offset + 8 > data.len() { return rejected(); }
+        if big32(borrow data, offset) != 1297379947 { return rejected(); } // MTrk
+        let size = big32(borrow data, offset + 4);
+        let end = offset + 8 + size;
+        if end > data.len() { return rejected(); }
+        let t = read_track(borrow data, i + 1, offset + 8, end);
+        if t.number == 0 { return rejected(); }
+        tracks.push!(move t);
+        offset = end;
+    }
+    if offset != data.len() { return rejected(); }
+    return move tracks;
+}

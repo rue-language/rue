@@ -1,0 +1,71 @@
+module Nested;
+
+struct Pair { count: u64, flag: bool }
+struct Note { samples: Buffer<u64> }
+struct Track {
+    tag: Pair,
+    note: Note,
+    buckets: Buffer<Buffer<u64>>,
+    history: Buffer<Pair>
+}
+capability Log { fn emit!(value: u64) }
+
+// Five buffers per track, including an empty one with a logical identity.
+// Deliberately allocate in a different order from both field and slot order.
+fn make(x: u64) -> Track {
+    let mut buckets: Buffer<Buffer<u64>> = [];
+    let mut right: Buffer<u64> = [];
+    let mut left: Buffer<u64> = [];
+    right.push!(x + 1000);
+    buckets.push!(move left);
+    buckets.push!(move right);
+
+    let mut samples: Buffer<u64> = [];
+    for i in 0..x { samples.push!(i); }
+
+    let mut history: Buffer<Pair> = [];
+    history.push!(Pair { count: x + 2000, flag: false });
+    return Track {
+        tag: Pair { count: x + 3000, flag: x % 2 == 0 },
+        note: Note { samples: move samples },
+        buckets: move buckets,
+        history: move history
+    };
+}
+
+// Distinct values make reads through each kind of projection observable.
+fn observe!(borrow rows: [Track], using log: Log) -> u64 {
+    for item in borrow rows {
+        if item.tag.flag { log.emit!(item.tag.count); }
+        log.emit!(item.note.samples.len());
+        log.emit!(item.buckets[1][0]);
+        log.emit!(item.history[0].count);
+    }
+    return rows.len();
+}
+
+pub fn main!(borrow data: [u64], using log: Log) -> u64 {
+    let n = data[0];
+    let pos = data[1];
+    let replace = data[2];
+    let limit = data[3];
+    let mut src: Buffer<Track> = [];
+    let mut dest: Buffer<Track> = [];
+    for i in 0..n { src.push!(make(i)); }
+
+    // Replacement uses the index after stable removal. 256 is distinct
+    // from every original track, even for the largest byte input.
+    dest.push!(src.remove!(pos));
+    src.set!(replace, make(256));
+    let remaining = observe!(borrow src, using log);
+    let selected = observe!(borrow dest, using log);
+
+    // On early return, item, the unconsumed suffix and dest all own data.
+    let mut j: u64 = 0;
+    for item in move src {
+        if j == limit { return j; }
+        dest.push!(move item);
+        j = j + 1;
+    }
+    return observe!(borrow dest, using log);
+}

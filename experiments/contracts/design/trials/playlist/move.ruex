@@ -1,0 +1,37 @@
+module Playlist;
+
+struct Track { events: Buffer<u64> }
+capability Log { fn emit!(n: u64) }
+
+fn build(borrow input: [u64]) -> Buffer<Track> {
+    let mut tracks: Buffer<Track> = [];
+    for i in 0..input.len() {
+        let mut events: Buffer<u64> = [];
+        events.push!(i);
+        events.push!(input[i]);
+        let t = Track { events: move events };
+        tracks.push!(move t);
+    }
+    return move tracks;
+}
+
+fn play!(tracks: Buffer<Track>, using out: Log) -> u64 {
+    let mut count: u64 = 0;
+    for t in move tracks {
+        let byte = t.events[1];
+        if byte == 255 {
+            return count;
+        }
+        if byte < 128 {
+            out.emit!(t.events[0]);
+            out.emit!(byte);
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+pub fn main!(borrow input: [u64], using out: Log) -> u64 {
+    let tracks = build(borrow input);
+    return play!(move tracks, using out);
+}

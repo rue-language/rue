@@ -108,8 +108,9 @@ def quick():
 
     from design import audit as design
     trial = design.quick()
-    print(f"PASS  {trial['submissions']} ownership submissions and {trial['comparisons']} "
-          "checks of relational facts. The emitted Echo plan matches its proof fixture.")
+    print(f"PASS  {trial['submissions']} ownership and {trial['playlist_submissions']} playlist "
+          f"submissions, {trial['comparisons']} checks of relational facts. "
+          "Echo and both Handoff plans match their proof fixtures.")
 
     from applications.midi import polyphony
     readings = Program((ROOT / "formal/data/examples/observe.ruex").read_text())
@@ -174,6 +175,13 @@ def flow_review(work, native=None):
     print(f"PASS  {report['theorems']} design theorem dependency checks. "
           f"Rejected {report['plans']['rejected']} invalid ownership plans, "
           "including a leak with the right return value.")
+    matrix = report["loan_matrix"]
+    c = report["collections"]
+    print(f"PASS  {sum(matrix.values()):,} loan checks agreed with path enumeration. "
+          f"{c['valid']} nested cases and {c['traps']} bounds traps matched their traces.")
+    print(f"PASS  {c['traversal']['inputs']} inputs per playlist, selection and filter. "
+          f"{c['audition']['files']} MIDI files matched. "
+          "The tie-break mutation picked track 4 instead of 5.")
     n = sum(trial["inputs"] for trial in report["trials"].values())
     print(f"PASS  {n:,} trial runs and {report['booking']['files_per_provider']} booking files "
           f"per provider. The {report['booking']['checked']}-input specification caught "
