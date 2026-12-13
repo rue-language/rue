@@ -1,0 +1,145 @@
+import PhaseZero.Parallel
+import PhaseZero.Split
+
+/-!
+Bounded native checker experiment. Worker i owns allocation i and reads a
+private flag. The schedule visits every prefix before any suffix. No alias
+analysis, heap simulation, device execution or scheduling is timed. These tests
+do not prove a composition theorem for arbitrarily many workers.
+-/
+open PhaseZero
+
+namespace Costs
+
+structure Worker where
+  before : Program
+  after : Program
+
+/-- Same actions as Flow.shared, grouped at the cut before the waits. -/
+def workers (n : Nat) (bad : Bool) : List Worker :=
+  (List.range n).map fun i =>
+    let extra : Program := if bad && i + 1 == n then .one .stop else .skip
+    ⟨.seq (.one .start) (.branch (.one .stop) .skip), .seq extra (.one .wait)⟩
+
+@[noinline] def independent (ws : List Worker) : Bool :=
+  ws.all fun w => Parallel.valid (.seq w.before w.after)
+
+abbrev Row := List Rights
+
+/-- Enumerate the Cartesian product explicitly. Each factor is already
+deduplicated by Flow. Try the skip arm first, with the last worker varying
+slowest, so a duplicate stop first fails halfway through the rows. -/
+def product (ws : List Worker) : Option (List Row) :=
+  ws.foldrM (fun w rows => do
+    let ss ← w.before.analyze Flow.merge Flow.active Flow.transfer [entry]
+    let choices := ss.reverse
+    return rows.flatMap fun row => choices.map (· :: row)) [[]]
+
+structure Report where
+  rows : Nat
+  visited : Nat
+  exits : Nat
+  accepted : Bool
+  deriving BEq, Repr
+
+/-- Suffixes are straight-line. Check one entire row, then the next.
+On success merge all equal exit rows. A failed transfer aborts the check. -/
+@[noinline] def joint (ws : List Worker) : Report := Id.run do
+  let some rows := product ws | return ⟨0, 0, 0, false⟩
+  let mut seen := 0
+  let mut outs := []
+  for row in rows do
+    seen := seen + 1
+    let some out := ws.zipWithM (fun w s => w.after.check awake rule s) row
+      | return ⟨rows.length, seen, 0, false⟩
+    outs := out :: outs
+  let exits := outs.eraseDups
+  return ⟨rows.length, seen, exits.length, exits == [List.replicate ws.length entry]⟩
+
+def expected (n : Nat) (bad : Bool) : Report :=
+  let total := 2 ^ n
+  if bad && n > 0 then ⟨total, total / 2 + 1, 0, false⟩
+  else ⟨total, total, 1, true⟩
+
+def alternating (rounds : Nat) : Split.Script :=
+  let cycle : Split.Script :=
+    [(.left, .start), (.right, .start), (.left, .park), (.right, .stop),
+     (.left, .wake), (.right, .wait), (.left, .wait), (.right, .set 1 7)]
+  (List.replicate rounds cycle).flatten
+
+def scales := [256, 4096, 16384]
+def rounds := [8, 128, 1024]
+
+def verify : IO Unit := do
+  for n in [:13] do
+    for bad in [false, true] do
+      let ws := workers n bad
+      let report := joint ws
+      unless report == expected n bad && independent ws == report.accepted do
+        throw (IO.userError s!"workers={n} duplicate={bad} got {repr report}")
+      -- Check distinctness independently of the row count and exit test.
+      let some rows := product ws | throw (IO.userError "unexpected invalid prefix")
+      let flags := rows.map fun row => row.map fun s => s.access == .stopping
+      unless (Std.HashSet.ofList flags).size == 2 ^ n do
+        throw (IO.userError s!"missing flag combination at workers={n}")
+  for n in scales do
+    unless independent (workers n false) && !independent (workers n true) do
+      throw (IO.userError s!"independent check failed at workers={n}")
+  for r in rounds do
+    let xs := alternating r
+    unless Split.acceptsAt 1 3 xs && !Split.acceptsAt 1 3 (xs ++ [(.right, .set 2 7)]) do
+      throw (IO.userError s!"split check failed at rounds={r}")
+  IO.println "PASS  0–12 workers, all flag combinations, exit deduplication, late rejection"
+  IO.println "PASS  up to 16384 independent workers and 8192 alternating split actions"
+
+/-- Read the prebuilt input through an IO reference *on every iteration*
+and consume each result. Include the read, comparison and loop overhead. -/
+def median {α β : Type} [BEq β] (f : α → β) (x : α) (want : β) (batch : Nat) :
+    IO Nat := do
+  let input ← IO.mkRef x
+  let mut samples := #[]
+  for _ in [:7] do
+    let start ← IO.monoNanosNow
+    for _ in [:batch] do
+      unless f (← input.get) == want do
+        throw (IO.userError "unexpected checker result during timing")
+    let elapsed := (← IO.monoNanosNow) - start
+    samples := samples.push (elapsed / batch)
+  return (samples.qsort (· < ·))[3]!
+
+private def column {α : Type} [ToString α] (width : Nat) (x : α) : String :=
+  let s := toString x
+  String.ofList (List.replicate (width - s.length) ' ') ++ s
+
+def benchmark : IO Unit := do
+  IO.println "Native checker, median ns per whole workload over 7 batches"
+  IO.println "workers    case  independent_ns  batch     rows  visited  exits    joint_ns  batch"
+  for n in [4, 8, 12, 16] ++ scales do
+    for bad in [false, true] do
+      let ws := workers n bad
+      let label := if bad then "reject" else "accept"
+      let batch := max 1 (4096 / n)
+      let localNs ← median independent ws (!bad) batch
+      let localResult := s!"{column 7 n}  {label}  {column 14 localNs}  {column 5 batch}"
+      if n ≤ 16 then
+        let want := expected n bad
+        let count := max 1 (4096 / want.rows)
+        let jointNs ← median joint ws want count
+        let counts := s!"{column 7 want.rows}  {column 7 want.visited}  {column 5 want.exits}"
+        IO.println s!"{localResult}  {counts}  {column 10 jointNs}  {column 5 count}"
+      else
+        IO.println s!"{localResult}  (independent only)"
+  IO.println "actions  Split.acceptsAt_ns  batch"
+  for r in rounds do
+    let xs := alternating r
+    let batch := 16384 / xs.length
+    let ns ← median (Split.acceptsAt 1 3) xs true batch
+    IO.println s!"{column 7 xs.length}  {column 18 ns}  {column 5 batch}"
+
+end Costs
+
+def main (args : List String) : IO Unit := do
+  unless args.isEmpty || args == ["--check"] do
+    throw (IO.userError "usage: lake exe costs [--check]")
+  Costs.verify
+  if args.isEmpty then Costs.benchmark
