@@ -111,13 +111,13 @@ impl CompilerSessionConfig {
     /// beside its AST (ADR-0099 measurement prototype, RUE-2676 and RUE-2681).
     /// It is fixed for the session's lifetime, so every memoized parse agrees
     /// with it.
-    pub fn with_lossless_syntax(mut self, mode: rue_parser::syntax::SyntaxMode) -> Self {
+    pub(crate) fn with_lossless_syntax(mut self, mode: rue_parser::syntax::SyntaxMode) -> Self {
         self.lossless_syntax = mode;
         self
     }
 
     /// The lossless syntax structure this session's parses build.
-    pub fn lossless_syntax(&self) -> rue_parser::syntax::SyntaxMode {
+    pub(crate) fn lossless_syntax(&self) -> rue_parser::syntax::SyntaxMode {
         self.lossless_syntax
     }
 

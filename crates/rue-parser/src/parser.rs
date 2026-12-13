@@ -357,6 +357,14 @@ impl Parser {
         };
         self.syntax_records = Vec::new();
         let syntax_work = syntax.work();
+        // A requested structure that could not be built faithfully is
+        // dropped, not retained half-built; count it so it cannot pass
+        // silently.
+        let syntax_build_failures = usize::from(
+            syntax_source.is_some()
+                && syntax_mode != SyntaxMode::Off
+                && matches!(syntax, RetainedSyntax::None),
+        );
         let ast = Ast { items, syntax };
         {
             let _span = info_span!("parser_directive_validation").entered();
@@ -378,6 +386,7 @@ impl Parser {
                 diagnostic_equality_checks,
                 validation_error_count,
                 syntax_mode = syntax_mode.name(),
+                syntax_build_failures,
                 syntax_nodes = syntax_work.nodes,
                 syntax_trivia = syntax_work.trivia,
                 syntax_retained_bytes = syntax_work.retained_bytes,
@@ -408,6 +417,7 @@ impl Parser {
             diagnostic_equality_checks,
             validation_error_count = 0,
             syntax_mode = syntax_mode.name(),
+            syntax_build_failures,
             syntax_nodes = syntax_work.nodes,
             syntax_trivia = syntax_work.trivia,
             syntax_retained_bytes = syntax_work.retained_bytes,

@@ -664,6 +664,7 @@ fn parse_args_from(args: &[&str]) -> ParseResult {
     let mut watch = false;
     let mut jobs: Option<usize> = None;
     let mut lossless_syntax = rue_compiler::unstable::LosslessSyntaxMode::Off;
+    let mut lossless_syntax_given = false;
     let mut source_manifest_path: Option<String> = None;
     let mut module_manifest_path: Option<String> = None;
     let mut manifest_std_root: Option<String> = None;
@@ -808,6 +809,7 @@ fn parse_args_from(args: &[&str]) -> ParseResult {
                     return ParseResult::Error;
                 };
                 lossless_syntax = mode;
+                lossless_syntax_given = true;
             }
             "-o" | "--output" => {
                 let Some(out_str) = args_iter.next() else {
@@ -1132,6 +1134,14 @@ fn parse_args_from(args: &[&str]) -> ParseResult {
     }
 
     let daemon = daemon.unwrap_or_default();
+    if lossless_syntax_given && daemon != daemon_client::DaemonMode::Off {
+        // The service builds its own session configuration and has no
+        // lossless-syntax setting, so the flag would be silently ignored.
+        eprintln!(
+            "Error: --lossless-syntax is not supported with --daemon=auto or --daemon=required"
+        );
+        return ParseResult::Error;
+    }
     if daemon == daemon_client::DaemonMode::Off {
         if let Some(flag) = [
             daemon_scope.as_ref().map(|_| "--daemon-scope"),
@@ -2801,8 +2811,9 @@ fn main() {
     // so the compiler configuration keeps automatic worker selection.
     let compiler_config =
         CompilerSessionConfig::with_workers(compile_pool_jobs(&options.mode, options.jobs))
-            .expect("CLI job validation must agree with compiler configuration")
-            .with_lossless_syntax(options.lossless_syntax);
+            .expect("CLI job validation must agree with compiler configuration");
+    let compiler_config =
+        rue_compiler::unstable::with_lossless_syntax(compiler_config, options.lossless_syntax);
     let resolved_workers = compiler_config.workers();
     // Discover and load @import-ed modules from disk, transitively. Sema
     // resolves imports only against already-loaded files, so without this
@@ -3906,6 +3917,43 @@ mod tests {
 
     /// Flags may precede the subcommand: `rue --preview x test main.rue` is a
     /// test run, and `x` is the preview's value rather than a word of its own.
+    #[test]
+    fn lossless_syntax_accepts_every_mode_and_defaults_to_off() {
+        use rue_compiler::unstable::LosslessSyntaxMode;
+        let options = unwrap_options(parse_args_from(&["source.rue"]));
+        assert_eq!(options.lossless_syntax, LosslessSyntaxMode::Off);
+        for mode in LosslessSyntaxMode::ALL {
+            let options = unwrap_options(parse_args_from(&[
+                "--lossless-syntax",
+                mode.name(),
+                "source.rue",
+            ]));
+            assert_eq!(options.lossless_syntax, mode);
+        }
+    }
+
+    #[test]
+    fn lossless_syntax_rejects_unknown_values_a_missing_value_and_the_daemon() {
+        for args in [
+            &["--lossless-syntax", "full", "source.rue"][..],
+            &["--lossless-syntax", "Tree", "source.rue"][..],
+            &["source.rue", "--lossless-syntax"][..],
+            &[
+                "--daemon",
+                "required",
+                "--lossless-syntax",
+                "tree",
+                "source.rue",
+            ][..],
+            &["--daemon", "auto", "--lossless-syntax", "off", "source.rue"][..],
+        ] {
+            assert!(
+                matches!(parse_args_from(args), ParseResult::Error),
+                "{args:?} must be rejected"
+            );
+        }
+    }
+
     #[test]
     fn flags_before_the_subcommand_do_not_hide_it() {
         assert_eq!(

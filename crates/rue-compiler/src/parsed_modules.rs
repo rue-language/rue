@@ -4391,6 +4391,58 @@ fn Wrap(comptime T: type) -> type {
         }
     }
 
+    /// A session configured with a lossless syntax mode retains the
+    /// structure in every module its canonical parse query publishes,
+    /// including modules reached through an import, and a default session
+    /// retains none.
+    #[test]
+    fn session_lossless_syntax_mode_reaches_every_published_module() {
+        use rue_parser::syntax::{RetainedSyntax, SyntaxMode};
+        let snap = snapshot(
+            &[
+                (
+                    3,
+                    "/main.rue",
+                    "main.rue",
+                    "const helper = @import(\"helper.rue\");\nfn main() -> i32 { 0 } // tail",
+                ),
+                (
+                    4,
+                    "/helper.rue",
+                    "helper.rue",
+                    "// helper\nfn helper() -> i32 { 1 }",
+                ),
+            ],
+            3,
+        );
+        let program = |configuration| {
+            crate::CompilerSession::with_configuration(configuration)
+                .update(&snap)
+                .into_owner_result()
+                .unwrap()
+        };
+        let default = program(crate::CompilerSessionConfig::default());
+        let tree = program(crate::unstable::with_lossless_syntax(
+            crate::CompilerSessionConfig::default(),
+            SyntaxMode::Tree,
+        ));
+        assert_eq!(default.modules().len(), 2);
+        assert_eq!(tree.modules().len(), 2);
+        for module in default.modules() {
+            assert!(matches!(module.ast().syntax, RetainedSyntax::None));
+        }
+        for module in tree.modules() {
+            let text = module.shared_source_text();
+            assert_eq!(
+                module.ast().syntax.to_text().as_deref(),
+                Some(text.as_str()),
+                "{}",
+                module.module_id()
+            );
+            assert!(module.ast().syntax.tree().is_some());
+        }
+    }
+
     #[test]
     fn staged_wave_parse_is_consumed_only_on_exact_source_identity() {
         let text = "const helper = @import(\"helper.rue\");\nfn main() -> i32 { 0 }";
