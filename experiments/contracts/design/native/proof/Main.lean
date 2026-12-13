@@ -1,4 +1,4 @@
-import Score
+import Lifetime
 import Layout
 
 open Kernel
@@ -28,7 +28,10 @@ def check (src bin : String) (image : Option String) (midi := false) : IO UInt32
         throw (IO.userError "MIDI policy or calling sequence differs from reviewed layout")
       if !Score.matchesScore bytes then
         throw (IO.userError "MIDI score loop or preparation differs from reviewed layout")
-      IO.println "Matched energy at 12604, preparation at 13167, caller at 13270 and ranking at 4096. Other code is unchecked."
+      if !Buffer.checks bytes then
+        throw (IO.userError "MIDI lookup, removal or ownership call differs from reviewed layout")
+      IO.println "Matched energy at 12604, preparation at 13167, caller at 13270 and ranking at 4096."
+      IO.println "Matched lookup at 15659, take at 15731 and removal call at 14328. Other code is unchecked."
     else
       IO.println "Matched the embedded function at offset 4096. All other code is unchecked."
   IO.println s!"Validator accepted choose ({code.length} x86-64 bytes, all four-word inputs)."

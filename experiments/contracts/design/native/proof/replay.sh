@@ -31,6 +31,9 @@ if [ "$#" = 3 ]; then
         dd if="$tmp/image" of="$tmp/caller.bin" bs=1 skip=13270 count=40 status=none
         dd if="$tmp/image" of="$tmp/energy.bin" bs=1 skip=12604 count=278 status=none
         dd if="$tmp/image" of="$tmp/prepare.bin" bs=1 skip=13167 count=103 status=none
+        dd if="$tmp/image" of="$tmp/lookup.bin" bs=1 skip=15659 count=22 status=none
+        dd if="$tmp/image" of="$tmp/take.bin" bs=1 skip=15731 count=51 status=none
+        dd if="$tmp/image" of="$tmp/pick.bin" bs=1 skip=14328 count=26 status=none
         cat "$here/Midi.lean.in" >> "$tmp/Replay.lean"
     else
         "$here/.lake/build/bin/rue-validate" "$tmp/source.ruex" "$tmp/code.bin" "$tmp/image"

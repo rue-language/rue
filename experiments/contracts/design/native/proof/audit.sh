@@ -4,16 +4,23 @@ set -eu
 cd "$(dirname "$0")"
 lake build
 lake env lean -DwarningAsError=true ./Examples.lean
-lake env leanchecker -v Literals Source X86 Correct Validate Layout Examples Call Score
+lake env leanchecker -v Literals Source X86 Correct Validate Layout Examples Call Score Shift Memory Borrow Take Transfer Lifetime CheckMemory Witness
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 set -- extend safe_total lower executes accepted validation_sound unique_bytes installed image_sound Layout.mapped \
   Examples.checked_distance Examples.checked_rank Examples.checked_pairs Examples.distance_rule \
   Examples.ranking_rule Examples.pairs_rule Examples.native_gap Examples.native_ranking \
   Examples.native_pairs Examples.tie_counterexample Call.compose Call.store_exact Call.audition \
-  Score.offsets Score.reduce_body Score.sum_loop Score.energy_sum Score.sum_bound Score.linked Score.prepares Score.decision
+  Score.offsets Score.reduce_body Score.sum_loop Score.energy_sum Score.sum_bound Score.linked Score.prepares Score.decision \
+  Shift.copy_ok Shift.copy_mapped Shift.copy_fault Buffer.read_eq Buffer.roundtrip \
+  Buffer.store_load Buffer.mapped_write Buffer.extent Buffer.index_ok Buffer.index_trap \
+  Buffer.read_attack Buffer.fetch_ok Buffer.borrowed_decision Buffer.installed Buffer.no_write \
+  Buffer.tail_extent Buffer.remove_ok Buffer.slot_frame Buffer.slot_shift Buffer.reborrow \
+  Buffer.relocate Buffer.extract_perm Buffer.transfer Buffer.discarded Buffer.kept \
+  Buffer.survives Buffer.score_after_release Buffer.accepts Buffer.pick_ok \
+  Buffer.ready_sound Buffer.Witness.prepared Buffer.Witness.alias_rejected Buffer.Witness.overlap
 {
-  echo "import Score"
+  echo "import Witness"
   echo "import Layout"
   for name do echo "#print axioms Kernel.$name"; done
 } > "$tmp/Check.lean"

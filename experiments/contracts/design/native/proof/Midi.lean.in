@@ -34,22 +34,73 @@ def setupBytes := fileBytes% "prepare.bin"
 theorem known_energy : energyBytes = Score.code := by rfl'
 theorem known_setup : setupBytes = Score.caller := by rfl'
 
-/-- Same sampled image, now including the loop over borrowed attacks. -/
-theorem checked_score (h : Score.Heap) (f : Call.Frame) (scratch : Score.Slots)
-    (s : State) {image : Bytes}
-    (body : (image.drop 4096).take code.length = code)
-    (site : (image.drop Call.midiPC).take 40 = caller)
-    (energy : (image.drop Score.start).take Score.code.length = energyBytes)
-    (prep : (image.drop Score.site).take Score.caller.length = setupBytes)
-    (limit : (h (f 112).val).length ≤ 8192) :
-    ∃ out, Score.runAt h f scratch s image = some (Call.midiPC + 40, out) ∧
-      (out 184).val = Examples.wins (h (f 112).val).length
-        (Score.total (h (f 112).val)) (f 48).val (f 64).val ∧
-      out 48 = f 48 ∧ out 64 = f 64 := by
-  rw [known_code] at body
-  apply Score.decision _ _ _ _ _ _ limit
-  · simp [Score.matchesScore, energy, prep, known_energy, known_setup]
-  · simp [Call.matchesMidi, site, known_site, body]
+def lookupBytes := fileBytes% "lookup.bin"
+def takeBytes := fileBytes% "take.bin"
+def pickBytes := fileBytes% "pick.bin"
+theorem known_lookup : Buffer.decodeAt Score.atPC lookupBytes = some Buffer.access := by rfl
+theorem known_take : takeBytes = Buffer.takeCode := by rfl'
+theorem known_pick : pickBytes = Buffer.pickCode := by rfl'
+
+/-- The same concrete snapshot supplies every checked range. -/
+structure Reviewed (image : Bytes) : Prop where
+  body : (image.drop 4096).take code.length = code
+  site : (image.drop Call.midiPC).take 40 = caller
+  energy : (image.drop Score.start).take Score.code.length = energyBytes
+  prep : (image.drop Score.site).take Score.caller.length = setupBytes
+  lookup : (image.drop Score.atPC).take 22 = lookupBytes
+  take : (image.drop Buffer.takePC).take 51 = takeBytes
+  pick : (image.drop Buffer.pickPC).take 26 = pickBytes
+
+variable {image : Bytes}
+
+theorem Reviewed.score (p : Reviewed image) : Score.matchesScore image = true := by
+  simp [Score.matchesScore,p.energy,p.prep,known_energy,known_setup]
+
+theorem Reviewed.rank (p : Reviewed image) : Call.matchesMidi image = true := by
+  have b := p.body
+  rw [known_code] at b
+  simp [Call.matchesMidi,p.site,known_site,b]
+
+theorem Reviewed.buffers (p : Reviewed image) : Buffer.checks image = true := by
+  simp [Buffer.checks,Buffer.lookup,p.lookup,known_lookup,p.take,known_take,p.pick,known_pick]
+
+open Buffer Shift
+
+theorem checked_score (p : Reviewed image) {m d xs} (b : Borrowed m d xs)
+    (f : Call.Frame) (ptr : (f 112).val = d.ptr) (scratch : Score.Slots) (s : State)
+    (limit : xs.length ≤ 8192) :
+    ∃ out, Score.runAt (reader image m) f scratch s image = some (Call.midiPC + 40, out) ∧
+      (out 184).val = Examples.wins xs.length (Score.total xs) (f 48).val (f 64).val ∧
+      out 48 = f 48 ∧ out 64 = f 64 :=
+  borrowed_decision b (accepts p.buffers).1.1 p.score p.rank f ptr scratch s limit
+
+theorem checked_miss (p : Reviewed image) {m d}
+    (desc : Valid m d) (i out : Fin modulus) (bad : d.len ≤ i.val) :
+    execute image m d.ptr i.val out.val = some (.trapped Score.trapPC m) :=
+  no_write (accepts p.buffers).1 desc.len bad out.val
+
+/-- A composition test. After take returns, invalidate all storage owned
+by the source queue and feed the extracted value to the score routine.
+The actual app pushes into a second queue, a separate operation. -/
+theorem checked_transfer (p : Reviewed image) {m rbp d xs i}
+    (stack : 272 ≤ rbp ∧ rbp < modulus)
+    (q : Queue m d xs) (ptr : load m (rbp-24) = some d.ptr)
+    (pos : load m (rbp-192) = some i) (h : i < xs.length)
+    (vacant : Vacant m d xs (rbp-272)) (limit : xs[i].attacks.length ≤ 8192)
+    (f : Call.Frame) (scratch : Score.Slots) (s : State) :
+    ∃ n g, pick image m rbp = some (.done n) ∧
+      Transferred m n d xs i (rbp-272) h ∧
+      Survivor (discard n d.shorter (xs.eraseIdx i)) d (xs.eraseIdx i) (rbp-272) xs[i] ∧
+      rescore image (discard n d.shorter (xs.eraseIdx i)) (rbp-272) f scratch s =
+        some (Call.midiPC + 40,g) ∧
+      (g 184).val = Examples.wins xs[i].attacks.length (Score.total xs[i].attacks)
+        (f 48).val (f 64).val ∧ g 48 = f 48 ∧ g 64 = f 64 := by
+  obtain ⟨n,ran,moved,survived⟩ := pick_ok p.buffers stack q ptr pos h vacant
+  obtain ⟨g,proof⟩ := score_after_release survived (accepts p.buffers).1 p.score p.rank
+    f scratch s limit
+  exact ⟨n,g,ran,moved,survived,proof⟩
 
 #print axioms checked_score
+#print axioms checked_miss
+#print axioms checked_transfer
 end Replay

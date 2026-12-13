@@ -1,9 +1,10 @@
 name = "rue-x64"
-defaultTargets = ["Certificate", "rue-validate", "rue-challenge"]
+defaultTargets = ["Certificate", "rue-validate", "rue-challenge", "rue-memory"]
 
 [[lean_lib]]
 name = "Certificate"
-roots = ["Literals", "Source", "X86", "Correct", "Validate", "Layout", "Examples", "Call", "Score"]
+roots = ["Literals", "Source", "X86", "Correct", "Validate", "Layout", "Examples", "Call", "Score",
+         "Shift", "Memory", "Borrow", "Take", "Transfer", "Lifetime", "CheckMemory", "Witness"]
 
 [[lean_exe]]
 name = "rue-validate"
@@ -12,3 +13,7 @@ root = "Main"
 [[lean_exe]]
 name = "rue-challenge"
 root = "Challenge"
+
+[[lean_exe]]
+name = "rue-memory"
+root = "Trace"
