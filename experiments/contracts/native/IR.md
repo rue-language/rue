@@ -8,7 +8,7 @@ All function bodies, including the compiler's own functions, share the usual 256
 
 `source:[u64]` is UTF-8 bytes. `tokens:[Token]` and `pairs:[u64]` are zero indexed. `kind(borrow tokens, i)` returns zero beyond EOF. `word(borrow source, borrow tokens, i)` returns a big-endian ASCII keyword packed into u64 up to 8 bytes, 0 otherwise. `partner(borrow pairs, i)` returns the index AFTER a matched delimiter, 0 for unpaired tokens. `defs:[Declaration]` is the existing outline. The shared `db:Buffer<Node>` is indexed by node ID. Read via `borrow db:[Node]`. No separate pointer storage.
 
-`struct Node { op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64, aux:u64, extra:u64, other:u64, prev:u64 }`. Meaning depends on op. `at` is a token index for diagnostics, usually the spelling of the declaration, operation or binding. `lo,hi` are inclusive, default 0..18446744073709551615. Zero node ID is absent unless referring to the module header. Types are u64 = 0, nominal type = declaration ID, opaque generic parameter = 10000000, no payload = 10000001. Slice = 100000000 + element type, Buffer = 200000000 + element type. Console is erased. The [arena module](arena.ruex) supplies the following helpers.
+`struct Node { op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64, aux:u64, extra:u64, other:u64, prev:u64 }`. Meaning depends on op. `at` is a token index for diagnostics, usually the spelling of the declaration, operation or binding. `lo,hi` are inclusive, default 0..18446744073709551615. Zero node ID is absent unless referring to the module header. Types are u64 = 0, nominal type = declaration ID, opaque generic parameter = 10000000, no payload = 10000001, bool = 10000002, u8 = 10000003, u16 = 10000004, u32 = 10000005. Each scalar still takes one machine word. Slice = 100000000 + element type, Buffer = 200000000 + element type. Console is erased. The [arena module](arena.ruex) supplies the following helpers.
 
 ```rue
 fn node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64)->Node
@@ -33,7 +33,7 @@ fn decimal(borrow source:[u64], borrow tokens:[Token], at:u64)->DecimalValue // 
 * 1 struct or 2 enum. x first contiguous member, y count, z width in u64 words (enum tag plus widest payload), at name token. 5 member, at field or variant token, ty u64 / record / absent, lo..hi refinement.
 * 3 function, at name token, x first contiguous parameter node, y arity excluding Console, z body node ID initially 0. ty result type, lo..hi ensures. aux flags add 1 for bang, 2 for no_panic, 4 for generic, 8 for inout. extra Console name token or 0. other generic name token or 0. prev length guarantee parameter slot ID or 0.
 * 6 parameter, at name, ty, lo..hi requires, x previous parameter slot or 0 (not Console).
-* 7 local slot, at name, x previous slot in scope or 0, y array extent, aux flavor, ty concrete if known. For aux=0 simple let, z initializer ID (typed later). For aux=1 array or 2 buffer, ty slice or buffer, z 0. For aux=3 count_where, z owner slot ID. For aux=4 match payload, z variant member ID, ty and lo..hi from variant. Bindings only appear after their initializer and before uses in db. Sibling scopes reuse no IDs. Parser resolves names with `binding`, rejects duplicate bindings including Console, and records each slot's x. Last signature parameter slot is x+y-1 if y>0, otherwise 0.
+* 7 local slot, at name, x previous slot in scope or 0, y array extent, aux flavor, ty concrete if known. For aux=0 simple let, z initializer ID (typed later). For aux=1 array or 2 buffer, ty slice or buffer, z 0. For aux=3 count_where, z owner slot ID. For aux=4 match payload, z variant member ID, ty and lo..hi from variant. For aux=5 mutable scalar, z initializer ID and lo..hi declared invariant. For aux=6 immutable range index, z start expression and other exclusive end expression. Bindings only appear after their initializer and before uses in db. Sibling scopes reuse no IDs. Parser resolves names with `binding`, rejects duplicate bindings including Console, and records each slot's x. Last signature parameter slot is x+y-1 if y>0, otherwise 0.
 
 ## Body nodes
 
@@ -41,14 +41,14 @@ The parser processes one function at a time in declaration order. Children prece
 
 | op | meaning | x | y | z | additional |
 | --- | --- | --- | --- | --- | --- |
-| 10 | literal | value | | | |
+| 10 | literal | value | | | ty u64, bool (0 or 1) or u8 (byte in a literal array) |
 | 11 | variable | slot | | | |
 | 12 | field | base expr | zero-based field index set by typing | | at field name |
 | 13 | record | declaration ID | first ARG | | |
 | 14 | enum | declaration ID | zero-based tag | payload or 0 | |
 | 15 | call | function ID | first ARG | generic argument type filled by typing | aux bang 0/1, extra console token or 0 |
 | 16 | ARG | expr | next ARG | | at field name in record |
-| 17 | if including return guard | comparison | yes | no | |
+| 17 | if including return guard | Boolean expression | yes | no | includes short-circuit lowering |
 | 18 | match | subject | first ARM | enum ID | |
 | 19 | ARM | binding slot or 0 | body | next ARM | aux zero-based tag |
 | 20 | let | slot | initializer | continuation | |
@@ -60,12 +60,19 @@ The parser processes one function at a time in declaration order. Children prece
 | 26 | inout | slot | | | |
 | 27 | len | slot | | | |
 | 28 | index | slot | index expr | | |
-| 29 | count_where | slot | element slot | comparison | |
+| 29 | count_where | slot | element slot | Boolean predicate | |
 | 30 | print decimal | expr | continuation | | at console token |
 | 31 | write byte | expr | continuation | | at console token |
 | 32 | write literal | string token index | continuation | | at console token |
+| 33 | checked unsigned conversion | operand | | | ty destination |
+| 34 | assignment | slot | value | continuation | |
+| 35 | half-open loop | index slot | body | continuation | body yields implicit 0 |
 | 37,42,43,45,47 | %,*,+,-,/ | lhs | rhs | | |
 | 60,62,260,261,262,263 | <,>,==,!=,<=,>= | lhs | rhs | | |
+
+## Typed program export
+
+`flow FILE` checks the whole file and emits an object with one `functions` array in declaration order. The [exporter](flow.ruex) checks the supported fragment before writing any JSON. Unsupported forms give diagnostic 109. [The decoder](../formal/flow/Main.lean) reads declared types and interval bounds, Boolean and numeric terms, lexical blocks and assignments. The compiler represents short circuits as conditionals and byte literals as arrays. [Independent normalization](../formal/flow/check.py) checks these choices. This is an interpreter input format. The older word-code exporters retain their separate `u64` restrictions.
 
 ## Checked scalar export
 

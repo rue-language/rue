@@ -1,5 +1,7 @@
 # CSV to JSON Lines in experimental Rue
 
+Other applications include the [grayscale converter](ppm/README.md) using checked integers and iteration and the [Gregorian calendar](calendar/README.md) using verified calls.
+
 [**csvjson.ruex**](csvjson.ruex) turns the first record into JSON keys and each following record into one compact object. All fields stay strings, including empty values, identifiers with leading zeros and text that looks like a number or boolean.
 
 Run from `experiments/contracts` on x86-64 Linux with a [native compiler](../native/README.md) that supports object output. The assembly backend also works with the seed frontend.

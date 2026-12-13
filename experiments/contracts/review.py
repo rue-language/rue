@@ -77,6 +77,45 @@ def quick():
           f" instead of {want:,}.", flush=True)
 
 
+    flow = ROOT / "formal/flow/examples"
+    lines = Program((flow/"lines8.ruex").read_text())
+    require(lines.run() == 2 and lines.run("newlines", [10]*300) == 255, "newline count")
+    scan = Program((flow/"contains_zero.ruex").read_text())
+    for xs in ([], [255], [0], [42, 0, 255]):
+        require(scan.run("contains_zero", xs) == (0 in xs), "zero search")
+    print("PASS  Byte literals, saturating addition and a loop over a borrowed slice", flush=True)
+    gray = (ROOT/"applications/ppm/gray.ruex").read_text()
+    for source, answer in [(gray, 29), (gray.replace("sum + u32(500)", "sum + u32(499)"), 28)]:
+        output = bytearray()
+        status = Program(source).run(input_bytes=b"P6\n1 1\n255\n\0\0\xfa", write=output.extend)
+        require(status == 0 and output == b"P5\n1 1\n255\n" + bytes([answer]), "half-way pixel")
+    print("PASS  RGB (0, 0, 250) gives gray 29. The wrong rounding rule gives 28.", flush=True)
+
+
+def flow_review(work, native=None):
+    import audit_flow as audit
+    audit.build()
+    count = audit.axiom_check()
+    print(f"PASS  Lean replayed the loop and pixel proofs. Audited {count} theorem dependencies.")
+    cases = work / "flow-cases"
+    cases.mkdir()
+    examples = audit.check_examples(native)
+    n = audit.negative_cases()
+    scans = audit.zero_cases()
+    faults = audit.runtime_cases(cases, native)
+    changed = audit.mutations(cases, native)
+    print(f"PASS  {scans:,} slice searches, {examples['ppm']} image files, {n} negative checks,"
+          f" {faults} runtime cases and {changed} deliberate errors.", flush=True)
+    pairs = audit.pair_check(native, exhaustive=native is not None)
+    print(f"PASS  Results agreed for {pairs:,} byte pairs.", flush=True)
+    if native:
+        report = audit.ppm.sweep(native.frontend, cases, all_rgb8=True)
+        files = report["framed_cases"] + report["cli_cases"]
+        print(f"PASS  ELF and assembly matched the reference on {files:,} file cases and"
+              f" all {report['all_rgb8']['colors']:,} 8-bit RGB colors.", flush=True)
+    print("The new proofs cover two functions in the Lean interpreter. Native execution is tested.")
+
+
 def proof(work, build_object):
     import carry
     carry.build_lean()
@@ -167,7 +206,7 @@ def full(work, seed):
     require(not run.returncode and result["status"] == "equal" and not result["skipped"], result)
     print(f"PASS  Four native paths matched datetime on {result['cases']:,} inputs,"
           f" including all {result['valid_dates']:,} valid dates.")
-    print("The proof covers the word code. The x86-64 translation has execution tests.")
+    flow_review(work, native)
 
 
 def main():
@@ -190,11 +229,15 @@ def main():
         sys.path.insert(0, str(ROOT / "formal"))
         sys.path.insert(0, str(ROOT / "formal/link"))
         from bridge import Mismatch
+        sys.path.insert(0, str(ROOT / "formal/flow"))
+        from check import Different
         try:
             proof(work, args.full)
             if args.full:
                 full(work, args.seed)
-        except Mismatch as error:
+            else:
+                flow_review(work)
+        except (Mismatch, Different) as error:
             raise SystemExit(f"DIFFERENT  {error}") from error
 
 

@@ -2,6 +2,8 @@
 
 **Draft for `.ruex` programs on the experimental branch.** Start by asking what a caller can learn without reading a function body. Rue separates which inputs are legal, what a successful return promises, which resources the function may change, and whether it may panic. A separate specification can say **which answer is right**.
 
+**New in the self-hosted compiler.** Try [bounded iteration](#local-state-and-bounded-iteration) and [the executable Lean rules](formal/flow/README.md) for scalar types, local state and loops. On x86-64 Linux run `python3 ruex.py run formal/flow/examples/lines8.ruex` from this directory. Expect `2`. The original bootstrap seed accepts the earlier subset.
+
 ## Read one whole program
 
 Advance a 24-hour clock by one minute. The input and result count seconds since midnight. At 23:59:59 the next reading should be 00:00:59.
@@ -43,9 +45,9 @@ All five Rue examples on this page are complete files. Run them together with `p
 
 A file declares its types, then one or more functions, then any specifications. Top-level names are unique. Functions can call later definitions, themselves and each other. Checking a library needs no entry point.
 
-* `u64` is an unsigned integer from 0 through 18446744073709551615 inclusive. Literals are decimal. An out-of-range literal is a source error. Each arithmetic operation checks its **own** result. For instance, `(0 - 1) + 1` fails at the subtraction. Division rounds down. Remainder satisfies `x = (x / y) * y + x % y` for positive `y`.
-* Evaluate operands, arguments and initializers once, left to right. A block runs its statements in order and yields its last expression. A `let` binding is immutable and visible after its initializer to the end of that block. A new binding cannot shadow a live one.
-* A comparison operates on two words and occurs in a condition or predicate. It has no first-class Boolean result. `if` evaluates its condition and exactly one arm. Both arms must produce the same type. Only the outer function block allows a guard of the form `if condition { return expression; }`. Its false path is the rest of the function.
+* `u8`, `u16`, `u32` and `u64` hold unsigned integers from zero to 2 raised to their bit width minus one. Decimal literals are `u64`. Write `u8(42)` for a byte. Conversions such as `u16(byte)` or `u8(word)` accept unsigned inputs and panic if the result cannot fit. Arithmetic requires matching types and retains that width. An out-of-range literal is a source error. Each arithmetic operation checks its **own** result. For instance, `(0 - 1) + 1` fails at the subtraction. Division rounds down. Remainder satisfies `x = (x / y) * y + x % y` for positive `y`.
+* Evaluate operands, arguments and initializers once, left to right. A block runs its statements in order and yields its last expression. A plain `let` binding is immutable and visible after its initializer to the end of that block. A new binding cannot shadow a live one.
+* `bool` has two values, `true` and `false`. Comparisons of matching unsigned types yield `bool`. Booleans also support `==` and `!=`. Prefix `!` negates a Boolean. `&&` skips its right side after false and `||` skips it after true. Both sides must type check. Conditions and `count_where` predicates require `bool`. There are no implicit conversions. `if` evaluates its condition and exactly one arm. Both arms must produce the same type. Only the outer function block allows a guard of the form `if condition { return expression; }`. Its false path is the rest of the function.
 * Overflow, underflow, division or remainder by zero, out-of-bounds access and a numeric byte write above 255 cause a panic. The native runner preserves earlier output, diagnoses the first fault and exits 101. There is no catch, resumption or unwinding.
 
 **`no_panic` is independent of `!`.** An unmarked arithmetic function may panic without touching any external resource. A function may write output and still be panic-free. Neither annotation promises termination, sufficient stack or memory, or successful operating-system I/O.
@@ -68,7 +70,7 @@ fn main() -> u64 no_panic { average_or_zero(126, 3) }
 
 This prints 42. After the guard, `count` is in the interval [1, 2⁶⁴ − 1]. That fact discharges the call's obligation. Delete the guard and the call fails checking. Delete `divide`'s precondition and its own division fails checking.
 
-1. A `requires` clause narrows a `u64` parameter. An `ensures` clause narrows a `u64` result on normal return. Clauses on one value intersect. Empty intersections are illegal. In declarations `!=` may exclude only 0 or 2⁶⁴ − 1, keeping the set an exact interval. In program conditions `!=` can compare arbitrary words.
+1. A `requires` clause narrows an unsigned parameter. An `ensures` clause narrows an unsigned result on normal return. Clauses on one value intersect. Empty intersections are illegal. In declarations `!=` may exclude only 0 or the maximum of the declared type, keeping the set an exact interval. In program conditions `!=` can compare arbitrary words.
 2. On each reachable call the caller establishes the callee's preconditions, even in functions allowed to panic. The caller can use the declared guarantees, including on recursive calls. A `no_panic` caller additionally needs a `no_panic` callee. The checker checks every definition, including unused ones.
 3. Branch facts apply only on their paths. For instance, `if a < b { b - a } else { a - b }` can never underflow. The checker tracks selected relations on stable values. Two calls with identical arguments do not establish identity. Save a result in a local if later checks depend on it.
 4. Static analysis is conservative. The compiler can reject a mathematically safe expression such as `x - (x / 2)` for unrestricted `x` in a `no_panic` function. A failed proof is a reason to investigate. A concrete counterexample carries stronger information.
@@ -120,6 +122,16 @@ fn main() -> u64 no_panic {
 
 The result is 28. A generic function has one type parameter that occurs in at least one input. The arguments determine a single consistent substitution. An opaque `T` can be copied, selected and forwarded. The body cannot inspect its fields, do arithmetic on it or construct a fresh `T`. A normal return of type `T` therefore comes from a `T` argument. Here both candidates are positive, so division is safe even if the implementation of `choose` changes.
 
+## Local state and bounded iteration
+
+Read [a complete byte scanner](formal/flow/examples/contains_zero.ruex), [a saturating counter](formal/flow/examples/lines8.ruex) or [a binary image converter](applications/ppm/gray.ruex). All three compile with the self-hosted compiler. You can also [execute them in Lean](formal/flow/README.md).
+
+* `let mut count: u16 <= 100 = u16(0);` introduces a scalar variable. The type is required. One optional bound on an unsigned variable acts as an invariant. The checker must establish it on initialization and on **every** assignment, even outside `no_panic`. `count = value;` evaluates the right side with the old value in scope, then replaces the local. An ordinary `let snapshot = count;` keeps its original value. Changing a private local requires no capability or bang.
+* `for i in start..end { statements }` evaluates two `u64` endpoints once, left to right. The immutable index takes each value from `start` up to but excluding `end`. An empty or reversed range does nothing. Changing an endpoint variable in the body cannot extend the loop. Each trip introduces fresh bindings. The index and body locals leave scope at the closing brace.
+* Loops and assignments can appear directly in function bodies and loop bodies. A loop body has no trailing result. Nested loops work. Use `count = if condition { a } else { b };` for a conditional update. There is no `break`, `continue`, `while` or return from a loop.
+* In `for i in 0..xs.len()` the checker knows that `xs[i]` is safe. This also works for an immutable alias of that length. Neither `xs[i + 1]` nor `ys[i]` follows from the loop bound alone. At loop entry and exit the checker falls back to declared mutable invariants. It does not simulate a loop to discover an invariant. A guard such as `if count < u16(100)` can justify incrementing a bounded counter by one inside that branch.
+* `let tag: [u8] = "P6";` makes an immutable two-element byte array with no terminator. The same ASCII escapes work as for `write!`. These literals consume two syntax nodes per byte within the 256-node function limit. There is no general string type.
+
 ## Mutation, borrowing and the bang
 
 <!-- run: 1 -->
@@ -151,9 +163,9 @@ This counts one reading at or after noon. `record!` needs a bang because it can 
 | `inout log` | Exclusive access to a buffer for the whole call, including evaluation of other arguments. |
 | `log[i]` | Copy the element at zero-based index `i`. The index must be below the current length. |
 | `log.set!(i, value);` | Evaluate index and value in order, check the index, then replace one element. |
-| `log.count_where(\|t\| t >= 720)` | Visit each element once in order. Count the true comparisons. Hold a shared view throughout the predicate. |
+| `log.count_where(\|t\| t >= 720)` | Visit each element once in order. Count true results. Hold a shared view throughout the predicate. |
 
-An element is a word, record or enum. Owners and views cannot escape a block or call, become fields, or instantiate generics. No operation shrinks a buffer. A saved length can establish a lower bound after growth. It cannot provide a current upper bound. A `no_panic` read needs evidence about the **same** collection. One additional result clause, `ensures result <= log.len()`, can refer to a borrowed input slice.
+An element is a scalar, record or enum. Owners and views cannot escape a block or call, become fields, or instantiate generics. No operation shrinks a buffer. A saved length can establish a lower bound after growth. It cannot provide a current upper bound. A `no_panic` read needs evidence about the **same** collection. One additional result clause, `ensures result <= log.len()`, can refer to a borrowed input slice.
 
 The call `record!(inout log, log.len())` conflicts with its own exclusive access. Bind the length first. A method such as `log.push!(log[0]);` may read its receiver during argument evaluation if the index is valid. It cannot mutate the receiver through a nested call. Types, effect permissions and access conflicts are checked even in unreachable code.
 
@@ -161,7 +173,7 @@ The call `record!(inout log, log.len())` conflicts with its own exclusive access
 
 A function may accept `borrow out: Console` as its first parameter. Only the entry point receives this authority from the runner. Other functions can forward it with `borrow out`. A plain function may forward it to another plain function. To print, write or call a console writer, the enclosing function must also carry `!`. A function with `inout` requires `!`. Every bang needs a console or an `inout` parameter, and calls must match the declared spelling.
 
-`out.print!(n);` emits decimal digits and a newline. `out.write!(n);` emits one byte. `out.write!("ok\n");` accepts printable ASCII with escapes `\n`, `\r`, `\t`, `\"` and `\\`. These literals are specific to byte output. See the [report](samples/report.ruex) and [division command](samples/divide.ruex).
+`out.print!(n);` emits decimal digits and a newline. `out.write!(n);` emits one byte. `out.write!("ok\n");` accepts printable ASCII with escapes `\n`, `\r`, `\t`, `\"` and `\\`. Both numeric operations accept any unsigned width. An ASCII literal can also initialize a `[u8]` binding. See the [report](samples/report.ruex) and [division command](samples/divide.ruex).
 
 An executable needs `main` returning `u64`. With only the optional console parameter, the runner prints the return value and a newline. A stream entry adds `borrow input: [u64]` after any console. It receives stdin as one word per byte. Its return value becomes the process exit status for 0–255, or 1 above that, with no implicit print. The native runner caps input at 16 MiB.
 
@@ -179,23 +191,33 @@ function   = "fn" name "!"? ("<" name ">")? "(" list(param)? ")" "->" valueType
 param      = name ":" valueType | "borrow" name ":" ("Console" | "[" element "]")
            | "inout" name ":" "Buffer" "<" element ">"
 valueType  = element | typeParam
-element    = "u64" | recordName | enumName
+element    = scalar | recordName | enumName
+scalar     = unsigned | "bool"
+unsigned   = "u8" | "u16" | "u32" | "u64"
 bound      = cmp decimal
 cmp        = "==" | "!=" | "<" | "<=" | ">" | ">="
-body       = "{" (statement | guard)* expr "}"
+body       = "{" (step | guard)* expr "}"
+step       = statement | name "=" expr ";" | "for" name "in" expr ".." expr "{" step* "}"
 guard      = "if" condition "{" "return" expr ";" "}"
 block      = "{" statement* expr "}"
 statement  = binding ";" | output ";" | mutation ";"
 binding    = "let" name "=" expr
+           | "let" "mut" name ":" (unsigned bound? | "bool") "=" expr
+           | "let" name ":" "[" "u8" "]" "=" string
            | "let" name ":" "[" element "]" "=" "[" list(expr)? "]"
            | "let" "mut" name ":" "Buffer" "<" element ">" "=" "[" "]"
 output     = name "." ("print!" "(" expr ")" | "write!" "(" (expr | string) ")")
 mutation   = name "." ("push!" "(" expr ")" | "set!" "(" expr "," expr ")")
-condition  = expr cmp expr
-expr       = product (("+" | "-") product)*
-product    = projection (("*" | "/" | "%") projection)*
+condition  = expr
+expr       = andExpr ("||" andExpr)*
+andExpr    = comparison ("&&" comparison)*
+comparison = sum (cmp sum)?
+sum        = product (("+" | "-") product)*
+product    = unary (("*" | "/" | "%") unary)*
+unary      = "!" unary | projection
 projection = atom ("." name)*
 atom       = decimal | name | "(" expr ")" | constructor | collectionRead
+           | "true" | "false" | unsigned "(" expr ")"
            | name "!"? "(" list(argument)? ")"
            | "if" condition block "else" block
            | "match" expr "{" list(pattern "=>" block) "}"
@@ -221,6 +243,7 @@ For scalar comparisons the target has only `u64` inputs and result, with no cons
 | Can a caller rely on the signature? | [Contract checks](native/verify.ruex) and [guard tests](test_contracts.py) | The checker can miss a proof or have a bug. The clock’s range still permits every second in the day. |
 | Can a function use that resource? | [Type and access checks](native/resolve.ruex), [console tests](test_effects.py) and [borrow tests](test_buffers.py) | Authority to write does not guarantee successful I/O. |
 | Does the program agree with the reference? | [Finite verification](README.md#executable-specifications-in-source) and [mutation tests](test_specs.py) | The reference or chosen domain can be wrong. Inspect the domain, especially the stream alphabet. |
+| Do checked arithmetic, local state and loops have the expected behavior? | [Typed interpreter and loop laws](formal/flow/README.md), [compiler regressions](test_flow.py) and [pixel proof](applications/ppm/README.md) | Two selected functions have universal semantic proofs. An ordinary differential run covers the supplied inputs. |
 | Does a mathematical law hold for all allowed inputs? | [Lean proofs and replay](formal/README.md) for extracted pure scalar expressions and [acyclic calls](formal/link/README.md) | The parser, native code generation, full type system and resource behavior remain outside the proof. |
 
 To review the clock, start with [its source](samples/seconds.ruex), [mathematical law](formal/RueGold/Laws.lean) and [compiled bytecode proof](formal/examples/clock-plan/Proof.lean). Decide first whether the formula and domain capture the behavior you want. That decision is the part a successful verification run cannot make for you.

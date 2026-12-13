@@ -2,6 +2,16 @@
 
 **Start here.** Read [the language reference](LANGUAGE.md) for five complete programs and a compact grammar. Follow [the guided review](REVIEW.md) to check the claims yourself. From this directory `python3 review.py` runs the examples and mutation tests with only Python. Add `--lean` to replay the proofs without building Rue.
 
+**New in the self-hosted language.** Write a [byte scanner](formal/flow/examples/contains_zero.ruex) or [convert a color image to grayscale](applications/ppm/README.md). `bool`, short-circuit logic, checked `u8`, `u16` and `u32` operations, byte literals, mutable scalars and `for` loops all have [executable Lean rules](formal/flow/README.md). Two proofs connect actual function bodies to their intended answers. Start with these commands from `experiments/contracts` in a full checkout on x86-64 Linux.
+
+```sh
+python3 ruex.py run formal/flow/examples/lines8.ruex
+python3 ruex.py check applications/ppm/gray.ruex
+printf 'P6\n1 1\n255\n\000\000\372' | python3 ruex.py run applications/ppm/gray.ruex | od -An -tu1
+```
+
+Expect `2`, a successful check, and a P5 image ending in shade `29`. See [how to review the evidence](REVIEW.md) for a Python-only start and a separate proof replay.
+
 **Try [the missing leap day](applications/calendar/README.md).** Open [calendar.html](applications/calendar/calendar.html) locally and swap one helper shared by two callers. A wrong version passes the safety proof and 2,021 sample tests. Lean proves a specific wrong answer. A correct rewrite reuses five other functions’ proofs. [Verified calls](formal/link/README.md) connect the checked program to all 921 bytes of emitted word code across six functions.
 
 This branch investigates what you can learn about a program **without reading its implementation**. A signature can promise safe arithmetic and a range of answers. An executable specification can distinguish two implementations with the same signature. Try changing one rounding rule and see which tool notices.
@@ -10,7 +20,7 @@ The **[executable Lean specification](formal/README.md)** gives a precise meanin
 
 The **[native compiler](native/README.md)** is written in experimental Rue. It checks its own contracts, emits x86-64 ELF objects or assembly and rebuilds itself byte for byte on Linux. It supports the experimental language in this guide. The original Rue language has a larger and different feature set.
 
-The **seed frontend** is written in the repository's existing Rue language and built with the Rust compiler. Its two backends emit native assembly or ordinary Rue. The separate [C bootstrap](bootstrap/README.md) implements a smaller language and remains available as an independent comparison.
+The **seed frontend** is written in the repository's existing Rue language and built with the Rust compiler. Its two backends emit native assembly or ordinary Rue. It understands the earlier language used to bootstrap the compiler. New scalar types and loops need the self-hosted frontend. The separate [C bootstrap](bootstrap/README.md) implements a smaller language and remains available as an independent comparison.
 
 The [CSV to JSON Lines application](applications/README.md) is a complete example of a filter with checked panic guarantees, typed errors and executable specifications. The [experiment log](EXPERIMENTS.md#direct-elf-and-a-larger-application) compares compiler paths on the same inputs.
 
@@ -29,7 +39,7 @@ python3 ruex.py --frontend /tmp/ruex contracts samples/ratio.ruex
 python3 ruex.py --frontend /tmp/ruex diff samples/ratio.ruex samples/weakened.ruex
 ```
 
-Both runs print `42`. The rejected example fails at 2:7. The diff reports two weakened guarantees and exits 3. Omit `--frontend /tmp/ruex` to rebuild the compiler on each invocation, useful while editing the frontend. For a standalone binary, replace `run` with `build` and supply `-o PATH`. Use `emit` and `asm` to inspect lowerings. The host is the default. The x64 backend, `verify` and `verify-stream` require x86-64 Linux with `cc`.
+Both runs print `42`. The rejected example fails at 2:7. The diff reports two weakened guarantees and exits 3. Omit `--frontend /tmp/ruex` to rebuild the compiler on each invocation, useful while editing the frontend. For a standalone binary, replace `run` with `build` and supply `-o PATH`. Use `emit` and `asm` to inspect lowerings. On x86-64 Linux the CLI rebuilds the self-hosted compiler for ordinary commands by default. `run` and `build` use direct ELF (`obj`), or assembly (`x64`) with an explicit `--frontend` so a supplied seed works too. Both native paths require `cc`. For repeated use, [build once](#rebuild-the-compiler) and supply `--frontend /tmp/rue-native/stage3`. `bootstrap`, `emit`, `--backend host` and the defaults on other platforms use the earlier seed language. `verify` and `verify-stream` need x86-64 Linux.
 
 ## What the checker establishes
 
@@ -59,7 +69,7 @@ In `ratio`, the continuing path gives `d` the interval [1, 18446744073709551615]
 
 A file has optional record and enum declarations and one or more `fn name(params) -> Type` definitions. After the return type come optional `no_panic`, zero or more `requires parameter comparison decimal`, then zero or more `ensures result comparison decimal`. Each definition ends in a braced block.
 
-Value parameters have the form `name: u64` or `name: TypeName`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
+Value parameters name a scalar, generic parameter or nominal type. See [the grammar](LANGUAGE.md#compact-grammar) for mutable scalars, ranges, casts and Boolean expressions. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if condition { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of the unsigned type so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
 
 `check` and `contracts` accept libraries. Executable emission requires a `main` returning u64. The ordinary entry accepts an optional borrowed Console and prints the result. A [stream entry](#binary-input-and-output) can also borrow stdin and return an exit status. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
@@ -181,9 +191,9 @@ fn main() -> u64 no_panic ensures result <= 3 {
 }
 ```
 
-The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be u64, a concrete record or an enum. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
+The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be a scalar, a concrete record or an enum. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
 
-`count_where` visits every element once in order. Its scoped binding is visible only in the comparison. The predicate may capture surrounding values and call functions under the usual effect and panic rules. The count never exceeds the length. Indexing `xs[i]` checks the bound at runtime and aborts with status 101 on failure. In a `no_panic` function, use a guard such as `if i >= xs.len() { return 0; }` or an index known to fit a local array. A guard for a different view does not suffice.
+`count_where` visits every element once in order. Its scoped binding is visible only in the Boolean predicate. The predicate may capture surrounding values and call functions under the usual effect and panic rules. The count never exceeds the length. Indexing `xs[i]` checks the bound at runtime and aborts with status 101 on failure. In a `no_panic` function, use a guard such as `if i >= xs.len() { return 0; }` or an index known to fit a local array. A guard for a different view does not suffice.
 
 Save a length in an immutable binding to reuse it across checks. After a checked subtraction by a positive literal, the result is strictly below the original length. The rule also works after a buffer grows, since no operation can shrink it. A saved length never proves an upper bound on the current length of a mutable buffer.
 
@@ -235,7 +245,7 @@ fn main() -> u64 no_panic {
 }
 ```
 
-A buffer starts empty and owns its allocation until its block returns. It can hold u64, a concrete record or an enum. Use `push!(value);` to append and `set!(index, value);` to replace an element. Replacement checks the index after evaluating the index and value in order. Indexing gives a copy. Reading a saved copy remains safe after the owner grows. Each successful push raises the known minimum length on that path. A previous upper bound can become stale after growth.
+A buffer starts empty and owns its allocation until its block returns. It can hold a scalar, a concrete record or an enum. Use `push!(value);` to append and `set!(index, value);` to replace an element. Replacement checks the index after evaluating the index and value in order. Indexing gives a copy. Reading a saved copy remains safe after the owner grows. Each successful push raises the known minimum length on that path. A previous upper bound can become stale after growth.
 
 A function that takes an `inout` buffer needs a bang. This exposes a `Buffer.mutate` effect on the signature. A function that owns its only mutable storage can stay plain, even when calling a helper with `inout`. The surrounding program cannot observe that allocation through a returned value. Console writes still need their own authority and bang.
 

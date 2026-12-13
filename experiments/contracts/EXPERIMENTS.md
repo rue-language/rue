@@ -266,3 +266,23 @@ The self-hosted compiler produced a [60-byte clock](formal/examples/clock-plan/c
 * Four native paths agreed with Python on 3,720,790 inputs. The calendar [sweep](applications/calendar/sweep.py) covered 3,652,059 valid dates and 68,731 invalid triples. All five little-endian output streams had SHA-256 `a20c0224b11dda5aaa038ea902bfd0251c4c08000fa50d81b18ae3d29db3f17a`.
 
 **Decision.** Keep safety and exact behavior as separate reviewable claims. Require both for a behavioral replacement. The next questions are how to check the final native calling convention mechanically and how to cache reusable proofs safely when identifiers or dependencies change.
+
+## Scalars, loops and a real file format
+
+Can an executable specification keep up as the language grows? The [typed Lean project](formal/flow/README.md) makes the type and execution rules for new features independently runnable. The [language reference](LANGUAGE.md#local-state-and-bounded-iteration) describes the accepted surface syntax.
+
+* **One state change with a local explanation.** An unsigned local may carry an invariant. Every assignment must preserve it. Range endpoints are read once. Inside a range over a slice the compiler knows why that slice is safe to read. It forgets mutable path facts at loop boundaries. This rejects some harmless fixed-count increments. It also prevents the first iteration's divisor or index check from justifying all subsequent iterations.
+* **One change that stays safe and gets the answer wrong.** In the [image converter](applications/ppm/gray.ruex), replace 500 with 499 in `luma`. Every operation still fits. Blue 250 now rounds to 28 instead of 29. The [pixel theorem](applications/ppm/Luma.lean) covers all 2⁴⁸ inputs to the original. The altered function fails the exact-body check, and a separate lemma establishes a concrete wrong answer.
+* **One complete loop proof.** [Zero.any_length](formal/flow/RueFlow/Zero.lean) proves the result of a scan with assignment and short circuiting for every representable byte-slice length, with a sufficient step budget. The audit also exercises the fixed-budget corollary on short examples and at the limit of 19,999 bytes.
+
+### Evidence from the implementation run
+
+| Check | Result |
+| --- | --- |
+| Bootstrap from the original seed and from a native ELF compiler | Both reached the same binary. The combined source has 537 functions, including 216 checked for `no_panic`. |
+| [Conformance](evals/conformance.py) and word-code regression tests | 228 tests passed. Both frontends agreed on the common corpus of 430 accepts and 411 rejections. Another 14 word-code backend tests passed. |
+| [Typed audit](formal/flow/audit_flow.py) | 31 theorem dependency checks, 3,283 scans, 10 negative cases, 17 runtime cases, two altered functions and all 65,536 byte pairs. |
+| Image conversion | 114 files through the formal model and Python. Both native backends matched the [independent reference](applications/ppm/sweep.py) on 12,370 framed cases, seven CLI cases and all 16,777,216 8-bit colors. |
+| Cost on one shared x86-64 Linux machine | Median 3.2 ms to check and 3.4 ms to emit an object for the converter. For each command, discard one warmup and time 31 fresh `stage3 check` or `stage3 obj` processes with stdout discarded. Includes process startup. Excludes linking, rebuilding the compiler and optional proof replay. |
+
+These measurements characterize this workload. No large-project compile-time claim follows from a single-file converter. Narrow values still take one word in memory. The [linked word-code proofs](formal/link/README.md) still cover the original pure `u64` fragment. A useful next experiment would carry a range loop and its invariant through checked word code and test that replay rejects a modified back edge.

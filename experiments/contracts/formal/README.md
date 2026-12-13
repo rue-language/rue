@@ -1,5 +1,7 @@
 # An executable specification for scalar Rue
 
+For `bool`, narrow integers, mutable state and loops, see the [typed executable semantics](flow/README.md). That project proves two program properties in the interpreter and compares the model to native execution. The word-code proof below retains its original scope.
+
 For a guided first run, see [how to review Rue](../REVIEW.md). The [proof-carrying compiler](CARRY.md) now proves the behavior of the exact unchecked word bytes as well as the scalar expression. You can verify a [complete example](examples/clock-plan/claim.json) without a Rue compiler.
 
 For programs with calls, see the [linked specification](link/README.md) and the [Gregorian calendar](../applications/calendar/README.md). That project extends the scalar model with acyclic calls, a proof for installing each function and behavioral laws that compose. The remainder of this guide describes the original single-function project.

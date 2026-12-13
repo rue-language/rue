@@ -2,6 +2,26 @@
 
 Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
 
+## Try the new language in two minutes
+
+Read [the zero scanner](formal/flow/examples/contains_zero.ruex). Its entire claim is that a Boolean result tells you whether a slice contains a zero. The key step in the [proof](formal/flow/RueFlow/Zero.lean) is `progress_step`. After one iteration the flag describes one more byte of the input. The proof allows any word-sized length given enough interpreter steps. A separate theorem covers up to 19,999 bytes in the default interpreter budget.
+
+Now look at [one pixel](applications/ppm/README.md). RGB `(0, 0, 250)` has a weighted shade of 28.5. We want ties to round up. Both 28 and 29 fit the return type and pass `no_panic`. The [pixel proof](applications/ppm/Luma.lean) settles which one the reviewed function returns for every 16-bit triple.
+
+Run from the directory containing [review.py](review.py).
+
+```sh
+python3 review.py
+python3 formal/flow/check.py formal/flow/examples/contains_zero.ruex \
+    --entry contains_zero --law contains_zero --args '[[1,0,2]]'
+python3 formal/flow/check.py applications/ppm/gray.ruex \
+    --entry luma --law luma --args '[0,0,250]'
+```
+
+The first command uses Python alone. Expect a newline count test, a byte search and a tiny image that changes from 29 to 28 when the rounding constant changes. The other commands use Lean 4.33.1 and Lake. Expect `value` 1 and 29 respectively. `--law` requires an exact match with the function in the proof. Edit a temporary copy of the converter, replacing `sum + u32(500)` with `sum + u32(499)`. The same law check must now decline the claim. Omit `--law luma` to see the altered answer.
+
+`python3 review.py --lean` also checks both altered examples, replays Lean proofs with the kernel, audits dependencies of 31 theorems, and runs the [typed evaluator](formal/flow/README.md) on valid and malformed files. The source parsers and the checker for `no_panic` are outside the theorem. With `--full` the compiler must export the expected trees. Both native backends must agree with the image reference on 12,377 file cases and every 8-bit RGB triple. The [full audit](formal/flow/audit_flow.py) is available separately.
+
 **For the six-function example**, start with [the missing leap day](applications/calendar/README.md). Open [calendar.html](applications/calendar/calendar.html) locally, select **Year 4000 bug**, then try March 1. The two dates expose two different callers of the same faulty helper. The commands below check both this calendar and the smaller clock.
 
 **The first thing to review is the claim.** Picture a 24-hour clock with no dates, time zones or leap seconds. Given any second since midnight, advance exactly one minute, retaining the seconds. The input and output must each lie between 0 and 86,399 inclusive. A valid call must finish without a panic. If that isn't the intended behavior, even a flawless proof of it gives you the wrong program.
@@ -63,7 +83,7 @@ This step needs the full checkout, x86-64 Linux, `cc` and the repository's [Rue 
 python3 review.py --full
 ```
 
-Set `RUE` to the absolute path of your built original Rue compiler, or let the repository select it. To reuse a seed, add `--seed /path/to/ruex`. The rebuild must produce identical compiler binaries across the last two generations. The examples must agree across both native backends and the seed. The compiler must reproduce every file of the clock and calendar packages from source. The verified word code and its separate x86-64 translation must both pass exhaustive clock comparison.
+Set `RUE` to the absolute path of your built original Rue compiler, or let the repository select it. To reuse a seed, add `--seed /path/to/ruex`. The rebuild must produce identical compiler binaries across the last two generations. The five original examples must agree across both native backends and the seed. The new programs run through the two self-hosted backends. The compiler must reproduce every file of the clock and calendar packages from source. The verified word code and its separate x86-64 translation must both pass exhaustive clock comparison.
 
 [The calendar sweep](applications/calendar/sweep.py) compares four native paths against Python on 3,720,790 inputs. It covers all valid dates plus invalid and high-word boundary cases. Expect a failure if any path is skipped or disagrees.
 
