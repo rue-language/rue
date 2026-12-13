@@ -384,6 +384,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
     check_pattern_sites(&mut analysis);
     add_type_sites(&mut analysis);
     add_module_qualifier_sites(&mut analysis);
+    add_variant_qualifier_sites(&mut analysis);
     analysis.analysed_ms = started.elapsed().as_millis();
     Ok(analysis)
 }
@@ -1119,6 +1120,50 @@ fn next_token<'t>(
 ) -> Option<rue_parser::syntax::SyntaxToken<'t>> {
     tree.token_at_offset(token.text_range().end)
         .filter(|next| next.text_range().start >= token.text_range().end)
+}
+
+/// Enum-name uses: the qualifier `Shape` in `Shape.Circle(..)` or a match arm
+/// `Shape.Circle => ..`. Sema resolved the variant, and so its enum; when the
+/// token before the variant's `.` spells that enum's name, it names the enum.
+fn add_variant_qualifier_sites(analysis: &mut Analysis) {
+    let mut added = Vec::new();
+    for site in analysis.sites.iter().filter(|site| site.exact) {
+        let ResolvedUseTarget::Variant { owner, .. } = &site.target else {
+            continue;
+        };
+        let Some(tree) = analysis.file(site.file).and_then(FileInfo::tree) else {
+            continue;
+        };
+        let qualifier = tree
+            .token_at_offset(site.start)
+            .and_then(|variant| previous_token(tree, variant))
+            .filter(|dot| dot.kind() == rue_lexer::TokenKind::Dot)
+            .and_then(|dot| previous_token(tree, dot))
+            .filter(|name| is_ident(name) && name.text() == &*owner.name);
+        if let Some(name) = qualifier {
+            let range = name.text_range();
+            added.push(Site {
+                file: site.file,
+                start: range.start,
+                end: range.end,
+                target: ResolvedUseTarget::Definition(owner.clone()),
+                role: "type",
+                exact: true,
+                shorthand: false,
+                named: true,
+            });
+        }
+    }
+    let mut seen = analysis
+        .sites
+        .iter()
+        .map(|site| (site.file, site.start, site.target.clone()))
+        .collect::<BTreeSet<_>>();
+    for site in added {
+        if seen.insert((site.file, site.start, site.target.clone())) {
+            analysis.sites.push(site);
+        }
+    }
 }
 
 /// Module-binding uses: the qualifier `m` in `m.f(..)`, `m.T { .. }` or
