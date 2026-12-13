@@ -359,6 +359,11 @@ def protocol_and_real_producer_tests():
     section = assert_tool_views(receive_id(process, "spec-section"))
     assert section["spec_rules"]
     assert all(rule["id"].startswith("4.2:") for rule in section["spec_rules"])
+    # The errors and relationships are narrowed to the section's rules too.
+    assert all(item["spec_id"].startswith("4.2:") for item in section["error_spec_relationships"])
+    related = {item["error_code"] for item in section["error_spec_relationships"]}
+    assert related and {error["code"] for error in section["errors"]} == related, section["errors"]
+    assert len(section["errors"]) < len(short["errors"])
 
     process.stdin.write(" " * (1024 * 1024 + 1) + "\n")
     process.stdin.flush()

@@ -769,7 +769,7 @@ fn tools_result() -> Value {
             ("limit", json!({"type": "integer", "description": "Default 200."})),
             ("verbose", json!({"type": "boolean", "description": "Include source lines."})),
         ])),
-        tool("rename", "Rename a function, method, field, variant, local or parameter everywhere in one call. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
+        tool("rename", "Rename a function, method, field, struct, enum, variant, local, parameter or module binding everywhere in one call. Covers type names, enum variants and match arms; use before changing a type or enum. Named constants and match-pattern bindings are refused. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
             ("newName", json!({"type": "string"})),
             ("commit", json!({"type": "boolean"})),
             ("allowUnchecked", json!({"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."})),
@@ -1296,9 +1296,6 @@ fn spec_index_tool(
         return tool_success(spec_short_index(index_object));
     }
     let section_prefix = section.map(|section| format!("{section}:"));
-    let errors = filtered_array(index_object, "errors", |entry| {
-        error_code.is_none_or(|code| entry.get("code").and_then(Value::as_str) == Some(code))
-    });
     let rules = filtered_array(index_object, "spec_rules", |entry| {
         let rule = entry.get("id").and_then(Value::as_str);
         spec_id.is_none_or(|id| rule == Some(id))
@@ -1306,9 +1303,29 @@ fn spec_index_tool(
                 .as_deref()
                 .is_none_or(|prefix| rule.is_some_and(|rule| rule.starts_with(prefix)))
     });
+    // A rule filter narrows the relationships to those rules, and the
+    // errors to the codes those relationships name.
+    let rule_filter = spec_id.is_some() || section.is_some();
+    let rule_ids = rules
+        .iter()
+        .filter_map(|rule| rule.get("id").and_then(Value::as_str))
+        .collect::<HashSet<_>>();
     let relationships = filtered_array(index_object, "error_spec_relationships", |entry| {
         error_code.is_none_or(|code| entry.get("error_code").and_then(Value::as_str) == Some(code))
-            && spec_id.is_none_or(|id| entry.get("spec_id").and_then(Value::as_str) == Some(id))
+            && (!rule_filter
+                || entry
+                    .get("spec_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| rule_ids.contains(id)))
+    });
+    let related_codes = relationships
+        .iter()
+        .filter_map(|entry| entry.get("error_code").and_then(Value::as_str))
+        .collect::<HashSet<_>>();
+    let errors = filtered_array(index_object, "errors", |entry| {
+        let code = entry.get("code").and_then(Value::as_str);
+        error_code.is_none_or(|wanted| code == Some(wanted))
+            && (!rule_filter || code.is_some_and(|code| related_codes.contains(code)))
     });
     tool_success(
         json!({"schema_version": 1, "errors": errors, "spec_rules": rules, "error_spec_relationships": relationships}),
