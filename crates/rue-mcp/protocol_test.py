@@ -964,6 +964,58 @@ def alias_name_tests(process, directory):
     assert "const choose = util.chosen;" in text and "choose(1, 2) + util.chosen(3, 4)" in text, text
 
 
+SIGNATURE_SOURCE = """struct Holder {
+    v: i32,
+    fn get(borrow self, a: i32) -> i32 { self.v + a }
+    fn size(borrow self) -> i32 { self.v }
+}
+
+fn two(
+    a: i32,
+    b: i32,
+) -> i32 {
+    3
+}
+
+fn main() -> i32 {
+    let x = Holder { v: 1 };
+    two(
+        1,
+        2,
+    ) + x.get(5) + x.size()
+}
+"""
+
+
+def change_signature_tests(process, directory):
+    """Removing every parameter leaves no stray comma, and `self` stays first."""
+    root = write_program(directory, "signature", {"main.rue": SIGNATURE_SOURCE.replace(" + a }", " }")}) / "main.rue"
+    result = program_call(process, "signature", "change-signature", {
+        "root": str(root),
+        "changes": [
+            {"name": "two", "params": [], "remove": ["a", "b"]},
+            {"name": "Holder::get", "params": [], "remove": ["a"]},
+            {"name": "Holder::size", "params": [{"name": "z", "type": "i32", "default": "0"}]},
+        ],
+        "commit": True,
+    })
+    assert result["committed"] is True, result
+    lines = root.read_text(encoding="utf-8").splitlines()
+    for line in [
+        "    fn get(borrow self) -> i32 { self.v }",
+        "    fn size(borrow self, z: i32) -> i32 { self.v }",
+        "fn two() -> i32 {",
+        "    two() + x.get() + x.size(0)",
+    ]:
+        assert line in lines, lines
+    # A parameter the body still reads cannot be dropped.
+    used = write_program(directory, "signature-used", {"main.rue": SIGNATURE_SOURCE}) / "main.rue"
+    result = program_call(process, "signature-used", "change-signature", {
+        "root": str(used), "changes": [{"name": "Holder::get", "params": [], "remove": ["a"]}],
+    })
+    assert result["refused"] == "capture" and result["detail"]["problem"] == "no longer resolves", result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -976,6 +1028,7 @@ def program_tool_tests():
         precedence_tests(process, directory)
         argument_validation_tests(process, directory)
         alias_name_tests(process, directory)
+        change_signature_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)
