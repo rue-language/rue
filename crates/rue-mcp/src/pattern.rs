@@ -4,7 +4,7 @@
 //! compares tokens, never text, so strings and comments never match. A match
 //! must cover exactly one syntax node, every hole must capture exactly one
 //! syntax node (or one token), and a hole named twice must capture the same
-//! text both times. Whitespace and comments between tokens are ignored.
+//! token sequence both times. Whitespace and comments between tokens are ignored.
 
 use crate::semantic::{Refusal, TextEdit, ToolResult, string_arg, with_program};
 use rue_parser::syntax::{SyntaxNode, SyntaxTree};

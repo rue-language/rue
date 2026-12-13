@@ -35,11 +35,14 @@ The tools are:
 - `error-metadata`: query the complete compiler-owned error inventory.
 - `spec`: query the canonical schema-v1 specification index. With no
   argument it returns a short index (sections with titles and rule counts,
-  error codes with titles); `section`, `specId` and `errorCode` filter it, and
-  `full: true` returns the complete index.
+  error codes with titles); `section`, `specId` and `errorCode` filter it (a
+  rule filter also narrows the errors to those related to the matched rules),
+  and `full: true` returns the complete index.
 - `definition`, `references`: where a name is declared and every use of it.
 - `rename`: rename a function, method, field, variant, local, parameter,
-  struct, enum or module binding everywhere it is used.
+  struct, enum or module binding everywhere it is used. Named constants
+  (inlined by analysis) and match-pattern bindings have no recorded uses or
+  declaration site and are refused.
 - `change-signature`: reorder, add or remove function parameters and rewrite
   every call site.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
@@ -108,7 +111,10 @@ casts, and inside analysed bodies, branches a comptime condition pruned,
 `comptime` blocks, array lengths and type positions), are listed separately
 as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse when any unverified site
-exists unless the caller passes `unverified: "include"` or `"skip"`.
+exists; `rename` alone accepts `unverified: "include"` (rename them too) or
+`"skip"` (leave them). A token that reaches the declaration under another
+name, such as a call through an alias or a named constant inlined at its use,
+is reported as `throughOtherNames` and is never renamed.
 
 Edits are checked before anything is written. A dry run (the default) applies
 them to a private copy of the program's own files, analyses the executable and
@@ -127,8 +133,9 @@ normal result with a `refused` code, a `message` and, where useful, `detail`.
 A `find`/`rewrite` pattern is a Rue snippet with `$name` holes. Matching
 compares tokens, so layout and comments are ignored; the whole match and every
 hole capture must each be exactly one syntax node, and a repeated hole must
-capture the same tokens. A match inside another match's hole capture is
-rewritten inside that capture.
+capture the same token sequence. A match inside another match's hole capture is
+rewritten inside that capture. A capture or replacement that is not atomic is
+parenthesised wherever an operator could otherwise bind into it.
 
 These tools add no work to compilation: the projection runs only when a tool
 asks for it.
