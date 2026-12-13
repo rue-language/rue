@@ -4248,6 +4248,18 @@ impl BodyInputResolver {
         if shell.is_generic && matches!(key.instance, crate::FunctionInstanceKey::Definition(_)) {
             use crate::declaration_candidate::DeclarationCandidateCategory as Category;
 
+            // This gate reads the shell's syntax-only `is_type_parameter`
+            // (`comptime T: type`), not the signature's classification, which
+            // also counts an interface-bounded `comptime T: Show` (RUE-2620).
+            // Body input is deliberately keyed on the shell rather than the
+            // resolved signature (RUE-1510), so reading the signature here
+            // would add a body-input-to-signature dependency. For a method or
+            // associated function whose comptime parameters are all bounded,
+            // the result is that its unspecialized body is offered instead of
+            // reported as `Generic`. No caller reaches that body today:
+            // type-qualified and method calls with a comptime type argument
+            // are never specialized (RUE-2092), and uncalled bodies are not
+            // analyzed (RUE-2594). Revisit this gate when RUE-2092 lands.
             let named_runtime_value_body = matches!(
                 candidate.category,
                 Category::Method | Category::AssociatedFunction

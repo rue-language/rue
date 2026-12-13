@@ -813,8 +813,10 @@ impl DurableComptimeSession {
             &admission.generic_bound_requirements,
             &request.type_arguments,
             &request.head_key,
-            // The bound is reported at this call, in the declaration that
-            // spells it, exactly as an ordinary comptime call reports it.
+            // The bound is located at this call, in the declaration that
+            // spells it, as the ordinary comptime call path locates it. A
+            // bound the callee forwards to an inner bounded call still
+            // surfaces at that inner call first (RUE-2667).
             &edge.parent_declaration,
             request.call_span.start,
             request.call_span.end,

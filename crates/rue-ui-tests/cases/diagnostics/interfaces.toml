@@ -215,8 +215,8 @@ name = "bounded_constructor_rejects_self_of_an_anonymous_struct_being_declared"
 description = """
 A bounded constructor applied to `Self` inside a `const` anonymous struct is
 reported as such, not as an internal structured-call contract failure
-(RUE-2620). Whether a type still being declared can satisfy a bound is not yet
-defined, so the call is rejected even when a later `I is Show;` would assert
+(RUE-2620). Passing `Self` directly to a bounded parameter there is not
+supported yet, so the call is rejected even when a later `I is Show;` asserts
 the conformance.
 """
 preview = "interfaces"
@@ -229,7 +229,7 @@ fn main() -> i32 { 0 }
 """
 compile_fail = true
 expected_error = """
-error: [E1200]: comptime evaluation failed: `Self` cannot be an argument to `Opt` here: parameter `T` is bounded by `Show`, and `Self` names the anonymous struct still being declared, whose conformance cannot be checked until its declaration is complete
+error: [E1200]: comptime evaluation failed: `Self` cannot be an argument to `Opt` here: parameter `T` is bounded by `Show`, and passing it the anonymous struct still being declared (`Self`) directly is not supported yet
  --> test.rue:3:11
   |
 3 | const I = struct { v: i64, n: Opt(Self), fn show(borrow self) -> i64 { self.v } };
