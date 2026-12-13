@@ -1477,10 +1477,29 @@ pub(crate) fn select_by_name(
         .collect::<Vec<_>>();
     let candidates = if user.is_empty() { candidates } else { user };
     match candidates.len() {
-        0 => Err(Refusal::new(
-            "not-found",
-            format!("no declaration named `{name}`"),
-        )),
+        0 => {
+            // `Type::field` and `Type.method` are near misses: name the
+            // spelling that does resolve.
+            let other = match (owner, colons) {
+                (Some(_), true) => name
+                    .rsplit_once("::")
+                    .map(|(head, tail)| format!("{head}.{tail}")),
+                (Some(_), false) => name
+                    .rsplit_once('.')
+                    .map(|(head, tail)| format!("{head}::{tail}")),
+                (None, _) => None,
+            };
+            let mut refusal = Refusal::new("not-found", format!("no declaration named `{name}`"));
+            if let Some(other) = other
+                && select_by_name(&other, analysis).is_ok()
+            {
+                refusal = refusal.with(json!({
+                    "didYouMean": other,
+                    "hint": "`Type.member` names fields; `Type::member` names methods; variants take either",
+                }));
+            }
+            Err(refusal)
+        }
         1 => Ok(candidates.into_iter().next().unwrap()),
         _ => Err(Refusal::new(
             "ambiguous",

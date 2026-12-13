@@ -1808,6 +1808,15 @@ def edit_robustness_tests():
         shown, _ = program_call(process, "show", {"root": str(root), "handles": ["Box.len", "Box::len"]})
         assert [entry["kind"] for entry in shown["declarations"]] == ["field", "method"]
         assert outline.get("warning") is None
+    # The wrong separator for a member names the spelling that resolves.
+    near = "struct P {\n    x: i32,\n\n    fn get(borrow self) -> i32 { self.x }\n}\n\nfn main() -> i32 {\n    let p = P { x: 3 };\n    p.get()\n}\n"
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text(near, encoding="utf-8")
+        for wrong, right in (("P::x", "P.x"), ("P.get", "P::get")):
+            shown, _ = program_call(process, "show", {"root": str(root), "handles": [wrong]})
+            assert shown["refused"] == "not-found", shown
+            assert shown["detail"]["didYouMean"] == right, shown
     # Programs with compile errors say their counts are incomplete.
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
