@@ -793,6 +793,313 @@ stdout = """1
 """
 exit_code = 0
 
+# An alias of an alias root (RUE-2545 review B1): `p{i} = y{i} + d{i-1}` is
+# recorded equal to `y{i}` while `y{i}`'s join still has two live edges; only
+# once `d{i-1} + 1 == 1` folds is `y{i}` equal to `x`, which makes `p{i}`
+# equal to `x` too, so `d{i} = p{i} - x` must be re-attempted although it
+# does not use `y{i}`. Retrying only `y{i}`'s users left one link per cleanup
+# round (about two links per round, so 130 links were needed to pass the
+# bound at -O2, where `h` is inlined into `g` and `g` is reoptimized).
+[[case]]
+name = "late_alias_of_alias_root_chain"
+differential_opt = true
+files = [{ path = "main.rue", source = """
+fn h(a: i64) -> i64 { if a > 0 { return 1; } return 2; }
+
+fn g(x: i64, z: i64) -> i64 {
+    let k = h(5);
+    let d0 = x - x;
+    let y1 = if d0 + 1 == 1 { x } else { z }; let p1 = y1 + d0; let d1 = p1 - x;
+    let y2 = if d1 + 1 == 1 { x } else { z }; let p2 = y2 + d1; let d2 = p2 - x;
+    let y3 = if d2 + 1 == 1 { x } else { z }; let p3 = y3 + d2; let d3 = p3 - x;
+    let y4 = if d3 + 1 == 1 { x } else { z }; let p4 = y4 + d3; let d4 = p4 - x;
+    let y5 = if d4 + 1 == 1 { x } else { z }; let p5 = y5 + d4; let d5 = p5 - x;
+    let y6 = if d5 + 1 == 1 { x } else { z }; let p6 = y6 + d5; let d6 = p6 - x;
+    let y7 = if d6 + 1 == 1 { x } else { z }; let p7 = y7 + d6; let d7 = p7 - x;
+    let y8 = if d7 + 1 == 1 { x } else { z }; let p8 = y8 + d7; let d8 = p8 - x;
+    let y9 = if d8 + 1 == 1 { x } else { z }; let p9 = y9 + d8; let d9 = p9 - x;
+    let y10 = if d9 + 1 == 1 { x } else { z }; let p10 = y10 + d9; let d10 = p10 - x;
+    let y11 = if d10 + 1 == 1 { x } else { z }; let p11 = y11 + d10; let d11 = p11 - x;
+    let y12 = if d11 + 1 == 1 { x } else { z }; let p12 = y12 + d11; let d12 = p12 - x;
+    let y13 = if d12 + 1 == 1 { x } else { z }; let p13 = y13 + d12; let d13 = p13 - x;
+    let y14 = if d13 + 1 == 1 { x } else { z }; let p14 = y14 + d13; let d14 = p14 - x;
+    let y15 = if d14 + 1 == 1 { x } else { z }; let p15 = y15 + d14; let d15 = p15 - x;
+    let y16 = if d15 + 1 == 1 { x } else { z }; let p16 = y16 + d15; let d16 = p16 - x;
+    let y17 = if d16 + 1 == 1 { x } else { z }; let p17 = y17 + d16; let d17 = p17 - x;
+    let y18 = if d17 + 1 == 1 { x } else { z }; let p18 = y18 + d17; let d18 = p18 - x;
+    let y19 = if d18 + 1 == 1 { x } else { z }; let p19 = y19 + d18; let d19 = p19 - x;
+    let y20 = if d19 + 1 == 1 { x } else { z }; let p20 = y20 + d19; let d20 = p20 - x;
+    let y21 = if d20 + 1 == 1 { x } else { z }; let p21 = y21 + d20; let d21 = p21 - x;
+    let y22 = if d21 + 1 == 1 { x } else { z }; let p22 = y22 + d21; let d22 = p22 - x;
+    let y23 = if d22 + 1 == 1 { x } else { z }; let p23 = y23 + d22; let d23 = p23 - x;
+    let y24 = if d23 + 1 == 1 { x } else { z }; let p24 = y24 + d23; let d24 = p24 - x;
+    let y25 = if d24 + 1 == 1 { x } else { z }; let p25 = y25 + d24; let d25 = p25 - x;
+    let y26 = if d25 + 1 == 1 { x } else { z }; let p26 = y26 + d25; let d26 = p26 - x;
+    let y27 = if d26 + 1 == 1 { x } else { z }; let p27 = y27 + d26; let d27 = p27 - x;
+    let y28 = if d27 + 1 == 1 { x } else { z }; let p28 = y28 + d27; let d28 = p28 - x;
+    let y29 = if d28 + 1 == 1 { x } else { z }; let p29 = y29 + d28; let d29 = p29 - x;
+    let y30 = if d29 + 1 == 1 { x } else { z }; let p30 = y30 + d29; let d30 = p30 - x;
+    let y31 = if d30 + 1 == 1 { x } else { z }; let p31 = y31 + d30; let d31 = p31 - x;
+    let y32 = if d31 + 1 == 1 { x } else { z }; let p32 = y32 + d31; let d32 = p32 - x;
+    let y33 = if d32 + 1 == 1 { x } else { z }; let p33 = y33 + d32; let d33 = p33 - x;
+    let y34 = if d33 + 1 == 1 { x } else { z }; let p34 = y34 + d33; let d34 = p34 - x;
+    let y35 = if d34 + 1 == 1 { x } else { z }; let p35 = y35 + d34; let d35 = p35 - x;
+    let y36 = if d35 + 1 == 1 { x } else { z }; let p36 = y36 + d35; let d36 = p36 - x;
+    let y37 = if d36 + 1 == 1 { x } else { z }; let p37 = y37 + d36; let d37 = p37 - x;
+    let y38 = if d37 + 1 == 1 { x } else { z }; let p38 = y38 + d37; let d38 = p38 - x;
+    let y39 = if d38 + 1 == 1 { x } else { z }; let p39 = y39 + d38; let d39 = p39 - x;
+    let y40 = if d39 + 1 == 1 { x } else { z }; let p40 = y40 + d39; let d40 = p40 - x;
+    let y41 = if d40 + 1 == 1 { x } else { z }; let p41 = y41 + d40; let d41 = p41 - x;
+    let y42 = if d41 + 1 == 1 { x } else { z }; let p42 = y42 + d41; let d42 = p42 - x;
+    let y43 = if d42 + 1 == 1 { x } else { z }; let p43 = y43 + d42; let d43 = p43 - x;
+    let y44 = if d43 + 1 == 1 { x } else { z }; let p44 = y44 + d43; let d44 = p44 - x;
+    let y45 = if d44 + 1 == 1 { x } else { z }; let p45 = y45 + d44; let d45 = p45 - x;
+    let y46 = if d45 + 1 == 1 { x } else { z }; let p46 = y46 + d45; let d46 = p46 - x;
+    let y47 = if d46 + 1 == 1 { x } else { z }; let p47 = y47 + d46; let d47 = p47 - x;
+    let y48 = if d47 + 1 == 1 { x } else { z }; let p48 = y48 + d47; let d48 = p48 - x;
+    let y49 = if d48 + 1 == 1 { x } else { z }; let p49 = y49 + d48; let d49 = p49 - x;
+    let y50 = if d49 + 1 == 1 { x } else { z }; let p50 = y50 + d49; let d50 = p50 - x;
+    let y51 = if d50 + 1 == 1 { x } else { z }; let p51 = y51 + d50; let d51 = p51 - x;
+    let y52 = if d51 + 1 == 1 { x } else { z }; let p52 = y52 + d51; let d52 = p52 - x;
+    let y53 = if d52 + 1 == 1 { x } else { z }; let p53 = y53 + d52; let d53 = p53 - x;
+    let y54 = if d53 + 1 == 1 { x } else { z }; let p54 = y54 + d53; let d54 = p54 - x;
+    let y55 = if d54 + 1 == 1 { x } else { z }; let p55 = y55 + d54; let d55 = p55 - x;
+    let y56 = if d55 + 1 == 1 { x } else { z }; let p56 = y56 + d55; let d56 = p56 - x;
+    let y57 = if d56 + 1 == 1 { x } else { z }; let p57 = y57 + d56; let d57 = p57 - x;
+    let y58 = if d57 + 1 == 1 { x } else { z }; let p58 = y58 + d57; let d58 = p58 - x;
+    let y59 = if d58 + 1 == 1 { x } else { z }; let p59 = y59 + d58; let d59 = p59 - x;
+    let y60 = if d59 + 1 == 1 { x } else { z }; let p60 = y60 + d59; let d60 = p60 - x;
+    let y61 = if d60 + 1 == 1 { x } else { z }; let p61 = y61 + d60; let d61 = p61 - x;
+    let y62 = if d61 + 1 == 1 { x } else { z }; let p62 = y62 + d61; let d62 = p62 - x;
+    let y63 = if d62 + 1 == 1 { x } else { z }; let p63 = y63 + d62; let d63 = p63 - x;
+    let y64 = if d63 + 1 == 1 { x } else { z }; let p64 = y64 + d63; let d64 = p64 - x;
+    let y65 = if d64 + 1 == 1 { x } else { z }; let p65 = y65 + d64; let d65 = p65 - x;
+    let y66 = if d65 + 1 == 1 { x } else { z }; let p66 = y66 + d65; let d66 = p66 - x;
+    let y67 = if d66 + 1 == 1 { x } else { z }; let p67 = y67 + d66; let d67 = p67 - x;
+    let y68 = if d67 + 1 == 1 { x } else { z }; let p68 = y68 + d67; let d68 = p68 - x;
+    let y69 = if d68 + 1 == 1 { x } else { z }; let p69 = y69 + d68; let d69 = p69 - x;
+    let y70 = if d69 + 1 == 1 { x } else { z }; let p70 = y70 + d69; let d70 = p70 - x;
+    let y71 = if d70 + 1 == 1 { x } else { z }; let p71 = y71 + d70; let d71 = p71 - x;
+    let y72 = if d71 + 1 == 1 { x } else { z }; let p72 = y72 + d71; let d72 = p72 - x;
+    let y73 = if d72 + 1 == 1 { x } else { z }; let p73 = y73 + d72; let d73 = p73 - x;
+    let y74 = if d73 + 1 == 1 { x } else { z }; let p74 = y74 + d73; let d74 = p74 - x;
+    let y75 = if d74 + 1 == 1 { x } else { z }; let p75 = y75 + d74; let d75 = p75 - x;
+    let y76 = if d75 + 1 == 1 { x } else { z }; let p76 = y76 + d75; let d76 = p76 - x;
+    let y77 = if d76 + 1 == 1 { x } else { z }; let p77 = y77 + d76; let d77 = p77 - x;
+    let y78 = if d77 + 1 == 1 { x } else { z }; let p78 = y78 + d77; let d78 = p78 - x;
+    let y79 = if d78 + 1 == 1 { x } else { z }; let p79 = y79 + d78; let d79 = p79 - x;
+    let y80 = if d79 + 1 == 1 { x } else { z }; let p80 = y80 + d79; let d80 = p80 - x;
+    let y81 = if d80 + 1 == 1 { x } else { z }; let p81 = y81 + d80; let d81 = p81 - x;
+    let y82 = if d81 + 1 == 1 { x } else { z }; let p82 = y82 + d81; let d82 = p82 - x;
+    let y83 = if d82 + 1 == 1 { x } else { z }; let p83 = y83 + d82; let d83 = p83 - x;
+    let y84 = if d83 + 1 == 1 { x } else { z }; let p84 = y84 + d83; let d84 = p84 - x;
+    let y85 = if d84 + 1 == 1 { x } else { z }; let p85 = y85 + d84; let d85 = p85 - x;
+    let y86 = if d85 + 1 == 1 { x } else { z }; let p86 = y86 + d85; let d86 = p86 - x;
+    let y87 = if d86 + 1 == 1 { x } else { z }; let p87 = y87 + d86; let d87 = p87 - x;
+    let y88 = if d87 + 1 == 1 { x } else { z }; let p88 = y88 + d87; let d88 = p88 - x;
+    let y89 = if d88 + 1 == 1 { x } else { z }; let p89 = y89 + d88; let d89 = p89 - x;
+    let y90 = if d89 + 1 == 1 { x } else { z }; let p90 = y90 + d89; let d90 = p90 - x;
+    let y91 = if d90 + 1 == 1 { x } else { z }; let p91 = y91 + d90; let d91 = p91 - x;
+    let y92 = if d91 + 1 == 1 { x } else { z }; let p92 = y92 + d91; let d92 = p92 - x;
+    let y93 = if d92 + 1 == 1 { x } else { z }; let p93 = y93 + d92; let d93 = p93 - x;
+    let y94 = if d93 + 1 == 1 { x } else { z }; let p94 = y94 + d93; let d94 = p94 - x;
+    let y95 = if d94 + 1 == 1 { x } else { z }; let p95 = y95 + d94; let d95 = p95 - x;
+    let y96 = if d95 + 1 == 1 { x } else { z }; let p96 = y96 + d95; let d96 = p96 - x;
+    let y97 = if d96 + 1 == 1 { x } else { z }; let p97 = y97 + d96; let d97 = p97 - x;
+    let y98 = if d97 + 1 == 1 { x } else { z }; let p98 = y98 + d97; let d98 = p98 - x;
+    let y99 = if d98 + 1 == 1 { x } else { z }; let p99 = y99 + d98; let d99 = p99 - x;
+    let y100 = if d99 + 1 == 1 { x } else { z }; let p100 = y100 + d99; let d100 = p100 - x;
+    let y101 = if d100 + 1 == 1 { x } else { z }; let p101 = y101 + d100; let d101 = p101 - x;
+    let y102 = if d101 + 1 == 1 { x } else { z }; let p102 = y102 + d101; let d102 = p102 - x;
+    let y103 = if d102 + 1 == 1 { x } else { z }; let p103 = y103 + d102; let d103 = p103 - x;
+    let y104 = if d103 + 1 == 1 { x } else { z }; let p104 = y104 + d103; let d104 = p104 - x;
+    let y105 = if d104 + 1 == 1 { x } else { z }; let p105 = y105 + d104; let d105 = p105 - x;
+    let y106 = if d105 + 1 == 1 { x } else { z }; let p106 = y106 + d105; let d106 = p106 - x;
+    let y107 = if d106 + 1 == 1 { x } else { z }; let p107 = y107 + d106; let d107 = p107 - x;
+    let y108 = if d107 + 1 == 1 { x } else { z }; let p108 = y108 + d107; let d108 = p108 - x;
+    let y109 = if d108 + 1 == 1 { x } else { z }; let p109 = y109 + d108; let d109 = p109 - x;
+    let y110 = if d109 + 1 == 1 { x } else { z }; let p110 = y110 + d109; let d110 = p110 - x;
+    let y111 = if d110 + 1 == 1 { x } else { z }; let p111 = y111 + d110; let d111 = p111 - x;
+    let y112 = if d111 + 1 == 1 { x } else { z }; let p112 = y112 + d111; let d112 = p112 - x;
+    let y113 = if d112 + 1 == 1 { x } else { z }; let p113 = y113 + d112; let d113 = p113 - x;
+    let y114 = if d113 + 1 == 1 { x } else { z }; let p114 = y114 + d113; let d114 = p114 - x;
+    let y115 = if d114 + 1 == 1 { x } else { z }; let p115 = y115 + d114; let d115 = p115 - x;
+    let y116 = if d115 + 1 == 1 { x } else { z }; let p116 = y116 + d115; let d116 = p116 - x;
+    let y117 = if d116 + 1 == 1 { x } else { z }; let p117 = y117 + d116; let d117 = p117 - x;
+    let y118 = if d117 + 1 == 1 { x } else { z }; let p118 = y118 + d117; let d118 = p118 - x;
+    let y119 = if d118 + 1 == 1 { x } else { z }; let p119 = y119 + d118; let d119 = p119 - x;
+    let y120 = if d119 + 1 == 1 { x } else { z }; let p120 = y120 + d119; let d120 = p120 - x;
+    let y121 = if d120 + 1 == 1 { x } else { z }; let p121 = y121 + d120; let d121 = p121 - x;
+    let y122 = if d121 + 1 == 1 { x } else { z }; let p122 = y122 + d121; let d122 = p122 - x;
+    let y123 = if d122 + 1 == 1 { x } else { z }; let p123 = y123 + d122; let d123 = p123 - x;
+    let y124 = if d123 + 1 == 1 { x } else { z }; let p124 = y124 + d123; let d124 = p124 - x;
+    let y125 = if d124 + 1 == 1 { x } else { z }; let p125 = y125 + d124; let d125 = p125 - x;
+    let y126 = if d125 + 1 == 1 { x } else { z }; let p126 = y126 + d125; let d126 = p126 - x;
+    let y127 = if d126 + 1 == 1 { x } else { z }; let p127 = y127 + d126; let d127 = p127 - x;
+    let y128 = if d127 + 1 == 1 { x } else { z }; let p128 = y128 + d127; let d128 = p128 - x;
+    let y129 = if d128 + 1 == 1 { x } else { z }; let p129 = y129 + d128; let d129 = p129 - x;
+    let y130 = if d129 + 1 == 1 { x } else { z }; let p130 = y130 + d129; let d130 = p130 - x;
+    d130 + k
+}
+
+fn main() -> i32 {
+    @dbg(g(5, 9));
+    0
+}
+""" }]
+stdout = """1
+"""
+exit_code = 0
+
+# The nested-join form of the same gap: the outer join's parameter is aliased
+# to the inner join's before the inner join's own branch folds and aliases it
+# to `x`, so `y{i} - x` folds only through an alias of an alias root.
+[[case]]
+name = "nested_join_alias_chain"
+differential_opt = true
+files = [{ path = "main.rue", source = """
+fn h(a: i64) -> i64 { if a > 0 { return 1; } return 2; }
+fn g(x: i64, z: i64) -> i64 {
+    let k = h(5);
+    let d0 = x - x;
+    let y1 = if d0 == 0 { if d0 + 1 == 1 { x } else { z } } else { z }; let d1 = y1 - x;
+    let y2 = if d1 == 0 { if d1 + 1 == 1 { x } else { z } } else { z }; let d2 = y2 - x;
+    let y3 = if d2 == 0 { if d2 + 1 == 1 { x } else { z } } else { z }; let d3 = y3 - x;
+    let y4 = if d3 == 0 { if d3 + 1 == 1 { x } else { z } } else { z }; let d4 = y4 - x;
+    let y5 = if d4 == 0 { if d4 + 1 == 1 { x } else { z } } else { z }; let d5 = y5 - x;
+    let y6 = if d5 == 0 { if d5 + 1 == 1 { x } else { z } } else { z }; let d6 = y6 - x;
+    let y7 = if d6 == 0 { if d6 + 1 == 1 { x } else { z } } else { z }; let d7 = y7 - x;
+    let y8 = if d7 == 0 { if d7 + 1 == 1 { x } else { z } } else { z }; let d8 = y8 - x;
+    let y9 = if d8 == 0 { if d8 + 1 == 1 { x } else { z } } else { z }; let d9 = y9 - x;
+    let y10 = if d9 == 0 { if d9 + 1 == 1 { x } else { z } } else { z }; let d10 = y10 - x;
+    let y11 = if d10 == 0 { if d10 + 1 == 1 { x } else { z } } else { z }; let d11 = y11 - x;
+    let y12 = if d11 == 0 { if d11 + 1 == 1 { x } else { z } } else { z }; let d12 = y12 - x;
+    let y13 = if d12 == 0 { if d12 + 1 == 1 { x } else { z } } else { z }; let d13 = y13 - x;
+    let y14 = if d13 == 0 { if d13 + 1 == 1 { x } else { z } } else { z }; let d14 = y14 - x;
+    let y15 = if d14 == 0 { if d14 + 1 == 1 { x } else { z } } else { z }; let d15 = y15 - x;
+    let y16 = if d15 == 0 { if d15 + 1 == 1 { x } else { z } } else { z }; let d16 = y16 - x;
+    let y17 = if d16 == 0 { if d16 + 1 == 1 { x } else { z } } else { z }; let d17 = y17 - x;
+    let y18 = if d17 == 0 { if d17 + 1 == 1 { x } else { z } } else { z }; let d18 = y18 - x;
+    let y19 = if d18 == 0 { if d18 + 1 == 1 { x } else { z } } else { z }; let d19 = y19 - x;
+    let y20 = if d19 == 0 { if d19 + 1 == 1 { x } else { z } } else { z }; let d20 = y20 - x;
+    let y21 = if d20 == 0 { if d20 + 1 == 1 { x } else { z } } else { z }; let d21 = y21 - x;
+    let y22 = if d21 == 0 { if d21 + 1 == 1 { x } else { z } } else { z }; let d22 = y22 - x;
+    let y23 = if d22 == 0 { if d22 + 1 == 1 { x } else { z } } else { z }; let d23 = y23 - x;
+    let y24 = if d23 == 0 { if d23 + 1 == 1 { x } else { z } } else { z }; let d24 = y24 - x;
+    let y25 = if d24 == 0 { if d24 + 1 == 1 { x } else { z } } else { z }; let d25 = y25 - x;
+    let y26 = if d25 == 0 { if d25 + 1 == 1 { x } else { z } } else { z }; let d26 = y26 - x;
+    let y27 = if d26 == 0 { if d26 + 1 == 1 { x } else { z } } else { z }; let d27 = y27 - x;
+    let y28 = if d27 == 0 { if d27 + 1 == 1 { x } else { z } } else { z }; let d28 = y28 - x;
+    let y29 = if d28 == 0 { if d28 + 1 == 1 { x } else { z } } else { z }; let d29 = y29 - x;
+    let y30 = if d29 == 0 { if d29 + 1 == 1 { x } else { z } } else { z }; let d30 = y30 - x;
+    let y31 = if d30 == 0 { if d30 + 1 == 1 { x } else { z } } else { z }; let d31 = y31 - x;
+    let y32 = if d31 == 0 { if d31 + 1 == 1 { x } else { z } } else { z }; let d32 = y32 - x;
+    let y33 = if d32 == 0 { if d32 + 1 == 1 { x } else { z } } else { z }; let d33 = y33 - x;
+    let y34 = if d33 == 0 { if d33 + 1 == 1 { x } else { z } } else { z }; let d34 = y34 - x;
+    let y35 = if d34 == 0 { if d34 + 1 == 1 { x } else { z } } else { z }; let d35 = y35 - x;
+    let y36 = if d35 == 0 { if d35 + 1 == 1 { x } else { z } } else { z }; let d36 = y36 - x;
+    let y37 = if d36 == 0 { if d36 + 1 == 1 { x } else { z } } else { z }; let d37 = y37 - x;
+    let y38 = if d37 == 0 { if d37 + 1 == 1 { x } else { z } } else { z }; let d38 = y38 - x;
+    let y39 = if d38 == 0 { if d38 + 1 == 1 { x } else { z } } else { z }; let d39 = y39 - x;
+    let y40 = if d39 == 0 { if d39 + 1 == 1 { x } else { z } } else { z }; let d40 = y40 - x;
+    let y41 = if d40 == 0 { if d40 + 1 == 1 { x } else { z } } else { z }; let d41 = y41 - x;
+    let y42 = if d41 == 0 { if d41 + 1 == 1 { x } else { z } } else { z }; let d42 = y42 - x;
+    let y43 = if d42 == 0 { if d42 + 1 == 1 { x } else { z } } else { z }; let d43 = y43 - x;
+    let y44 = if d43 == 0 { if d43 + 1 == 1 { x } else { z } } else { z }; let d44 = y44 - x;
+    let y45 = if d44 == 0 { if d44 + 1 == 1 { x } else { z } } else { z }; let d45 = y45 - x;
+    let y46 = if d45 == 0 { if d45 + 1 == 1 { x } else { z } } else { z }; let d46 = y46 - x;
+    let y47 = if d46 == 0 { if d46 + 1 == 1 { x } else { z } } else { z }; let d47 = y47 - x;
+    let y48 = if d47 == 0 { if d47 + 1 == 1 { x } else { z } } else { z }; let d48 = y48 - x;
+    let y49 = if d48 == 0 { if d48 + 1 == 1 { x } else { z } } else { z }; let d49 = y49 - x;
+    let y50 = if d49 == 0 { if d49 + 1 == 1 { x } else { z } } else { z }; let d50 = y50 - x;
+    let y51 = if d50 == 0 { if d50 + 1 == 1 { x } else { z } } else { z }; let d51 = y51 - x;
+    let y52 = if d51 == 0 { if d51 + 1 == 1 { x } else { z } } else { z }; let d52 = y52 - x;
+    let y53 = if d52 == 0 { if d52 + 1 == 1 { x } else { z } } else { z }; let d53 = y53 - x;
+    let y54 = if d53 == 0 { if d53 + 1 == 1 { x } else { z } } else { z }; let d54 = y54 - x;
+    let y55 = if d54 == 0 { if d54 + 1 == 1 { x } else { z } } else { z }; let d55 = y55 - x;
+    let y56 = if d55 == 0 { if d55 + 1 == 1 { x } else { z } } else { z }; let d56 = y56 - x;
+    let y57 = if d56 == 0 { if d56 + 1 == 1 { x } else { z } } else { z }; let d57 = y57 - x;
+    let y58 = if d57 == 0 { if d57 + 1 == 1 { x } else { z } } else { z }; let d58 = y58 - x;
+    let y59 = if d58 == 0 { if d58 + 1 == 1 { x } else { z } } else { z }; let d59 = y59 - x;
+    let y60 = if d59 == 0 { if d59 + 1 == 1 { x } else { z } } else { z }; let d60 = y60 - x;
+    let y61 = if d60 == 0 { if d60 + 1 == 1 { x } else { z } } else { z }; let d61 = y61 - x;
+    let y62 = if d61 == 0 { if d61 + 1 == 1 { x } else { z } } else { z }; let d62 = y62 - x;
+    let y63 = if d62 == 0 { if d62 + 1 == 1 { x } else { z } } else { z }; let d63 = y63 - x;
+    let y64 = if d63 == 0 { if d63 + 1 == 1 { x } else { z } } else { z }; let d64 = y64 - x;
+    let y65 = if d64 == 0 { if d64 + 1 == 1 { x } else { z } } else { z }; let d65 = y65 - x;
+    let y66 = if d65 == 0 { if d65 + 1 == 1 { x } else { z } } else { z }; let d66 = y66 - x;
+    let y67 = if d66 == 0 { if d66 + 1 == 1 { x } else { z } } else { z }; let d67 = y67 - x;
+    let y68 = if d67 == 0 { if d67 + 1 == 1 { x } else { z } } else { z }; let d68 = y68 - x;
+    let y69 = if d68 == 0 { if d68 + 1 == 1 { x } else { z } } else { z }; let d69 = y69 - x;
+    let y70 = if d69 == 0 { if d69 + 1 == 1 { x } else { z } } else { z }; let d70 = y70 - x;
+    let y71 = if d70 == 0 { if d70 + 1 == 1 { x } else { z } } else { z }; let d71 = y71 - x;
+    let y72 = if d71 == 0 { if d71 + 1 == 1 { x } else { z } } else { z }; let d72 = y72 - x;
+    let y73 = if d72 == 0 { if d72 + 1 == 1 { x } else { z } } else { z }; let d73 = y73 - x;
+    let y74 = if d73 == 0 { if d73 + 1 == 1 { x } else { z } } else { z }; let d74 = y74 - x;
+    let y75 = if d74 == 0 { if d74 + 1 == 1 { x } else { z } } else { z }; let d75 = y75 - x;
+    let y76 = if d75 == 0 { if d75 + 1 == 1 { x } else { z } } else { z }; let d76 = y76 - x;
+    let y77 = if d76 == 0 { if d76 + 1 == 1 { x } else { z } } else { z }; let d77 = y77 - x;
+    let y78 = if d77 == 0 { if d77 + 1 == 1 { x } else { z } } else { z }; let d78 = y78 - x;
+    let y79 = if d78 == 0 { if d78 + 1 == 1 { x } else { z } } else { z }; let d79 = y79 - x;
+    let y80 = if d79 == 0 { if d79 + 1 == 1 { x } else { z } } else { z }; let d80 = y80 - x;
+    let y81 = if d80 == 0 { if d80 + 1 == 1 { x } else { z } } else { z }; let d81 = y81 - x;
+    let y82 = if d81 == 0 { if d81 + 1 == 1 { x } else { z } } else { z }; let d82 = y82 - x;
+    let y83 = if d82 == 0 { if d82 + 1 == 1 { x } else { z } } else { z }; let d83 = y83 - x;
+    let y84 = if d83 == 0 { if d83 + 1 == 1 { x } else { z } } else { z }; let d84 = y84 - x;
+    let y85 = if d84 == 0 { if d84 + 1 == 1 { x } else { z } } else { z }; let d85 = y85 - x;
+    let y86 = if d85 == 0 { if d85 + 1 == 1 { x } else { z } } else { z }; let d86 = y86 - x;
+    let y87 = if d86 == 0 { if d86 + 1 == 1 { x } else { z } } else { z }; let d87 = y87 - x;
+    let y88 = if d87 == 0 { if d87 + 1 == 1 { x } else { z } } else { z }; let d88 = y88 - x;
+    let y89 = if d88 == 0 { if d88 + 1 == 1 { x } else { z } } else { z }; let d89 = y89 - x;
+    let y90 = if d89 == 0 { if d89 + 1 == 1 { x } else { z } } else { z }; let d90 = y90 - x;
+    let y91 = if d90 == 0 { if d90 + 1 == 1 { x } else { z } } else { z }; let d91 = y91 - x;
+    let y92 = if d91 == 0 { if d91 + 1 == 1 { x } else { z } } else { z }; let d92 = y92 - x;
+    let y93 = if d92 == 0 { if d92 + 1 == 1 { x } else { z } } else { z }; let d93 = y93 - x;
+    let y94 = if d93 == 0 { if d93 + 1 == 1 { x } else { z } } else { z }; let d94 = y94 - x;
+    let y95 = if d94 == 0 { if d94 + 1 == 1 { x } else { z } } else { z }; let d95 = y95 - x;
+    let y96 = if d95 == 0 { if d95 + 1 == 1 { x } else { z } } else { z }; let d96 = y96 - x;
+    let y97 = if d96 == 0 { if d96 + 1 == 1 { x } else { z } } else { z }; let d97 = y97 - x;
+    let y98 = if d97 == 0 { if d97 + 1 == 1 { x } else { z } } else { z }; let d98 = y98 - x;
+    let y99 = if d98 == 0 { if d98 + 1 == 1 { x } else { z } } else { z }; let d99 = y99 - x;
+    let y100 = if d99 == 0 { if d99 + 1 == 1 { x } else { z } } else { z }; let d100 = y100 - x;
+    let y101 = if d100 == 0 { if d100 + 1 == 1 { x } else { z } } else { z }; let d101 = y101 - x;
+    let y102 = if d101 == 0 { if d101 + 1 == 1 { x } else { z } } else { z }; let d102 = y102 - x;
+    let y103 = if d102 == 0 { if d102 + 1 == 1 { x } else { z } } else { z }; let d103 = y103 - x;
+    let y104 = if d103 == 0 { if d103 + 1 == 1 { x } else { z } } else { z }; let d104 = y104 - x;
+    let y105 = if d104 == 0 { if d104 + 1 == 1 { x } else { z } } else { z }; let d105 = y105 - x;
+    let y106 = if d105 == 0 { if d105 + 1 == 1 { x } else { z } } else { z }; let d106 = y106 - x;
+    let y107 = if d106 == 0 { if d106 + 1 == 1 { x } else { z } } else { z }; let d107 = y107 - x;
+    let y108 = if d107 == 0 { if d107 + 1 == 1 { x } else { z } } else { z }; let d108 = y108 - x;
+    let y109 = if d108 == 0 { if d108 + 1 == 1 { x } else { z } } else { z }; let d109 = y109 - x;
+    let y110 = if d109 == 0 { if d109 + 1 == 1 { x } else { z } } else { z }; let d110 = y110 - x;
+    let y111 = if d110 == 0 { if d110 + 1 == 1 { x } else { z } } else { z }; let d111 = y111 - x;
+    let y112 = if d111 == 0 { if d111 + 1 == 1 { x } else { z } } else { z }; let d112 = y112 - x;
+    let y113 = if d112 == 0 { if d112 + 1 == 1 { x } else { z } } else { z }; let d113 = y113 - x;
+    let y114 = if d113 == 0 { if d113 + 1 == 1 { x } else { z } } else { z }; let d114 = y114 - x;
+    let y115 = if d114 == 0 { if d114 + 1 == 1 { x } else { z } } else { z }; let d115 = y115 - x;
+    let y116 = if d115 == 0 { if d115 + 1 == 1 { x } else { z } } else { z }; let d116 = y116 - x;
+    let y117 = if d116 == 0 { if d116 + 1 == 1 { x } else { z } } else { z }; let d117 = y117 - x;
+    let y118 = if d117 == 0 { if d117 + 1 == 1 { x } else { z } } else { z }; let d118 = y118 - x;
+    let y119 = if d118 == 0 { if d118 + 1 == 1 { x } else { z } } else { z }; let d119 = y119 - x;
+    let y120 = if d119 == 0 { if d119 + 1 == 1 { x } else { z } } else { z }; let d120 = y120 - x;
+    let y121 = if d120 == 0 { if d120 + 1 == 1 { x } else { z } } else { z }; let d121 = y121 - x;
+    let y122 = if d121 == 0 { if d121 + 1 == 1 { x } else { z } } else { z }; let d122 = y122 - x;
+    let y123 = if d122 == 0 { if d122 + 1 == 1 { x } else { z } } else { z }; let d123 = y123 - x;
+    let y124 = if d123 == 0 { if d123 + 1 == 1 { x } else { z } } else { z }; let d124 = y124 - x;
+    let y125 = if d124 == 0 { if d124 + 1 == 1 { x } else { z } } else { z }; let d125 = y125 - x;
+    let y126 = if d125 == 0 { if d125 + 1 == 1 { x } else { z } } else { z }; let d126 = y126 - x;
+    let y127 = if d126 == 0 { if d126 + 1 == 1 { x } else { z } } else { z }; let d127 = y127 - x;
+    let y128 = if d127 == 0 { if d127 + 1 == 1 { x } else { z } } else { z }; let d128 = y128 - x;
+    let y129 = if d128 == 0 { if d128 + 1 == 1 { x } else { z } } else { z }; let d129 = y129 - x;
+    let y130 = if d129 == 0 { if d129 + 1 == 1 { x } else { z } } else { z }; let d130 = y130 - x;
+    d130 + k
+}
+fn main() -> i32 { @dbg(g(5, 9)); 0 }
+""" }]
+stdout = """1
+"""
+exit_code = 0
+
 # CSE-exposed equalities at the O3 Unrolling site: `a_k = x * (d_{k-1} + 3)`
 # equals `b_k = x * 3` only once `d_{k-1}` folds to zero, and only CSE (not
 # constopt) proves it, so each link costs one Unrolling round; the unrolled
