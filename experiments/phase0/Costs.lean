@@ -1,5 +1,6 @@
 import PhaseZero.Parallel
 import PhaseZero.Split
+import PhaseZero.PacketTrial
 
 /-!
 Bounded native checker experiment. Worker i owns allocation i and reads a
@@ -136,10 +137,24 @@ def benchmark : IO Unit := do
     let ns ← median (Split.acceptsAt 1 3) xs true batch
     IO.println s!"{column 7 xs.length}  {column 18 ns}  {column 5 batch}"
 
+open PhaseZero.PacketTrial in
+def feedback : IO Unit := do
+  IO.println "Prepared packet trees, ns per check, 7 batches"
+  for (label, precision, b, expectedCheck) in
+      [("direct, no bound", false, requested 1, none),
+       ("fallback", false, fallback 1, some 255),
+       ("direct with bound", true, requested 1, some 255),
+       ("direct with bound, million iterations", true, requested 1000000, some 255),
+       ("parity tree", false, Review.tree 1, some 255)] do
+    let ns ← median (Compose.check precision 4) b expectedCheck 1024
+    IO.println s!"  {label}  {ns}"
+
 end Costs
 
 def main (args : List String) : IO Unit := do
   unless args.isEmpty || args == ["--check"] do
     throw (IO.userError "usage: lake exe costs [--check]")
   Costs.verify
-  if args.isEmpty then Costs.benchmark
+  if args.isEmpty then
+    Costs.benchmark
+    Costs.feedback
