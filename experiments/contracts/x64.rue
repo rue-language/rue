@@ -40,7 +40,7 @@ fn release(words: u64, inout out: Text) {
     }
 }
 
-// Arguments are pushed left to right, including each record's fields. The
+// Arguments are pushed left to right, including each aggregate's words. The
 // last argument word is at 16(%rbp). The caller's result area sits above the
 // arguments. Locals sit below %rbp in declaration order.
 fn frame_word(word: u64, params_end: u64, inout out: Text) {
@@ -148,7 +148,7 @@ fn slice_length(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Te
 }
 
 // With an in-bounds index in %rax, load the element using the ordinary
-// scalar or record value convention.
+// scalar or aggregate value convention.
 fn slice_element(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     let ty = s.element(inst.concrete(p.param(slot).ty));
     let width = p.width(ty);
@@ -167,7 +167,7 @@ fn slice_element(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: T
 }
 
 // Stage the index and the complete value before taking an address. The
-// last field lies on top of the stack, including for one-word records.
+// last word lies on top of the stack, including for one-word aggregates.
 fn buffer_write(borrow p: s.Program, inst: sp.Instance, e: s.Node, inout out: Text) {
     let ty = s.element(p.param(e.left).ty);
     let stride = p.width(ty) * 8;
@@ -323,8 +323,60 @@ fn write_text(borrow p: s.Program, inst: sp.Instance, id: u64, token: u64, inout
     out.push_str("    call .Lwrite_text\n");
 }
 
-// Scalars leave their value in %rax. Records and borrowed views leave their
-// words on the stack in declaration order, with the last word at (%rsp).
+// Enum values follow the aggregate convention. The first word is the
+// tag, followed by the live payload and enough zeros to fill the slot.
+fn tagged(borrow p: s.Program, inst: sp.Instance, e: s.Node, inout out: Text) {
+    numbered("    pushq $", e.right, "\n", inout out);
+    let mut words: u64 = 1;
+    if e.otherwise != s.MISSING {
+        expr(borrow p, inst, e.otherwise, false, inout out);
+        let ty = inst.concrete(p.ty(e.otherwise));
+        if ty == s.U64 { out.push_str("    pushq %rax\n"); }
+        words += p.width(ty);
+    }
+    let width = p.width(e.left);
+    while words < width {
+        out.push_str("    pushq $0\n");
+        words += 1;
+    }
+}
+
+// Evaluate the subject once. Each selected arm consumes its entire stack
+// representation before evaluating the body, even when the arm tail-calls.
+fn dispatch(borrow p: s.Program, inst: sp.Instance, id: u64, e: s.Node, tail: bool, inout out: Text) {
+    let function = inst.native_id(borrow p);
+    let width = p.width(e.otherwise);
+    expr(borrow p, inst, e.left, false, inout out);
+    numbered("    movq ", (width - 1) * 8, "(%rsp), %rax\n", inout out);
+    let mut next = e.right;
+    while next != s.MISSING {
+        let arm = p.node(next);
+        // Exhaustiveness lets the last arm fall through unconditionally.
+        if arm.otherwise != s.MISSING {
+            numbered("    cmpq $", p.tag(e.otherwise, arm.at), ", %rax\n", inout out);
+            branch_label("    jne .Lskip_arm_", function, next, "\n", inout out);
+        }
+        if arm.left == s.MISSING {
+            release(width, inout out);
+        } else {
+            let ty = inst.concrete(p.param(arm.left).ty);
+            release(width - 1 - p.width(ty), inout out);
+            if ty == s.U64 { out.push_str("    popq %rax\n"); }
+            store_local(borrow p, inst, arm.left, inout out);
+            release(1, inout out);
+        }
+        expr(borrow p, inst, arm.right, tail, inout out);
+        if arm.otherwise != s.MISSING {
+            branch_label("    jmp .Lmatch_end_", function, id, "\n", inout out);
+            branch_label(".Lskip_arm_", function, next, ":\n", inout out);
+        }
+        next = arm.otherwise;
+    }
+    branch_label(".Lmatch_end_", function, id, ":\n", inout out);
+}
+
+// Scalars leave their value in %rax. Aggregates and borrowed views leave
+// their words on the stack in declaration order, with the last at (%rsp).
 fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, tail: bool, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
@@ -381,19 +433,24 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, tail: bool, inout out: 
     } else if e.kind == s.CALL {
         let target = inst.target(borrow p, e);
         let output = target.concrete(p.function(target.base).output);
-        if output != s.U64 {
-            reserve(p.width(output), inout out);
-        }
+        // A self jump inherits the caller's result area, including for
+        // aggregate returns. Compare native bodies because equal-width
+        // generic instances can share a body. Local views need this frame.
+        let reuse = tail && target.native_id(borrow p) == inst.native_id(borrow p)
+            && !borrows_local_array(borrow p, e.left);
+        if output != s.U64 && !reuse { reserve(p.width(output), inout out); }
         push_values(borrow p, inst, e.left, inout out);
         let words = arg_words(borrow p, target);
-        // A view into this frame needs it to stay alive through the call.
-        if tail && output == s.U64 && target.base == inst.base && target.arg == inst.arg
-            && !borrows_local_array(borrow p, e.left) {
+        if reuse {
             self_jump(borrow p, inst, words, inout out);
         } else {
             numbered("    call .Lfn_", target.native_id(borrow p), "\n", inout out);
             release(words, inout out);
         }
+    } else if e.kind == s.TAGGED {
+        tagged(borrow p, inst, e, inout out);
+    } else if e.kind == t.MATCH {
+        dispatch(borrow p, inst, id, e, tail, inout out);
     } else if e.kind == s.RECORD {
         push_values(borrow p, inst, e.right, inout out);
     } else if e.kind == s.FIELD {
@@ -435,7 +492,7 @@ fn stdout_arg(register: Text, inout out: Text) {
 // The live elements fill the high end of the allocation. On growth,
 // copy this suffix once to the new high end. No view can outlive a push.
 fn buffer_runtime(inout out: Text) {
-    // Preserve both scalar results in %rax and record results on the stack.
+    // Preserve both scalar results in %rax and aggregate results on the stack.
     out.push_str(".Lbuffer_drop:\n    movq (%rcx), %rdi\n    testq %rdi, %rdi\n");
     out.push_str("    jz .Lbuffer_empty\n    pushq %rax\n");
     align_libc(inout out);
@@ -539,7 +596,7 @@ fn functions(borrow p: s.Program, borrow plan: sp.Plan, inout out: Text) {
         expr(borrow p, inst, f.body, true, inout out);
         let output = inst.concrete(f.output);
         if output != s.U64 {
-            // Keep the last field at the lowest address in the return area,
+            // Keep the last word at the lowest address in the return area,
             // where the caller's stack pointer lands when it drops the arguments.
             let result = 16 + arg_words(borrow p, inst) * 8;
             let width = p.width(output);

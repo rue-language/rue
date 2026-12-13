@@ -31,13 +31,29 @@ fn element_name(borrow p: s.Program, inst: sp.Instance, slice_ty: u64, inout out
     type_name(inst.concrete(s.element(slice_ty)), inout out);
 }
 
-// An owned buffer or stdin can be borrowed anywhere a fixed array
-// can. Use the same host representation on both sides of those calls.
-fn heap_arrays(borrow p: s.Program) -> bool { p.has_buffers || p.streaming() }
+// The host needs the same array type on both sides of a borrow. Its
+// frame arrays of payload enums cannot coerce to slices (E0908), so
+// enum arrays follow the dynamic buffer path even in ordinary programs.
+fn heap_array(borrow p: s.Program, slot: u64) -> bool {
+    if p.has_buffers || p.streaming() { return true; }
+    let ty = s.element(p.param(slot).ty);
+    ty != s.U64 && p.record(ty).sum
+}
+
+fn needs_std(borrow p: s.Program) -> bool {
+    if p.has_bytes_output || p.has_buffers || p.streaming() { return true; }
+    if p.variants.len() == 0 { return false; }
+    let mut i: u64 = 0;
+    while i < p.params.len() {
+        if s.is_slice(p.param(i).ty) && heap_array(borrow p, i) { return true; }
+        i += 1;
+    }
+    false
+}
 
 fn array_type(borrow p: s.Program, inst: sp.Instance, slot: u64, inout out: Text) {
     let param = p.param(slot);
-    if heap_arrays(borrow p) {
+    if heap_array(borrow p, slot) {
         out.push_str("_rue_std.arraybuf.ArrayBuf(");
         element_name(borrow p, inst, param.ty, inout out);
         out.push_str(")");
@@ -82,18 +98,34 @@ fn predicate(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     out.push_str(")");
 }
 
-fn record_declarations(borrow p: s.Program, inout out: Text) {
+fn variant_name(ty: u64, tag: u64, inout out: Text) {
+    type_name(ty, inout out);
+    numbered_local("._rue_tag_", tag, inout out);
+}
+
+fn type_declarations(borrow p: s.Program, inout out: Text) {
     let mut i: u64 = 1;
     while i <= p.records.len() {
         let record = p.record(i);
-        out.push_str("@copy\nstruct ");
+        if record.sum { out.push_str("enum "); }
+        else { out.push_str("@copy\nstruct "); }
         type_name(i, inout out);
         out.push_str(" {\n");
         let mut j: u64 = 0;
         while j < record.count {
             out.push_str("    ");
-            field_name(j, inout out);
-            out.push_str(": u64");
+            if record.sum {
+                numbered_local("_rue_tag_", j, inout out);
+                let payload = p.variant(record.start + j).ty;
+                if payload != s.MISSING {
+                    out.push_str("(");
+                    type_name(payload, inout out);
+                    out.push_str(")");
+                }
+            } else {
+                field_name(j, inout out);
+                out.push_str(": u64");
+            }
             if j + 1 < record.count { out.push_str(","); }
             out.push_str("\n");
             j += 1;
@@ -188,6 +220,30 @@ fn mutation(borrow p: s.Program, inst: sp.Instance, e: s.Node, inout out: Text) 
     out.push_str(" })");
 }
 
+// A host match evaluates its subject once. Resolve each arm by tag
+// so reordering the arms preserves the same payload bindings.
+fn match_expr(borrow p: s.Program, inst: sp.Instance, e: s.Node, inout out: Text) {
+    out.push_str("(match (");
+    expr(borrow p, inst, e.left, inout out);
+    out.push_str(") { ");
+    let mut list = e.right;
+    while list != s.MISSING {
+        let arm = p.node(list);
+        variant_name(e.otherwise, p.tag(e.otherwise, arm.at), inout out);
+        if arm.left != s.MISSING {
+            out.push_str("(");
+            param_name(arm.left, inout out);
+            out.push_str(")");
+        }
+        out.push_str(" => { ");
+        expr(borrow p, inst, arm.right, inout out);
+        out.push_str(" }");
+        list = arm.otherwise;
+        if list != s.MISSING { out.push_str(", "); }
+    }
+    out.push_str(" })");
+}
+
 fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
     let e = p.node(id);
     if e.kind == t.INT {
@@ -216,14 +272,14 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         param_name(e.left, inout out);
     } else if e.kind == s.LEN {
         let param = p.param(e.left);
-        if !heap_arrays(borrow p) && param.extent != s.MISSING {
+        if !heap_array(borrow p, e.left) && param.extent != s.MISSING {
             out.push_str(@to_string(param.extent));
         } else {
             param_name(e.left, inout out);
             out.push_str(".len()");
         }
     } else if e.kind == s.INDEX {
-        if heap_arrays(borrow p) {
+        if heap_array(borrow p, e.left) {
             let option_name = e.at;
             out.push_str(" ({ let ");
             numbered_local("_rue_Option_", option_name, inout out);
@@ -248,13 +304,14 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         }
     } else if e.kind == s.COUNT {
         let suffix = e.at;
+        let heap = heap_array(borrow p, e.left);
         let element_ty = inst.concrete(s.element(p.param(e.left).ty));
         out.push_str("({ let mut ");
         numbered_local("_rue_count_", suffix, inout out);
         out.push_str(": u64 = 0; let mut ");
         numbered_local("_rue_index_", suffix, inout out);
         out.push_str(": u64 = 0; ");
-        if heap_arrays(borrow p) {
+        if heap {
             out.push_str("let ");
             numbered_local("_rue_Option_", suffix, inout out);
             out.push_str(" = _rue_std.option.Option(");
@@ -265,7 +322,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         numbered_local("_rue_index_", suffix, inout out);
         out.push_str(" < ");
         let array = p.param(e.left);
-        if !heap_arrays(borrow p) && array.extent != s.MISSING {
+        if !heap && array.extent != s.MISSING {
             out.push_str(@to_string(array.extent));
         } else {
             param_name(e.left, inout out);
@@ -275,7 +332,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         param_name(e.right, inout out);
         out.push_str(": ");
         type_name(element_ty, inout out);
-        if heap_arrays(borrow p) {
+        if heap {
             out.push_str(" = match ");
             param_name(e.left, inout out);
             out.push_str(".get(_rue_operand(");
@@ -303,6 +360,15 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         out.push_str(" += 1; } ");
         numbered_local("_rue_count_", suffix, inout out);
         out.push_str(" })");
+    } else if e.kind == s.TAGGED {
+        variant_name(e.left, e.right, inout out);
+        if e.otherwise != s.MISSING {
+            out.push_str("(");
+            expr(borrow p, inst, e.otherwise, inout out);
+            out.push_str(")");
+        }
+    } else if e.kind == t.MATCH {
+        match_expr(borrow p, inst, e, inout out);
     } else if e.kind == s.RECORD {
         let ty = e.left;
         type_name(ty, inout out);
@@ -375,7 +441,7 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
         expr(borrow p, inst, e.otherwise, inout out);
         out.push_str(" })");
     } else if e.kind == s.ARRAY || e.kind == s.BUFFER {
-        let heap = heap_arrays(borrow p);
+        let heap = heap_array(borrow p, e.left);
         if heap {
             out.push_str("({ let ");
             numbered_local("_rue_ArrayBuf_", e.left, inout out);
@@ -437,10 +503,10 @@ fn expr(borrow p: s.Program, inst: sp.Instance, id: u64, inout out: Text) {
 
 pub fn lower(borrow p: s.Program, borrow plan: sp.Plan) -> Text {
     let mut out = Text.new();
-    if p.has_bytes_output || heap_arrays(borrow p) {
+    if needs_std(borrow p) {
         out.push_str("const _rue_std = @import(\"std\");\n");
     }
-    record_declarations(borrow p, inout out);
+    type_declarations(borrow p, inout out);
     out.push_str("fn _rue_operand(v: u64) -> u64 { v }\n");
     if p.has_bytes_output { output_helpers(inout out); }
     if p.streaming() { input_helpers(inout out); }
@@ -514,6 +580,29 @@ fn type_json(borrow p: s.Program, ty: u64, inout out: Text) {
     let record = p.record(ty);
     out.push_str("{\"name\":\"");
     out.push_str(p.word(record.name));
+    if record.sum {
+        out.push_str("\",\"variants\":[");
+        let mut tag: u64 = 0;
+        while tag < record.count {
+            if tag != 0 { out.push_str(","); }
+            let variant = p.variant(record.start + tag);
+            out.push_str("{\"name\":\"");
+            out.push_str(p.word(variant.name));
+            out.push_str("\"");
+            if variant.ty != s.MISSING {
+                out.push_str(",\"payload\":");
+                type_json(borrow p, variant.ty, inout out);
+                if variant.ty == s.U64 {
+                    out.push_str(",\"bounds\":");
+                    pair(variant.allowed, inout out);
+                }
+            }
+            out.push_str("}");
+            tag += 1;
+        }
+        out.push_str("]}");
+        return;
+    }
     out.push_str("\",\"fields\":[");
     let mut i: u64 = 0;
     while i < record.count {

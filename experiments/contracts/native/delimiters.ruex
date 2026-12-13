@@ -14,16 +14,20 @@ fn is_close(kind: u64) -> u64 no_panic {
     if kind == 125 { 1 } else { 0 }
 }
 
-fn link_from!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64) -> u64 no_panic {
-    if i >= tokens.len() { return top; }
+fn link_from!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64) -> Pairing no_panic {
+    if i >= tokens.len() {
+        return if top == 0 { Pairing.Done } else { Pairing.Unmatched(top - 1) };
+    }
     let k = tokens[i].kind;
     if closes(k) != 0 {
         pairs.push!(top);
         link_from!(borrow tokens, inout pairs, i + 1, i + 1)
     } else {
         if is_close(k) == 1 {
-            let previous = close_pair!(borrow tokens, inout pairs, i, top, k);
-            if previous > i { i + 1 } else { link_from!(borrow tokens, inout pairs, i + 1, previous) }
+            match close_pair!(borrow tokens, inout pairs, i, top, k) {
+                Closed.Mismatched => { Pairing.Unmatched(i) },
+                Closed.Linked(previous) => { link_from!(borrow tokens, inout pairs, i + 1, previous) }
+            }
         } else {
             pairs.push!(0);
             link_from!(borrow tokens, inout pairs, i + 1, top)
@@ -31,23 +35,22 @@ fn link_from!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64
     }
 }
 
-fn close_pair!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64, k: u64) -> u64 no_panic {
-    if i >= tokens.len() { return 0; }
-    if top == 0 { return i + 1; }
+fn close_pair!(borrow tokens: [Token], inout pairs: Buffer<u64>, i: u64, top: u64, k: u64) -> Closed no_panic {
+    if i >= tokens.len() { return Closed.Mismatched; }
+    if top == 0 { return Closed.Mismatched; }
     let open = top - 1;
-    if open >= tokens.len() { return i + 1; }
-    if open >= pairs.len() { return i + 1; }
-    if closes(tokens[open].kind) != k { return i + 1; }
+    if open >= tokens.len() { return Closed.Mismatched; }
+    if open >= pairs.len() { return Closed.Mismatched; }
+    if closes(tokens[open].kind) != k { return Closed.Mismatched; }
     let previous = pairs[open];
     pairs.set!(open, i + 1);
     pairs.push!(top);
-    previous
+    Closed.Linked(previous)
 }
 
-// Return the first mismatched closer or innermost unclosed delimiter,
-// using one-based token positions. Zero means all delimiters matched.
-fn link_delimiters!(borrow tokens: [Token], inout pairs: Buffer<u64>) -> u64 no_panic {
-    if pairs.len() != 0 { return 1; }
+// Return the first mismatched closer or innermost unclosed delimiter.
+fn link_delimiters!(borrow tokens: [Token], inout pairs: Buffer<u64>) -> Pairing no_panic {
+    if pairs.len() != 0 { return Pairing.Unmatched(0); }
     link_from!(borrow tokens, inout pairs, 0, 0)
 }
 

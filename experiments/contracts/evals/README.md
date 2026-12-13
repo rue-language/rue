@@ -84,3 +84,18 @@ Run `python3 evals/buffers.py` and `python3 evals/scanner.py` from `experiments/
 The [allocation harness](buffers.c) wraps the native allocator at link time and checks live blocks, guards around each block and normal cleanup. The [program generator](buffers.py) also injects failures at initial allocation and during growth. Both failures exited 1. An empty buffer used zero allocations. For 300,001 scalar pushes through a tail-recursive writer the harness saw 17 allocations, 17 frees and 6,291,456 bytes live at peak. A nested case balanced all 16 allocations. Records of widths 1, 2, 3, 7 and 16 words each took 14 allocations and 14 frees for 50,001 elements, with all fields preserved. This does not detect every possible invalid read or cover the host allocator.
 
 The [scanner comparison](scanner.py) runs an independent Python lexer over the source corpus, generated inputs, all byte values and long individual tokens. At the buffer milestone the scanner agreed on 75,086 tokens in 1,057 inputs, including the first error position on 677 invalid inputs. Corpus counts change as programs are added. These checks concern tokenization, including malformed inputs. They say nothing about the correctness of subsequent type checking.
+
+## Typed failure trial
+
+Run `python3 evals/failures.py`. The [driver](failures.py) compares the [division command](../samples/divide.ruex) on x64 and in the independent interpreter with a Python reference using decimal regular expressions and unbounded integers. It compares the full output, including the first bad byte, and the exit status. The domain includes all 19,531 strings of length zero through six over `019/x`, numbers within ten of 2⁶⁴ in either operand, leading zeros and every byte after `1/`. Deduplication leaves 20,118 cases.
+
+| Outcome | Exit | Matching cases |
+| --- | ---: | ---: |
+| Quotient | 0 | 1,211 |
+| Invalid syntax | 2 | 18,559 |
+| Overflow | 3 | 154 |
+| Zero divisor | 4 | 194 |
+
+All five functions declare `no_panic`. Every error above returned through an enum and reached the program's ordinary output path. The distribution reflects a deliberately adversarial domain. It does not estimate a production error rate. The test covers neither resource exhaustion nor a failing output stream.
+
+The scanner comparison now checks which of three errors the program returned as well as its location. The typed version agreed on all 76,027 tokens over 1,060 inputs including 679 invalid inputs at this milestone.

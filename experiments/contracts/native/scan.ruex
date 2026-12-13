@@ -3,6 +3,18 @@
 // have kind 256. Decimal digits have kind 257 and quoted text has kind 258.
 struct Token { kind: u64, start: u64, end: u64 }
 
+// Every error carries a zero-based byte offset. Done has no payload.
+enum Lex { Done, InvalidByte(u64), InvalidEscape(u64), Unterminated(u64) }
+
+enum Lexeme {
+    End,
+    Skip(u64),
+    Emit(Token),
+    InvalidByte(u64),
+    InvalidEscape(u64),
+    Unterminated(u64)
+}
+
 fn lex_letter(c: u64) -> u64 no_panic {
     if c == 95 { return 1; }
     if c < 65 { return 0; }
@@ -50,22 +62,31 @@ fn lex_string_stop(borrow source: [u64], i: u64) -> u64 no_panic {
     if c > 126 { return i; }
     if c != 92 { return lex_string_stop(borrow source, i + 1); }
     if source.len() - i < 2 { return i; }
-    if lex_escape(source[i + 1]) == 0 { return i + 1; }
+    if lex_escape(source[i + 1]) == 0 { return i; }
     lex_string_stop(borrow source, i + 2)
 }
 
-// Kind zero is an internal diagnostic span. An unfinished string points at
-// its opening quote. A malformed escape points at the offending byte.
-fn lex_string(borrow source: [u64], i: u64) -> Token no_panic {
-    if i >= source.len() { return Token { kind: 0, start: i, end: i }; }
+// Stop at the backslash itself so that the byte following an escaped
+// backslash is treated independently. Report the invalid escape letter,
+// or the backslash if there was no following byte.
+fn lex_string(borrow source: [u64], i: u64) -> Lexeme no_panic {
+    if i >= source.len() { return Lexeme.End; }
     let stop = lex_string_stop(borrow source, i + 1);
-    if stop >= source.len() { return Token { kind: 0, start: i, end: i + 1 }; }
-    if source[stop] != 34 { return Token { kind: 0, start: stop, end: stop + 1 }; }
-    Token { kind: 258, start: i, end: stop + 1 }
+    if stop >= source.len() { return Lexeme.Unterminated(i); }
+    let c = source[stop];
+    if c == 92 {
+        let at = if stop + 1 < source.len() { stop + 1 } else { stop };
+        Lexeme.InvalidEscape(at)
+    } else {
+        if c == 34 {
+            Lexeme.Emit(Token { kind: 258, start: i, end: stop + 1 })
+        } else {
+            Lexeme.InvalidByte(stop)
+        }
+    }
 }
 
 fn lex_pair(first: u64, second: u64) -> u64 no_panic {
-    if first == 47 { return if second == 47 { 265 } else { 0 }; } // //
     if first == 45 { return if second == 62 { 259 } else { 0 }; } // ->
     if second == 62 { return if first == 61 { 264 } else { 0 }; } // =>
     if second != 61 { return 0; }
@@ -75,70 +96,71 @@ fn lex_pair(first: u64, second: u64) -> u64 no_panic {
     if first == 62 { 263 } else { 0 } // >=
 }
 
-fn lex_single(c: u64) -> u64 no_panic {
-    if c == 33 { return c; } // !
-    if c == 37 { return c; } // %
-    if c == 40 { return c; } // (
-    if c == 41 { return c; } // )
-    if c == 42 { return c; } // *
-    if c == 43 { return c; } // +
-    if c == 44 { return c; } // ,
-    if c == 45 { return c; } // -
-    if c == 46 { return c; } // .
-    if c == 47 { return c; } // /
-    if c == 58 { return c; } // :
-    if c == 59 { return c; } // ;
-    if c == 60 { return c; } // <
-    if c == 61 { return c; } // =
-    if c == 62 { return c; } // >
-    if c == 63 { return c; } // ?
-    if c == 91 { return c; } // [
-    if c == 93 { return c; } // ]
-    if c == 123 { return c; } // {
-    if c == 124 { return c; } // |
-    if c == 125 { c } else { 0 } // }
+fn lex_is_single(c: u64) -> u64 no_panic {
+    if c == 33 { return 1; } // !
+    if c == 37 { return 1; } // %
+    if c == 40 { return 1; } // (
+    if c == 41 { return 1; } // )
+    if c == 42 { return 1; } // *
+    if c == 43 { return 1; } // +
+    if c == 44 { return 1; } // ,
+    if c == 45 { return 1; } // -
+    if c == 46 { return 1; } // .
+    if c == 47 { return 1; } // /
+    if c == 58 { return 1; } // :
+    if c == 59 { return 1; } // ;
+    if c == 60 { return 1; } // <
+    if c == 61 { return 1; } // =
+    if c == 62 { return 1; } // >
+    if c == 63 { return 1; } // ?
+    if c == 91 { return 1; } // [
+    if c == 93 { return 1; } // ]
+    if c == 123 { return 1; } // {
+    if c == 124 { return 1; } // |
+    if c == 125 { 1 } else { 0 } // }
 }
 
-fn lex_token(borrow source: [u64], i: u64) -> Token no_panic {
-    if i >= source.len() { return Token { kind: 0, start: i, end: i }; }
+fn lex_token(borrow source: [u64], i: u64) -> Lexeme no_panic {
+    if i >= source.len() { return Lexeme.End; }
     let c = source[i];
+    if c == 32 { return Lexeme.Skip(i + 1); }
+    if c == 9 { return Lexeme.Skip(i + 1); }
+    if c == 10 { return Lexeme.Skip(i + 1); }
+    if c == 13 { return Lexeme.Skip(i + 1); }
     if lex_letter(c) == 1 {
-        return Token { kind: 256, start: i, end: lex_word_end(borrow source, i + 1, 256) };
+        return Lexeme.Emit(Token { kind: 256, start: i, end: lex_word_end(borrow source, i + 1, 256) });
     }
     if lex_digit(c) == 1 {
-        return Token { kind: 257, start: i, end: lex_word_end(borrow source, i + 1, 257) };
+        return Lexeme.Emit(Token { kind: 257, start: i, end: lex_word_end(borrow source, i + 1, 257) });
     }
     if c == 34 { return lex_string(borrow source, i); }
-    if source.len() - i >= 2 {
-        let pair = lex_pair(c, source[i + 1]);
-        if pair != 0 {
-            Token { kind: pair, start: i, end: i + 2 }
-        } else {
-            Token { kind: lex_single(c), start: i, end: i + 1 }
-        }
-    } else {
-        Token { kind: lex_single(c), start: i, end: i + 1 }
+    if lex_is_single(c) == 0 { return Lexeme.InvalidByte(i); }
+    let single = Lexeme.Emit(Token { kind: c, start: i, end: i + 1 });
+    if source.len() - i < 2 { return single; }
+    let second = source[i + 1];
+    let comment = if c == 47 { second } else { 0 };
+    if comment == 47 { return Lexeme.Skip(lex_comment_end(borrow source, i + 2)); }
+    let pair = lex_pair(c, second);
+    if pair == 0 { return single; }
+    Lexeme.Emit(Token { kind: pair, start: i, end: i + 2 })
+}
+
+fn lex_tokenize_from!(borrow source: [u64], inout tokens: Buffer<Token>, i: u64) -> Lex no_panic {
+    let item = lex_token(borrow source, i);
+    match item {
+        Lexeme.End => { Lex.Done },
+        Lexeme.Skip(next) => { lex_tokenize_from!(borrow source, inout tokens, next) },
+        Lexeme.Emit(token) => {
+            tokens.push!(token);
+            lex_tokenize_from!(borrow source, inout tokens, token.end)
+        },
+        Lexeme.InvalidByte(at) => { Lex.InvalidByte(at) },
+        Lexeme.InvalidEscape(at) => { Lex.InvalidEscape(at) },
+        Lexeme.Unterminated(at) => { Lex.Unterminated(at) }
     }
 }
 
-fn lex_tokenize_from!(borrow source: [u64], inout tokens: Buffer<Token>, i: u64) -> u64 no_panic {
-    if i >= source.len() { return 0; }
-    let c = source[i];
-    if c == 32 { return lex_tokenize_from!(borrow source, inout tokens, i + 1); }
-    if c == 9 { return lex_tokenize_from!(borrow source, inout tokens, i + 1); }
-    if c == 10 { return lex_tokenize_from!(borrow source, inout tokens, i + 1); }
-    if c == 13 { return lex_tokenize_from!(borrow source, inout tokens, i + 1); }
-    let token = lex_token(borrow source, i);
-    if token.kind == 0 { return token.end; }
-    if token.kind == 265 {
-        return lex_tokenize_from!(borrow source, inout tokens, lex_comment_end(borrow source, token.end));
-    }
-    tokens.push!(token);
-    lex_tokenize_from!(borrow source, inout tokens, token.end)
-}
-
-// Append the valid prefix without an EOF token. Return zero on success
-// or the one-based offset of the first lexical error.
-fn tokenize!(borrow source: [u64], inout tokens: Buffer<Token>) -> u64 no_panic {
+// Append only the valid prefix. Neither EOF nor diagnostics enter the buffer.
+fn tokenize!(borrow source: [u64], inout tokens: Buffer<Token>) -> Lex no_panic {
     lex_tokenize_from!(borrow source, inout tokens, 0)
 }

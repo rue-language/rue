@@ -76,6 +76,7 @@ fn projection(inout p: s.Program, inout loans: access.Loans, id: u64, e: s.Node)
     if ty == s.U64 { fail(inout p, e.at, "u64 has no fields"); return; }
     if ty == s.VARIABLE { fail(inout p, e.at, "a type parameter has no known fields"); return; }
     let record = p.record(ty);
+    if record.sum { fail(inout p, e.at, "use match to access an enum payload"); return; }
     let mut i: u64 = 0;
     while i < record.count {
         if p.token(p.field(record.start + i).name).value == p.token(e.at).value {
@@ -139,6 +140,21 @@ fn infer(inout p: s.Program, inout loans: access.Loans, id: u64) -> u64 {
     } else if e.kind == s.RECORD {
         literal(inout p, inout loans, e);
         ty = e.left;
+    } else if e.kind == s.TAGGED {
+        ty = e.left;
+        if e.otherwise != s.MISSING {
+            let payload = p.variant(p.record(ty).start + e.right).ty;
+            require_type(inout p, inout loans, e.otherwise, payload);
+        }
+    } else if e.kind == t.MATCH {
+        require_type(inout p, inout loans, e.left, e.otherwise);
+        let mut arm = e.right;
+        while arm != s.MISSING && p.error.is_empty() {
+            let a = p.node(arm);
+            if arm == e.right { ty = infer(inout p, inout loans, a.right); }
+            else { require_type(inout p, inout loans, a.right, ty); }
+            arm = a.otherwise;
+        }
     } else if e.kind == s.FIELD {
         projection(inout p, inout loans, id, e);
     } else if e.kind == s.CALL {

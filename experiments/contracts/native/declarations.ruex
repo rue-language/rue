@@ -47,6 +47,7 @@ fn signature_end(borrow source: [u64], borrow tokens: [Token], i: u64) -> u64 no
     let id = word(borrow source, borrow tokens, i);
     if id == 26222 { return 0; } // fn
     if id == 126943973696372 { return 0; } // struct
+    if id == 1701737837 { return 0; } // enum
     signature_end(borrow source, borrow tokens, i + 1)
 }
 
@@ -61,22 +62,21 @@ fn function_brace(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u
 }
 
 fn declarations!(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u64],
-                 inout defs: Buffer<Declaration>, i: u64) -> u64 no_panic {
-    if i >= tokens.len() { return 0; }
-    if tokens.len() - i < 3 { return i + 1; }
-    if tokens[i + 1].kind != 256 { return i + 2; }
+                 inout defs: Buffer<Declaration>, i: u64) -> Indexing no_panic {
+    if i >= tokens.len() { return Indexing.Done; }
+    if tokens.len() - i < 3 { return Indexing.Invalid(i); }
+    if tokens[i + 1].kind != 256 { return Indexing.Invalid(i + 1); }
     let id = word(borrow source, borrow tokens, i);
     let params = if id == 26222 { parameters(borrow tokens, i + 2) } else { 0 };
-    let brace = if id == 126943973696372 {
-        i + 2
-    } else {
+    let type_decl = if id == 1701737837 { 1 } else { if id == 126943973696372 { 1 } else { 0 } };
+    let brace = if type_decl == 1 { i + 2 } else {
         function_brace(borrow source, borrow tokens, borrow pairs, params)
     };
-    if brace == 0 { return i + 1; }
-    if kind(borrow tokens, brace) != 123 { return i + 1; }
+    if brace == 0 { return Indexing.Invalid(i); }
+    if kind(borrow tokens, brace) != 123 { return Indexing.Invalid(i); }
     let after = partner(borrow pairs, brace);
-    if after <= brace { return i + 1; }
-    if after > tokens.len() { return i + 1; }
+    if after <= brace { return Indexing.Invalid(i); }
+    if after > tokens.len() { return Indexing.Invalid(i); }
     defs.push!(Declaration { first: i, name: i + 1, params: params, brace: brace, after: after });
     declarations!(borrow source, borrow tokens, borrow pairs, inout defs, after)
 }

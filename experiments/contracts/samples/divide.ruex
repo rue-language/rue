@@ -1,0 +1,61 @@
+// Divide two unsigned decimal integers from stdin. No whitespace is skipped.
+// Report the first error left to right, with a zero-based byte offset.
+struct Decimal { value: u64, end: u64 }
+enum Number { Parsed(Decimal), Empty(u64), Overflow(u64) }
+enum Division { Value(u64), Invalid(u64), TooLarge(u64), ZeroDivisor }
+
+fn digits(borrow input: [u64], i: u64, n: u64) -> Number no_panic {
+    let done = Number.Parsed(Decimal { value: n, end: i });
+    if i >= input.len() { return done; }
+    let b = input[i];
+    if b < 48 { return done; }
+    if b > 57 { return done; }
+    if n > 1844674407370955161 { return Number.Overflow(i); }
+    let shift = n * 10;
+    let digit = b - 48;
+    if shift > 18446744073709551615 - digit { return Number.Overflow(i); }
+    digits(borrow input, i + 1, shift + digit)
+}
+
+fn number(borrow input: [u64], i: u64) -> Number no_panic {
+    if i >= input.len() { return Number.Empty(i); }
+    let b = input[i];
+    if b < 48 { return Number.Empty(i); }
+    if b > 57 { return Number.Empty(i); }
+    digits(borrow input, i + 1, b - 48)
+}
+
+fn quotient(n: u64, d: u64) -> Division no_panic {
+    if d == 0 { Division.ZeroDivisor } else { Division.Value(n / d) }
+}
+
+fn divide(borrow input: [u64]) -> Division no_panic {
+    match number(borrow input, 0) {
+        Number.Empty(pos) => { Division.Invalid(pos) },
+        Number.Overflow(pos) => { Division.TooLarge(pos) },
+        Number.Parsed(left) => {
+            let slash = left.end;
+            if slash >= input.len() { Division.Invalid(slash) } else {
+                if input[slash] != 47 { Division.Invalid(slash) } else {
+                    match number(borrow input, slash + 1) {
+                        Number.Empty(pos) => { Division.Invalid(pos) },
+                        Number.Overflow(pos) => { Division.TooLarge(pos) },
+                        Number.Parsed(right) => {
+                            if right.end != input.len() { Division.Invalid(right.end) }
+                            else { quotient(left.value, right.value) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main!(borrow out: Console, borrow input: [u64]) -> u64 no_panic ensures result <= 4 {
+    match divide(borrow input) {
+        Division.Value(n) => { out.print!(n); 0 },
+        Division.Invalid(pos) => { out.write!("syntax at byte "); out.print!(pos); 2 },
+        Division.TooLarge(pos) => { out.write!("overflow at byte "); out.print!(pos); 3 },
+        Division.ZeroDivisor => { out.write!("division by zero\n"); 4 }
+    }
+}

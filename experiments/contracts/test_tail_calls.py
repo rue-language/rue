@@ -94,6 +94,21 @@ fn main() -> u64 {
 }
 """, "119\n")
 
+    def test_shared_body_with_tagged_return_reuses_frame(self):
+        # One-word records and unit enums share a body. In that body the
+        # type argument can change even though the frame layout stays fixed.
+        self.assert_output("""
+enum State { A, B }
+struct Item { n:u64 }
+fn descend<T>(v:T, n:u64)->State no_panic {
+    if n == 0 { return State.B; }
+    descend(Item { n:n }, n - 1)
+}
+fn main()->u64 no_panic {
+    match descend(State.A, 1000001) { State.A => { 0 }, State.B => { 1 } }
+}
+""", "1\n")
+
     def test_recursive_operand_still_returns_to_its_caller(self):
         self.assert_output("""
 fn count(n: u64) -> u64 {

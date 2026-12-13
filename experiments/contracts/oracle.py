@@ -1,7 +1,7 @@
 """Concrete interpreter for Rue contracts examples, using Python integers.
 
 Run with ``python3 oracle.py FILE``. The interpreter checks declared requires,
-ensures and record field refinements during concrete execution.
+ensures, record field refinements and variant payloads during concrete execution.
 Stream entry points read bytes from stdin and return an exit status.
 """
 
@@ -18,7 +18,7 @@ MAX = (1 << 64) - 1
 MAX_INPUT = 16 * 1024 * 1024
 TOKEN = re.compile(r'[ \t\r\n]+|//[^\n]*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'
                    r"[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
-                   r"->|==|!=|<=|>=|[(){}\[\]:;,.!=+*/%<>|-]|.")
+                   r"->|=>|==|!=|<=|>=|[(){}\[\]:;,.!=+*/%<>|-]|.")
 ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t"}
 RELATION = {"==": operator.eq, "!=": operator.ne, "<": operator.lt,
             "<=": operator.le, ">": operator.gt, ">=": operator.ge}
@@ -61,6 +61,13 @@ class Record:
 
 
 @dataclass(frozen=True)
+class Variant:
+    name: str
+    tag: str
+    payload: Optional[Union[int, Record]] = None
+
+
+@dataclass(frozen=True)
 class Slice:
     element_type: str
     values: Union[bytes, tuple, list]
@@ -88,7 +95,7 @@ def value_type(value):
         return f"Buffer<{value.element_type}>"
     if isinstance(value, Slice):
         return f"[{value.element_type}]"
-    return value.name if isinstance(value, Record) else "u64"
+    return value.name if isinstance(value, (Record, Variant)) else "u64"
 
 
 class Parser:
@@ -102,6 +109,7 @@ class Parser:
         self.fourth = next(self.tokens, "")
         self.console = None
         self.records = {}
+        self.enums = {}
         self.scope = set()
 
     def take(self):
@@ -122,7 +130,7 @@ class Parser:
 
     def name(self):
         token = self.take()
-        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", token):
+        if token == "_" or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", token):
             raise SourceError(f"expected name, found {token!r}")
         return token
 
@@ -161,7 +169,7 @@ class Parser:
 
     def type_name(self, type_parameter):
         name = self.name()
-        if name not in ("u64", type_parameter) and name not in self.records:
+        if name not in ("u64", type_parameter) and name not in self.records and name not in self.enums:
             raise SourceError(f"unknown type {name!r}")
         return name
 
@@ -181,11 +189,25 @@ class Parser:
                 self.expect("=")
         return element
 
-    def record_declaration(self):
+    def declared_type(self):
         name = self.name()
-        if name in ("Console", "Buffer", "u64") or name in self.records:
+        if name in ("Console", "Buffer", "u64") or name in self.records or name in self.enums:
             raise SourceError(f"duplicate type {name!r}")
         self.expect("{")
+        return name
+
+    def scalar_bound(self):
+        if self.current not in RELATION:
+            return None
+        op, limit = self.relation(), self.number()
+        if op == "!=" and limit not in (0, MAX):
+            raise SourceError("a != contract requires zero or the u64 maximum")
+        if (op == "<" and limit == 0) or (op == ">" and limit == MAX):
+            raise SourceError("empty contract interval")
+        return op, limit
+
+    def record_declaration(self):
+        name = self.declared_type()
         fields = {}
         while not self.accept("}"):
             field = self.name()
@@ -193,7 +215,7 @@ class Parser:
                 raise SourceError(f"duplicate field {name}.{field}")
             self.expect(":")
             self.expect("u64")
-            fields[field] = (self.relation(), self.number()) if self.current in RELATION else None
+            fields[field] = self.scalar_bound()
             if not self.accept(","):
                 self.expect("}")
                 break
@@ -201,10 +223,35 @@ class Parser:
             raise SourceError(f"{name} must declare 1 to 16 fields")
         self.records[name] = fields
 
+    def enum_declaration(self):
+        name = self.declared_type()
+        variants = {}
+        while not self.accept("}"):
+            tag = self.name()
+            if tag in variants:
+                raise SourceError(f"duplicate variant {name}.{tag}")
+            payload = bound = None
+            if self.accept("("):
+                payload = self.name()
+                if payload == "u64":
+                    bound = self.scalar_bound()
+                elif payload not in self.records:
+                    raise SourceError(f"{name}.{tag} expects u64 or an earlier record type")
+                self.expect(")")
+            variants[tag] = (payload, bound)
+            if not self.accept(","):
+                self.expect("}")
+                break
+        if not 1 <= len(variants) <= 16:
+            raise SourceError(f"{name} must declare 1 to 16 variants")
+        self.enums[name] = variants
+
     def postconditions(self, params, result_type):
         ensures = []
         length_bound = False
         while self.accept("ensures"):
+            if result_type != "u64":
+                raise SourceError("ensures requires a u64 result")
             self.expect("result")
             op = self.relation()
             if self.current and self.current[0].isdigit():
@@ -223,19 +270,23 @@ class Parser:
         return ensures
 
     def declarations(self):
-        while self.accept("struct"):
-            self.record_declaration()
+        while self.current in ("struct", "enum"):
+            if self.take() == "struct":
+                self.record_declaration()
+            else:
+                self.enum_declaration()
         functions = {}
         while self.current:
             self.expect("fn")
             name = self.name()
-            if name in functions:
+            if name in functions or name in self.enums or name in self.records:
                 raise SourceError(f"duplicate function {name!r}")
             self.bang = self.accept("!")
             type_parameter = None
             if self.accept("<"):
                 type_parameter = self.name()
-                if type_parameter in ("u64", "Console", "Buffer") or type_parameter in self.records:
+                if (type_parameter in ("u64", "Console", "Buffer")
+                        or type_parameter in self.records or type_parameter in self.enums):
                     raise SourceError(f"type parameter {type_parameter!r} conflicts with an existing type")
                 self.expect(">")
             self.expect("(")
@@ -273,6 +324,8 @@ class Parser:
                 param = self.name()
                 if param not in params:
                     raise SourceError(f"unknown parameter {param!r}")
+                if params[param] != "u64":
+                    raise SourceError("requires needs a u64 parameter")
                 requires.append((param, self.relation(), self.number()))
             ensures = self.postconditions(params, result_type)
             self.expect("{")
@@ -292,7 +345,7 @@ class Parser:
             if self.accept("let"):
                 mutable = self.accept("mut")
                 name = self.name()
-                if name == self.console:
+                if name == self.console or name in self.scope:
                     raise SourceError(f"duplicate binding {name!r}")
                 if mutable:
                     self.expect(":")
@@ -385,6 +438,8 @@ class Parser:
             elif name == "count_where" and self.accept("("):
                 self.expect("|")
                 binding = self.name()
+                if binding == self.console or binding in self.scope:
+                    raise SourceError(f"duplicate binding {binding!r}")
                 self.expect("|")
                 outer_scope = self.scope
                 self.scope = outer_scope | {binding}
@@ -396,7 +451,52 @@ class Parser:
                 value = ("field", value, name)
         return value
 
+    def variant_tag(self, name):
+        self.expect(".")
+        tag = self.name()
+        if tag not in self.enums[name]:
+            raise SourceError(f"unknown variant {name}.{tag}")
+        return tag
+
+    def match_expression(self):
+        subject = self.expression()
+        self.expect("{")
+        name = self.current
+        if name not in self.enums:
+            raise SourceError("expected an enum name in match")
+        arms = {}
+        while not self.accept("}"):
+            self.expect(name)
+            tag = self.variant_tag(name)
+            if tag in arms:
+                raise SourceError(f"duplicate match arm {name}.{tag}")
+            binding = None
+            if self.enums[name][tag][0] is not None:
+                self.expect("(")
+                binding = self.name()
+                if binding == self.console or binding in self.scope:
+                    raise SourceError(f"duplicate binding {binding!r}")
+                self.expect(")")
+            self.expect("=>")
+            self.expect("{")
+            outer = self.scope
+            self.scope = outer.copy()
+            if binding is not None:
+                self.scope.add(binding)
+            arms[tag] = (binding, self.body())
+            self.scope = outer
+            self.expect("}")
+            if not self.accept(","):
+                self.expect("}")
+                break
+        for tag in self.enums[name]:
+            if tag not in arms:
+                raise SourceError(f"non-exhaustive match, missing {name}.{tag}")
+        return ("match", subject, name, arms)
+
     def atom(self, tail=False):
+        if self.accept("match"):
+            return self.match_expression()
         if self.accept("("):
             value = self.expression()
             self.expect(")")
@@ -422,6 +522,16 @@ class Parser:
         if self.current and self.current[0].isdigit():
             return ("number", self.number())
         name = self.name()
+        if name in self.enums and name not in self.scope and name != self.console:
+            tag = self.variant_tag(name)
+            payload = None
+            if self.enums[name][tag][0] is not None:
+                self.expect("(")
+                payload = self.expression()
+                self.expect(")")
+            elif self.current == "(":
+                raise SourceError(f"{name}.{tag} takes no payload")
+            return ("variant", name, tag, payload)
         if name in self.records and name not in self.scope and name != self.console and self.accept("{"):
             values = []
             for field in self.records[name]:
@@ -464,6 +574,7 @@ class Program:
             parser = Parser(source)
             self.functions = parser.declarations()
             self.records = parser.records
+            self.enums = parser.enums
         except RecursionError as exc:
             raise SourceError("input exceeds interpreter nesting limit") from exc
 
@@ -477,8 +588,10 @@ class Program:
         for arg in args:
             if isinstance(arg, Record) and arg.name in self.records:
                 self.check_fields(arg.name, arg.values)
+            elif isinstance(arg, Variant):
+                self.check_variant(arg)
             elif type(arg) is not int or not 0 <= arg <= MAX:
-                raise SourceError("arguments must be u64 integers or records declared by the program")
+                raise SourceError("arguments must be u64 integers, records or variants declared by the program")
         if name == "main" and self.is_stream:
             if args or (input_bytes is not None and not isinstance(input_bytes, bytes)):
                 raise SourceError("stream main expects input_bytes as bytes")
@@ -492,17 +605,37 @@ class Program:
         except RecursionError as exc:
             raise EvaluationLimit("interpreter stack limit exceeded") from exc
 
+    @staticmethod
+    def check_scalar(label, value, bound):
+        if type(value) is not int or not 0 <= value <= MAX:
+            raise SourceError(f"expected u64 in {label}")
+        if bound is not None:
+            op, limit = bound
+            if not RELATION[op](value, limit):
+                raise ContractViolation(f"{label} requires {op} {limit}, got {value}")
+
     def check_fields(self, name, values):
         fields = self.records[name]
         if len(values) != len(fields):
             raise SourceError(f"{name} expects {len(fields)} fields")
         for (field, bound), value in zip(fields.items(), values):
-            if type(value) is not int or not 0 <= value <= MAX:
-                raise SourceError(f"expected u64 in {name}.{field}")
-            if bound is not None:
-                op, limit = bound
-                if not RELATION[op](value, limit):
-                    raise ContractViolation(f"{name}.{field} requires {op} {limit}, got {value}")
+            self.check_scalar(f"{name}.{field}", value, bound)
+
+    def check_variant(self, value):
+        label = f"{value.name}.{value.tag}"
+        if value.name not in self.enums or value.tag not in self.enums[value.name]:
+            raise SourceError(f"unknown variant {label}")
+        expected, bound = self.enums[value.name][value.tag]
+        payload = value.payload
+        if expected is None:
+            if payload is not None:
+                raise SourceError(f"{label} takes no payload")
+        elif expected == "u64":
+            self.check_scalar(label, payload, bound)
+        elif not isinstance(payload, Record) or payload.name != expected:
+            raise SourceError(f"{label} expects a {expected} payload")
+        else:
+            self.check_fields(payload.name, payload.values)
 
     def call(self, name, args, execution):
         fn = self.functions.get(name)
@@ -598,6 +731,8 @@ class Program:
         op, left, right = condition
         lhs = self.value(left, env, execution)
         rhs = self.value(right, env, execution)
+        if type(lhs) is not int or type(rhs) is not int:
+            raise SourceError("comparison requires u64 operands")
         return RELATION[op](lhs, rhs)
 
     def value(self, expr, env, execution):
@@ -642,6 +777,8 @@ class Program:
                 env = env | {receiver[1]: view.view()}
             values = view.values
             position = self.value(index, env, execution)
+            if type(position) is not int:
+                raise SourceError("index must be a u64")
             if position >= len(values):
                 raise Trap(f"index {position} out of bounds for length {len(values)}")
             return values[position]
@@ -656,6 +793,20 @@ class Program:
                 scope[binding] = item
                 count += self.predicate(condition, scope, execution)
             return count
+        if kind == "variant":
+            name, tag, operand = parts
+            payload = self.value(operand, env, execution) if operand is not None else None
+            value = Variant(name, tag, payload)
+            self.check_variant(value)
+            return value
+        if kind == "match":
+            subject, name, arms = parts
+            value = self.value(subject, env, execution)
+            if not isinstance(value, Variant) or value.name != name:
+                raise SourceError(f"match expected {name}, got {value_type(value)}")
+            binding, body = arms[value.tag]
+            scope = env if binding is None else env | {binding: value.payload}
+            return self.value(body, scope, execution)
         if kind == "record":
             name, fields = parts
             values = tuple(self.value(field, env, execution) for field in fields)
@@ -681,6 +832,8 @@ class Program:
                     self.mutate(name, expr, scope, execution)
                 elif statement == "print":
                     value = self.value(expr, scope, execution)
+                    if type(value) is not int:
+                        raise SourceError("print! expects a u64")
                     if execution.emit is not None:
                         execution.emit(value)
                 else:
@@ -699,6 +852,8 @@ class Program:
             branch = yes if self.predicate(condition, env, execution) else no
             return self.value(branch, env, execution)
         left, right = (self.value(part, env, execution) for part in parts)
+        if type(left) is not int or type(right) is not int:
+            raise SourceError("arithmetic requires u64 operands")
         if kind in ("/", "%") and right == 0:
             raise Trap(f"zero divisor in {left} {kind} {right}")
         result = ARITHMETIC[kind](left, right)

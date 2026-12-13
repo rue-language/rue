@@ -33,7 +33,7 @@ class DeclarationIndex(unittest.TestCase):
 
     def test_compiler_indexes_its_own_declarations(self):
         data = self.source.read_bytes()
-        names = re.findall(rb"^(struct|fn) ([A-Za-z_0-9]+)", data, re.M)
+        names = re.findall(rb"^(struct|enum|fn) ([A-Za-z_0-9]+)", data, re.M)
         expected = b"".join(kind + b" " + name + b"\n" for kind, name in names)
         self.run_index(data, expected)
         checked = self.compiler.interface(self.source)
@@ -52,7 +52,10 @@ class DeclarationIndex(unittest.TestCase):
 
     def test_errors_have_byte_offsets_and_no_partial_outline(self):
         for data, diagnostic in (
-            (b'fn a()->u64{0}\n#', b"lexical error at byte 15\n"),
+            (b'fn a()->u64{0}\n#', b"invalid byte at offset 15\n"),
+            (b'"\\z"', b"invalid escape at byte 2\n"),
+            (b'  "open', b"unterminated string at byte 2\n"),
+            (b')', b"unmatched delimiter at byte 0\n"),
             (b'fn a()->u64{0}\nx', b"invalid declaration at byte 15\n"),
             (b'fn a()->u64{([)]}', b"unmatched delimiter at byte 14\n"),
             (b'fn a()->u64{0', b"unmatched delimiter at byte 11\n"),

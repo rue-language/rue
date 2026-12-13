@@ -49,9 +49,9 @@ In `ratio`, the continuing path gives `d` the interval [1, 18446744073709551615]
 
 ### Language boundary
 
-A file has optional record declarations and one or more `fn name(params) -> Type` definitions. After the return type come optional `no_panic`, zero or more `requires parameter comparison decimal`, then zero or more `ensures result comparison decimal`. Each definition ends in a braced block.
+A file has optional record and enum declarations and one or more `fn name(params) -> Type` definitions. After the return type come optional `no_panic`, zero or more `requires parameter comparison decimal`, then zero or more `ensures result comparison decimal`. Each definition ends in a braced block.
 
-Value parameters have the form `name: u64` or `name: RecordName`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
+Value parameters have the form `name: u64` or `name: TypeName`. The optional first capability parameter is described below. A block can bind immutable locals with `let name = expression;` and ends in an expression. Shadowing a live binding is an error. Expressions support decimal u64 literals, names, calls, parentheses, left-associative `+ - * / %` with ordinary precedence and `if expression comparison expression { … } else { … }`. A function can use `if … { return expr; }` guards before its final expression. Comparisons are `== != < <= > >=`. In contracts, `!=` only accepts the two endpoints of u64 so each contract denotes an exact interval. Empty contracts are rejected. Nesting and argument lists share a depth budget of 64, operator chains have a limit of 64 and bodies have a limit of 256 nodes.
 
 `check` and `contracts` accept libraries. Executable emission requires a `main` returning u64. The ordinary entry accepts an optional borrowed Console and prints the result. A [stream entry](#binary-input-and-output) can also borrow stdin and return an exit status. Unmarked functions may trap. A live call from a `no_panic` function requires a `no_panic` target.
 
@@ -84,6 +84,42 @@ python3 ruex.py --frontend /tmp/ruex verify samples/records.ruex --against evals
 ```
 
 The first command prints 479323. The second checks all 480,000 possible offsets. The verification boundary accepts scalar arguments and results. A verified function can use records internally.
+
+## Typed failures
+
+```rue
+enum Digit { Value(u64 <= 9), Invalid }
+
+fn digit(b: u64) -> Digit no_panic {
+    if b < 48 { return Digit.Invalid; }
+    if b > 57 { return Digit.Invalid; }
+    Digit.Value(b - 48)
+}
+
+fn double_digit(b: u64) -> u64 no_panic ensures result <= 18 {
+    match digit(b) {
+        Digit.Value(n) => { n * 2 },
+        Digit.Invalid => { 0 }
+    }
+}
+```
+
+The constructor must establish the payload bound. In the first arm the binding `n` inherits that bound, so doubling is safe. The second arm chooses a recovery policy. A `match` evaluates the subject once, runs one arm and returns its value. Each pattern names the enum and variant. The compiler requires exactly one arm per variant and a common result type. Adding a case points callers to the missing pattern. There are no wildcards, implicit propagation, exceptions or handlers. A function can still bind and ignore a result.
+
+Enums have one to sixteen variants. Each holds either nothing, a u64 with an optional bound, or one previously declared record. Bind the entire payload to a fresh name in its arm. Use braced expressions for the arms, separated by commas. Return guards are limited to the surrounding function block. The checker visits every arm, even for a known tag. Enums are copyable values usable with generics, slices and buffers. Recursive payloads and generic enum declarations are outside this trial.
+
+The native layout is one tag word and enough space for the widest variant. Unused words are zero. Host code uses ordinary Rue enums and `ArrayBuf` for arrays of enums because the seed compiler cannot borrow some fixed enum arrays as slices.
+
+The [division command](samples/divide.ruex) parses two unsigned decimal integers with a literal slash between them. Each parse returns a value and end position, an empty operand or an overflow position. The outer function handles all three and checks the divisor. Only `main!` decides how to display a failure. No function in this program needs a panic effect.
+
+```sh
+python3 ruex.py --frontend /tmp/ruex build samples/divide.ruex --backend x64 -o /tmp/divide
+printf '84/2' | /tmp/divide
+printf '1/0' | /tmp/divide
+python3 evals/failures.py --frontend /tmp/ruex
+```
+
+The first pipeline prints 42 and exits 0. The second prints `division by zero` and exits 4. Malformed syntax and overflow exit 2 and 3 with a byte offset. Whitespace, including a trailing newline, is a syntax error.
 
 ## Parametric functions
 
@@ -137,7 +173,7 @@ fn main() -> u64 no_panic ensures result <= 3 {
 }
 ```
 
-The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be u64 or a concrete record. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
+The local array owns a fixed number of values, possibly zero. Its element type is explicit and must be u64, a concrete record or an enum. A borrowed slice is a read-only view of that storage for the duration of a call. You can borrow the same array again, or forward a view to another function. Storing, returning, mutating or passing it as a generic value is rejected. There are no escaping closures or exclusive borrows in this experiment.
 
 `count_where` visits every element once in order. Its scoped binding is visible only in the comparison. The predicate may capture surrounding values and call functions under the usual effect and panic rules. The count never exceeds the length. Indexing `xs[i]` checks the bound at runtime and aborts with status 101 on failure. In a `no_panic` function, use a guard such as `if i >= xs.len() { return 0; }` or an index known to fit a local array. A guard for a different view does not suffice.
 
@@ -171,7 +207,7 @@ fn main() -> u64 no_panic {
 }
 ```
 
-A buffer starts empty and owns its allocation until its block returns. It can hold u64 or a concrete record. Use `push!(value);` to append and `set!(index, value);` to replace an element. Replacement checks the index after evaluating the index and value in order. Indexing gives a copy. Reading a saved copy remains safe after the owner grows. Each successful push raises the known minimum length on that path. A previous upper bound can become stale after growth.
+A buffer starts empty and owns its allocation until its block returns. It can hold u64, a concrete record or an enum. Use `push!(value);` to append and `set!(index, value);` to replace an element. Replacement checks the index after evaluating the index and value in order. Indexing gives a copy. Reading a saved copy remains safe after the owner grows. Each successful push raises the known minimum length on that path. A previous upper bound can become stale after growth.
 
 A function that takes an `inout` buffer needs a bang. This exposes a `Buffer.mutate` effect on the signature. A function that owns its only mutable storage can stay plain, even when calling a helper with `inout`. The surrounding program cannot observe that allocation through a returned value. Console writes still need their own authority and bang.
 
@@ -229,11 +265,11 @@ python3 ruex.py --frontend /tmp/ruex verify samples/unescape.ruex --against eval
 
 The [filter](samples/unescape.ruex) prints `Rue works!` and a newline. It preserves ordinary bytes, including `+`. An incomplete or invalid escape stops it with status 2 after any earlier output. The [blind agent trial](evals/README.md#percent-decoding) compares its two-digit decoder across every pair of byte values. It does not prove arbitrary stream behavior.
 
-The native [adapter](stream.c) stores each byte in an eight-byte word. The host uses the seed compiler's file API through `/dev/stdin` and `/dev/stdout`, which must be reopenable. It allocates `ArrayBuf` storage for slices in stream programs. Its output path opens the device per write and is intended for cross-checking. The native backend reuses the frame for a scalar self-call in tail position with the same specialization, unless a borrowed argument points into a local array. Deep non-tail recursion can still exhaust the stack. The interpreter also has a 10,000-step budget per invocation.
+The native [adapter](stream.c) stores each byte in an eight-byte word. The host uses the seed compiler's file API through `/dev/stdin` and `/dev/stdout`, which must be reopenable. It allocates `ArrayBuf` storage for slices in stream programs. Its output path opens the device per write and is intended for cross-checking. The native backend reuses the frame for a self-call in tail position with the same native layout, including aggregate returns. Borrowing a local array or owing cleanup of a local buffer prevents reuse. Deep non-tail recursion can still exhaust the stack. The interpreter also has a 10,000-step budget per invocation.
 
 ## Two kinds of review
 
-`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters, changes to the bang and any change to a record signature. The optional `types` object in the JSON summary contains record names, ordered fields and their inclusive ranges. Type parameters are identified by position, so renaming T is harmless. Numeric interval entries for record and opaque values are full-range placeholders. Equivalent intervals, argument renames and reordered declarations are harmless here.
+`diff` compares the checked public promises of every function. It reports removals, changed arity, dropped panic guarantees, narrower inputs, wider result intervals, changed capability parameters, changes to the bang and any change to a record or enum signature. The optional `types` object in the JSON summary contains record names, ordered fields and their inclusive ranges. For enums it contains ordered variants and their optional payloads and bounds. Type parameters are identified by position, so renaming T is harmless. Numeric interval entries for record and opaque values are full-range placeholders. Equivalent intervals, argument renames and reordered declarations are harmless here.
 
 ```sh
 python3 ruex.py --frontend /tmp/ruex diff evals/line_total.ruex evals/wrong_rate.ruex

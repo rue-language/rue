@@ -7,3 +7,9 @@ struct Declaration {
     brace: u64,
     after: u64,
 }
+
+// Table links use zero for an empty stack. Errors carry actual token
+// indices, including zero when the very first token is invalid.
+enum Closed { Linked(u64), Mismatched }
+enum Pairing { Done, Unmatched(u64) }
+enum Indexing { Done, Invalid(u64) }

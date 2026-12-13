@@ -101,16 +101,14 @@ def buffer_cost(compiler, work):
     # without retaining spans is the lower bound for a streaming consumer.
     count = b"""
 fn count(borrow s:[u64], i:u64, n:u64)->u64 {
-    if i >= s.len() { return n; }
-    let c = s[i];
-    if c == 32 { return count(borrow s, i + 1, n); }
-    if c == 9 { return count(borrow s, i + 1, n); }
-    if c == 10 { return count(borrow s, i + 1, n); }
-    if c == 13 { return count(borrow s, i + 1, n); }
-    let token = lex_token(borrow s, i);
-    if token.kind == 0 { return 0; }
-    if token.kind == 265 { return count(borrow s, lex_comment_end(borrow s, token.end), n); }
-    count(borrow s, token.end, n + 1)
+    match lex_token(borrow s, i) {
+        Lexeme.End => { n },
+        Lexeme.Skip(next) => { count(borrow s, next, n) },
+        Lexeme.Emit(token) => { count(borrow s, token.end, n + 1) },
+        Lexeme.InvalidByte(at) => { 0 },
+        Lexeme.InvalidEscape(at) => { 0 },
+        Lexeme.Unterminated(at) => { 0 }
+    }
 }
 fn main!(borrow out:Console, borrow s:[u64])->u64 {
     out.print!(count(borrow s, 0, 0));
@@ -122,7 +120,12 @@ fn main!(borrow out:Console, borrow s:[u64])->u64 {
     let mut tokens: Buffer<Token> = [];
     let status = tokenize!(borrow s, inout tokens);
     out.print!(tokens.len());
-    status
+    match status {
+        Lex.Done => { 0 },
+        Lex.InvalidByte(at) => { 1 },
+        Lex.InvalidEscape(at) => { 1 },
+        Lex.Unterminated(at) => { 1 }
+    }
 }
 """
     for name, driver in (("count", count), ("retain", retain)):

@@ -389,6 +389,32 @@ struct Checker {
             self.construct(borrow p, e, live);
             return b.full();
         }
+        if e.kind == s.TAGGED {
+            if e.otherwise != s.MISSING {
+                let variant = p.variant(p.record(e.left).start + e.right);
+                let actual = self.visit(borrow p, e.otherwise, live);
+                if live && !actual.within(variant.allowed) {
+                    let mut msg = Text.new();
+                    msg.push_str("cannot establish payload bound for ");
+                    msg.push_str(p.word(variant.name));
+                    self.fail(borrow p, e.at, mismatch(msg, actual, variant.allowed));
+                }
+            }
+            return b.full();
+        }
+        if e.kind == t.MATCH {
+            let _ = self.visit(borrow p, e.left, live);
+            // Each immutable binding already carries its variant's range.
+            // Check every arm even when the tag looks statically known.
+            let mut result = b.none();
+            let mut arm = e.right;
+            while arm != s.MISSING && self.error.is_empty() {
+                let a = p.node(arm);
+                result = b.join(result, self.visit(borrow p, a.right, live));
+                arm = a.otherwise;
+            }
+            return result;
+        }
         if e.kind == s.FIELD {
             let _ = self.visit(borrow p, e.left, live);
             let field = p.field(p.record(p.ty(e.left)).start + e.right);
@@ -497,6 +523,15 @@ fn within_length(borrow p: s.Program, id: u64, slot: u64, inout aliases: Binding
         return within_length(borrow p, e.right, slot, inout aliases) &&
             within_length(borrow p, e.otherwise, slot, inout aliases);
     }
+    if e.kind == t.MATCH {
+        let mut arm = e.right;
+        while arm != s.MISSING {
+            let a = p.node(arm);
+            if !within_length(borrow p, a.right, slot, inout aliases) { return false; }
+            arm = a.otherwise;
+        }
+        return true;
+    }
     if e.kind == s.CALL {
         let f = p.function(p.lookup(e.at));
         if f.result.hi == 0 { return true; }
@@ -532,8 +567,9 @@ pub fn verify(borrow p: s.Program) -> Text {
         } else {
             let record = p.record(param.ty);
             let mut j: u64 = 0;
-            while j < record.count {
-                checker.facts.push(p.field(record.start + j).allowed);
+            while j < record.width {
+                if record.sum { checker.facts.push(b.full()); }
+                else { checker.facts.push(p.field(record.start + j).allowed); }
                 j += 1;
             }
         }

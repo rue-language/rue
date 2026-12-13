@@ -15,16 +15,18 @@ fn outline!(borrow out: Console, borrow source: [u64], borrow tokens: [Token],
     let decl = defs[i];
     if decl.name >= tokens.len() { return 1; }
     let name = tokens[decl.name];
-    let prefix = if decl.params == 0 { out.write!("struct "); 0 } else { out.write!("fn "); 0 };
+    let prefix = if decl.params != 0 { out.write!("fn "); 0 } else {
+        if word(borrow source, borrow tokens, decl.first) == 1701737837 {
+            out.write!("enum "); 0
+        } else { out.write!("struct "); 0 }
+    };
     let err = spelling!(borrow out, borrow source, name.start, name.end);
     if err != 0 { return 1; }
     out.write!("\n");
     outline!(borrow out, borrow source, borrow tokens, borrow defs, i + 1)
 }
 
-fn problem!(borrow out: Console, borrow tokens: [Token], pos: u64) -> u64 no_panic {
-    if pos == 0 { return 1; }
-    let i = pos - 1;
+fn problem!(borrow out: Console, borrow tokens: [Token], i: u64) -> u64 no_panic {
     if i >= tokens.len() { return 1; }
     out.print!(tokens[i].start);
     1
@@ -34,23 +36,25 @@ fn main!(borrow out: Console, borrow source: [u64]) -> u64 no_panic {
     let mut tokens: Buffer<Token> = [];
     let mut pairs: Buffer<u64> = [];
     let mut defs: Buffer<Declaration> = [];
-    let lex = tokenize!(borrow source, inout tokens);
-    if lex != 0 {
-        out.write!("lexical error at byte ");
-        out.print!(lex - 1);
-        1
-    } else {
-        let link = link_delimiters!(borrow tokens, inout pairs);
-        if link != 0 {
-            out.write!("unmatched delimiter at byte ");
-            problem!(borrow out, borrow tokens, link)
-        } else {
-            let parse = declarations!(borrow source, borrow tokens, borrow pairs, inout defs, 0);
-            if parse != 0 {
-                out.write!("invalid declaration at byte ");
-                problem!(borrow out, borrow tokens, parse)
-            } else {
-                outline!(borrow out, borrow source, borrow tokens, borrow defs, 0)
+    match tokenize!(borrow source, inout tokens) {
+        Lex.InvalidByte(at) => { out.write!("invalid byte at offset "); out.print!(at); 1 },
+        Lex.InvalidEscape(at) => { out.write!("invalid escape at byte "); out.print!(at); 1 },
+        Lex.Unterminated(at) => { out.write!("unterminated string at byte "); out.print!(at); 1 },
+        Lex.Done => {
+            match link_delimiters!(borrow tokens, inout pairs) {
+                Pairing.Unmatched(i) => {
+                    out.write!("unmatched delimiter at byte ");
+                    problem!(borrow out, borrow tokens, i)
+                },
+                Pairing.Done => {
+                    match declarations!(borrow source, borrow tokens, borrow pairs, inout defs, 0) {
+                        Indexing.Invalid(i) => {
+                            out.write!("invalid declaration at byte ");
+                            problem!(borrow out, borrow tokens, i)
+                        },
+                        Indexing.Done => { outline!(borrow out, borrow source, borrow tokens, borrow defs, 0) }
+                    }
+                }
             }
         }
     }

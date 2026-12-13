@@ -7,13 +7,14 @@ const bounds = @import("bounds.rue");
 const Text = std.strbuf.StrBuf;
 const Index = std.arraybuf.ArrayBuf(u64);
 const Records = std.arraybuf.ArrayBuf(Record);
+const Variants = std.arraybuf.ArrayBuf(Variant);
 const Fields = std.arraybuf.ArrayBuf(Field);
 const Params = std.arraybuf.ArrayBuf(Param);
 const Functions = std.arraybuf.ArrayBuf(Function);
 const Nodes = std.arraybuf.ArrayBuf(Node);
 pub const MISSING: u64 = 18446744073709551615;
 
-// U64 is type zero. Record types are numbered from one in source order.
+// U64 is type zero. Nominal types are numbered from one in source order.
 pub const U64: u64 = 0;
 // One universally quantified, opaque type per generic function.
 pub const VARIABLE: u64 = 18446744073709551614;
@@ -34,8 +35,18 @@ pub fn view_type(ty: u64) -> u64 { SLICE_BASE + element(ty) }
 @copy
 pub struct Record {
     name: u64,
+    // Product types index the fields table, sums index the variants table.
+    sum: bool,
     start: u64,
     count: u64,
+    width: u64,
+}
+
+@copy
+pub struct Variant {
+    name: u64,
+    ty: u64, // MISSING for a variant without a payload
+    allowed: bounds.Range,
 }
 
 @copy
@@ -102,6 +113,11 @@ pub const BUFFER: u64 = 1012;
 pub const PUSH: u64 = 1013;
 pub const SET: u64 = 1014;
 pub const MUT_VIEW: u64 = 1015;
+// TAGGED carries a nominal type, zero-based tag and optional payload.
+// MATCH holds the subject, first arm and nominal type. ARM holds the
+// optional binding slot, block and next arm, with the variant name in at.
+pub const TAGGED: u64 = 1016;
+pub const ARM: u64 = 1017;
 @copy
 pub struct Node {
     kind: u64,
@@ -123,6 +139,7 @@ pub struct Program {
     has_bytes_output: bool,
     records: Records,
     fields: Fields,
+    variants: Variants,
     records_by_symbol: Index,
     params: Params,
     funcs: Functions,
@@ -181,7 +198,22 @@ pub struct Program {
     }
 
     fn record(borrow self, id: u64) -> Record {
-        self.records.get_or(id - 1, Record { name: 0, start: 0, count: 0 })
+        self.records.get_or(id - 1, Record { name: 0, sum: false, start: 0, count: 0, width: 0 })
+    }
+
+    fn variant(borrow self, i: u64) -> Variant {
+        self.variants.get_or(i, Variant { name: 0, ty: MISSING, allowed: bounds.none() })
+    }
+
+    fn tag(borrow self, ty: u64, at: u64) -> u64 {
+        let r = self.record(ty);
+        let symbol = self.token(at).value;
+        let mut i: u64 = 0;
+        while i < r.count {
+            if self.token(self.variant(r.start + i).name).value == symbol { return i; }
+            i += 1;
+        }
+        MISSING
     }
 
     fn field(borrow self, i: u64) -> Field {
@@ -192,7 +224,7 @@ pub struct Program {
     fn width(borrow self, id: u64) -> u64 {
         if is_slice(id) { return 2; }
         if is_buffer(id) { return 1; }
-        if id == U64 || id == VARIABLE { 1 } else { self.record(id).count }
+        if id == U64 || id == VARIABLE { 1 } else { self.record(id).width }
     }
     fn slot_width(borrow self, param: Param) -> u64 {
         if param.extent == OWNED { return 3; }
@@ -357,12 +389,12 @@ struct Parser {
 
     fn value_type(inout self) -> u64 {
         if self.eat(t.TYPE_U64) { return U64; }
-        let name = self.need(t.IDENT, "expected u64 or a declared record type");
+        let name = self.need(t.IDENT, "expected u64 or a declared value type");
         if self.type_name != MISSING && self.p.token(name).value == self.p.token(self.type_name).value {
             return VARIABLE;
         }
         let ty = self.p.record_id(name);
-        if ty == MISSING { self.fail(name, "unknown record type"); }
+        if ty == MISSING { self.fail(name, "unknown record type or enum"); }
         ty
     }
 
@@ -396,12 +428,60 @@ struct Parser {
         let count = self.p.fields.len() - start;
         if count == 0 { self.fail(name, "record must have at least one field"); }
         if !self.p.error.is_empty() { return; }
-        let symbol = self.p.token(name).value;
+        self.register(Record { name: name, sum: false, start: start, count: count, width: count });
+    }
+
+    fn register(inout self, r: Record) {
+        let symbol = self.p.token(r.name).value;
         while self.p.records_by_symbol.len() <= symbol {
             self.p.records_by_symbol.push(MISSING);
         }
-        self.p.records.push(Record { name: name, start: start, count: count });
+        self.p.records.push(r);
         self.p.records_by_symbol.set(symbol, self.p.records.len());
+    }
+
+    fn enum_decl(inout self) {
+        let name = self.need(t.IDENT, "expected enum name");
+        if self.p.record_id(name) != MISSING || self.p.named(name, "Console") || self.p.named(name, "Buffer") {
+            self.fail(name, "duplicate or reserved enum name");
+        }
+        let _ = self.need(t.LBRACE, "expected '{' after enum name");
+        let start = self.p.variants.len();
+        let mut width: u64 = 1;
+        while self.kind() != t.RBRACE && self.p.error.is_empty() {
+            let at = self.need(t.IDENT, "expected variant name");
+            if self.p.variants.len() - start >= 16 { self.fail(at, "enum exceeds 16 variants"); }
+            let mut i = start;
+            while i < self.p.variants.len() {
+                if self.p.token(self.p.variant(i).name).value == self.p.token(at).value {
+                    self.fail(at, "duplicate variant");
+                }
+                i += 1;
+            }
+            let mut ty = MISSING;
+            let mut allowed = bounds.full();
+            if self.eat(t.LPAREN) {
+                ty = self.value_type();
+                if !self.p.error.is_empty() { return; }
+                if ty != U64 && self.p.record(ty).sum {
+                    self.fail(at, "enum payload must be u64 or an earlier record");
+                    return;
+                }
+                if self.kind() == t.COMMA {
+                    self.fail(self.pos, "expected a single payload type, use a record for multiple fields");
+                } else if ty == U64 && self.kind() != t.RPAREN { allowed = self.contract(allowed); }
+                let _ = self.need(t.RPAREN, "expected ')' after variant payload type");
+                let words = 1 + self.p.width(ty);
+                if words > width { width = words; }
+            }
+            self.p.variants.push(Variant { name: at, ty: ty, allowed: allowed });
+            if !self.eat(t.COMMA) { break; }
+        }
+        let _ = self.need(t.RBRACE, "expected '}' after variants");
+        let count = self.p.variants.len() - start;
+        if count == 0 { self.fail(name, "enum must have at least one variant"); }
+        if !self.p.error.is_empty() { return; }
+        self.register(Record { name: name, sum: true, start: start, count: count, width: width });
     }
 
     fn initializer(inout self, depth: u64) -> u64 {
@@ -653,13 +733,107 @@ struct Parser {
         self.add(t.LET, name, slot, value, rest)
     }
 
+    fn tagged(inout self, depth: u64, ty: u64) -> u64 {
+        let _ = self.need(t.DOT, "construct an enum with Type.Variant");
+        let at = self.need(t.IDENT, "expected variant name");
+        let tag = self.p.tag(ty, at);
+        if tag == MISSING { self.fail(at, "unknown variant"); return MISSING; }
+        let variant = self.p.variant(self.p.record(ty).start + tag);
+        let mut value = MISSING;
+        if variant.ty != MISSING {
+            let _ = self.need(t.LPAREN, "variant requires a payload");
+            value = self.expr(0, depth + 1, false);
+            let _ = self.need(t.RPAREN, "expected ')' after payload");
+        } else if self.kind() == t.LPAREN { self.fail(at, "variant takes no payload"); }
+        self.add(TAGGED, at, ty, tag, value)
+    }
+
+    // Patterns must name every case. With no wildcard or guards, checking
+    // coverage is independent of the subject's type inference and liveness.
+    fn matching(inout self, at: u64, depth: u64) -> u64 {
+        let subject = self.expr(0, depth + 1, false);
+        let _ = self.need(t.LBRACE, "expected '{' before match arms");
+        let mut ty = MISSING;
+        let mut seen = Index.new();
+        let mut first = MISSING;
+        let mut previous = MISSING;
+        while self.kind() != t.RBRACE && self.p.error.is_empty() {
+            let qualifier = self.need(t.IDENT, "expected an enum name in match");
+            let named = self.p.record_id(qualifier);
+            if named == MISSING || !self.p.record(named).sum {
+                self.fail(qualifier, "expected an enum name in match");
+                return MISSING;
+            }
+            let r = self.p.record(named);
+            if ty == MISSING {
+                ty = named;
+                while seen.len() < r.count { seen.push(0); }
+            } else if named != ty { self.fail(qualifier, "different enums in one match"); return MISSING; }
+            let _ = self.need(t.DOT, "expected Type.Variant in match");
+            let name = self.need(t.IDENT, "expected variant name in match");
+            let tag = self.p.tag(ty, name);
+            if tag == MISSING { self.fail(name, "unknown variant in match"); return MISSING; }
+            if seen.get_or(tag, 0) != 0 { self.fail(name, "duplicate match arm"); return MISSING; }
+            seen.set(tag, 1);
+            let variant = self.p.variant(r.start + tag);
+            let mut slot = MISSING;
+            if variant.ty != MISSING {
+                let _ = self.need(t.LPAREN, "match arm requires a payload binding");
+                let binder = self.need(t.IDENT, "expected a payload binding");
+                if self.is_console(binder) || self.find_param(binder) != MISSING {
+                    self.fail(binder, "duplicate payload binding");
+                }
+                let _ = self.need(t.RPAREN, "expected ')' after binding");
+                slot = self.p.params.len();
+                self.p.params.push(Param { name: binder, ty: variant.ty, extent: MISSING, allowed: variant.allowed });
+                self.scope.push(slot);
+            } else if self.kind() == t.LPAREN { self.fail(name, "variant has no payload to bind"); }
+            let _ = self.need(t.FATARROW, "expected '=>' after pattern");
+            let _ = self.need(t.LBRACE, "expected '{' before match arm body");
+            let body = self.block(depth + 1, false);
+            let _ = self.need(t.RBRACE, "expected '}' after match arm body");
+            if slot != MISSING { let _ = self.scope.pop_or(MISSING); }
+            let arm = self.add(ARM, name, slot, body, MISSING);
+            if !self.p.error.is_empty() { return MISSING; }
+            if previous == MISSING { first = arm; }
+            else {
+                let old = self.p.node(previous);
+                self.p.nodes.set(previous, Node { kind: ARM, at: old.at, left: old.left, right: old.right, otherwise: arm });
+            }
+            previous = arm;
+            if !self.eat(t.COMMA) { break; }
+        }
+        let _ = self.need(t.RBRACE, "expected ',' or '}' after match arm");
+        if ty == MISSING { self.fail(at, "empty match"); return MISSING; }
+        let mut tag: u64 = 0;
+        while tag < seen.len() {
+            if seen.get_or(tag, 0) == 0 {
+                let r = self.p.record(ty);
+                let mut why = Text.new();
+                why.push_str("non-exhaustive match, missing ");
+                why.push_str(self.p.word(r.name));
+                why.push_str(".");
+                why.push_str(self.p.word(self.p.variant(r.start + tag).name));
+                self.fail(at, why);
+                return MISSING;
+            }
+            tag += 1;
+        }
+        self.add(t.MATCH, at, subject, first, ty)
+    }
+
     fn atom(inout self, depth: u64, tail: bool) -> u64 {
         let at = self.pos;
+        if self.eat(t.MATCH) { return self.matching(at, depth); }
         if self.kind() == t.INT {
             let n = self.number();
             return self.add(t.INT, at, n, 0, 0);
         }
         if self.eat(t.IDENT) {
+            let named = self.p.record_id(at);
+            if named != MISSING && self.p.record(named).sum && self.find_param(at) == MISSING && !self.is_console(at) {
+                return self.tagged(depth, named);
+            }
             if self.kind() == t.DOT && self.p.named(self.pos + 1, "print") &&
                 (self.is_console(at) || self.p.token(self.pos + 2).kind == t.BANG) {
                 self.fail(at, "print! is a statement and cannot be used as a value");
@@ -755,7 +929,7 @@ struct Parser {
         let _ = self.need(t.FN, "expected 'fn'");
         let name = self.need(t.IDENT, "expected function name");
         if self.p.lookup(name) != MISSING { self.fail(name, "duplicate function"); }
-        if self.p.record_id(name) != MISSING { self.fail(name, "name already used by a record"); }
+        if self.p.record_id(name) != MISSING { self.fail(name, "name already used by a record or enum"); }
         let writes = self.eat(t.BANG);
         self.type_name = MISSING;
         if self.eat(t.LT) {
@@ -876,13 +1050,17 @@ pub fn parse(source: Text) -> Program {
             source: source, tokens: tokens, nodes: Nodes.new(),
             types: Index.new(), offsets: Index.new(), variable_counts: Index.new(), has_generics: false,
             has_bytes_output: false, has_buffers: false,
-            records: Records.new(), fields: Fields.new(), records_by_symbol: Index.new(),
+            records: Records.new(), fields: Fields.new(), variants: Variants.new(), records_by_symbol: Index.new(),
             params: Params.new(), funcs: Functions.new(),
             functions_by_symbol: Index.new(), entry: MISSING, error: Text.new(),
         },
         pos: 0, scope: Index.new(), console: MISSING, type_name: MISSING, first_node: 0,
     };
-    while parser.p.error.is_empty() && parser.eat(t.STRUCT) { parser.record_decl(); }
+    while parser.p.error.is_empty() {
+        if parser.eat(t.STRUCT) { parser.record_decl(); }
+        else if parser.eat(t.ENUM) { parser.enum_decl(); }
+        else { break; }
+    }
     while parser.kind() != t.EOF && parser.p.error.is_empty() {
         parser.declaration();
     }
