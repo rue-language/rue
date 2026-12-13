@@ -6264,6 +6264,13 @@ fn is_statement_recoverable(error: &CompileError) -> bool {
             | ErrorKind::TypeMismatch { .. }
             | ErrorKind::WrongArgumentCount { .. }
             | ErrorKind::StrViewReassignment
+            // A type that fails an interface bound stops its statement as an
+            // unknown type does, so later statements are still checked
+            // (RUE-2665).
+            | ErrorKind::InterfaceMemberMissing(_)
+            | ErrorKind::InterfaceSignatureMismatch(_)
+            | ErrorKind::MissingAssociatedType(_)
+            | ErrorKind::InterfaceBoundNotSatisfied { .. }
     )
 }
 

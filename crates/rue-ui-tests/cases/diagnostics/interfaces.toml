@@ -294,3 +294,60 @@ error: [E1200]: comptime evaluation failed: `Self` cannot be an argument to `Opt
   |
   = help: declare the type as a named struct that states its conformance, e.g. `struct Name is Show { ... }`
 """
+
+[[case]]
+name = "bound_failure_in_a_body_type_keeps_checking_later_statements"
+description = """
+A bound failure in a `let`-bound anonymous struct's field or a `let`
+annotation stops only its own statement, as an unknown type does: the later
+unknown type and mismatch are still reported (RUE-2665).
+"""
+preview = "interfaces"
+source = """
+interface Show { fn show(borrow self) -> i64; }
+fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+fn main() -> i32 {
+    let I = struct { n: Opt(i64) };
+    let x: Opt(i64) = 1;
+    let J = struct { n: Nope };
+    let z: i32 = true;
+    0
+}
+"""
+compile_fail = true
+expected_error = """
+error: [E0305]: type `i64` does not conform to interface `Show`
+ --> test.rue:4:13
+  |
+2 | fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+3 | fn main() -> i32 {
+4 |     let I = struct { n: Opt(i64) };
+  |             ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `i64 is Show;` to assert the conformance, or a `struct i64 is Show` header
+error: [E0305]: type `i64` does not conform to interface `Show`
+ --> test.rue:5:5
+  |
+2 | fn Opt(comptime T: Show) -> type { enum { Some(ptr const T), None } }
+  | --------------------------------------------------------------------- info: required by the bound on parameter `T`
+3 | fn main() -> i32 {
+4 |     let I = struct { n: Opt(i64) };
+5 |     let x: Opt(i64) = 1;
+  |     ^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: add `i64 is Show;` to assert the conformance, or a `struct i64 is Show` header
+error: [E0204]: unknown type 'Nope'
+ --> test.rue:6:13
+  |
+6 |     let J = struct { n: Nope };
+  |             ^^^^^^^^^^^^^^^^^^
+  |
+error: [E0206]: type mismatch: expected i32, found bool
+ --> test.rue:7:5
+  |
+7 |     let z: i32 = true;
+  |     ^^^^^^^^^^^^^^^^^^
+  |
+error: aborting due to 4 previous errors
+"""
