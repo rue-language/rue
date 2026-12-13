@@ -274,6 +274,47 @@ impl FuzzTarget for ParserTarget {
     }
 }
 
+/// Fuzz target for the parser-built lossless syntax tree (ADR-0099 Phase 2).
+///
+/// Goal: for any UTF-8 input that parses to an AST, the compiler's parse path
+/// retains a tree (never a fail-closed `Failed`), and the tree writes back to
+/// the input byte for byte, as do the root's text and every top-level node's
+/// text slice.
+pub struct SyntaxTreeTarget;
+
+impl FuzzTarget for SyntaxTreeTarget {
+    fn name(&self) -> &'static str {
+        "syntax_tree"
+    }
+
+    fn fuzz(&self, input: &[u8]) {
+        let Ok(source) = std::str::from_utf8(input) else {
+            return;
+        };
+        let lexer = rue_lexer::Lexer::new(source);
+        let (tokens, interner, _) = lexer.tokenize_recovered_preserving_interner();
+        let (ast, _, _, _) =
+            rue_parser::Parser::new(tokens, interner).parse_recovered_with_tree(source);
+        let Some(ast) = ast else {
+            return;
+        };
+        let tree = ast.syntax.tree().unwrap_or_else(|| {
+            panic!(
+                "a parse with an AST must retain its syntax tree, got {:?}",
+                ast.syntax.failure()
+            )
+        });
+        assert_eq!(tree.to_text(), source, "the tree must write back the input");
+        let root = tree.root();
+        assert_eq!(root.text(), source);
+        for child in root.children() {
+            if let rue_parser::syntax::SyntaxElement::Node(node) = child {
+                assert_eq!(node.to_text(), node.text());
+            }
+        }
+    }
+}
+
 /// Fuzz target for semantic analysis specifically.
 ///
 /// Goal: Sema should never panic on any valid or invalid input.
@@ -1506,6 +1547,7 @@ pub fn all_targets() -> Vec<Box<dyn FuzzTarget>> {
     vec![
         Box::new(LexerTarget),
         Box::new(ParserTarget),
+        Box::new(SyntaxTreeTarget),
         Box::new(SemaTarget),
         Box::new(CompilerTarget),
         Box::new(WarmSessionTarget),
@@ -1524,6 +1566,7 @@ pub fn get_target(name: &str) -> Option<Box<dyn FuzzTarget>> {
     match name {
         "lexer" => Some(Box::new(LexerTarget)),
         "parser" => Some(Box::new(ParserTarget)),
+        "syntax_tree" => Some(Box::new(SyntaxTreeTarget)),
         "sema" => Some(Box::new(SemaTarget)),
         "compiler" => Some(Box::new(CompilerTarget)),
         "warm_session" => Some(Box::new(WarmSessionTarget)),
@@ -1607,6 +1650,15 @@ mod tests {
     fn test_parser_target_valid() {
         let target = ParserTarget;
         target.fuzz(b"fn main() -> i32 { 42 }");
+    }
+
+    #[test]
+    fn test_syntax_tree_target_round_trips_valid_and_malformed_input() {
+        let target = SyntaxTreeTarget;
+        target.fuzz(b"// c\nfn main() -> i32 { 42 } // t\n");
+        target.fuzz(b"fn fn fn { { { } } }");
+        target.fuzz("fn f() { \u{e9} $ }".as_bytes());
+        assert!(get_target("syntax_tree").is_some());
     }
 
     #[test]
@@ -2550,7 +2602,7 @@ fn main() -> i32 {
     #[test]
     fn test_all_targets() {
         let targets = all_targets();
-        assert_eq!(targets.len(), 12);
+        assert_eq!(targets.len(), 13);
     }
 
     #[test]

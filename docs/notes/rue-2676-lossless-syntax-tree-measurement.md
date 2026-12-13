@@ -2,8 +2,8 @@
 
 **Status: decided.** A maintainer ruled on ADR-0099 open question 1 on
 2026-12-13, for now: the parser builds the full lossless syntax tree on every
-parse, and its parse-time and peak-memory costs are accepted. The decision
-is revisitable. ADR-0099's
+parse, and its parse-time and peak-memory costs are accepted, re-confirmed
+at the shipped numbers below. The decision is revisitable. ADR-0099's
 [Costs and what they buy](../designs/0099-agent-authored-codemods.md#costs-and-what-they-buy)
 section keeps this cost beside the benefit it is meant to buy for agents;
 that benefit is measured by the agent-effectiveness evals, which are in
@@ -32,11 +32,15 @@ On Lattice, the largest scale-curve workload, the shipped tree costs:
   (+8.8%) at automatic workers, paired within rounds against trunk.
 - **Peak memory:** +12.1 MiB (+2.7%) at one worker and +12.4 MiB (+2.8%) at
   automatic workers in `/usr/bin/time -l`; the scaling runner reads +16.5
-  MiB (+3.6%) and +12.4 MiB (+2.8%). These are slightly above the "about
-  2.5%" the prototype's tree showed when the ruling was made; see
+  MiB (+3.6%) and +12.4 MiB (+2.8%). The first ruling was made on the
+  prototype's "about 2.5%"; the maintainer re-confirmed these shipped
+  numbers the same day as accepted for now. See
   [Why the shipped tree costs a little more](#why-the-shipped-tree-costs-a-little-more).
-- **Output:** executables are byte-identical to trunk's on every workload,
-  worker row, and sample.
+- **Output:** the scaling runner verified and recorded each output
+  executable's SHA-256, and trunk's and the tree's are identical on every
+  workload, worker row, and sample (600 samples). The 32 Lattice outputs from
+  `/usr/bin/time -l` share one hash too. The hashes are in the JSON under
+  `shipped_tree`.
 
 The parser is a small part of compilation: Lattice's whole compile is about
 1.3 s at one worker here, and the step the tree adds to is mostly import
@@ -199,11 +203,12 @@ reads +5.79 ms and +12.1 to +16.5 MiB against trunk. Three things differ:
 - **Load.** These runs saw a one-minute load of 3.4 to 9.4; the prototype's
   scaling rounds saw 1.5 to 5.3.
 
-If the memory needs to come down without changing the API, two steps are
-known: share the snapshot's source text instead of copying it (about 0.9 MiB
-on Lattice), and store a one-byte kind tag per token instead of the lexer's
-16-byte kind (`TokenKind::tag` exists for this; about 2 MiB). Neither was
-done here, so the measured structure is the one that landed.
+Two memory cuts that do not change the API are planned as a follow-up
+after the first tools: share the snapshot's source text instead of copying
+it (about 0.9 MiB on Lattice), and store a one-byte kind tag per token
+instead of the lexer's 16-byte kind, as the prototype's compact layout did
+(about 2 MiB). Neither is in this change, so the measured structure is the
+one that landed.
 
 ### ADR-0071 section 10 statement
 
@@ -292,8 +297,8 @@ On Lattice at one worker, every structure-building mode raises peak memory
 reproducibly. That needs a maintainer ruling under ADR-0071 section 4,
 whatever the time verdict.
 
-At automatic workers, which is ADR-0071's target, the picture differs. I ran
-the committed binary with the real flag in rotated order (16 samples per
+At automatic workers, which is ADR-0071's target, the picture differs. The
+committed binary was run with the real flag in rotated order (16 samples per
 mode); the changes against `off` were:
 
 | Mode | Peak change vs `off` |
@@ -305,7 +310,7 @@ mode); the changes against `off` were:
 | trivia-only | −0.20 MiB, no measurable rise |
 
 That `off` sits +5.02 MiB above trunk in the same runs, and that offset is
-not explained (see "What remains unresolved"). The parser instrumentation also costs +0.1 to +0.2 ms of grammar
+not explained (see "What the prototype left unresolved"). The parser instrumentation also costs +0.1 to +0.2 ms of grammar
 time with the feature off (at 0.1 ms resolution, roughly 4 to 6%).
 Whether that is acceptable, or must compile out, is a second question for
 the maintainers.

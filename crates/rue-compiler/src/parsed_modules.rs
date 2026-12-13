@@ -4199,6 +4199,30 @@ fn Wrap(comptime T: type) -> type {
         );
     }
 
+    /// `RetainedSyntax` never takes part in AST equality, so an edit that
+    /// changes only comments or layout leaves the AST equal. The published
+    /// module must still carry the tree of the new bytes, never the previous
+    /// revision's.
+    #[test]
+    fn comment_only_edit_publishes_the_new_syntax_tree() {
+        let mut session = CompilerSession::new();
+        // A same-length comment change after the last token keeps every AST
+        // span, so the two ASTs compare equal.
+        let before = "fn main() -> i32 { 0 } // before\n";
+        let after = "fn main() -> i32 { 0 } // after!\n";
+        let first = snapshot(&[(1, "/main.rue", "main.rue", before)], 1);
+        let first = session.update(&first).into_owner_result().unwrap();
+        let tree = first.modules()[0].ast().syntax.tree().unwrap();
+        assert_eq!(tree.to_text(), before);
+
+        let edited = snapshot(&[(1, "/main.rue", "main.rue", after)], 1);
+        let edited = session.update(&edited).into_owner_result().unwrap();
+        assert_eq!(edited.modules()[0].ast(), first.modules()[0].ast());
+        let tree = edited.modules()[0].ast().syntax.tree().unwrap();
+        assert_eq!(tree.to_text(), after);
+        assert_eq!(edited.modules()[0].shared_source_text().as_str(), after);
+    }
+
     /// A FileId epoch change leaves module identity and content alone, so the
     /// canonical query is reused and only the envelope is rebound.
     #[test]

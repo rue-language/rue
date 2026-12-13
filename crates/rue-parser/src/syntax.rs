@@ -103,7 +103,9 @@ pub enum TriviaKind {
     Whitespace,
     /// A `//` comment up to, not including, its line ending.
     LineComment,
-    /// A leading byte-order mark.
+    /// A U+FEFF byte-order mark. The lexer accepts one only at the start of
+    /// a file; one anywhere else in a gap is text the lexer has already
+    /// reported, and is classified the same way.
     Bom,
     /// Text the recovering lexer could not classify and left out of the
     /// token stream. Present only in files with lexer diagnostics.
@@ -289,7 +291,8 @@ struct FoldedNode {
 /// order and the root is last. Returns how many records had to be widened to
 /// cover a child that ended past them, or `None` when two sibling records
 /// overlap: no nesting can give every token exactly one parent then, so the
-/// fold fails closed.
+/// fold fails closed. It also fails closed if the node or element count would
+/// overflow its `u32` index.
 fn fold_records(
     records: &[NodeRecord],
     token_count: u32,
@@ -334,20 +337,20 @@ fn fold_records(
                 element(Element::token(token));
             }
             element(Element::node(child_node));
-            emitted += child_start - cursor + 1;
+            emitted = emitted.checked_add(child_start - cursor + 1)?;
             cursor = child_end;
         }
         for token in cursor..end {
             element(Element::token(token));
         }
-        emitted += end - cursor;
+        emitted = emitted.checked_add(end - cursor)?;
         node(FoldedNode {
             kind: record.kind,
             first_element: first,
             tokens: (start, end),
         });
         stack.push((start, end, nodes));
-        nodes += 1;
+        nodes = nodes.checked_add(1)?;
     }
     Some(widened)
 }
@@ -538,10 +541,16 @@ impl SyntaxTree {
         out
     }
 
-    /// The token whose full range (its leading trivia and its spelling)
-    /// contains `offset`. An offset inside trivia therefore names the token
-    /// the trivia belongs to, and the file's length names the end-of-file
-    /// token. `None` when `offset` is past the end of the file.
+    /// The token that owns the byte at `offset`: the token whose full range
+    /// (its leading trivia and its spelling) contains it. An offset inside
+    /// trivia names the token the trivia belongs to, an offset on a boundary
+    /// between two tokens names the right-hand one, and the file's length
+    /// names the end-of-file token. `None` when `offset` is past the end of
+    /// the file.
+    ///
+    /// For a cursor position rather than a byte, use [`Self::covering_node`]
+    /// with an empty range, which prefers the token the cursor touches on its
+    /// left.
     pub fn token_at_offset(&self, offset: u32) -> Option<SyntaxToken<'_>> {
         if offset as usize > self.text.len() {
             return None;
@@ -556,12 +565,25 @@ impl SyntaxTree {
     /// or the root when none does (a range inside the file's leading trivia,
     /// for instance). `None` when `range` is reversed or extends past the end
     /// of the file.
+    ///
+    /// An empty range is a cursor. A cursor that touches the end of a token's
+    /// spelling (`foo|` or `foo|.bar`) starts from that left-hand token, so a
+    /// cursor just after an identifier names the identifier's node; any other
+    /// cursor starts from the token that owns the byte at the cursor, as
+    /// [`Self::token_at_offset`] does.
     pub fn covering_node(&self, range: Range<u32>) -> Option<SyntaxNode<'_>> {
         if range.start > range.end {
             return None;
         }
         self.token_at_offset(range.end)?;
-        let mut node = self.token_at_offset(range.start)?.parent();
+        let start = match range.start.checked_sub(1) {
+            Some(before) if range.is_empty() => self
+                .token_at_offset(before)
+                .filter(|token| token.text_range().end == range.start)
+                .or_else(|| self.token_at_offset(range.start)),
+            _ => self.token_at_offset(range.start),
+        }?;
+        let mut node = start.parent();
         loop {
             let covered = node.text_range();
             if covered.start <= range.start && range.end <= covered.end {
@@ -1206,6 +1228,41 @@ mod tests {
         let empty = super::tests::tree("  // only trivia\n");
         assert_eq!(empty.covering_node(1..3).unwrap(), empty.root());
         assert_eq!(empty.root().first_token().kind(), TokenKind::Eof);
+    }
+
+    /// A cursor (an empty range) that touches the end of a token's spelling
+    /// names that token's node; a byte offset on the same boundary names the
+    /// token that owns the byte, which is the right-hand one.
+    #[test]
+    fn a_cursor_after_a_token_prefers_the_token_on_its_left() {
+        use SyntaxKind::*;
+        let source = "fn f() -> i32 { value.len() + other }";
+        let tree = tree(source);
+        let after = |text: &str| (source.find(text).unwrap() + text.len()) as u32;
+        let at = |text: &str| source.find(text).unwrap() as u32;
+
+        // `value|.len()`: the cursor touches `value`, not the `.`.
+        let cursor = after("value");
+        let node = tree.covering_node(cursor..cursor).unwrap();
+        assert_eq!((node.kind(), node.first_token().text()), (Path, "value"));
+        assert_eq!(tree.token_at_offset(cursor).unwrap().text(), ".");
+
+        // `other| }`: the cursor touches `other`, not the trivia before `}`.
+        let cursor = after("other");
+        let node = tree.covering_node(cursor..cursor).unwrap();
+        assert_eq!((node.kind(), node.first_token().text()), (Path, "other"));
+        assert_eq!(tree.token_at_offset(cursor).unwrap().text(), "}");
+
+        // `+ |other`: the cursor follows trivia, so it names the token it
+        // precedes.
+        let cursor = at("other");
+        let node = tree.covering_node(cursor..cursor).unwrap();
+        assert_eq!(node.first_token().text(), "other");
+
+        // A non-empty range is unaffected: `.` alone is covered by the
+        // method call.
+        let dot = after("value");
+        assert_eq!(tree.covering_node(dot..dot + 1).unwrap().kind(), MethodCall);
     }
 
     /// A left-deep chain nests one node per operator, up to the parser's
