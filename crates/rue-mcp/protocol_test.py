@@ -1091,12 +1091,46 @@ def unknowable_capture_tests(process, directory):
     assert "refused" not in result, result
 
 
+PATTERN_BINDING_SOURCE = """enum O { Some(i32), None }
+
+fn g(o: O) -> i32 {
+    let k = 5;
+    match o {
+        O.Some(p) => k + p,
+        O.None => k,
+    }
+}
+
+fn main() -> i32 {
+    g(O.Some(1)) + g(O.None)
+}
+"""
+
+
+def binding_identity_tests(process, directory):
+    """A use that would resolve to a binding with no declaration site is refused."""
+    root = write_program(directory, "binding-identity", {"main.rue": PATTERN_BINDING_SOURCE}) / "main.rue"
+    # `k` -> `p` would make `k + p` read the pattern binding twice.
+    result = program_call(process, "pattern-binding-capture", "rename", {
+        "root": str(root), "path": str(root), "line": 4, "column": 9, "newName": "p", "commit": True,
+    })
+    assert result["refused"] == "capture", result
+    assert root.read_text(encoding="utf-8") == PATTERN_BINDING_SOURCE
+    # A fresh name keeps every use's identity and is accepted.
+    result = program_call(process, "pattern-binding-fresh", "rename", {
+        "root": str(root), "path": str(root), "line": 4, "column": 9, "newName": "base", "commit": True,
+    })
+    assert result["committed"] is True, result
+    assert "O.Some(p) => base + p," in root.read_text(encoding="utf-8")
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         definition_tests(process, directory)
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
+        binding_identity_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
         baseline_error_tests(process, directory)
