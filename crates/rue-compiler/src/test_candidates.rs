@@ -304,12 +304,7 @@ pub(crate) fn scan_candidate_outcome(
         }
     };
     let view = crate::queries::SourceView::new(path, source, rue_span::FileId::DEFAULT);
-    let outcome = crate::syntax::parse_file(
-        view,
-        lasso::ThreadedRodeo::new(),
-        rue_parser::syntax::SyntaxMode::Off,
-        None,
-    );
+    let outcome = crate::syntax::parse_file(view, lasso::ThreadedRodeo::new());
     let Ok(ast) = outcome.result else {
         return TestCandidateScan {
             tests: 0,

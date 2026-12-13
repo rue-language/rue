@@ -1,5 +1,5 @@
 macro_rules! register_parse_import_parse_modules {
-    ($parse_identity_resolution:ident, $parse_stage_for_parse_modules:ident, $parse_store:ident, $runtime:ident, $syntax_mode:ident) => {{
+    ($parse_identity_resolution:ident, $parse_stage_for_parse_modules:ident, $parse_store:ident, $runtime:ident) => {{
         $runtime
             .family_with_equality_and_evaluator(
                 "compiler.parse-module",
@@ -22,7 +22,6 @@ macro_rules! register_parse_import_parse_modules {
                             &key.0,
                             staged,
                             &$parse_identity_resolution,
-                            $syntax_mode,
                         );
                     Ok(QueryOutput::success(ParseModuleValue {
                         result,

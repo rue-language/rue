@@ -1147,6 +1147,7 @@ impl RevisionedQueryDatabase {
                 work.syntax.parser_invocations += value.work.parser_invocations;
                 work.syntax.lexed_bytes += value.work.lexed_bytes;
                 work.syntax.tokens += value.work.tokens;
+                work.syntax.syntax_tree_failures += value.work.syntax_tree_failures;
             }
             if !value.diagnostics.is_empty() {
                 errors.extend(
@@ -1253,6 +1254,7 @@ impl RevisionedQueryDatabase {
                 work.syntax.parser_invocations += value.work.parser_invocations;
                 work.syntax.lexed_bytes += value.work.lexed_bytes;
                 work.syntax.tokens += value.work.tokens;
+                work.syntax.syntax_tree_failures += value.work.syntax_tree_failures;
             }
             if !value.diagnostics.is_empty() {
                 errors.extend(

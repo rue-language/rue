@@ -1956,7 +1956,7 @@ fn glob_import_paths(source: &str) -> Vec<String> {
 // entry adds the exact raw source identity of that leaf, making the reviewed
 // registration operation one-shot rather than merely one syntactic call.
 const REGISTRATION_LEAF_ONE_SHOT_IDENTITIES: [(usize, u64); 45] = [
-    (1_805, 7_797_817_967_784_898_189),
+    (1_743, 8_693_888_639_053_831_283),
     (2_421, 14_983_548_981_790_104_516),
     (2_433, 11_246_241_945_390_031_302),
     (2_512, 13_262_610_245_236_327_005),
@@ -2024,13 +2024,13 @@ const FRONTEND_DATABASE_CONSTRUCTION_IDENTITY: (usize, u64) = (337, 8_000_487_40
 const DATABASE_INHERENT_CONSTRUCTOR_IDENTITY: (usize, u64) = (214, 15_710_556_809_665_731_176);
 const DATABASE_CANONICAL_CONSTRUCTOR_IDENTITY: (usize, u64) = (254, 7_623_037_796_286_753_949);
 const TEST_DEFAULT_DATABASE_ADAPTER_IDENTITY: (usize, u64) = (159, 833_377_014_346_120_505);
-const REGISTRATION_DATABASE_IMPL_IDENTITY: (usize, u64) = (37_079, 17_778_458_011_188_920_853);
+const REGISTRATION_DATABASE_IMPL_IDENTITY: (usize, u64) = (36_983, 12_657_903_054_231_355_211);
 const SHARED_FAMILY_FORWARDING_IDENTITY: (usize, u64) = (2_609, 9_595_658_320_490_175_466);
-const ORDERED_REGISTRATION_COMPOSER_IDENTITY: (usize, u64) = (35_341, 3_122_886_588_852_144_276);
+const ORDERED_REGISTRATION_COMPOSER_IDENTITY: (usize, u64) = (35_245, 504_020_763_754_301_894);
 // Macro imports, definitions, re-exports, and lexical ordering participate in
 // macro resolution. Seal the complete registrations authority and each wrapper
 // aggregate in addition to the executable identities inside them.
-const REGISTRATION_AUTHORITY_MODULE_IDENTITY: (usize, u64) = (47_088, 5_058_766_237_817_223_059);
+const REGISTRATION_AUTHORITY_MODULE_IDENTITY: (usize, u64) = (46_992, 5_511_630_509_204_421_113);
 const REGISTRATION_WRAPPER_MODULE_IDENTITIES: [(usize, u64); 5] = [
     (842, 17_134_465_730_999_135_202),
     (1_146, 9_973_452_843_887_101_603),
@@ -7640,7 +7640,6 @@ fn unstable_views_do_not_alias_query_engine_records() {
             "pubusecrate::import_discovery::{AcceptedImportSource,DiscoverySourceAssembler,ExplicitImportBinding,ImportDemandFrontier,ImportDemandMode,ImportDemandRoots,ImportDiscoveryPlan,ImportDiscoveryRequest,ImportDiscoveryWave,ImportInputRevision,ImportObservation,ImportObservationLedger,ImportObservationStatus,requested_path_for_module,};",
             "pubusecrate::test_candidates::{TestCandidate,TestCandidateInventory,TestCandidateOutcome,UnimportedTestFile,};",
             "pubusecrate::warm_fresh_parity::ParityObservation;",
-            "pubuserue_parser::syntax::SyntaxModeasLosslessSyntaxMode;",
             "pubuserue_air::normalize_module_path;",
             "pubuserue_span::Span;",
             "pubusecrate::session::{ClosedDiscoveryContinuation,RootedCfgOutput,RootedCfgUnit,RootedParkOutcome,RootedPreOptimizationCfgOutput,RootedPreOptimizationCfgUnit,TrustedSuccessorDelta,};",

@@ -1,25 +1,29 @@
-//! Parser-built lossless syntax tree (ADR-0099 Phase 2 measurement prototype).
+//! Parser-built lossless syntax tree (ADR-0099 Phase 2, RUE-2676).
+//!
+//! **Unstable.** The tree's shape and this read API are an internal surface
+//! for the compiler's own tooling primitives. They are not part of the
+//! supported compiler facade (ADR-0061) and may change without notice.
 //!
 //! The parser records one [`NodeRecord`] per grammar production it completes,
 //! as a half-open range of token indices, in completion (post-) order. After
-//! the grammar runs, a builder walks the lexer's lossless fragment partition
+//! the grammar runs, the builder walks the lexer's lossless fragment partition
 //! once to give every token its leading trivia, then folds the post-order
-//! records into a green-style arena in which every byte of the source belongs
-//! to exactly one element: a token's own spelling, or a trivia piece in the
-//! leading trivia of the token that follows it. Text after the last token is
-//! the leading trivia of the zero-width end-of-file token.
+//! records into an arena in which every byte of the source belongs to exactly
+//! one element: a token's own spelling, or a trivia piece in the leading
+//! trivia of the token that follows it. Text after the last token is the
+//! leading trivia of the zero-width end-of-file token.
 //!
-//! Two layouts exist so that their costs can be compared. The wide layout
-//! ([`TriviaTable`], [`SyntaxTree`]) copies the source and stores each token's
-//! full kind and both ends. The compact layout ([`CompactTriviaTable`],
-//! [`CompactSyntaxTree`]) shares the caller's source, stores a one-byte kind
-//! tag, and derives every end from the next start.
+//! Every compiler parse builds the tree beside its AST and the AST retains
+//! it. Nothing in the compile pipeline reads it; it exists for tools that
+//! must read and rewrite source without losing comments or layout.
 //!
-//! The structure is built alongside the AST when a session asks for it and is
-//! retained by the AST. It does not feed any later phase; it exists so that
-//! its cost can be measured on the compile path (RUE-2676). Its shape and API
-//! are not a tool-facing surface.
+//! The build fails closed. When the tree cannot be built faithfully, the AST
+//! retains a [`SyntaxTreeFailure`] instead of a tree, the parser's completion
+//! event counts it and logs a warning, and the compiler's parse work counts
+//! it. A consumer that needs the tree must treat such a file as unsupported
+//! and say so; it must never reconstruct text from the AST instead.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rue_lexer::{LexedFragment, Token, TokenKind};
@@ -115,80 +119,46 @@ pub(crate) struct NodeRecord {
     pub(crate) end: u32,
 }
 
-/// Which lossless structure, if any, a parse builds beside its AST.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub enum SyntaxMode {
-    /// No lossless structure; the parser records nothing.
-    #[default]
-    Off,
-    /// Only the token and trivia table (RUE-2681's fallback), wide layout.
-    SideTable,
-    /// The full parser-built tree (RUE-2676), wide layout.
-    Tree,
-    /// The token and trivia table in the compact layout.
-    CompactSideTable,
-    /// The full tree in the compact layout.
-    CompactTree,
-    /// ADR-0099's fallback in its narrowest form: only the trivia, keyed by
-    /// the index of the token it precedes. Tokens and nodes are not
-    /// retained; writing back re-lexes the shared source.
-    TriviaOnly,
+/// Why a parse retained no tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyntaxTreeFailure {
+    /// The file has too many tokens to index beside the packed node/token
+    /// tag bit.
+    TooManyTokens,
+    /// The parser's tokens were not lexed from the text it was given: a span
+    /// is out of order, past the end, or not on a character boundary.
+    TokensNotFromSource,
+    /// Two sibling productions overlapped instead of nesting, so no tree can
+    /// give every token exactly one parent. This is a parser bug.
+    OverlappingRecords,
 }
 
-impl SyntaxMode {
-    /// Every mode, in the order their spellings are listed.
-    pub const ALL: [SyntaxMode; 6] = [
-        SyntaxMode::Off,
-        SyntaxMode::SideTable,
-        SyntaxMode::Tree,
-        SyntaxMode::CompactSideTable,
-        SyntaxMode::CompactTree,
-        SyntaxMode::TriviaOnly,
-    ];
-
-    /// The mode's command-line spelling.
+impl SyntaxTreeFailure {
+    /// A stable spelling for logs and counters.
     pub fn name(self) -> &'static str {
         match self {
-            SyntaxMode::Off => "off",
-            SyntaxMode::SideTable => "side-table",
-            SyntaxMode::Tree => "tree",
-            SyntaxMode::CompactSideTable => "side-table-compact",
-            SyntaxMode::CompactTree => "tree-compact",
-            SyntaxMode::TriviaOnly => "trivia-only",
+            SyntaxTreeFailure::TooManyTokens => "too-many-tokens",
+            SyntaxTreeFailure::TokensNotFromSource => "tokens-not-from-source",
+            SyntaxTreeFailure::OverlappingRecords => "overlapping-records",
         }
     }
-
-    /// Whether the parser must record its productions for this mode.
-    pub fn records_nodes(self) -> bool {
-        matches!(self, SyntaxMode::Tree | SyntaxMode::CompactTree)
-    }
 }
 
-impl std::str::FromStr for SyntaxMode {
-    type Err = ();
-
-    /// Parse a command-line spelling; anything else is rejected.
-    fn from_str(spelling: &str) -> Result<Self, ()> {
-        SyntaxMode::ALL
-            .into_iter()
-            .find(|mode| mode.name() == spelling)
-            .ok_or(())
-    }
-}
-
-/// The lossless structure a parse retained beside its AST.
+/// The lossless tree a parse retained beside its AST.
 ///
 /// It never participates in AST equality: two ASTs that differ only in
 /// layout or comments stay equal.
 #[derive(Debug, Clone, Default)]
 pub enum RetainedSyntax {
+    /// The parse was not given its source text (a parser entry point used by
+    /// tests and tools that do not need a tree), so none was built.
     #[default]
-    None,
-    SideTable(Arc<TriviaTable>),
+    NotBuilt,
+    /// The tree.
     Tree(Arc<SyntaxTree>),
-    CompactSideTable(Arc<CompactTriviaTable>),
-    CompactTree(Arc<CompactSyntaxTree>),
-    TriviaOnly(Arc<TriviaOnlyTable>),
+    /// The tree was requested and could not be built faithfully; nothing
+    /// half-built is retained.
+    Failed(SyntaxTreeFailure),
 }
 
 impl PartialEq for RetainedSyntax {
@@ -200,43 +170,21 @@ impl PartialEq for RetainedSyntax {
 impl Eq for RetainedSyntax {}
 
 impl RetainedSyntax {
-    /// Build the structure `mode` names. It is `None` when the structure
-    /// cannot be built faithfully: `tokens` were not lexed from `source`,
-    /// there are too many tokens to index, or the parser's records overlap
-    /// instead of nesting. A failed build retains nothing rather than a
-    /// structure that would not write back.
+    /// Build the tree for `source` from the parser's `tokens` and post-order
+    /// `records`.
     pub(crate) fn build(
-        mode: SyntaxMode,
         source: &str,
-        shared_source: Option<&Arc<String>>,
         file_id: FileId,
         tokens: &[Token],
         records: &[NodeRecord],
     ) -> Self {
-        let shared = || {
-            shared_source
-                .cloned()
-                .unwrap_or_else(|| Arc::new(source.to_owned()))
-        };
-        let built = match mode {
-            SyntaxMode::Off => return Self::None,
-            SyntaxMode::SideTable => {
-                TriviaTable::build(source, file_id, tokens).map(|t| Self::SideTable(Arc::new(t)))
-            }
-            SyntaxMode::Tree => {
-                SyntaxTree::build(source, file_id, tokens, records).map(|t| Self::Tree(Arc::new(t)))
-            }
-            SyntaxMode::CompactSideTable => CompactTriviaTable::build(shared(), file_id, tokens)
-                .map(|t| Self::CompactSideTable(Arc::new(t))),
-            SyntaxMode::CompactTree => CompactSyntaxTree::build(shared(), file_id, tokens, records)
-                .map(|t| Self::CompactTree(Arc::new(t))),
-            SyntaxMode::TriviaOnly => TriviaOnlyTable::build(shared(), file_id, tokens)
-                .map(|t| Self::TriviaOnly(Arc::new(t))),
-        };
-        built.unwrap_or(Self::None)
+        match SyntaxTree::build(source, file_id, tokens, records) {
+            Ok(tree) => Self::Tree(Arc::new(tree)),
+            Err(failure) => Self::Failed(failure),
+        }
     }
 
-    /// The wide-layout tree, when this parse built one.
+    /// The tree, when this parse built one.
     pub fn tree(&self) -> Option<&SyntaxTree> {
         match self {
             Self::Tree(tree) => Some(tree),
@@ -244,62 +192,34 @@ impl RetainedSyntax {
         }
     }
 
-    /// Write the retained structure back out as source text, or `None` when
-    /// nothing was retained.
-    pub fn to_text(&self) -> Option<String> {
-        let mut out = String::new();
+    /// Why the tree was not built, when it was requested and failed.
+    pub fn failure(&self) -> Option<SyntaxTreeFailure> {
         match self {
-            Self::None => return None,
-            Self::SideTable(table) => table.write_text(&mut out),
-            Self::Tree(tree) => tree.write_text(&mut out),
-            Self::CompactSideTable(table) => table.write_text(&mut out),
-            Self::CompactTree(tree) => tree.write_text(&mut out),
-            Self::TriviaOnly(table) => table.write_text(&mut out),
+            Self::Failed(failure) => Some(*failure),
+            _ => None,
         }
-        Some(out)
     }
 
-    /// Records the parser emitted that overlapped a sibling instead of
-    /// nesting and were widened to cover it.
-    pub fn widened_records(&self) -> u32 {
+    /// Every heap byte the retained tree keeps alive: its shared allocation
+    /// (the reference counts and the tree itself) plus the tree's own
+    /// buffers.
+    pub fn retained_charge(&self) -> u64 {
+        const ARC_COUNTS: usize = 2 * std::mem::size_of::<usize>();
         match self {
-            Self::Tree(tree) => tree.widened_records,
-            Self::CompactTree(tree) => tree.widened_records,
+            Self::Tree(tree) => {
+                (ARC_COUNTS + std::mem::size_of::<SyntaxTree>() + tree.work().retained_bytes) as u64
+            }
             _ => 0,
         }
     }
 
-    /// Every heap byte the retained structure keeps alive: its shared
-    /// allocation (the reference counts and the structure itself) plus the
-    /// structure's own buffers. A compact structure shares the caller's
-    /// source text, which is charged where that text is owned.
-    pub fn retained_charge(&self) -> u64 {
-        const ARC_COUNTS: usize = 2 * std::mem::size_of::<usize>();
-        let allocation = match self {
-            Self::None => return 0,
-            Self::SideTable(_) => std::mem::size_of::<TriviaTable>(),
-            Self::Tree(_) => std::mem::size_of::<SyntaxTree>(),
-            Self::CompactSideTable(_) => std::mem::size_of::<CompactTriviaTable>(),
-            Self::CompactTree(_) => std::mem::size_of::<CompactSyntaxTree>(),
-            Self::TriviaOnly(_) => std::mem::size_of::<TriviaOnlyTable>(),
-        };
-        (ARC_COUNTS + allocation + self.work().retained_bytes) as u64
-    }
-
-    /// Element and byte counts for the retained structure.
+    /// Element and byte counts for the retained tree.
     pub fn work(&self) -> SyntaxTreeWork {
-        match self {
-            Self::None => SyntaxTreeWork::default(),
-            Self::SideTable(table) => table.work(),
-            Self::Tree(tree) => tree.work(),
-            Self::CompactSideTable(table) => table.work(),
-            Self::CompactTree(tree) => tree.work(),
-            Self::TriviaOnly(table) => table.work(),
-        }
+        self.tree().map(SyntaxTree::work).unwrap_or_default()
     }
 }
 
-/// Element and byte counts for one retained lossless structure.
+/// Element and byte counts for one retained tree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyntaxTreeWork {
     pub nodes: usize,
@@ -337,6 +257,9 @@ struct Element(u32);
 
 const TOKEN_BIT: u32 = 1 << 31;
 
+/// The root's parent.
+const NO_PARENT: u32 = u32::MAX;
+
 impl Element {
     fn node(index: u32) -> Self {
         Element(index)
@@ -349,20 +272,29 @@ impl Element {
     }
 }
 
+/// One node as the fold completes it: its kind, the index of its first
+/// element, and its half-open token range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FoldedNode {
+    kind: SyntaxKind,
+    first_element: u32,
+    tokens: (u32, u32),
+}
+
 /// Fold post-order records over `token_count` tokens into nodes. Children of
 /// a record were all completed before it, so they are the topmost stack
 /// entries whose ranges start at or after the record's start. Zero-width
-/// records own no bytes and are dropped. `node` receives each node's kind
-/// and the index of its first element, after `element` has received all of
-/// its children; nodes are numbered in that order and the root is last.
-/// Returns how many records had to be widened to cover a child that ended
-/// past them, or `None` when two sibling records overlap: no nesting can
-/// give every token exactly one parent then, so the fold fails closed.
+/// records own no bytes and are dropped. `node` receives each node after
+/// `element` has received all of its children; nodes are numbered in that
+/// order and the root is last. Returns how many records had to be widened to
+/// cover a child that ended past them, or `None` when two sibling records
+/// overlap: no nesting can give every token exactly one parent then, so the
+/// fold fails closed.
 fn fold_records(
     records: &[NodeRecord],
     token_count: u32,
     mut element: impl FnMut(Element),
-    mut node: impl FnMut(SyntaxKind, u32),
+    mut node: impl FnMut(FoldedNode),
 ) -> Option<u32> {
     let mut widened = 0;
     let mut emitted = 0u32;
@@ -409,47 +341,27 @@ fn fold_records(
             element(Element::token(token));
         }
         emitted += end - cursor;
-        node(record.kind, first);
+        node(FoldedNode {
+            kind: record.kind,
+            first_element: first,
+            tokens: (start, end),
+        });
         stack.push((start, end, nodes));
         nodes += 1;
     }
     Some(widened)
 }
 
-/// Walk the elements under `root` in source order with an explicit stack: a
-/// left-deep operator chain nests one node per operator, so recursion depth
-/// would grow with expression length rather than with the parser's nesting
-/// bound.
-fn walk_tokens(
-    root: u32,
-    children: impl Fn(u32) -> std::ops::Range<usize>,
-    elements: &[Element],
-    mut token: impl FnMut(u32),
-) {
-    let mut stack = vec![children(root)];
-    while let Some(range) = stack.last_mut() {
-        let Some(index) = range.next() else {
-            stack.pop();
-            continue;
-        };
-        let element = elements[index];
-        match element.as_token() {
-            Some(index) => token(index),
-            None => {
-                let next = children(element.0);
-                stack.push(next);
-            }
-        }
-    }
-}
-
-// --- Wide layout ---------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NodeData {
     kind: SyntaxKind,
+    /// The enclosing node, or [`NO_PARENT`] for the root.
+    parent: u32,
+    /// Node `i` owns elements `first_element` up to the next node's
+    /// `first_element` (or the end of the element list for the root).
     first_element: u32,
-    element_count: u32,
+    first_token: u32,
+    end_token: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +373,17 @@ struct TokenData {
     trivia_count: u32,
 }
 
+impl TokenData {
+    /// Where this token's leading trivia, or the token itself, begins.
+    fn full_start(&self, trivia: &[TriviaData]) -> u32 {
+        if self.trivia_count == 0 {
+            self.start
+        } else {
+            trivia[self.first_trivia as usize].start
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TriviaData {
     kind: TriviaKind,
@@ -468,64 +391,97 @@ struct TriviaData {
     end: u32,
 }
 
-/// Every token of one source file with its classified leading trivia, in
-/// source order, in the wide layout: a private copy of the text, and each
-/// token's full kind and both ends.
+/// A lossless syntax tree for one source file.
+///
+/// It keeps a private copy of the text; each token stores its full kind,
+/// both ends and its leading trivia; each node stores its kind, parent,
+/// children and token range.
+///
+/// Byte ranges are half-open offsets into the file. Two ranges are offered
+/// for a node or token: [`SyntaxNode::text_range`] starts at the first
+/// token's own spelling, and [`SyntaxNode::full_range`] also includes that
+/// token's leading trivia. The full ranges of a node's children tile its
+/// full range, and the root's full range is the whole file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TriviaTable {
+pub struct SyntaxTree {
     text: Box<str>,
     tokens: Vec<TokenData>,
     trivia: Vec<TriviaData>,
-}
-
-/// A lossless syntax tree for one source file, in the wide layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyntaxTree {
-    table: TriviaTable,
     nodes: Vec<NodeData>,
     elements: Vec<Element>,
     widened_records: u32,
 }
 
-/// A borrowed child of a [`SyntaxNode`].
-#[derive(Debug, Clone, Copy)]
-pub enum SyntaxElement<'t> {
-    Node(SyntaxNode<'t>),
-    Token(SyntaxToken<'t>),
-}
-
-impl TriviaTable {
-    /// Give every token its leading trivia by walking the lexer's lossless
-    /// fragment partition of `source` once. Fragments omit the EOF token; it
-    /// is appended last and owns any trailing trivia.
-    pub(crate) fn build(source: &str, file_id: FileId, tokens: &[Token]) -> Option<Self> {
+impl SyntaxTree {
+    /// Build the tree from the parser's post-order records, the token stream
+    /// the parser consumed, and the source those tokens were lexed from.
+    fn build(
+        source: &str,
+        file_id: FileId,
+        tokens: &[Token],
+        records: &[NodeRecord],
+    ) -> Result<Self, SyntaxTreeFailure> {
         if !indexable(tokens.len()) {
-            return None;
+            return Err(SyntaxTreeFailure::TooManyTokens);
         }
-        let fragments = rue_lexer::lossless_fragments(source, tokens, file_id)?;
-        let mut table = TriviaTable {
+        let fragments = rue_lexer::lossless_fragments(source, tokens, file_id)
+            .ok_or(SyntaxTreeFailure::TokensNotFromSource)?;
+        let mut tree = SyntaxTree {
             text: source.into(),
             tokens: Vec::with_capacity(tokens.len().max(1)),
             trivia: Vec::with_capacity(trivia_capacity(tokens.len())),
+            nodes: Vec::with_capacity(records.len() + 1),
+            elements: Vec::with_capacity(records.len() + tokens.len() + 1),
+            widened_records: 0,
         };
+
+        // Fragments omit the EOF token; it is appended last and owns any
+        // trailing trivia.
         let mut pending = 0u32;
         for fragment in fragments {
             match fragment {
                 LexedFragment::Gap { span, text } => {
                     pending += classify_trivia(span.start, text, |kind, start, end| {
-                        table.trivia.push(TriviaData { kind, start, end })
+                        tree.trivia.push(TriviaData { kind, start, end })
                     });
                 }
                 LexedFragment::Token { kind, span, .. } => {
-                    table.push_token(kind, span.start, span.end, pending);
+                    tree.push_token(kind, span.start, span.end, pending);
                     pending = 0;
                 }
             }
         }
         let end = source.len() as u32;
-        table.push_token(TokenKind::Eof, end, end, pending);
-        trim(&mut table.trivia);
-        Some(table)
+        tree.push_token(TokenKind::Eof, end, end, pending);
+        trim(&mut tree.trivia);
+
+        let token_count = tree.tokens.len() as u32;
+        let elements = &mut tree.elements;
+        let nodes = &mut tree.nodes;
+        tree.widened_records = fold_records(
+            records,
+            token_count,
+            |element| elements.push(element),
+            |folded| {
+                nodes.push(NodeData {
+                    kind: folded.kind,
+                    parent: NO_PARENT,
+                    first_element: folded.first_element,
+                    first_token: folded.tokens.0,
+                    end_token: folded.tokens.1,
+                })
+            },
+        )
+        .ok_or(SyntaxTreeFailure::OverlappingRecords)?;
+        for parent in 0..tree.nodes.len() as u32 {
+            for index in tree.children_range(parent) {
+                if tree.elements[index].as_token().is_none() {
+                    let child = tree.elements[index].0;
+                    tree.nodes[child as usize].parent = parent;
+                }
+            }
+        }
+        Ok(tree)
     }
 
     fn push_token(&mut self, kind: TokenKind, start: u32, end: u32, trivia_count: u32) {
@@ -539,117 +495,112 @@ impl TriviaTable {
         });
     }
 
+    fn node(&self, index: u32) -> SyntaxNode<'_> {
+        SyntaxNode { tree: self, index }
+    }
+
     fn token(&self, index: u32) -> SyntaxToken<'_> {
-        SyntaxToken { table: self, index }
+        SyntaxToken { tree: self, index }
     }
 
-    /// Write the table back out as source text, token by token.
-    pub fn write_text(&self, out: &mut String) {
-        out.reserve(self.text.len());
-        for index in 0..self.tokens.len() as u32 {
-            self.token(index).write_text(out);
+    fn element(&self, element: Element) -> SyntaxElement<'_> {
+        match element.as_token() {
+            Some(index) => SyntaxElement::Token(self.token(index)),
+            None => SyntaxElement::Node(self.node(element.0)),
         }
     }
 
-    /// Element and byte counts for this table.
-    pub fn work(&self) -> SyntaxTreeWork {
-        SyntaxTreeWork {
-            nodes: 0,
-            tokens: self.tokens.len(),
-            trivia: self.trivia.len(),
-            retained_bytes: self.text.len() + vec_bytes(&self.tokens) + vec_bytes(&self.trivia),
-        }
-    }
-}
-
-impl SyntaxTree {
-    /// Build the tree from the parser's post-order records, the token stream
-    /// the parser consumed, and the source those tokens were lexed from.
-    pub(crate) fn build(
-        source: &str,
-        file_id: FileId,
-        tokens: &[Token],
-        records: &[NodeRecord],
-    ) -> Option<Self> {
-        let table = TriviaTable::build(source, file_id, tokens)?;
-        let token_count = table.tokens.len() as u32;
-        let mut nodes = Vec::with_capacity(records.len() + 1);
-        let mut elements = Vec::with_capacity(records.len() + table.tokens.len() + 1);
-        let widened_records = fold_records(
-            records,
-            token_count,
-            |element| elements.push(element),
-            |kind, first_element| nodes.push((kind, first_element)),
-        )?;
-        let total = elements.len() as u32;
-        let nodes = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, &(kind, first_element))| {
-                let next = nodes.get(index + 1).map_or(total, |&(_, first)| first);
-                NodeData {
-                    kind,
-                    first_element,
-                    element_count: next - first_element,
-                }
-            })
-            .collect();
-        Some(SyntaxTree {
-            table,
-            nodes,
-            elements,
-            widened_records,
-        })
+    fn children_range(&self, node: u32) -> Range<usize> {
+        let first = self.nodes[node as usize].first_element as usize;
+        let end = self
+            .nodes
+            .get(node as usize + 1)
+            .map_or(self.elements.len(), |next| next.first_element as usize);
+        first..end
     }
 
     /// The root node, which covers the whole file.
     pub fn root(&self) -> SyntaxNode<'_> {
-        SyntaxNode {
-            tree: self,
-            index: self.nodes.len() as u32 - 1,
-        }
+        self.node(self.nodes.len() as u32 - 1)
     }
 
-    fn children_range(&self, node: u32) -> std::ops::Range<usize> {
-        let data = self.nodes[node as usize];
-        data.first_element as usize..(data.first_element + data.element_count) as usize
+    /// The file's text.
+    pub fn text(&self) -> &str {
+        &self.text
     }
 
-    /// Write the tree back out as source text by walking it from the root.
-    pub fn write_text(&self, out: &mut String) {
-        out.reserve(self.table.text.len());
-        walk_tokens(
-            self.nodes.len() as u32 - 1,
-            |node| self.children_range(node),
-            &self.elements,
-            |token| self.table.token(token).write_text(out),
-        );
-    }
-
-    /// The tree written back out as a new string.
+    /// The tree written back out as a new string. It equals [`Self::text`]:
+    /// the tree is built so that every byte belongs to exactly one token or
+    /// trivia piece, and this walks the tree rather than copying the text.
     pub fn to_text(&self) -> String {
-        let mut out = String::new();
-        self.write_text(&mut out);
+        let mut out = String::with_capacity(self.text.len());
+        self.root().write_text(&mut out);
         out
+    }
+
+    /// The token whose full range (its leading trivia and its spelling)
+    /// contains `offset`. An offset inside trivia therefore names the token
+    /// the trivia belongs to, and the file's length names the end-of-file
+    /// token. `None` when `offset` is past the end of the file.
+    pub fn token_at_offset(&self, offset: u32) -> Option<SyntaxToken<'_>> {
+        if offset as usize > self.text.len() {
+            return None;
+        }
+        let after = self
+            .tokens
+            .partition_point(|token| token.full_start(&self.trivia) <= offset);
+        Some(self.token(after.saturating_sub(1) as u32))
+    }
+
+    /// The deepest node whose [`SyntaxNode::text_range`] contains `range`,
+    /// or the root when none does (a range inside the file's leading trivia,
+    /// for instance). `None` when `range` is reversed or extends past the end
+    /// of the file.
+    pub fn covering_node(&self, range: Range<u32>) -> Option<SyntaxNode<'_>> {
+        if range.start > range.end {
+            return None;
+        }
+        self.token_at_offset(range.end)?;
+        let mut node = self.token_at_offset(range.start)?.parent();
+        loop {
+            let covered = node.text_range();
+            if covered.start <= range.start && range.end <= covered.end {
+                return Some(node);
+            }
+            match node.parent() {
+                Some(parent) => node = parent,
+                None => return Some(node),
+            }
+        }
     }
 
     /// Element and byte counts for this tree.
     pub fn work(&self) -> SyntaxTreeWork {
-        let table = self.table.work();
         SyntaxTreeWork {
             nodes: self.nodes.len(),
-            retained_bytes: table.retained_bytes
+            tokens: self.tokens.len(),
+            trivia: self.trivia.len(),
+            retained_bytes: self.text.len()
+                + vec_bytes(&self.tokens)
+                + vec_bytes(&self.trivia)
                 + vec_bytes(&self.nodes)
                 + vec_bytes(&self.elements),
-            ..table
         }
     }
 
     /// How many parser records had to be widened because they overlapped a
-    /// sibling rather than nesting.
+    /// sibling rather than nesting. Zero for every source without
+    /// diagnostics.
     pub fn widened_records(&self) -> u32 {
         self.widened_records
     }
+}
+
+/// A borrowed child of a [`SyntaxNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxElement<'t> {
+    Node(SyntaxNode<'t>),
+    Token(SyntaxToken<'t>),
 }
 
 /// A node borrowed from a [`SyntaxTree`].
@@ -659,57 +610,165 @@ pub struct SyntaxNode<'t> {
     index: u32,
 }
 
+impl PartialEq for SyntaxNode<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.tree, other.tree) && self.index == other.index
+    }
+}
+
+impl Eq for SyntaxNode<'_> {}
+
 impl<'t> SyntaxNode<'t> {
-    pub fn kind(self) -> SyntaxKind {
-        self.tree.nodes[self.index as usize].kind
+    fn data(self) -> NodeData {
+        self.tree.nodes[self.index as usize]
     }
 
+    /// The production that built this node.
+    pub fn kind(self) -> SyntaxKind {
+        self.data().kind
+    }
+
+    /// The enclosing node, or `None` for the root.
+    pub fn parent(self) -> Option<SyntaxNode<'t>> {
+        let parent = self.data().parent;
+        (parent != NO_PARENT).then(|| self.tree.node(parent))
+    }
+
+    /// This node's direct children, nodes and tokens, in source order.
     pub fn children(self) -> impl Iterator<Item = SyntaxElement<'t>> {
         let tree = self.tree;
         tree.elements[tree.children_range(self.index)]
             .iter()
-            .map(move |&element| match element.as_token() {
-                Some(index) => SyntaxElement::Token(tree.table.token(index)),
-                None => SyntaxElement::Node(SyntaxNode {
-                    tree,
-                    index: element.0,
-                }),
-            })
+            .map(move |&element| tree.element(element))
+    }
+
+    /// Every token under this node, in source order. A node always has at
+    /// least one.
+    pub fn tokens(self) -> impl Iterator<Item = SyntaxToken<'t>> {
+        let tree = self.tree;
+        let data = self.data();
+        (data.first_token..data.end_token).map(move |index| tree.token(index))
+    }
+
+    /// The first token under this node.
+    pub fn first_token(self) -> SyntaxToken<'t> {
+        self.tree.token(self.data().first_token)
+    }
+
+    /// The last token under this node.
+    pub fn last_token(self) -> SyntaxToken<'t> {
+        self.tree.token(self.data().end_token - 1)
+    }
+
+    /// From the start of the first token's spelling to the end of the last
+    /// token's.
+    pub fn text_range(self) -> Range<u32> {
+        self.first_token().text_range().start..self.last_token().text_range().end
+    }
+
+    /// [`Self::text_range`] widened to include the first token's leading
+    /// trivia.
+    pub fn full_range(self) -> Range<u32> {
+        self.first_token().full_range().start..self.last_token().text_range().end
+    }
+
+    /// The text of [`Self::full_range`], borrowed from the tree.
+    pub fn text(self) -> &'t str {
+        let range = self.full_range();
+        &self.tree.text[range.start as usize..range.end as usize]
+    }
+
+    /// This node written back out as a new string: every token under it with
+    /// its leading trivia. It equals [`Self::text`].
+    pub fn to_text(self) -> String {
+        let mut out = String::new();
+        self.write_text(&mut out);
+        out
+    }
+
+    fn write_text(self, out: &mut String) {
+        for token in self.tokens() {
+            token.write_text(out);
+        }
     }
 }
 
-/// A token borrowed from a [`SyntaxTree`] or [`TriviaTable`], with its
-/// leading trivia.
+/// A token borrowed from a [`SyntaxTree`], with its leading trivia.
 #[derive(Debug, Clone, Copy)]
 pub struct SyntaxToken<'t> {
-    table: &'t TriviaTable,
+    tree: &'t SyntaxTree,
     index: u32,
 }
 
+impl PartialEq for SyntaxToken<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.tree, other.tree) && self.index == other.index
+    }
+}
+
+impl Eq for SyntaxToken<'_> {}
+
 impl<'t> SyntaxToken<'t> {
     fn data(self) -> TokenData {
-        self.table.tokens[self.index as usize]
+        self.tree.tokens[self.index as usize]
     }
 
+    /// The lexer's kind for this token. The zero-width token that ends every
+    /// file is [`TokenKind::Eof`].
     pub fn kind(self) -> TokenKind {
         self.data().kind
     }
 
+    /// The token's own spelling, without its leading trivia.
     pub fn text(self) -> &'t str {
-        let data = self.data();
-        &self.table.text[data.start as usize..data.end as usize]
+        let range = self.text_range();
+        &self.tree.text[range.start as usize..range.end as usize]
     }
 
+    /// The byte range of the token's own spelling.
+    pub fn text_range(self) -> Range<u32> {
+        let data = self.data();
+        data.start..data.end
+    }
+
+    /// The byte range of the token's leading trivia and its spelling.
+    pub fn full_range(self) -> Range<u32> {
+        let data = self.data();
+        data.full_start(&self.tree.trivia)..data.end
+    }
+
+    /// The trivia between the previous token and this one, piece by piece.
     pub fn leading_trivia(self) -> impl Iterator<Item = (TriviaKind, &'t str)> {
         let data = self.data();
-        let table = self.table;
+        let tree = self.tree;
         let range = data.first_trivia as usize..(data.first_trivia + data.trivia_count) as usize;
-        table.trivia[range].iter().map(move |piece| {
+        tree.trivia[range].iter().map(move |piece| {
             (
                 piece.kind,
-                &table.text[piece.start as usize..piece.end as usize],
+                &tree.text[piece.start as usize..piece.end as usize],
             )
         })
+    }
+
+    /// The innermost node this token is a direct child of. Every token has
+    /// one; the root's own tokens answer the root.
+    pub fn parent(self) -> SyntaxNode<'t> {
+        // Descend from the root, choosing at each level the child whose token
+        // range contains this token. Children are in source order and their
+        // token ranges tile the parent's, so a binary search finds it.
+        let tree = self.tree;
+        let mut node = tree.root().index;
+        loop {
+            let elements = &tree.elements[tree.children_range(node)];
+            let position = elements.partition_point(|element| match element.as_token() {
+                Some(token) => token < self.index,
+                None => tree.nodes[element.0 as usize].end_token <= self.index,
+            });
+            match elements[position].as_token() {
+                Some(_) => return tree.node(node),
+                None => node = elements[position].0,
+            }
+        }
     }
 
     fn write_text(self, out: &mut String) {
@@ -717,305 +776,6 @@ impl<'t> SyntaxToken<'t> {
             out.push_str(text);
         }
         out.push_str(self.text());
-    }
-}
-
-// --- Compact layout ------------------------------------------------------
-
-/// Every token of one source file with its classified leading trivia, in the
-/// compact layout: the caller's shared source text, and per token only its
-/// start, its first trivia piece, and a one-byte kind tag. A token ends where
-/// the next token's leading trivia (or the next token) begins; a trivia piece
-/// ends where the next piece, or its token, begins.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompactTriviaTable {
-    text: Arc<String>,
-    token_start: Vec<u32>,
-    token_tag: Vec<u8>,
-    /// One entry per token plus a final sentinel, so token `i` owns pieces
-    /// `first_trivia[i]..first_trivia[i + 1]`.
-    first_trivia: Vec<u32>,
-    trivia_start: Vec<u32>,
-    trivia_kind: Vec<TriviaKind>,
-}
-
-/// A lossless syntax tree for one source file, in the compact layout. Node
-/// `i` owns elements `node_first[i]..node_first[i + 1]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompactSyntaxTree {
-    table: CompactTriviaTable,
-    node_kind: Vec<SyntaxKind>,
-    node_first: Vec<u32>,
-    elements: Vec<Element>,
-    widened_records: u32,
-}
-
-impl CompactTriviaTable {
-    pub(crate) fn build(text: Arc<String>, file_id: FileId, tokens: &[Token]) -> Option<Self> {
-        if !indexable(tokens.len()) {
-            return None;
-        }
-        let token_count = tokens.len().max(1);
-        let mut table = CompactTriviaTable {
-            token_start: Vec::with_capacity(token_count),
-            token_tag: Vec::with_capacity(token_count),
-            first_trivia: Vec::with_capacity(token_count + 1),
-            trivia_start: Vec::with_capacity(trivia_capacity(tokens.len())),
-            trivia_kind: Vec::with_capacity(trivia_capacity(tokens.len())),
-            text: Arc::clone(&text),
-        };
-        let fragments = rue_lexer::lossless_fragments(&text, tokens, file_id)?;
-        let mut first = 0u32;
-        for fragment in fragments {
-            match fragment {
-                LexedFragment::Gap { span, text } => {
-                    classify_trivia(span.start, text, |kind, start, _| {
-                        table.trivia_start.push(start);
-                        table.trivia_kind.push(kind);
-                    });
-                }
-                LexedFragment::Token { kind, span, .. } => {
-                    table.token_start.push(span.start);
-                    table.token_tag.push(kind.tag());
-                    table.first_trivia.push(first);
-                    first = table.trivia_start.len() as u32;
-                }
-            }
-        }
-        table.token_start.push(text.len() as u32);
-        table.token_tag.push(TokenKind::Eof.tag());
-        table.first_trivia.push(first);
-        table.first_trivia.push(table.trivia_start.len() as u32);
-        trim(&mut table.trivia_start);
-        trim(&mut table.trivia_kind);
-        Some(table)
-    }
-
-    fn token_count(&self) -> usize {
-        self.token_start.len()
-    }
-
-    /// Token `index`'s spelling, preceded by its leading trivia.
-    fn write_token(&self, index: usize, out: &mut String) {
-        let start = self.token_start[index] as usize;
-        let pieces = self.first_trivia[index] as usize..self.first_trivia[index + 1] as usize;
-        let piece_end = |piece: usize| {
-            if piece + 1 < pieces.end {
-                self.trivia_start[piece + 1] as usize
-            } else {
-                start
-            }
-        };
-        for piece in pieces.clone() {
-            out.push_str(&self.text[self.trivia_start[piece] as usize..piece_end(piece)]);
-        }
-        let end = match self.token_start.get(index + 1) {
-            None => self.text.len(),
-            Some(&next) => {
-                let next_pieces = self.first_trivia[index + 1]..self.first_trivia[index + 2];
-                if next_pieces.is_empty() {
-                    next as usize
-                } else {
-                    self.trivia_start[next_pieces.start as usize] as usize
-                }
-            }
-        };
-        out.push_str(&self.text[start..end]);
-    }
-
-    /// Write the table back out as source text, token by token.
-    pub fn write_text(&self, out: &mut String) {
-        out.reserve(self.text.len());
-        for index in 0..self.token_count() {
-            self.write_token(index, out);
-        }
-    }
-
-    /// Element and byte counts for this table. The shared text is not
-    /// counted: it is owned and charged by the source snapshot.
-    pub fn work(&self) -> SyntaxTreeWork {
-        SyntaxTreeWork {
-            nodes: 0,
-            tokens: self.token_count(),
-            trivia: self.trivia_start.len(),
-            retained_bytes: vec_bytes(&self.token_start)
-                + vec_bytes(&self.token_tag)
-                + vec_bytes(&self.first_trivia)
-                + vec_bytes(&self.trivia_start)
-                + vec_bytes(&self.trivia_kind),
-        }
-    }
-}
-
-impl CompactSyntaxTree {
-    pub(crate) fn build(
-        text: Arc<String>,
-        file_id: FileId,
-        tokens: &[Token],
-        records: &[NodeRecord],
-    ) -> Option<Self> {
-        let table = CompactTriviaTable::build(text, file_id, tokens)?;
-        let token_count = table.token_count() as u32;
-        let mut node_kind = Vec::with_capacity(records.len() + 1);
-        let mut node_first = Vec::with_capacity(records.len() + 2);
-        let mut elements = Vec::with_capacity(records.len() + table.token_count() + 1);
-        let widened_records = fold_records(
-            records,
-            token_count,
-            |element| elements.push(element),
-            |kind, first| {
-                node_kind.push(kind);
-                node_first.push(first);
-            },
-        )?;
-        node_first.push(elements.len() as u32);
-        Some(CompactSyntaxTree {
-            table,
-            node_kind,
-            node_first,
-            elements,
-            widened_records,
-        })
-    }
-
-    /// Write the tree back out as source text by walking it from the root.
-    pub fn write_text(&self, out: &mut String) {
-        out.reserve(self.table.text.len());
-        walk_tokens(
-            self.node_kind.len() as u32 - 1,
-            |node| {
-                self.node_first[node as usize] as usize..self.node_first[node as usize + 1] as usize
-            },
-            &self.elements,
-            |token| self.table.write_token(token as usize, out),
-        );
-    }
-
-    /// Element and byte counts for this tree.
-    pub fn work(&self) -> SyntaxTreeWork {
-        let table = self.table.work();
-        SyntaxTreeWork {
-            nodes: self.node_kind.len(),
-            retained_bytes: table.retained_bytes
-                + vec_bytes(&self.node_kind)
-                + vec_bytes(&self.node_first)
-                + vec_bytes(&self.elements),
-            ..table
-        }
-    }
-}
-
-// --- Trivia only -----------------------------------------------------------
-
-/// Only the trivia of one source file, keyed by token position: each gap
-/// records the index of the token it precedes and its classified pieces. No
-/// token or node is retained; a consumer that needs them re-lexes (and
-/// re-parses) the shared source on demand. This is the narrowest form of
-/// ADR-0099's fallback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TriviaOnlyTable {
-    text: Arc<String>,
-    /// Index of the token each gap precedes; the end-of-file token's index
-    /// for trailing trivia.
-    gap_token: Vec<u32>,
-    /// One entry per gap plus a final sentinel, so gap `g` owns pieces
-    /// `gap_first_piece[g]..gap_first_piece[g + 1]`.
-    gap_first_piece: Vec<u32>,
-    piece_start: Vec<u32>,
-    piece_kind: Vec<TriviaKind>,
-}
-
-impl TriviaOnlyTable {
-    pub(crate) fn build(text: Arc<String>, file_id: FileId, tokens: &[Token]) -> Option<Self> {
-        if !indexable(tokens.len()) {
-            return None;
-        }
-        let gaps = trivia_capacity(tokens.len());
-        let mut table = TriviaOnlyTable {
-            gap_token: Vec::with_capacity(gaps),
-            gap_first_piece: Vec::with_capacity(gaps + 1),
-            piece_start: Vec::with_capacity(gaps),
-            piece_kind: Vec::with_capacity(gaps),
-            text: Arc::clone(&text),
-        };
-        let fragments = rue_lexer::lossless_fragments(&text, tokens, file_id)?;
-        let mut token = 0u32;
-        for fragment in fragments {
-            match fragment {
-                LexedFragment::Gap { span, text } => {
-                    table.gap_token.push(token);
-                    table.gap_first_piece.push(table.piece_start.len() as u32);
-                    classify_trivia(span.start, text, |kind, start, _| {
-                        table.piece_start.push(start);
-                        table.piece_kind.push(kind);
-                    });
-                }
-                LexedFragment::Token { .. } => token += 1,
-            }
-        }
-        table.gap_first_piece.push(table.piece_start.len() as u32);
-        trim(&mut table.gap_token);
-        trim(&mut table.gap_first_piece);
-        trim(&mut table.piece_start);
-        trim(&mut table.piece_kind);
-        Some(table)
-    }
-
-    /// Write the source back out from the table and a fresh lex of the
-    /// shared text: tokens come from the lex, every gap from the table.
-    pub fn write_text(&self, out: &mut String) {
-        let (tokens, _, _) =
-            rue_lexer::Lexer::new(&self.text).tokenize_recovered_preserving_interner();
-        let token_start = |index: u32| {
-            tokens
-                .get(index as usize)
-                .filter(|token| token.kind != TokenKind::Eof)
-                .map_or(self.text.len(), |token| token.span.start as usize)
-        };
-        let token_text = |index: u32| {
-            let token = &tokens[index as usize];
-            &self.text[token.span.start as usize..token.span.end as usize]
-        };
-        let real_tokens = tokens
-            .iter()
-            .filter(|token| token.kind != TokenKind::Eof)
-            .count() as u32;
-        out.reserve(self.text.len());
-        let mut next_token = 0u32;
-        for gap in 0..self.gap_token.len() {
-            let before = self.gap_token[gap];
-            while next_token < before {
-                out.push_str(token_text(next_token));
-                next_token += 1;
-            }
-            let pieces = self.gap_first_piece[gap] as usize..self.gap_first_piece[gap + 1] as usize;
-            for piece in pieces.clone() {
-                let end = if piece + 1 < pieces.end {
-                    self.piece_start[piece + 1] as usize
-                } else {
-                    token_start(before)
-                };
-                out.push_str(&self.text[self.piece_start[piece] as usize..end]);
-            }
-        }
-        while next_token < real_tokens {
-            out.push_str(token_text(next_token));
-            next_token += 1;
-        }
-    }
-
-    /// Element and byte counts for this table. The shared text is not
-    /// counted: it is owned and charged by the source snapshot.
-    pub fn work(&self) -> SyntaxTreeWork {
-        SyntaxTreeWork {
-            nodes: 0,
-            tokens: 0,
-            trivia: self.piece_start.len(),
-            retained_bytes: vec_bytes(&self.gap_token)
-                + vec_bytes(&self.gap_first_piece)
-                + vec_bytes(&self.piece_start)
-                + vec_bytes(&self.piece_kind),
-        }
     }
 }
 
@@ -1085,45 +845,22 @@ mod tests {
     }
 
     /// Lex with the recovering lexer and parse exactly as the compiler's
-    /// parse kernel does, retaining the structure `mode` names.
-    fn parse(source: &str, mode: SyntaxMode) -> Option<Parsed> {
+    /// parse kernel does.
+    fn parse(source: &str) -> Option<Parsed> {
         let lexer = Lexer::with_file_id(source, FileId::new(1));
         let (tokens, interner, lex_errors) = lexer.tokenize_recovered_preserving_interner();
         let (ast, _, _, parse_errors) =
-            Parser::new(tokens, interner).parse_recovered_with_syntax(source, None, mode);
+            Parser::new(tokens, interner).parse_recovered_with_tree(source);
         Some(Parsed {
             syntax: ast?.syntax,
             parsed_cleanly: lex_errors.is_empty() && parse_errors.is_empty(),
         })
     }
 
-    fn tree(source: &str) -> SyntaxTree {
-        match parse(source, SyntaxMode::Tree).expect("parses").syntax {
-            RetainedSyntax::Tree(tree) => (*tree).clone(),
+    fn tree(source: &str) -> Arc<SyntaxTree> {
+        match parse(source).expect("parses").syntax {
+            RetainedSyntax::Tree(tree) => tree,
             other => panic!("expected a tree, got {other:?}"),
-        }
-    }
-
-    /// The structures other than the wide tree, each of which must also
-    /// write back to the original bytes.
-    const OTHER_MODES: [SyntaxMode; 4] = [
-        SyntaxMode::SideTable,
-        SyntaxMode::CompactSideTable,
-        SyntaxMode::CompactTree,
-        SyntaxMode::TriviaOnly,
-    ];
-
-    fn assert_other_modes_round_trip(name: &str, source: &str) {
-        for mode in OTHER_MODES {
-            let syntax = parse(source, mode).expect("parses").syntax;
-            assert!(
-                syntax.to_text().as_deref() == Some(source),
-                "{name}: {} does not write back to the original bytes",
-                mode.name()
-            );
-            if mode == SyntaxMode::CompactTree {
-                assert_eq!(syntax.widened_records(), tree(source).widened_records());
-            }
         }
     }
 
@@ -1131,7 +868,6 @@ mod tests {
         let tree = tree(source);
         assert_eq!(tree.to_text(), source);
         assert_eq!(tree.widened_records(), 0, "{source:?}");
-        assert_other_modes_round_trip(&format!("{source:?}"), source);
     }
 
     fn kinds(node: SyntaxNode<'_>, out: &mut Vec<SyntaxKind>) {
@@ -1152,6 +888,37 @@ mod tests {
         }
     }
 
+    /// Check every structural invariant the read API promises, node by node:
+    /// parents and children agree, children's full ranges tile their
+    /// parent's, `text` and `to_text` agree with the ranges, and every token
+    /// names its parent.
+    fn assert_consistent(tree: &SyntaxTree) {
+        let root = tree.root();
+        assert_eq!(root.parent(), None);
+        assert_eq!(root.full_range(), 0..tree.text().len() as u32);
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            assert_eq!(node.text(), node.to_text());
+            let mut cursor = node.full_range().start;
+            for child in node.children() {
+                let range = match child {
+                    SyntaxElement::Node(child) => {
+                        assert_eq!(child.parent(), Some(node));
+                        stack.push(child);
+                        child.full_range()
+                    }
+                    SyntaxElement::Token(token) => {
+                        assert_eq!(token.parent(), node);
+                        token.full_range()
+                    }
+                };
+                assert_eq!(range.start, cursor, "children tile {:?}", node.kind());
+                cursor = range.end;
+            }
+            assert_eq!(cursor, node.full_range().end);
+        }
+    }
+
     #[test]
     fn trivia_layout_and_edge_sources_round_trip() {
         for source in [
@@ -1164,6 +931,7 @@ mod tests {
             "fn main() { let x = if a {} else { b }; while c { d } }",
         ] {
             assert_round_trips(source);
+            assert_consistent(&tree(source));
         }
     }
 
@@ -1180,7 +948,7 @@ mod tests {
         ] {
             let tree = tree(source);
             assert_eq!(tree.to_text(), source);
-            assert_other_modes_round_trip(source, source);
+            assert_consistent(&tree);
         }
     }
 
@@ -1193,8 +961,9 @@ mod tests {
         let tree = tree(source);
         let mut seen = Vec::new();
         tokens_in_order(tree.root(), &mut seen);
-        let expected: Vec<u32> = (0..tree.table.tokens.len() as u32).collect();
+        let expected: Vec<u32> = (0..tree.tokens.len() as u32).collect();
         assert_eq!(seen, expected);
+        assert_consistent(&tree);
     }
 
     #[test]
@@ -1265,9 +1034,9 @@ mod tests {
             ("fn f() { while a < S { x, } }", While),
             ("fn f() { for i in m.f() { x, } }", For),
         ] {
-            let parsed = parse(source, SyntaxMode::Tree).expect("parses");
+            let parsed = parse(source).expect("parses");
             assert!(parsed.parsed_cleanly, "{source}");
-            let tree = parsed.syntax.tree().expect("tree").clone();
+            let tree = parsed.syntax.tree().expect("tree");
             assert_eq!(tree.to_text(), source);
             assert_eq!(tree.widened_records(), 0, "{source}");
             let mut found = Vec::new();
@@ -1278,7 +1047,8 @@ mod tests {
     }
 
     /// Sibling records that overlap cannot give every token one parent, so
-    /// the fold fails closed instead of emitting a token twice.
+    /// the fold fails closed instead of emitting a token twice, and the AST
+    /// retains the reason rather than a tree.
     #[test]
     fn overlapping_sibling_records_fail_closed() {
         let record = |start, end| NodeRecord {
@@ -1286,7 +1056,7 @@ mod tests {
             start,
             end,
         };
-        let fold = |records: &[NodeRecord]| fold_records(records, 6, |_| {}, |_, _| {});
+        let fold = |records: &[NodeRecord]| fold_records(records, 6, |_| {}, |_| {});
         // Nested and adjacent records fold.
         assert_eq!(fold(&[record(0, 2), record(2, 4), record(0, 4)]), Some(0));
         // A child that ends past its parent widens the parent.
@@ -1297,11 +1067,16 @@ mod tests {
 
         let source = "fn f() {}";
         let (tokens, _) = Lexer::new(source).tokenize().unwrap();
-        for mode in [SyntaxMode::Tree, SyntaxMode::CompactTree] {
-            let built =
-                RetainedSyntax::build(mode, source, None, FileId::DEFAULT, &tokens, &overlapping);
-            assert!(matches!(built, RetainedSyntax::None), "{mode:?}");
-        }
+        let built = RetainedSyntax::build(source, FileId::DEFAULT, &tokens, &overlapping);
+        assert_eq!(built.failure(), Some(SyntaxTreeFailure::OverlappingRecords));
+        assert!(built.tree().is_none());
+        assert_eq!(built.retained_charge(), 0);
+        // Tokens lexed from other text are refused, not misaligned.
+        let built = RetainedSyntax::build("fn", FileId::DEFAULT, &tokens, &[]);
+        assert_eq!(
+            built.failure(),
+            Some(SyntaxTreeFailure::TokensNotFromSource)
+        );
     }
 
     /// The token stream plus the appended end-of-file token must leave the
@@ -1320,23 +1095,12 @@ mod tests {
     }
 
     #[test]
-    fn trivia_only_retains_no_tokens() {
-        let source = "// head\nfn f() {\n    1 // one\n}\n";
-        let parsed = parse(source, SyntaxMode::TriviaOnly).expect("parses");
-        let work = parsed.syntax.work();
-        assert_eq!((work.nodes, work.tokens), (0, 0));
-        assert!(work.trivia > 0);
-        assert_eq!(parsed.syntax.to_text().as_deref(), Some(source));
-    }
-
-    #[test]
     fn token_layer_is_the_lexers_lossless_partition() {
         let source = "fn main() -> i32 {\n    // c\n    1 + 2\n}\n";
         let (view, _) = Lexer::new(source).tokenize_lossless().unwrap();
         let tree = tree(source);
         let mut fragments = Vec::new();
-        for index in 0..tree.table.tokens.len() as u32 {
-            let token = tree.table.token(index);
+        for token in tree.root().tokens() {
             let gap: String = token.leading_trivia().map(|(_, text)| text).collect();
             if !gap.is_empty() {
                 fragments.push((false, gap));
@@ -1355,7 +1119,7 @@ mod tests {
     #[test]
     fn trivia_is_classified() {
         let tree = tree("\u{feff}  // note\nfn f() {}");
-        let first = tree.table.token(0);
+        let first = tree.root().first_token();
         let pieces: Vec<_> = first.leading_trivia().collect();
         assert_eq!(
             pieces,
@@ -1366,6 +1130,100 @@ mod tests {
                 (TriviaKind::Whitespace, "\n"),
             ]
         );
+    }
+
+    #[test]
+    fn nodes_report_ranges_text_and_parents() {
+        let source = "fn f() -> i32 {\n    // keep\n    let b = 1 + 2;\n    b\n}\n";
+        let tree = tree(source);
+        let function = match tree.root().children().next() {
+            Some(SyntaxElement::Node(node)) => node,
+            other => panic!("expected the function node, got {other:?}"),
+        };
+        assert_eq!(function.kind(), SyntaxKind::Function);
+        assert_eq!(function.parent(), Some(tree.root()));
+        assert_eq!(function.text_range(), 0..source.len() as u32 - 1);
+        assert_eq!(function.first_token().kind(), TokenKind::Fn);
+        assert_eq!(function.last_token().kind(), TokenKind::RBrace);
+
+        // The `let` statement's full range starts at the comment that
+        // precedes it; its text range starts at `let`.
+        let start = source.find("let").unwrap() as u32;
+        let end = source.find(';').unwrap() as u32 + 1;
+        let statement = tree.covering_node(start..end).unwrap();
+        assert_eq!(statement.kind(), SyntaxKind::Let);
+        assert_eq!(statement.text_range(), start..end);
+        assert_eq!(
+            statement.text(),
+            "\n    // keep\n    let b = 1 + 2;",
+            "full text includes the first token's leading trivia"
+        );
+        assert_eq!(statement.to_text(), statement.text());
+        let ancestors: Vec<_> = std::iter::successors(Some(statement), |node| node.parent())
+            .map(SyntaxNode::kind)
+            .collect();
+        use SyntaxKind::*;
+        assert_eq!(ancestors, [Let, Block, Function, Root]);
+
+        // A range inside the binary expression names the expression.
+        let plus = source.find('+').unwrap() as u32;
+        let binary = tree.covering_node(plus..plus + 1).unwrap();
+        assert_eq!(binary.kind(), Binary);
+        assert_eq!(&source[binary.text_range().start as usize..][..5], "1 + 2");
+    }
+
+    #[test]
+    fn token_at_offset_names_the_token_that_owns_each_byte() {
+        let source = "fn f() {\n    // note\n    x\n}\n// tail";
+        let tree = tree(source);
+        // Every byte is owned by the token whose full range contains it,
+        // and every offset agrees with a linear scan.
+        for offset in 0..=source.len() as u32 {
+            let token = tree.token_at_offset(offset).unwrap();
+            let range = token.full_range();
+            assert!(
+                range.start <= offset && (offset < range.end || offset == source.len() as u32),
+                "{offset}: {range:?}"
+            );
+        }
+        let comment = source.find("// note").unwrap() as u32;
+        let owner = tree.token_at_offset(comment).unwrap();
+        assert_eq!(owner.text(), "x");
+        assert_eq!(owner.parent().kind(), SyntaxKind::Path);
+        let tail = source.find("// tail").unwrap() as u32;
+        assert_eq!(tree.token_at_offset(tail).unwrap().kind(), TokenKind::Eof);
+        assert_eq!(
+            tree.token_at_offset(source.len() as u32).unwrap().kind(),
+            TokenKind::Eof
+        );
+        assert!(tree.token_at_offset(source.len() as u32 + 1).is_none());
+        // Ranges that are reversed or run past the end name nothing; a range
+        // in the leading trivia names the root.
+        assert!(tree.covering_node(3..2).is_none());
+        assert!(tree.covering_node(0..source.len() as u32 + 1).is_none());
+        let leading = tree.covering_node(0..0).unwrap();
+        assert_eq!(leading.kind(), SyntaxKind::Function);
+        let empty = super::tests::tree("  // only trivia\n");
+        assert_eq!(empty.covering_node(1..3).unwrap(), empty.root());
+        assert_eq!(empty.root().first_token().kind(), TokenKind::Eof);
+    }
+
+    /// A left-deep chain nests one node per operator, up to the parser's
+    /// nesting limit; navigation from its innermost token reaches the root.
+    #[test]
+    fn operator_chains_nest_one_node_per_operator() {
+        let mut source = String::from("fn f() -> i32 { 0");
+        for _ in 0..200 {
+            source.push_str(" + 1");
+        }
+        source.push_str(" }");
+        let tree = tree(&source);
+        assert_eq!(tree.to_text(), source);
+        let first = source.find('0').unwrap() as u32;
+        let zero = tree.token_at_offset(first).unwrap();
+        assert_eq!(zero.parent().kind(), SyntaxKind::Literal);
+        let depth = std::iter::successors(Some(zero.parent()), |node| node.parent()).count();
+        assert!(depth > 200, "{depth}");
     }
 
     /// Every file under `dir` whose name ends in `suffix`, in path order. A
@@ -1447,18 +1305,15 @@ mod tests {
         work: SyntaxTreeWork,
     }
 
-    /// Round-trip one source through the tree and the side table. Returns
-    /// `false` only for a source the parser's nesting pre-scan rejected,
-    /// which produces no AST and so retains nothing.
+    /// Round-trip one source through the tree and check its structure.
+    /// Returns `false` only for a source the parser's nesting pre-scan
+    /// rejected, which produces no AST and so retains nothing.
     fn round_trip(name: &str, source: &str, counts: &mut RoundTripCounts) -> bool {
         counts.sources += 1;
         let lexer = Lexer::with_file_id(source, FileId::new(1));
         let (tokens, interner, lex_errors) = lexer.tokenize_recovered_preserving_interner();
-        let (ast, _, _, parse_errors) = Parser::new(tokens, interner).parse_recovered_with_syntax(
-            source,
-            None,
-            SyntaxMode::Tree,
-        );
+        let (ast, _, _, parse_errors) =
+            Parser::new(tokens, interner).parse_recovered_with_tree(source);
         let Some(ast) = ast else {
             assert!(
                 parse_errors.iter().any(|error| matches!(
@@ -1470,11 +1325,15 @@ mod tests {
             counts.nesting_rejections += 1;
             return false;
         };
-        let tree = ast.syntax.tree().expect("tree mode retains a tree");
+        let tree = ast
+            .syntax
+            .tree()
+            .unwrap_or_else(|| panic!("{name}: no tree ({:?})", ast.syntax.failure()));
         assert!(
             tree.to_text() == source,
             "{name}: the tree does not write back to the original bytes"
         );
+        assert_consistent(tree);
         if !lex_errors.is_empty() {
             counts.lex_errors += 1;
         } else if !parse_errors.is_empty() {
@@ -1483,7 +1342,6 @@ mod tests {
             assert_eq!(tree.widened_records(), 0, "{name}: records do not nest");
             counts.clean += 1;
         }
-        assert_other_modes_round_trip(name, source);
         let work = tree.work();
         counts.work.nodes += work.nodes;
         counts.work.tokens += work.tokens;

@@ -374,13 +374,11 @@ impl RevisionedQueryDatabase {
         let parse_stage: ParseStage = Arc::new(Mutex::new(AHashMap::new()));
         let parse_stage_for_parse_modules = parse_stage.clone();
         let parse_identity_resolution = identity_resolution.clone();
-        let parse_syntax_mode = configuration.lossless_syntax();
         let parse_modules = register_parse_import_parse_modules!(
             parse_identity_resolution,
             parse_stage_for_parse_modules,
             parse_store,
-            runtime,
-            parse_syntax_mode
+            runtime
         );
         let parse_modules_for_batch = parse_modules.clone();
         let parse_module_batches =
