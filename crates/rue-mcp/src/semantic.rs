@@ -94,6 +94,8 @@ pub(crate) struct FileInfo {
     pub(crate) path: String,
     pub(crate) physical: PathBuf,
     pub(crate) is_std: bool,
+    /// The module's logical path, as declarations name it.
+    logical: String,
     module: rue_compiler::SyntaxModuleView,
     line_starts: Vec<u32>,
 }
@@ -250,6 +252,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
             path: display_path(&physical),
             physical,
             is_std: false,
+            logical: String::new(),
             module,
             line_starts,
         });
@@ -286,6 +289,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
                 }
             };
             info.path = display_path(&info.physical);
+            info.logical = module.logical_path.to_string();
         }
     }
     let std_files = resolved
@@ -314,6 +318,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
     };
     narrow_sites(&mut analysis);
     locate_declaration_names(&mut analysis);
+    add_module_qualifier_sites(&mut analysis);
     analysis.analysed_ms = started.elapsed().as_millis();
     Ok(analysis)
 }
@@ -737,6 +742,115 @@ fn locate_declaration_names(analysis: &mut Analysis) {
     analysis.declaration_names = names;
 }
 
+/// The token just before `token`'s leading trivia.
+fn previous_token<'t>(
+    tree: &'t SyntaxTree,
+    token: rue_parser::syntax::SyntaxToken<'t>,
+) -> Option<rue_parser::syntax::SyntaxToken<'t>> {
+    let start = token.full_range().start;
+    tree.token_at_offset(start.checked_sub(1)?)
+}
+
+/// The token just after `token`.
+fn next_token<'t>(
+    tree: &'t SyntaxTree,
+    token: rue_parser::syntax::SyntaxToken<'t>,
+) -> Option<rue_parser::syntax::SyntaxToken<'t>> {
+    tree.token_at_offset(token.text_range().end)
+        .filter(|next| next.text_range().start >= token.text_range().end)
+}
+
+/// Module-binding uses: the qualifier `m` in `m.f(..)`, `m.T { .. }` or
+/// `m.E::V`. Sema records no instruction for the qualifier, but it resolved
+/// the qualified name into a declaration of module `M`; when the file
+/// declares a module binding `m` whose import target is `M`, that qualifier
+/// is a use of the binding. Method calls are skipped: their receiver is a
+/// value, not a module.
+fn add_module_qualifier_sites(analysis: &mut Analysis) {
+    let bindings = analysis
+        .resolved
+        .declarations
+        .iter()
+        .filter_map(|declaration| {
+            let imports = declaration.imports.as_ref()?;
+            Some((
+                (
+                    declaration.id.module.to_string(),
+                    declaration.id.name.to_string(),
+                ),
+                (declaration.id.clone(), imports.to_string()),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
+    if bindings.is_empty() {
+        return;
+    }
+    let mut added = Vec::new();
+    for site in analysis.sites.iter().filter(|site| site.exact) {
+        let module = match &site.target {
+            ResolvedUseTarget::Definition(id)
+                if matches!(id.kind, "function" | "struct" | "enum" | "const") =>
+            {
+                &id.module
+            }
+            ResolvedUseTarget::Variant { owner, .. } => &owner.module,
+            _ => continue,
+        };
+        let Some(info) = analysis.file(site.file) else {
+            continue;
+        };
+        let Some(tree) = info.tree() else { continue };
+        let Some(mut token) = tree.token_at_offset(site.start) else {
+            continue;
+        };
+        // Step back over `E::` in `m.E::V`.
+        while let Some(previous) = previous_token(tree, token) {
+            if previous.kind() != rue_lexer::TokenKind::ColonColon {
+                break;
+            }
+            match previous_token(tree, previous) {
+                Some(owner) if is_ident(&owner) => token = owner,
+                _ => break,
+            }
+        }
+        let Some(dot) = previous_token(tree, token) else {
+            continue;
+        };
+        if dot.kind() != rue_lexer::TokenKind::Dot {
+            continue;
+        }
+        let Some(qualifier) = previous_token(tree, dot) else {
+            continue;
+        };
+        if !is_ident(&qualifier)
+            || previous_token(tree, qualifier)
+                .is_some_and(|before| before.kind() == rue_lexer::TokenKind::Dot)
+        {
+            continue;
+        }
+        let key = (info.logical.clone(), qualifier.text().to_owned());
+        let Some((binding, imports)) = bindings.get(&key) else {
+            continue;
+        };
+        if imports.as_str() != module.as_ref() {
+            continue;
+        }
+        let range = qualifier.text_range();
+        added.push(Site {
+            file: site.file,
+            start: range.start,
+            end: range.end,
+            target: ResolvedUseTarget::Definition(binding.clone()),
+            role: "qualifier",
+            exact: true,
+            shorthand: false,
+        });
+    }
+    added.sort_by_key(|site| (site.file, site.start));
+    added.dedup_by_key(|site| (site.file, site.start));
+    analysis.sites.extend(added);
+}
+
 // --- Target selection ------------------------------------------------------
 
 fn target_label(target: &ResolvedUseTarget, analysis: &Analysis) -> Value {
@@ -952,7 +1066,9 @@ fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
         ResolvedUseTarget::Definition(id) => match id.kind {
             "struct" | "enum" => vec!["type names in signatures, annotations and casts"],
             "const" => vec!["every use: named constants are inlined by analysis"],
-            "module" => vec!["every use: module bindings leave no instruction"],
+            "module" => {
+                vec!["qualifiers outside analysed bodies, of constants, and in type positions"]
+            }
             _ => vec![],
         },
         ResolvedUseTarget::Variant { .. } => vec!["match-arm patterns"],
@@ -982,6 +1098,13 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
             .map(|site| (site.file, site.start))
             .chain(definition.map(|(file, start, _)| (file, start)))
             .collect::<BTreeSet<_>>();
+        // Tokens the compiler resolved to some other target.
+        let resolved_elsewhere = analysis
+            .sites
+            .iter()
+            .filter(|site| site.exact && site.target != target)
+            .map(|site| (site.file, site.start))
+            .collect::<BTreeSet<_>>();
         let scope = match &target {
             ResolvedUseTarget::Local { body, .. } | ResolvedUseTarget::Param { body, .. } => {
                 analysis
@@ -1009,7 +1132,35 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
                 // Another declaration's own name is never a use of this one.
                 if confirmed.contains(&(info.file, range.start))
                     || declared.contains(&(info.file, range.start))
+                    || resolved_elsewhere.contains(&(info.file, range.start))
                 {
+                    continue;
+                }
+                let after_dot = previous_token(tree, token)
+                    .is_some_and(|previous| previous.kind() == rue_lexer::TokenKind::Dot);
+                let next_kind = next_token(tree, token).map(|next| next.kind());
+                let parent_kind = token.parent().kind();
+                // Only positions where a use of this kind of target could be
+                // written count; anything else is a different name.
+                let possible = match &target {
+                    ResolvedUseTarget::Field { .. } => {
+                        (after_dot && next_kind != Some(rue_lexer::TokenKind::LParen))
+                            || matches!(
+                                parent_kind,
+                                SyntaxKind::FieldInit
+                                    | SyntaxKind::StructPattern
+                                    | SyntaxKind::StructPatternField
+                            )
+                    }
+                    ResolvedUseTarget::Definition(id) if id.kind == "module" => {
+                        !after_dot && next_kind == Some(rue_lexer::TokenKind::Dot)
+                    }
+                    ResolvedUseTarget::Definition(id) if id.kind == "method" => {
+                        after_dot && next_kind == Some(rue_lexer::TokenKind::LParen)
+                    }
+                    _ => true,
+                };
+                if !possible {
                     continue;
                 }
                 if let Some((file, start, end)) = scope {
@@ -1348,6 +1499,20 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         .get("diff")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // How to treat same-named tokens the compiler does not resolve: refuse
+    // (default), rename them too, or leave them. Either choice is the
+    // caller's claim; the check still compiles the result.
+    let unverified_policy = match arguments.get("unverified").and_then(Value::as_str) {
+        None | Some("refuse") => "refuse",
+        Some("include") => "include",
+        Some("skip") => "skip",
+        Some(other) => {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!("unverified must be refuse, include or skip, not `{other}`"),
+            ));
+        }
+    };
     if !valid_identifier(new_name) {
         return Err(Refusal::new(
             "bad-name",
@@ -1364,7 +1529,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         let references = collect_references(analysis, target.clone());
         if !references.not_covered.is_empty()
-            && matches!(&target, ResolvedUseTarget::Definition(id) if matches!(id.kind, "const" | "module"))
+            && matches!(&target, ResolvedUseTarget::Definition(id) if id.kind == "const")
         {
             return Err(Refusal::new(
                 "not-covered",
@@ -1372,7 +1537,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
             )
             .with(json!(references.not_covered)));
         }
-        if !references.unverified.is_empty() {
+        if !references.unverified.is_empty() && unverified_policy == "refuse" {
             let (rows, count, _) = grouped(
                 analysis,
                 references
@@ -1384,7 +1549,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
             );
             return Err(Refusal::new(
                 "unverified-sites",
-                format!("{count} same-named tokens are in places the compiler does not resolve; rename them by hand with `edit` or confirm they are unrelated"),
+                format!("{count} same-named tokens are in places the compiler does not resolve; pass unverified: \"include\" to rename them too or \"skip\" to leave them"),
             )
             .with(json!({"count": count, "sites": rows, "notCovered": references.not_covered})));
         }
@@ -1405,6 +1570,15 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 end,
                 text: new_name.to_owned(),
             });
+        }
+        if unverified_policy == "include" {
+            for (file, start, end, _) in &references.unverified {
+                edits.entry(*file).or_default().push(TextEdit {
+                    start: *start,
+                    end: *end,
+                    text: new_name.to_owned(),
+                });
+            }
         }
         for site in &references.sites {
             let text = if site.shorthand {
