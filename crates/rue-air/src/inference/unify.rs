@@ -175,10 +175,11 @@ pub struct Unifier {
     string_literal_vars: AHashSet<TypeVarId>,
     /// Concrete string types that may contextualize a literal.
     string_literal_types: AHashSet<Type>,
-    /// Integer-literal variables whose class met `Type::ERROR`, the type of
-    /// an erroneous sibling (an undefined name in another `if` arm). The
-    /// literal is left free there (RUE-231), and a later non-integer slot
-    /// does not reject it either: the sibling's own error is the root cause,
+    /// Literal (integer, float or string) variables whose class met
+    /// `Type::ERROR`, the type of an erroneous sibling (an undefined name in
+    /// another `if` arm). The literal is left free there (RUE-231), and a
+    /// later slot that cannot hold the literal does not reject it either:
+    /// the sibling's own error is the root cause,
     /// and an inference failure here would hide it (RUE-2581). Propagated
     /// along variable chains like the literal marker, so a class root carries
     /// it.
