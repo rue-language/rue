@@ -1096,8 +1096,8 @@ def matchConsume (D : Decls) (e k i : Nat) (vs : List Val) : List Event :=
 
 /-- `@dbg`'s operand domain: the values §6.12's rendering is defined on —
 an integer, a float or a `bool` (§5.8's (Dbg) types the operand
-`Ty.observable`; the compiler accepts integer, `bool` and `String` and nothing
-else) (helper). -/
+`Ty.observable`; the compiler accepts integer, float, `bool` and string
+operands and nothing else) (helper). -/
 def Val.observable : Val → Bool
   | .int _ _ _ | .float _ _ | .bool _ => true
   | .unit | .struct _ _ _ | .enum _ _ _ _ | .array _ _ _ => false

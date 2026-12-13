@@ -140,9 +140,9 @@ string-valued expression, whose type is one the core's `T` does not yet list —
 the string types arrive with the deferred slice statics (§5.7's `⊳` note,
 §6.13.4), and a literal one is an `H0` static allocation (§6.13.2), though the
 operand need not be a literal (verified: `@panic(m)` for a string binding `m`
-compiles); a value expression of an integer, float, or `bool` type (verified: the
-compiler's `@dbg` accepts exactly integer, float, `bool`, and `String`, rejecting an
-aggregate with E0702 — the `String` case again riding with the slice statics);
+compiles); a value expression of an integer, float, `bool`, or string type (verified: the
+compiler's `@dbg` accepts exactly integer, float, `bool`, and string operands, rejecting an
+aggregate with E0702 — the string case again riding with the slice statics);
 and, for `@intCast`, a value expression of an integer type (`4.13:25`).
 Elaboration has already resolved `@intCast`'s result type, exactly as it
 resolves a literal's (§5.8), so the core sees the concrete `int(w,s)` in the
@@ -2279,11 +2279,11 @@ immediately and exactly once, while a linear residue is excluded by the
 all of its unrelated residue remain in the store and retain their ownership
 obligations. The selected value `v` is the result transferred to the context,
 not a value dropped by `destructure`. The aggregate nodes on the path from
-`ℓ@π_d` down to `v` are neither transferred nor dropped: once the leaf is
+`ℓ@π_d` down to `v`'s parent are neither transferred nor dropped: once the leaf is
 handed on and the residue dropped, each of them holds only `⊘`s and ends
 without a drop or a destructor run (`3.9:34` keeps a destructor-bearing value
-off the path). That ending is a consumption, the same one a `match` gives its
-scrutinee (§6.6). An untrackable path follows its closed
+off the path). That ending is a dead-remainder consumption, the same one a
+`match` gives its scrutinee (§6.6). An untrackable path follows its closed
 `Untrackable` fallback annotation below; it is not silently reclassified as an
 ordinary path after reduction. A by-reference or equality projection is not a
 value-context use and never fires this rule.
@@ -2752,14 +2752,17 @@ payload runs its destructor exactly once when its binding leaves scope"
 (`6.3:17`, `6.3:20`). The enum container itself — the tagged node whose
 payload `(D-Match)` has just handed to the `ℓi` — therefore ends here without a
 drop: no drop glue walks it and no destructor runs (an enum declares none, §3).
-This ending is the container's consumption. Apart from what a trap abandons
-(§6.12) and the pending operand temporaries RUE-2316 records, it is the one way an owned value ends other than by a drop (§6.11);
-§6.3's declared-linear destructure
-ends the containers on its path the same way. A statement that every owned
-value ends exactly once has to count both endings, consumptions as well as
-drops (the mechanization records a consumption as a `consume` event, RUE-2427).
-A `Copy` scrutinee was copied rather than moved and holds nothing owned, so its
-match consumes nothing. `if` is the two-armed boolean special case:
+Call this ending a dead-remainder consumption: what ends is the dead
+remainder, every member a `⊘`. It is narrower than the sense of "consume" used
+elsewhere here, the discharge of a value's obligation (§4.2, core:7:8), which a
+drop can also perform; a dead-remainder consumption is never a drop. Apart from
+what a trap abandons (§6.12) and the pending operand temporaries RUE-2316
+records, it is the one way an owned value ends other than by a drop (§6.11);
+§6.3's declared-linear destructure ends the containers on its path the same
+way. A statement that every owned value ends exactly once has to count both
+endings (the mechanization records a dead-remainder consumption as a `consume`
+event, RUE-2427). A `Copy` scrutinee was copied rather than moved and holds
+nothing owned, so its match ends no dead remainder. `if` is the two-armed boolean special case:
 
 ```
   ─────────────────────────────────────── (D-If-T)          ─────────────────────────────────────── (D-If-F)
@@ -3543,15 +3546,10 @@ neither claims anything about an uninhabited-parameter function such as
   a moved-out part before its `split`.
 
 - <a id="core:7:5"></a>**[core:7:5]** **No double-free.** Every stored value's destructor runs at most once. The
-  claim is about values, and a value can change places: a move or a `match`
-  binding hands it to a new owner. The argument below, by contrast, goes
-  place by place, showing that the place a value leaves can no longer reach
-  it. Those meet only if a value can be followed from place to place, and
-  §6.1's values carry no identity to follow it by, so read against §6 as
-  written the claim is only as strong as the place-wise argument (RUE-2412
-  owns that gap). The mechanization states it over values: it mints an
-  identity at each aggregate introduction and counts identities
-  (`03-metatheory.md`, "No double-free"). *Because:*
+  argument below goes place by place, and §6.1's values carry no identity to
+  follow a value across moves, so against §6 as written it is a place-wise
+  claim; RUE-2412 owns that gap. The mechanization states it per value, over
+  minted identities (`03-metatheory.md`, "No double-free"). *Because:*
   an ordinary move sets its consumed place to `MovedOut`, and the
   declared-linear rule transfers its selected leaf, applies each planned
   droppable residue drop exactly once in order, then sets `d ↦ MovedOut`/`⊘`;
