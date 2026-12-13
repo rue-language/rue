@@ -1,0 +1,54 @@
+module Dispatch;
+
+struct Parcel { contents: Buffer<u64>, route: Buffer<u64> }
+struct Shipment { ticket: u64, parcel: Parcel }
+capability Report { fn emit!(n: u64) }
+
+fn pack(ticket: u64, value: u64) -> Shipment {
+    // Allocate in reverse field order. The two buffers carry different data.
+    let mut route: Buffer<u64> = [];
+    route.push!(ticket + 1000);
+    let mut items: Buffer<u64> = [];
+    items.push!(value);
+    items.push!(ticket);
+    let parcel = Parcel { contents: move items, route: move route };
+    return Shipment { ticket: ticket, parcel: move parcel };
+}
+
+// Each command occupies two bytes. Ignore unknown tags and a final odd byte.
+// 0 value = pack, 1 index = dispatch, 2 index = cancel, 3 index = reroute.
+// Dispatch moves a shipment to a new slot. Rerouting replaces an earlier
+// dispatch with the oldest waiting shipment. Invalid indices abort.
+fn dispatch(borrow data: [u64]) -> Buffer<Shipment> {
+    let mut waiting: Buffer<Shipment> = [];
+    let mut sent: Buffer<Shipment> = [];
+    for i in 0..data.len() / 2 {
+        let command = data[2 * i];
+        let arg = data[2 * i + 1];
+        if command == 0 {
+            waiting.push!(pack(i, arg));
+        }
+        if command == 1 {
+            sent.push!(waiting.remove!(arg));
+        }
+        if command == 2 {
+            let cancelled = waiting.remove!(arg);
+        }
+        if command == 3 {
+            sent.set!(arg, waiting.remove!(0));
+        }
+    }
+    return move sent;
+}
+
+pub fn main!(borrow input: [u64], using report: Report) -> u64 {
+    let deliveries = dispatch(borrow input);
+    // The waiting queue has already died here.
+    for shipment in borrow deliveries {
+        report.emit!(shipment.ticket);
+        report.emit!(shipment.parcel.contents[0]);
+        report.emit!(shipment.parcel.contents[1]);
+        report.emit!(shipment.parcel.route[0]);
+    }
+    return deliveries.len();
+}

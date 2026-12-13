@@ -28,7 +28,10 @@ cmp examples/rank.bin "$work/rank.bin"
 "$work/ruec" build --kernel "choose=$work/rank.bin" \
     ../examples/tracks/midi.ruex ../examples/tracks/audition.ruex -o "$work/audition"
 sh proof/replay.sh --midi examples/rank.ruex "$work/rank.bin" "$work/audition"
+sh tests/memory.sh "$work/audition" "$PWD/proof/.lake/build/bin/rue-memory"
 (cd ../formal && lake build)
+sh proof/compare.sh
 cd ../..
 python3 -m design.native.audit "$work/ruec" --with-c
 python3 -m design.native.kernels "$work/ruec" "$work/choosec"
+python3 -m design.native.tests.ownership_trial "$work/ruec"

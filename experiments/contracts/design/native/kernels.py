@@ -267,6 +267,16 @@ def ranking(compiler, work):
         image[pos] ^= 1
         corrupt.write_bytes(image)
         verify(src, raw, corrupt, check_call=True, reject=True)
+    # Ensure the --midi entry point actually invokes the buffer checks.
+    # Change the trap target, stride, data pointer, removal call, length
+    # decrement and the ABI's result slot without touching the ranking leaf.
+    buffer_faults = (0x3D30, 0x3D37, 0x3D3F, 0x3D78, 0x3D94, 0x3809)
+    for pos in buffer_faults:
+        image = bytearray(linked.read_bytes())
+        image[pos] ^= 1
+        corrupt.write_bytes(image)
+        verify(src, raw, corrupt)
+        verify(src, raw, corrupt, check_call=True, reject=True)
     base = midi.EXAMPLE
     rows = list(midi.cases())
     count = len(rows)
@@ -286,6 +296,7 @@ def ranking(compiler, work):
     return {
         "rejected_caller_mutations": 6,
         "rejected_score_mutations": len(faults),
+        "rejected_buffer_mutations": len(buffer_faults),
         "rejected_wrong_field": bad_score,
         "rejected_layout_mutations": 7,
         "corpus": count,
