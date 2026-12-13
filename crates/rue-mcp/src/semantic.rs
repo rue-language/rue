@@ -1403,9 +1403,15 @@ pub(crate) fn select_by_name(
         Some((module, rest)) => (Some(format!("{module}.rue")), rest),
         None => (None, name),
     };
-    let (owner, member) = match rest.rsplit_once("::").or_else(|| rest.rsplit_once('.')) {
-        Some((owner, member)) => (Some(owner), member),
-        None => (None, rest),
+    // `Owner::member` selects methods and variants; `Owner.member` selects
+    // fields and variants. A field and a method may share a name, so the
+    // separator is what tells them apart.
+    let (owner, member, colons) = match rest.rsplit_once("::") {
+        Some((owner, member)) => (Some(owner), member, true),
+        None => match rest.rsplit_once('.') {
+            Some((owner, member)) => (Some(owner), member, false),
+            None => (None, rest, true),
+        },
     };
     // A module written exactly as a logical path wins over modules that
     // merely end with it (`main.rue` against `sub/main.rue`).
@@ -1423,12 +1429,13 @@ pub(crate) fn select_by_name(
             if exact_module {
                 &*id.module != module
             } else {
-                !id.module.ends_with(module)
+                !path_ends_with(&id.module, module)
             }
         }) {
             continue;
         }
-        if id.name.as_ref() == member && id.owner.as_deref() == owner {
+        if id.name.as_ref() == member && id.owner.as_deref() == owner && (colons || owner.is_none())
+        {
             candidates.push(ResolvedUseTarget::Definition(id.clone()));
         }
         if let Some(owner) = owner
@@ -1446,7 +1453,11 @@ pub(crate) fn select_by_name(
                 else {
                     continue;
                 };
-                if o == id && member_name(target, analysis).as_deref() == Some(member) {
+                let wanted_kind = !colons || matches!(target, ResolvedUseTarget::Variant { .. });
+                if o == id
+                    && wanted_kind
+                    && member_name(target, analysis).as_deref() == Some(member)
+                {
                     candidates.push(target.clone());
                 }
             }
@@ -1480,6 +1491,15 @@ pub(crate) fn select_by_name(
                 .collect::<Vec<_>>()
         ))),
     }
+}
+
+/// Whether `path` is `wanted` or ends with it at a path-component boundary
+/// (`sub/data.rue` ends with `data.rue`; `data.rue` does not end with `a.rue`).
+pub(crate) fn path_ends_with(path: &str, wanted: &str) -> bool {
+    path == wanted
+        || path
+            .strip_suffix(wanted)
+            .is_some_and(|rest| rest.ends_with(['/', '\\', '\0']))
 }
 
 fn target_is_std(target: &ResolvedUseTarget, analysis: &Analysis) -> bool {

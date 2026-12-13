@@ -626,8 +626,14 @@ def handle_tools_tests():
         edited, _ = program_call(process, "edit", {"root": root, "ops": [insert]})
         assert edited["changes"] == [{"handle": "Counter::reset", "change": "added"}]
         assert edited["behaviour"] == "may-change" and edited["newDiagnostics"] == []
+        # Nothing calls reset, so the compiler never type-checked it: loud, and no commit.
+        assert edited["unchecked"] == ["Counter::reset"], edited
         assert main.read_text(encoding="utf-8") == MAIN_RUE
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
+        refused, _ = program_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
+        assert refused["refused"] == "unchecked" and refused["detail"]["unchecked"] == ["Counter::reset"]
+        assert refused["detail"]["behaviour"] == "may-change"
+        assert main.read_text(encoding="utf-8") == MAIN_RUE
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnchecked": True})
         assert edited["committed"] is True
         text = main.read_text(encoding="utf-8")
         assert "        self.n + by\n    }\n\n    fn reset(borrow self) -> i32 {\n        0\n    }\n}" in text, text
@@ -636,7 +642,7 @@ def handle_tools_tests():
 
         # insert into a module appends with one blank line.
         extra = {"op": "insert", "module": "util.rue", "source": "pub fn extra() -> i32 { 3 }"}
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [extra], "commit": True})
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [extra], "commit": True, "allowUnchecked": True})
         assert edited["changes"] == [{"handle": "extra", "change": "added"}] and edited["committed"] is True
         assert util.read_text(encoding="utf-8") == UTIL_RUE + "\npub fn extra() -> i32 { 3 }\n"
 
@@ -1671,11 +1677,117 @@ def panic_response_test():
     process.stderr.read()
 
 
+def edit_case(process, files, ops, **extra):
+    """Run one edit against a throwaway program and return (result, root file text)."""
+    with tempfile.TemporaryDirectory() as directory:
+        for name, text in files.items():
+            path = pathlib.Path(directory) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode("utf-8"))
+        root = str(pathlib.Path(directory) / "main.rue")
+        arguments = {"root": root, "ops": ops}
+        arguments.update(extra)
+        result, _ = program_call(process, "edit", arguments)
+        return result, pathlib.Path(root).read_bytes().decode("utf-8")
+
+
+def edit_robustness_tests():
+    process = server()
+    commit = {"commit": True, "allowUnchecked": True}
+
+    # A snippet ending in a line comment must not swallow code after it.
+    two = "const A: i32 = 1; const B: i32 = 2;\n\nfn main() -> i32 {\n    A\n}\n"
+    result, text = edit_case(process, {"main.rue": two}, [
+        {"op": "replace", "handle": "A", "source": "const A: i32 = 1; // the A"}], **commit)
+    assert result["committed"] is True and "const B: i32 = 2;" in text, text
+    assert text.startswith("const A: i32 = 1; // the A\nconst B: i32 = 2;"), text
+    result, text = edit_case(process, {"main.rue": two}, [
+        {"op": "insert", "after": "A", "source": "const C: i32 = 3; // c"}], **commit)
+    assert "// c\nconst B: i32 = 2;" in text, text
+    # The receipt judges the files, not just the target: a lost neighbour is never "unchanged".
+    result, _ = edit_case(process, {"main.rue": two}, [
+        {"op": "replace", "handle": "A", "source": "const A: i32 = 1; // the A"}])
+    assert result["behaviour"] == "unchanged"
+
+    # Bare CR files: delete takes one declaration, not the rest of the file.
+    cr = "fn main() -> i32 { 0 }\r\rfn h() -> i32 { 1 }\r// about k\rfn k() -> i32 { 2 }\r\rfn z() -> i32 { 3 }\r"
+    result, text = edit_case(process, {"main.rue": cr}, [{"op": "delete", "handle": "h"}], **commit)
+    assert text == "fn main() -> i32 { 0 }\r// about k\rfn k() -> i32 { 2 }\r\rfn z() -> i32 { 3 }\r", repr(text)
+
+    # CRLF and tabs are kept for inserted text.
+    crlf = "struct S {\r\n\tn: i32,\r\n\r\n\tfn a(borrow self) -> i32 {\r\n\t\t1\r\n\t}\r\n}\r\n\r\nfn main() -> i32 {\r\n\tlet s = S { n: 1 };\r\n\ts.a()\r\n}\r\n"
+    result, text = edit_case(process, {"main.rue": crlf}, [
+        {"op": "insert", "after": "S::a", "source": "fn b(borrow self) -> i32 {\n    2\n}"}], **commit)
+    assert "\t}\r\n\r\n\tfn b(borrow self) -> i32 {\r\n\t\t2\r\n\t}\r\n}" in text, repr(text)
+    assert "\r\n" not in text.replace("\r\n", "") and "\n" not in text.replace("\r\n", "")
+
+    # Deleting one of two declarations on a line leaves no leading space.
+    result, text = edit_case(process, {"main.rue": "fn h() -> i32 { 1 } fn k() -> i32 { 2 }\n\nfn main() -> i32 { 0 }\n"},
+                             [{"op": "delete", "handle": "h"}], **commit)
+    assert text.startswith("fn k()"), repr(text)
+    # A BOM stays when the first declaration and its comment go.
+    result, text = edit_case(process, {"main.rue": "\ufeff// doc\nfn h() -> i32 { 1 }\n\nfn main() -> i32 { 0 }\n"},
+                             [{"op": "delete", "handle": "h"}], **commit)
+    assert text == "\ufefffn main() -> i32 { 0 }\n", repr(text)
+    # Deleting the last declaration while appending one is not an overlap.
+    result, text = edit_case(process, {"main.rue": "fn main() -> i32 { 0 }\n\nfn h() -> i32 { 1 }\n"}, [
+        {"op": "delete", "handle": "h"}, {"op": "insert", "module": "main.rue", "source": "fn z() -> i32 { 1 }"}], **commit)
+    assert text == "fn main() -> i32 { 0 }\n\nfn z() -> i32 { 1 }\n", repr(text)
+
+    # Module names match whole path components.
+    result, _ = edit_case(process, {"main.rue": "const data = @import(\"data.rue\");\n\nfn main() -> i32 { data.f() }\n", "data.rue": "pub fn f() -> i32 { 0 }\n"},
+                          [{"op": "insert", "module": "a.rue", "source": "pub fn g() -> i32 { 1 }"}])
+    assert result["refused"] == "not-found", result
+
+    # delete consults the unverified sites like rename does.
+    broken = "fn broken() -> i32 { true }\n\nfn helper() -> i32 { 1 }\n\nfn main() -> i32 {\n    helper() + broken()\n}\n"
+    result, _ = edit_case(process, {"main.rue": broken}, [{"op": "delete", "handle": "helper"}], **commit)
+    assert result["refused"] == "unverified-sites", result
+    result, text = edit_case(process, {"main.rue": "fn helper() -> i32 { 1 }\n\nfn old() -> i32 { helper() + 1 }\n\nfn main() -> i32 { 0 }\n"},
+                             [{"op": "delete", "handle": "helper"}])
+    assert result["refused"] == "unverified-sites", result
+    result, _ = edit_case(process, {"main.rue": "fn helper() -> i32 { 1 }\n\nfn old() -> i32 { helper() + 1 }\n\nfn main() -> i32 { 0 }\n"},
+                          [{"op": "delete", "handle": "helper"}], unverified="skip")
+    assert "refused" not in result, result
+
+    # An edited function no root reaches is reported, and refuses commit.
+    spare = "fn main() -> i32 {\n    0\n}\n\nfn spare() -> i32 { 1 }\n"
+    result, text = edit_case(process, {"main.rue": spare}, [
+        {"op": "replace-body", "handle": "spare", "body": "{ undefined_fn(true) }"}], commit=True)
+    assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["spare"], result
+    assert text == spare
+
+    # A field and a method with one name: `.` is the field, `::` the method.
+    both = "struct Box {\n    len: i32,\n\n    fn len(borrow self) -> i32 { self.len }\n}\n\nfn main() -> i32 {\n    let b = Box { len: 3 };\n    b.len()\n}\n"
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text(both, encoding="utf-8")
+        outline, _ = program_call(process, "outline", {"root": str(root)})
+        rows = {row[0]: row[1] for modules in outline["modules"].values() for row in modules}
+        assert rows["Box.len"] == "field" and rows["Box::len"] == "method", rows
+        shown, _ = program_call(process, "show", {"root": str(root), "handles": ["Box.len", "Box::len"]})
+        assert [entry["kind"] for entry in shown["declarations"]] == ["field", "method"]
+        assert outline.get("warning") is None
+    # Programs with compile errors say their counts are incomplete.
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text(broken, encoding="utf-8")
+        outline, _ = program_call(process, "outline", {"root": str(root), "references": True})
+        assert "compile errors" in outline["warning"]
+    # edit is destructive and not idempotent.
+    send(process, request("tools", "tools/list"))
+    tools = receive_id(process, "tools")["result"]["tools"]
+    annotations = next(tool for tool in tools if tool["name"] == "edit")["annotations"]
+    assert annotations["destructiveHint"] is True and annotations["idempotentHint"] is False
+    close(process)
+
+
 def main():
     protocol_and_real_producer_tests()
     program_tool_tests()
     panic_response_test()
     handle_tools_tests()
+    edit_robustness_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()
 

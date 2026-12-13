@@ -923,6 +923,13 @@ pub(crate) fn check_and_apply(
             )
             .with(json!({"newDiagnostics": new_diagnostics, "diff": diffs})));
         }
+        if !not_checked.is_empty() && !allow_unchecked {
+            return Err(Refusal::new(
+                "unchecked",
+                "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnchecked: true to write them anyway",
+            )
+            .with(json!({"unchecked": not_checked, "diff": diffs})));
+        }
         for (physical, original, _) in &edited {
             let current = std::fs::read_to_string(physical)
                 .map_err(|error| Refusal::new("io", error.to_string()))?;
