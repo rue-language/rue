@@ -3,11 +3,11 @@ import Std
 /-!
 Executable judgments for Rue's design experiment.
 
-The importer supplies an interval and any facts known about a pair of values at
-a use site. The arithmetic theorems quantify over values satisfying that evidence.
-Similarly, the graph theorems assume that the importer lists every call and
-output in its source function. Neither the source importer nor its completeness
-is proved here.
+The rule library is shared by two clients. Certification computes
+obligations and effects from the typed program. PolicyWire separately
+tests statements emitted by a frontend. Arithmetic results quantify over
+values satisfying the incoming facts. Facts verifies branch transfers,
+and Authority connects graph traversal to concrete call and output sites.
 -/
 
 namespace RuePolicy

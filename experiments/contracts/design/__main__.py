@@ -13,7 +13,7 @@ from .compiler import Error, Workspace
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "plan", "build", "run", "verify"])
+    parser.add_argument("command", choices=["check", "plan", "build", "run", "verify", "explain"])
     parser.add_argument("files", type=Path, nargs="+", help="modules in dependency order")
     parser.add_argument("--provide", action="append", default=[], metavar="CAP=FUNCTION")
     parser.add_argument(
@@ -22,7 +22,7 @@ def main():
     parser.add_argument(
         "--lean",
         action="store_true",
-        help="also check ownership and policy in Lean and compare run traces",
+        help="also derive and check plan obligations in Lean and compare run traces",
     )
     parser.add_argument(
         "--against", type=Path, help="independent Rue stream specification for verify"
@@ -46,15 +46,18 @@ def main():
         answer = bridge.verify(pair, args.against)
         print(json.dumps(answer, indent=2))
         return 0 if answer["status"] == "equal" else 1
+    if args.command == "explain":
+        print(json.dumps(bridge.validate(pair), indent=2))
+        return 0
     if args.lean:
-        bridge.validate(pair)
+        report = bridge.validate(pair)
     if args.command == "check":
         print(
             json.dumps(
                 {
                     "interfaces": ws.interfaces,
                     "lean": args.lean,
-                    "obligations": len(policy["obligations"]),
+                    "obligations": len((report if args.lean else policy)["obligations"]),
                 },
                 indent=2,
             )

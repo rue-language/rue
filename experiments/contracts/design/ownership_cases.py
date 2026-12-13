@@ -1,6 +1,6 @@
 """Bypass the Rue frontend and try to fool the Lean ownership checker.
 
-Run after building design/formal's rue-check target. Each case is an
+Run after building design/formal's rue-ownership target. Each case is an
 instruction plan, including plans the frontend cannot produce. The small
 branch matrix computes the expected verdict by enumerating actual paths.
 Use --matrix for a larger independent alias and loop stress test.
@@ -450,7 +450,7 @@ def loan_matrix():
 
 
 def replay(tests=None):
-    checker = Path(__file__).parent / "formal/.lake/build/bin/rue-check"
+    checker = Path(__file__).parent / "formal/.lake/build/bin/rue-ownership"
     tests = list(cases() if tests is None else tests)
     data = "".join(json.dumps(program) + "\n" for _, _, program in tests)
     output = subprocess.run(

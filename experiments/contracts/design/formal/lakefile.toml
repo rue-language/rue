@@ -1,9 +1,9 @@
 name = "rue-design"
-defaultTargets = ["Design", "rue-run", "rue-check", "rue-policy", "rue-sensor"]
+defaultTargets = ["Design", "rue-run", "rue-check", "rue-ownership", "rue-policy", "rue-sensor"]
 
 [[lean_lib]]
 name = "Design"
-roots = ["Machine", "Wire", "Ownership", "Rules", "Sensor", "Echo", "OwnershipCheck", "EchoCheck", "Collections", "Traversal", "Handoff", "Enums", "Payload"]
+roots = ["Machine", "Wire", "Ownership", "Rules", "Sensor", "Echo", "OwnershipCheck", "EchoCheck", "Collections", "Traversal", "Handoff", "Enums", "Payload", "Arithmetic", "Authority", "Derive", "Facts", "IndexSafety", "Certification", "Divisor"]
 
 [[lean_exe]]
 name = "rue-run"
@@ -20,3 +20,7 @@ root = "Policy"
 [[lean_exe]]
 name = "rue-sensor"
 root = "Sensor"
+
+[[lean_exe]]
+name = "rue-ownership"
+root = "CheckOwnership"

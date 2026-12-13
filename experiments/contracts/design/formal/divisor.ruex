@@ -1,0 +1,8 @@
+module Range;
+type Nonzero = u64 where 1 <= self <= 10;
+enum Divisor { Value(Nonzero) }
+pub fn main() -> u64 no_panic {
+    match Divisor::Value(2) {
+        Divisor::Value(n) => { return 10 / n; }
+    }
+}

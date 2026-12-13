@@ -37,11 +37,35 @@ def request(tool, rows):
             yield json.loads(line)
 
 
+def checked(plan):
+    """Certify the same typed instructions that the model executes."""
+    (report,) = request("check", [plan])
+    if report.get("ok") is not True:
+        raise Error(f"Lean rejected plan: {report.get('error')}")
+    # Fail closed if the user still has an old ownership-only rue-check binary.
+    if not all(isinstance(report.get(k), list) for k in ("functions", "obligations")):
+        raise Error("missing derivation, rebuild design/formal")
+    return report
+
+
+def derive(plan):
+    return checked(plan)["obligations"]
+
+
 def validate(pair):
-    for tool, row in zip(("check", "policy"), pair):
-        (answer,) = request(tool, [row])
-        if answer.get("ok") is not True:
-            raise Error(f"Lean rejected {tool}: {answer}")
+    plan, policy = pair
+    report = checked(plan)
+    # Keep the independent frontend rule tests. These numbers are never
+    # inputs to certification. Declaration and effect summaries must agree.
+    (answer,) = request("policy", [policy])
+    if answer.get("ok") is not True:
+        raise Error(f"Lean rejected policy: {answer}")
+    # Compare JSON with distinct representations for booleans and numbers.
+    if json.dumps(report["functions"], sort_keys=True) != json.dumps(
+        policy["functions"], sort_keys=True
+    ):
+        raise Error("frontend policy differs from the verified declarations, calls or effects")
+    return report
 
 
 def model(plan, rows):
