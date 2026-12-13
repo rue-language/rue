@@ -25,12 +25,14 @@ the structure-build time.
 
 A trivia-only table is the narrowest form of ADR-0099's fallback: it keeps
 neither tokens nor nodes. It is the cheapest structure measured, at 2.0 ms of
-build time and about 2.4 MiB of peak.
+build time and about 2.4 MiB of peak. That figure excludes what its
+consumers must pay: a tool needs tokens and nodes, so it re-lexes (3.9 ms for
+all of Lattice) and re-parses on demand, and that cost was not measured.
 
 Every structure-building mode still raises peak memory reproducibly. That
 needs a maintainer ruling under ADR-0071 section 4 whatever the time
-verdict. The parser instrumentation also costs 0.1 to 0.2 ms of grammar time
-with the feature off (3.6 to 6.3% of grammar time across the workloads).
+verdict. The parser instrumentation also costs +0.1 to +0.2 ms of grammar
+time with the feature off (at 0.1 ms resolution, roughly 4 to 6%).
 Whether that is acceptable, or must compile out, is a second question for
 the maintainers.
 
@@ -51,8 +53,9 @@ After the grammar runs, one stack pass folds the records into an arena.
 The fold fails closed. If two sibling records overlap, or the file has too
 many tokens to index beside the packed node/token tag bit, nothing is
 retained and the parser's completion event counts a
-`syntax_build_failures`. Every Lattice compile recorded zero in every mode,
-and the round-trip test fails on any source whose structure was dropped.
+`syntax_build_failures`. One Lattice compile per mode recorded zero (the
+per-mode sums are in the JSON), and the round-trip test fails on any source
+whose structure was dropped.
 
 The token layer is the lexer's lossless partition (RUE-2124), generalised to
 `rue_lexer::lossless_fragments`, which validates the spans it is given.
@@ -104,9 +107,19 @@ The test fails if:
 
 - any repository source has no structure;
 - any directory cannot be read;
-- the corpus shrinks below 1,962 files or 9,303 case sources;
-- more than the current 7 case sources have no AST. Those 7 are rejected by
-  the nesting pre-scan before the grammar runs.
+- the corpus falls below `MIN_REPOSITORY_SOURCES` (1,900) files or
+  `MIN_CASE_SOURCES` (9,000) case sources. These floors leave slack below
+  today's counts so that deleting a file does not fail an unrelated change;
+- more than `MAX_NESTING_REJECTED_CASES` (7) case sources have no AST. Those
+  are rejected by the nesting pre-scan before the grammar runs.
+
+Each failure message names the constant to change.
+
+For the wide tree, the test also walks the tree and checks that the parser's
+records nest. For the shared-text modes (both compact layouts and
+trivia-only), writing back proves only that the stored token and gap
+boundaries tile the source text in order. It would not catch a trivia piece
+given the wrong kind, or a wrong token tag.
 
 ## Method
 
@@ -149,7 +162,10 @@ The `rue-branch-env` patch, verbatim:
    `performance/scaling.toml`, changing only `target`. That covers the whole
    `fresh_source_to_native_v1` boundary at `-O3` for five workloads at every
    worker row. It ran in four rounds; each round runs every variant in turn,
-   3 samples each. Deltas are taken within a round against `off` (the same
+   3 samples each, in the same fixed order every round (trunk, off,
+   side-table, tree, side-table-compact, tree-compact, trivia-only). Order
+   effects are therefore not controlled here; the peak-memory experiment
+   below rotates the order. Deltas are taken within a round against `off` (the same
    binary with nothing built) and then summarised as the median of the four
    round deltas, with their range.
 2. **Retired instructions, peak footprint and output SHA-256.**
@@ -178,10 +194,11 @@ deltas against `off` are used throughout.
 
 **Correctness.**
 
-- **Executables:** byte-identical SHA-256 across all seven variants, in every
-  run of every instrument, for all five workloads. Instrument 2 hashed them
-  itself; the scaling runner recorded and verified `output_sha256` per
-  sample.
+- **Executables:** byte-identical SHA-256 across all seven variants, for all
+  five workloads, in the two instruments that hash the output. Instrument 2
+  hashed them itself, and the scaling runner recorded and verified
+  `output_sha256` per sample; so did the peak-memory experiment below. The
+  span and allocation runs do not record an output hash.
 - **Work counters:** the `compiler_work` digest is the same for all seven
   variants and both runs of every workload in instrument 4, and for every
   one-worker sample in the runner.
@@ -226,9 +243,16 @@ Notes on the table:
 - **Retained** is the sum of `syntax_retained_bytes` over the 165 files, by
   capacity. Compact modes exclude the shared source, which the snapshot
   already owns.
-- **Peak footprint** comes from `time -l`. There, trunk sits 2.28 MiB below
-  `off`. In the runner's peak RSS, trunk sits 0.32 MiB above `off`. That
-  spread is the noise floor of the two memory instruments.
+- **Peak footprint** comes from `time -l`. At one worker, `off` and trunk
+  differ by up to 3.1 MiB depending on the binary and instrument:
+  - `time -l` with the committed binary: `off` is 2.28 MiB above trunk.
+  - The runner with the environment-patched binary: `off` is 0.32 MiB below
+    trunk.
+  - The peak-memory experiment: the committed binary in `off` is +3.1 MiB
+    above trunk, the environment-patched binary −0.3 MiB.
+
+  These are one-worker figures. Differences of a few MiB between builds are
+  not attributable to the source; see the peak-memory experiment.
 
 ### What the band contains, and the cost both ways
 
@@ -258,8 +282,9 @@ Locally, lex and parse is 8.8 ms on trunk and 13.0 ms with the tree.
 | Harbor | 2.8 → 2.9 |
 | Lattice | 3.5 → 3.7 |
 
-That is +0.1 to +0.2 ms, or 3.6 to 6.3% of grammar time and 0 to 5% of
-parser time. Over the same runs, `off` retires 0.2 to 12.7 million *fewer*
+That is +0.1 to +0.2 ms at the spans' 0.1 ms resolution, roughly 4 to 6% of
+grammar time and up to 5% of parser time. Grammar time rises another 0.1 ms
+with the tree on, from recording the nodes. Over the same runs, `off` retires 0.2 to 12.7 million *fewer*
 instructions than trunk. The cause of a slower grammar with fewer retired
 instructions was not isolated. In the band, `off` is within 0.4 ms of trunk
 in three of four rounds; the trunk − `off` row above has a median of
@@ -352,12 +377,58 @@ At automatic workers (10 here), Lattice's paired parse-band deltas are:
 | side-table | +2.87 ms |
 | trivia-only | +2.40 ms |
 
-Lattice's peak RSS at two or more workers is bimodal: individual samples
-fall near 445 MiB or near 475 MiB, for trunk and branch alike, including
-trunk in the earlier run. Automatic-worker peak deltas on Lattice are
-therefore not readable at this precision. Use the one-worker figures. The
-smaller programs are not bimodal; their automatic-worker tree deltas are
-+5.03 to +9.37 MiB (medians of the paired round deltas).
+### Peak memory at two or more workers
+
+In the four-round run, every multi-worker Lattice sample from the
+environment-patched binary sat at 462 to 490 MiB in every mode, `off`
+included. Trunk sat mostly at 438 to 451 MiB, with occasional samples near
+466 to 478 MiB. Paired `off` − trunk was therefore +23 to +29 MiB at 4, 8
+and automatic workers. That is larger than the tree's own one-worker rise,
+and Gazette and Harbor showed nothing like it.
+
+A follow-up experiment found the cause. It used Lattice only, every worker
+row, and 6 rounds of 4 samples per variant, with the variant order rotated
+each round. Variants:
+
+- **trunk.**
+- **committed-off:** the committed branch binary, whose default is `off`.
+- **env-off:** the environment-patched binary from the four-round run, set
+  to `off`.
+- **old-env-off:** the earlier environment-patched build from `d388a84c9`.
+
+| Workers | trunk | committed-off | env-off | old-env-off |
+| --- | --- | --- | --- | --- |
+| one | 451.8 (0/24) | 454.9 (1/24) | 451.5 (0/24) | 453.7 (0/24) |
+| two | 442.1 (4/24) | 445.7 (0/24) | 466.0 (24/24) | 438.9 (2/24) |
+| four | 443.3 (5/24) | 446.3 (0/24) | 468.1 (24/24) | 443.5 (6/24) |
+| eight | 448.5 (4/24) | 451.1 (0/24) | 473.2 (24/24) | 446.4 (1/24) |
+| automatic | 447.4 (1/24) | 452.2 (0/24) | 472.7 (24/24) | 449.4 (3/24) |
+
+Each cell is the median peak RSS in MiB, with the count of samples above 458
+MiB in brackets. Every sample produced the same output executable. The
+one-worker work digests were identical within each variant. At two or more
+workers every sample's digest differs, because those counters depend on
+scheduling, as the runner documents.
+
+The high band is a property of that one environment-patched build, not of
+`off` mode:
+
+- The committed binary has the same source minus one driver line. Run in
+  `off`, it never entered the high band at two or more workers (0 of 96).
+- The older environment-patched build entered it about as often as trunk:
+  12 of 96 samples, against trunk's 14.
+
+Multi-worker peak RSS on this machine is therefore build-dependent:
+
+- one build can sit about 25 MiB higher in every sample;
+- among builds that do not, medians still spread from −3.2 to +4.8 MiB
+  around trunk.
+
+So multi-worker Lattice peak deltas against trunk from the four-round run
+are not attributable to the source. The within-binary deltas in that run
+(each mode against `off`) compare samples that all sit in the same band. On
+the smaller programs, the four-round run's automatic-worker tree deltas
+against `off` are +5.03 to +9.37 MiB.
 
 ### Retained-charge accounting
 
@@ -417,7 +488,11 @@ retained-byte budget. That was not measured.
 - **Invalidation:** per file, the same as the parse. The mode is immutable
   session configuration, and a staged discovery parse is reused only under
   the same mode.
-- **Whole-program scan or peer computation path:** neither.
+- **Whole-program scan or peer computation path:** neither for the tree,
+  side tables or compact layouts. For trivia-only, `TriviaOnlyTable::write_text`
+  re-lexes the shared source outside the parse query to recover tokens. That
+  is a second lexing path, and any tool built on trivia-only would add
+  re-lexing and re-parsing on demand.
 - **Adversarial shapes:**
   - comment-heavy and whitespace-heavy files;
   - long left-deep operator chains: one node per operator. The write-back
@@ -428,6 +503,8 @@ retained-byte budget. That was not measured.
 - **Expected effects:** cold, warm edit, memory and codegen, as in the
   tables above. Warm-edit cost is the edited file's share, by per-file
   ownership; it was not measured. Codegen: none.
+  For trivia-only, add the consumer's on-demand re-lex (3.9 ms on Lattice
+  if every file is re-lexed) and re-parse, which were not measured.
 
 ## Findings for the maintainers
 
@@ -453,5 +530,11 @@ retained-byte budget. That was not measured.
 - **Corpus completeness.** The round-trip corpus is a hand-maintained list
   of filegroups. The test enforces floors, not completeness; this run
   covered all 1,962 repository files.
+- **Build-dependent peak memory.** One build of identical source sat about
+  25 MiB higher at two or more workers in every sample, and builds also
+  differ by a few MiB at one worker. Why was not isolated. Small multi-worker
+  peak deltas against trunk need several builds to read.
+- **Trivia-only consumers.** The cost of re-lexing and re-parsing for a
+  consumer of the trivia-only table was not measured.
 - **Raw runner data.** The raw run objects (about 2.5 MB each) are kept
   locally. The JSON lists their SHA-256 digests and every extracted sample.

@@ -4375,6 +4375,7 @@ fn Wrap(comptime T: type) -> type {
             SyntaxMode::Tree,
             SyntaxMode::CompactSideTable,
             SyntaxMode::CompactTree,
+            SyntaxMode::TriviaOnly,
         ] {
             let module = parse(mode);
             let syntax = module.ast().syntax.retained_charge();
