@@ -62,12 +62,43 @@ fn asm_match!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, tail
 
 fn asm_statement!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
     if e.op == 22 { return asm_buffer!(borrow out, borrow db, frame, e); }
-    let action = if e.op >= 23 { asm_mutate!(borrow out, borrow db, frame, e) } else {
-        let value = if e.op == 20 { asm_expr!(borrow out, borrow db, frame, e.y, 0) } else {
-            asm_arguments!(borrow out, borrow db, frame, e.y)
+    let mutate = if e.op == 23 { 1 } else { if e.op == 24 { 1 } else { 0 } };
+    let action = if mutate == 1 { asm_mutate!(borrow out, borrow db, frame, e) } else {
+        // Initializers and assignments both store a fully evaluated value.
+        let value = if e.op == 21 { asm_arguments!(borrow out, borrow db, frame, e.y) } else {
+            asm_expr!(borrow out, borrow db, frame, e.y, 0)
         };
         asm_bind!(borrow out, borrow db, frame, e.x)
     };
+    asm_expr!(borrow out, borrow db, frame, e.z, tail)
+}
+
+// Snapshot both endpoints once. Keep the index in its lexical slot
+// and the exclusive bound on the stack, live across any nested calls.
+fn asm_for!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, tail:u64)->u64 {
+    let e = db[id];
+    let slot = db[e.x];
+    let place = asm_place(borrow db, frame, e.x);
+    let start = asm_expr!(borrow out, borrow db, frame, slot.z, 0);
+    let init = asm_store!(borrow out, place, 1);
+    let bound = asm_expr!(borrow out, borrow db, frame, slot.other, 0);
+    out.write!(".Lfor_");
+    let begin = asm_label!(borrow out, frame, id);
+    out.write!(":\nmovq ");
+    let read = asm_address!(borrow out, place, 0);
+    out.write!(",%rax\ncmpq (%rsp),%rax\njae .Ldone_");
+    let stop = asm_label!(borrow out, frame, id);
+    out.write!("\n");
+    let body = asm_expr!(borrow out, borrow db, frame, e.y, 0);
+    // The body ends in a dummy word. The index is strictly below the
+    // bound here, so even the largest exclusive bound permits increment.
+    out.write!("popq %rax\nincq ");
+    let step = asm_address!(borrow out, place, 0);
+    out.write!("\njmp .Lfor_");
+    let repeat = asm_label!(borrow out, frame, id);
+    out.write!("\n.Ldone_");
+    let end = asm_label!(borrow out, frame, id);
+    out.write!(":\naddq $8,%rsp\n");
     asm_expr!(borrow out, borrow db, frame, e.z, tail)
 }
 
@@ -79,5 +110,8 @@ fn asm_expr!(borrow out:Console, borrow db:[Node], frame:AsmFrame, id:u64, tail:
     if e.op <= 24 { return asm_statement!(borrow out, borrow db, frame, e, tail); }
     if e.op <= 29 { return asm_sequence!(borrow out, borrow db, frame, id); }
     if e.op <= 32 { return asm_output!(borrow out, borrow db, frame, id, tail); }
+    if e.op == 33 { return asm_cast!(borrow out, borrow db, frame, e, tail); }
+    if e.op == 34 { return asm_statement!(borrow out, borrow db, frame, e, tail); }
+    if e.op == 35 { return asm_for!(borrow out, borrow db, frame, id, tail); }
     asm_binary!(borrow out, borrow db, frame, e)
 }

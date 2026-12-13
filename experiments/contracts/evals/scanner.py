@@ -36,10 +36,11 @@ fn main!(borrow out: Console, borrow source: [u64]) -> u64 no_panic {
     }
 }
 """
-PAIRS = {b"->": 259, b"==": 260, b"!=": 261, b"<=": 262, b">=": 263, b"=>": 264}
+PAIRS = {b"->": 259, b"==": 260, b"!=": 261, b"<=": 262, b">=": 263, b"=>": 264,
+         b"&&": 265, b"||": 266, b"..": 267}
 SINGLE = b"[]{}(),;:<>.+-*/%=!|?"
 TOKEN = re.compile(rb'(?P<skip>[ \t\r\n]+|//[^\n]*)|(?P<word>[a-zA-Z_]\w*)|(?P<number>\d+)'
-                   rb'|(?P<pair>->|==|!=|<=|>=|=>)|(?P<quote>")|(?P<single>.)')
+                   rb'|(?P<pair>->|==|!=|<=|>=|=>|&&|\|\||\.\.)|(?P<quote>")|(?P<single>.)')
 SPECIAL = re.compile(rb'["\\]|[^\x20-\x7e]')
 
 

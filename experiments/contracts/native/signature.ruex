@@ -7,7 +7,7 @@
 // 116 expected ': u64' on a field      117 expected a comma between members
 // 118 invalid variant payload type     119 expected ')' after payload
 // 120 expected comparison              121 expected decimal u64 in range
-// 122 != needs zero or u64 maximum     123 empty contract interval
+// 122 != needs zero or type maximum     123 empty contract interval
 // 124 invalid generic parameter        125 unused generic parameter
 // 126 invalid parameter name           127 duplicate parameter
 // 128 expected ':' after parameter     129 expected comma after parameter
@@ -15,7 +15,7 @@
 // 132 bang needs Console or inout      133 inout needs bang
 // 134 invalid main parameter list      135 main must return u64
 // 136 unexpected contract token        137 requires after ensures
-// 138 requires needs a u64 parameter   139 ensures needs a u64 result
+// 138 requires needs unsigned input    139 ensures needs unsigned result
 // 140 expected result after ensures    141 expected a borrowed slice
 // 142 duplicate length guarantee       143 expected .len() after slice
 
@@ -25,7 +25,8 @@
 fn sig_value(borrow source: [u64], borrow tokens: [Token], borrow db: [Node],
              at: u64, generic: u64) -> u64 {
     if kind(borrow tokens, at) != 256 { return 10000001; }
-    if word(borrow source, borrow tokens, at) == 7681588 { return 0; } // u64
+    let scalar = scalar_type(word(borrow source, borrow tokens, at));
+    if scalar != 10000001 { return scalar; }
     let same = if generic == 0 { 0 } else { identical(borrow source, borrow tokens, generic, at) };
     if same == 1 { return 10000000; }
     let id = lookup(borrow source, borrow tokens, borrow db, at);
@@ -58,7 +59,7 @@ fn sig_narrow!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<No
     if number.ok == 0 { return invalid!(inout db, at + 1, 121); }
     let v = number.value;
     let op = if cmp != 261 { cmp } else {
-        if v == 0 { 62 } else { if v == 18446744073709551615 { 60 } else { 261 } }
+        if v == 0 { 62 } else { if v == scalar_max(db[id].ty) { 60 } else { 261 } }
     };
     if op == 261 { return invalid!(inout db, at, 122); }
     let max = 18446744073709551615;
@@ -99,7 +100,7 @@ fn sig_variant!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<N
         return sig_empty_variant!(inout db, at);
     }
     let ty = sig_value(borrow source, borrow tokens, borrow db, at + 2, 0);
-    if ty == 10000001 { return invalid!(inout db, at + 2, 118); }
+    if ty >= 10000000 { return invalid!(inout db, at + 2, 118); }
     let record = if ty == 0 { 1 } else { db[ty].op };
     if record != 1 { return invalid!(inout db, at + 2, 118); }
     let slot = append!(inout db, node(5, at, 0, 0, 0, ty));
@@ -166,6 +167,10 @@ fn sig_add_param(f: Node, ty: u64) -> Node {
     full_node(3, f.at, f.x, f.y + 1, 0, f.ty, f.lo, f.hi, flags, f.extra, f.other, 0)
 }
 
+fn sig_param(f: Node, name: u64, ty: u64) -> Node {
+    full_node(6, name, sig_last(f), 0, 0, ty, 0, scalar_max(ty), 0, 0, 0, 0)
+}
+
 fn sig_params!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                id: u64, at: u64, end: u64, needs_generic: u64) -> u64 {
     let f = db[id];
@@ -184,7 +189,7 @@ fn sig_params!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<No
     let stop = name + if mode == 0 { 3 } else { if mode == 1 { 5 } else { 6 } };
     let next = if stop == end { end } else { if kind(borrow tokens, stop) == 44 { stop + 1 } else { 0 } };
     if next == 0 { return invalid!(inout db, stop, 129); }
-    db.push!(node(6, name, sig_last(f), 0, 0, ty));
+    db.push!(sig_param(f, name, ty));
     db.set!(id, sig_add_param(f, ty));
     let remaining = if ty == 10000000 { 0 } else { needs_generic };
     sig_params!(borrow source, borrow tokens, inout db, id, next, end, remaining)
@@ -210,6 +215,7 @@ fn sig_after_console!(borrow source: [u64], borrow tokens: [Token], inout db: Bu
 fn sig_length!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                id: u64, at: u64) -> u64 {
     let f = db[id];
+    if f.ty != 0 { return invalid!(inout db, at, 139); }
     let slot = binding(borrow source, borrow tokens, borrow db, sig_last(f), at);
     if slot == 0 { return invalid!(inout db, at, 141); }
     if db[slot].ty < 100000000 { return invalid!(inout db, at, 141); }
@@ -228,14 +234,14 @@ fn sig_requires!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<
     let scope = sig_last(db[id]);
     let slot = binding(borrow source, borrow tokens, borrow db, scope, at + 1);
     if slot == 0 { return invalid!(inout db, at + 1, 138); }
-    if db[slot].ty != 0 { return invalid!(inout db, at + 1, 138); }
+    if unsigned_type(db[slot].ty) == 0 { return invalid!(inout db, at + 1, 138); }
     if sig_narrow!(borrow source, borrow tokens, inout db, slot, at + 2) == 0 { return 0; }
     at + 4
 }
 
 fn sig_ensures!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                 id: u64, at: u64) -> u64 {
-    if db[id].ty != 0 { return invalid!(inout db, at, 139); }
+    if unsigned_type(db[id].ty) == 0 { return invalid!(inout db, at, 139); }
     if word(borrow source, borrow tokens, at + 1) != 125780054338676 {
         return invalid!(inout db, at + 1, 140);
     }
@@ -299,7 +305,7 @@ fn sig_function!(borrow source: [u64], borrow tokens: [Token], borrow pairs: [u6
     let start = sig_after_console!(borrow source, borrow tokens, inout db, d.params + 1, arrow - 1, cap);
     if start == 0 { return 0; }
     let flags = bang + 2 * safe + if generic == 0 { 0 } else { 4 };
-    let header = full_node(3, d.name, db.len(), 0, 0, output, 0, 18446744073709551615, flags, cap, generic, 0);
+    let header = full_node(3, d.name, db.len(), 0, 0, output, 0, scalar_max(output), flags, cap, generic, 0);
     db.set!(id, header);
     if sig_params!(borrow source, borrow tokens, inout db, id, start, arrow - 1, generic) == 0 { return 0; }
     if sig_function_rules!(inout db, id, bang) == 0 { return 0; }

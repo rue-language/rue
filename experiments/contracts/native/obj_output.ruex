@@ -3,7 +3,7 @@
 fn obj_decode!(inout data:Buffer<u64>, borrow source:[u64], i:u64, end:u64)->u64 {
     if i >= end { return 0; }
     if source[i] == 92 {
-        data.push!(asm_escaped(source[i + 1]));
+        data.push!(lex_unescape(source[i + 1]));
         obj_decode!(inout data, borrow source, i + 2, end)
     } else {
         data.push!(source[i]);

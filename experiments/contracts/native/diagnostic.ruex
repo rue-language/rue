@@ -45,13 +45,14 @@ fn diagnostic_100!(borrow out:Console, code:u64)->u64 no_panic {
     let e117 = if code == 117 { out.write!("expected a comma between members"); 1 } else { 0 };
     let e118 = if code == 118 { out.write!("invalid variant payload type"); 1 } else { 0 };
     let e119 = if code == 119 { out.write!("expected ')' after payload"); 1 } else { 0 };
+    let e109 = if code == 109 { out.write!("unsupported in the executable scalar and loop model"); 1 } else { 0 };
     0
 }
 
 fn diagnostic_120!(borrow out:Console, code:u64)->u64 no_panic {
     let e120 = if code == 120 { out.write!("expected comparison"); 1 } else { 0 };
     let e121 = if code == 121 { out.write!("expected decimal u64 in range"); 1 } else { 0 };
-    let e122 = if code == 122 { out.write!("!= needs zero or u64 maximum"); 1 } else { 0 };
+    let e122 = if code == 122 { out.write!("!= needs zero or type maximum"); 1 } else { 0 };
     let e123 = if code == 123 { out.write!("empty contract interval"); 1 } else { 0 };
     let e124 = if code == 124 { out.write!("invalid generic parameter"); 1 } else { 0 };
     let e125 = if code == 125 { out.write!("unused generic parameter"); 1 } else { 0 };
@@ -67,8 +68,8 @@ fn diagnostic_120!(borrow out:Console, code:u64)->u64 no_panic {
     let e135 = if code == 135 { out.write!("main must return u64"); 1 } else { 0 };
     let e136 = if code == 136 { out.write!("unexpected contract token"); 1 } else { 0 };
     let e137 = if code == 137 { out.write!("requires after ensures"); 1 } else { 0 };
-    let e138 = if code == 138 { out.write!("requires needs a u64 parameter"); 1 } else { 0 };
-    let e139 = if code == 139 { out.write!("ensures needs a u64 result"); 1 } else { 0 };
+    let e138 = if code == 138 { out.write!("requires needs an unsigned parameter"); 1 } else { 0 };
+    let e139 = if code == 139 { out.write!("ensures needs an unsigned result (u64 for a length bound)"); 1 } else { 0 };
     0
 }
 
@@ -135,6 +136,13 @@ fn diagnostic_240!(borrow out:Console, code:u64)->u64 no_panic {
     let e243 = if code == 243 { out.write!("expected empty buffer initializer"); 1 } else { 0 };
     let e244 = if code == 244 { out.write!("expected '['"); 1 } else { 0 };
     let e245 = if code == 245 { out.write!("expected ':' after mutable name"); 1 } else { 0 };
+    let e246 = if code == 246 { out.write!("parenthesize chained comparisons"); 1 } else { 0 };
+    let e247 = if code == 247 { out.write!("expected in after loop index"); 1 } else { 0 };
+    let e248 = if code == 248 { out.write!("expected .. in range"); 1 } else { 0 };
+    let e249 = if code == 249 { out.write!("assignment requires a mutable scalar"); 1 } else { 0 };
+    let e250 = if code == 250 { out.write!("assignment or loop outside a statement sequence"); 1 } else { 0 };
+    let e251 = if code == 251 { out.write!("expected loop statement or closing brace"); 1 } else { 0 };
+    let e252 = if code == 252 { out.write!("bool cannot have a numeric bound"); 1 } else { 0 };
     0
 }
 
@@ -171,6 +179,11 @@ fn diagnostic_320!(borrow out:Console, code:u64)->u64 no_panic {
     let e327 = if code == 327 { out.write!("Console output requires bang"); 1 } else { 0 };
     let e330 = if code == 330 { out.write!("conflicting access to an inout argument"); 1 } else { 0 };
     let e331 = if code == 331 { out.write!("mutation during shared access"); 1 } else { 0 };
+    let e332 = if code == 332 { out.write!("expected a bool condition"); 1 } else { 0 };
+    let e333 = if code == 333 { out.write!("expected an unsigned integer"); 1 } else { 0 };
+    let e334 = if code == 334 { out.write!("value must match the type of the mutable local"); 1 } else { 0 };
+    let e335 = if code == 335 { out.write!("range bounds must be u64"); 1 } else { 0 };
+    let e336 = if code == 336 { out.write!("operands must have the same type"); 1 } else { 0 };
     0
 }
 
@@ -191,6 +204,8 @@ fn diagnostic_400!(borrow out:Console, code:u64)->u64 no_panic {
     let e408 = if code == 408 { out.write!("cannot establish variant payload bound"); 1 } else { 0 };
     let e409 = if code == 409 { out.write!("cannot establish result length bound"); 1 } else { 0 };
     let e410 = if code == 410 { out.write!("write! requires a byte"); 1 } else { 0 };
+    let e411 = if code == 411 { out.write!("conversion may exceed the destination type"); 1 } else { 0 };
+    let e412 = if code == 412 { out.write!("write may violate the local invariant"); 1 } else { 0 };
     0
 }
 

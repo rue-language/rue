@@ -63,13 +63,19 @@ fn json_list!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
     json_list!(borrow out, borrow source, borrow tokens, borrow db, r, i + 1)
 }
 
-fn json_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
-              borrow db:[Node], ty:u64)->u64 {
-    if ty == 0 { out.write!("\"u64\""); 0 } else { json_named_type!(borrow out, borrow source, borrow tokens, borrow db, ty) }
+fn json_scalar!(borrow out:Console, ty:u64)->u64 {
+    if ty == 0 { out.write!("\"u64\""); 0 } else {
+        if ty == 10000002 { out.write!("\"bool\""); 0 } else {
+            if ty == 10000003 { out.write!("\"u8\""); 0 } else {
+                if ty == 10000004 { out.write!("\"u16\""); 0 } else { out.write!("\"u32\""); 0 }
+            }
+        }
+    }
 }
 
-fn json_named_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
-                    borrow db:[Node], ty:u64)->u64 {
+fn json_type!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], ty:u64)->u64 {
+    if scalar_value(ty) == 1 { return json_scalar!(borrow out, ty); }
     if ty == 10000000 { out.write!("{\"parameter\":0}"); 0 } else {
         json_concrete_type!(borrow out, borrow source, borrow tokens, borrow db, ty)
     }

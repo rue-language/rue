@@ -49,8 +49,9 @@ fn asm_queue!(borrow db:[Node], inout seen:Buffer<u64>, inout plan:Buffer<AsmIns
               call:Node, substitution:u64)->u64 {
     if db[call.x].other == 0 { return 0; }
     let ty = if call.z == 10000000 { substitution } else { call.z };
-    // Every concrete type is either zero or a declaration ID.
-    let key = call.x * (db[0].x + 1) + ty;
+    // Include the scalar type IDs in the nominal key space. Type
+    // arguments cannot be slices or buffers, so each fits below 10^8.
+    let key = call.x * 100000000 + ty;
     if asm_unique!(inout seen, key) == 0 { return 0; }
     plan.push!(AsmInstance { id:call.x, ty:ty });
     1

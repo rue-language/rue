@@ -134,11 +134,36 @@ fn asm_arithmetic!(borrow out:Console, op:u64)->u64 {
     }
 }
 
+// Values occupy full words. After a checked 64-bit operation or a
+// narrowing conversion, reject any high bits above the declared width.
+// A write to %ecx zero-extends, including the u32 maximum.
+fn asm_narrow!(borrow out:Console, ty:u64)->u64 {
+    if ty == 0 { return 0; }
+    out.write!("movl $");
+    let limit = asm_num!(borrow out, scalar_max(ty));
+    out.write!(",%ecx\ncmpq %rcx,%rax\nja .Loverflow\n");
+    0
+}
+
+fn asm_cast!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    if scalar_max(db[e.x].ty) <= scalar_max(e.ty) {
+        return asm_expr!(borrow out, borrow db, frame, e.x, tail);
+    }
+    let input = asm_expr!(borrow out, borrow db, frame, e.x, 0);
+    out.write!("popq %rax\n");
+    let check = asm_narrow!(borrow out, e.ty);
+    out.write!("pushq %rax\n");
+    0
+}
+
 fn asm_binary!(borrow out:Console, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
     let left = asm_expr!(borrow out, borrow db, frame, e.x, 0);
     let right = asm_expr!(borrow out, borrow db, frame, e.y, 0);
     out.write!("popq %rcx\npopq %rax\n");
-    let operation = if e.op < 60 { asm_arithmetic!(borrow out, e.op) } else {
+    let operation = if e.op < 60 {
+        let math = asm_arithmetic!(borrow out, e.op);
+        asm_narrow!(borrow out, e.ty)
+    } else {
         out.write!("cmpq %rcx,%rax\n");
         let cond = asm_compare!(borrow out, e.op);
         out.write!("movzbl %al,%eax\n");

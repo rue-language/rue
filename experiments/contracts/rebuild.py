@@ -14,7 +14,7 @@ from ruex import Compiler
 MODULES = (
     "model", "arena_types", "body_types", "verify_types", "assembly_types", "obj_types",
     "scan", "delimiters", "declarations", "arena", "module", "signature",
-    "body", "resolve", "interval", "guard", "verify", "specs", "contracts", "core", "plan",
+    "body", "resolve", "interval", "guard", "verify", "specs", "contracts", "core", "plan", "flow",
     "asm_frame", "asm_plan", "asm_inventory", "asm_output", "asm_runtime",
     "asm_sequences", "asm_values", "asm_expr", "assembly",
     "obj_code", "obj_frame", "obj_sequences", "obj_values", "obj_expr", "obj_output",

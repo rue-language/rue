@@ -9,7 +9,7 @@ fn asm_inventory_row!(borrow out:Console, borrow source:[u64], borrow tokens:[To
     let name = json_name!(borrow out, borrow source, tokens[f.at]);
     out.write!(",\"type_argument\":");
     let arg = if f.other == 0 { out.write!("null"); 0 } else {
-        if item.ty == 0 { out.write!("\"u64\""); 0 } else {
+        if scalar_value(item.ty) == 1 { json_scalar!(borrow out, item.ty) } else {
             json_name!(borrow out, borrow source, tokens[db[item.ty].at])
         }
     };

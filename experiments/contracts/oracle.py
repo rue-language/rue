@@ -16,7 +16,10 @@ from typing import Callable, Optional, Union
 
 
 MAX = (1 << 64) - 1
+UNSIGNED = {"u8": 255, "u16": 65535, "u32": (1 << 32) - 1, "u64": MAX}
+SCALARS = {**UNSIGNED, "bool": 1}
 MAX_INPUT = 16 * 1024 * 1024
+DEFAULT_FUEL = 10_000
 RESERVED = frozenset("""
     _ borrow fn inout let linear mut if else while loop for in match return yield break
     comptime continue true false struct enum impl self Self drop pub const checked ptr
@@ -24,12 +27,14 @@ RESERVED = frozenset("""
 """.split())
 TOKEN = re.compile(r'[ \t\r\n]+|//[^\n]*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'
                    r"[a-zA-Z_][a-zA-Z_0-9]*|[0-9]+|"
-                   r"->|=>|==|!=|<=|>=|[(){}\[\]:;,.!=+*/%<>|-]|.")
+                   r"->|=>|==|!=|<=|>=|&&|\|\||\.\.|[(){}\[\]:;,.!=+*/%<>|-]|.")
 ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t"}
 RELATION = {"==": operator.eq, "!=": operator.ne, "<": operator.lt,
             "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul,
               "/": operator.floordiv, "%": operator.mod}
+PRECEDENCE = {"||": 1, "&&": 2, **dict.fromkeys(RELATION, 3),
+              "+": 4, "-": 4, "*": 5, "/": 5, "%": 5}
 
 
 class SourceError(ValueError):
@@ -46,6 +51,38 @@ class Trap(ArithmeticError):
 
 class EvaluationLimit(RuntimeError):
     pass
+
+
+class Narrow(int):
+    """An unsigned word whose type survives let bindings and calls."""
+
+    def __new__(cls, value, ty):
+        word = super().__new__(cls, value)
+        word.ty = ty
+        return word
+
+
+def checked_word(ty, value):
+    if not 0 <= value <= UNSIGNED[ty]:
+        raise Trap(f"{ty} overflow converting {value}")
+    return int(value) if ty == "u64" else Narrow(value, ty)
+
+
+@dataclass
+class Local:
+    # Scope copies share a cell so assignment can update an outer binding.
+    # Reading the variable always yields an immutable scalar snapshot.
+    ty: str
+    lo: int
+    hi: int
+    value: Union[int, bool] = 0
+
+    def store(self, name, value):
+        if value_type(value) != self.ty:
+            raise SourceError(f"{name} expects {self.ty}, got {value_type(value)}")
+        if not self.lo <= value <= self.hi:
+            raise ContractViolation(f"{name} invariant [{self.lo}, {self.hi}] violated by {value}")
+        self.value = value
 
 
 @dataclass
@@ -75,9 +112,25 @@ class Variant:
 
 
 @dataclass(frozen=True)
+class ScalarInput:
+    """Keep a snapshot of external words. Box narrow values only when read."""
+    element: str
+    words: Union[bytes, tuple]
+
+    def __len__(self):
+        return len(self.words)
+
+    def __getitem__(self, index):
+        value = self.words[index]
+        if self.element == "bool":
+            return bool(value)
+        return checked_word(self.element, value)
+
+
+@dataclass(frozen=True)
 class Slice:
     element_type: str
-    values: Union[bytes, tuple, list]
+    values: Union[bytes, tuple, list, ScalarInput]
 
 
 @dataclass
@@ -94,15 +147,23 @@ class Buffer:
 class Execution:
     emit: Optional[Callable[[int], None]]
     write: Optional[Callable[[bytes], None]]
-    fuel: int = 10_000
+    fuel: int = DEFAULT_FUEL
 
 
 def value_type(value):
+    if type(value) is int:
+        return "u64"
+    if type(value) is bool:
+        return "bool"
+    if isinstance(value, Narrow):
+        return value.ty
     if isinstance(value, Buffer):
         return f"Buffer<{value.element_type}>"
     if isinstance(value, Slice):
         return f"[{value.element_type}]"
-    return value.name if isinstance(value, (Record, Variant)) else "u64"
+    if isinstance(value, (Record, Variant)):
+        return value.name
+    raise SourceError("expected a Rue value")
 
 
 class Parser:
@@ -189,8 +250,8 @@ class Parser:
         return token
 
     def type_name(self, type_parameter):
-        if self.accept("u64"):
-            return "u64"
+        if self.current in SCALARS:
+            return self.take()
         name = self.name()
         if name != type_parameter and name not in self.records and name not in self.enums:
             raise SourceError(f"unknown type {name!r}")
@@ -219,15 +280,30 @@ class Parser:
         self.expect("{")
         return name
 
-    def scalar_bound(self):
+    def scalar_bound(self, ty="u64"):
         if self.current not in RELATION:
             return None
+        if ty not in UNSIGNED:
+            raise SourceError("expected unsigned type for a bound")
         op, limit = self.relation(), self.number()
-        if op == "!=" and limit not in (0, MAX):
-            raise SourceError("a != contract requires zero or the u64 maximum")
-        if (op == "<" and limit == 0) or (op == ">" and limit == MAX):
-            raise SourceError("empty contract interval")
+        if op == "!=" and limit not in (0, UNSIGNED[ty]):
+            raise SourceError(f"a != contract requires zero or the {ty} maximum")
+        self.interval(ty, [(op, limit)])
         return op, limit
+
+    @staticmethod
+    def interval(ty, predicates):
+        lo, hi = 0, SCALARS[ty]
+        for op, n in predicates:
+            if op == "!=":
+                op = ">" if n == 0 else "<"
+            if op in ("==", ">", ">="):
+                lo = max(lo, n + (op == ">"))
+            if op in ("==", "<", "<="):
+                hi = min(hi, n - (op == "<"))
+        if lo > hi:
+            raise SourceError("empty contract interval")
+        return lo, hi
 
     def record_declaration(self):
         name = self.declared_type()
@@ -273,13 +349,15 @@ class Parser:
         ensures = []
         length_bound = False
         while self.accept("ensures"):
-            if result_type != "u64":
-                raise SourceError("ensures requires a u64 result")
+            if result_type not in UNSIGNED:
+                raise SourceError("ensures requires an unsigned result")
             self.expect("result")
-            op = self.relation()
-            if self.current and self.current[0].isdigit():
-                bound = self.number()
+            if self.following and self.following[0].isdigit():
+                if self.current not in RELATION:
+                    raise SourceError("expected a comparison after result")
+                op, bound = self.scalar_bound(result_type)
             else:
+                op = self.relation()
                 bound = self.name()
                 if (length_bound or result_type != "u64" or op != "<="
                         or not params.get(bound, "").startswith("[")):
@@ -290,6 +368,8 @@ class Parser:
                 self.expect(")")
                 length_bound = True
             ensures.append((op, bound))
+        if ensures:
+            self.interval(result_type, [(op, n) for op, n in ensures if type(n) is int])
         return ensures
 
     def declarations(self):
@@ -346,12 +426,18 @@ class Parser:
                 param = self.name()
                 if param not in params:
                     raise SourceError(f"unknown parameter {param!r}")
-                if params[param] != "u64":
-                    raise SourceError("requires needs a u64 parameter")
-                requires.append((param, self.relation(), self.number()))
+                if params[param] not in UNSIGNED:
+                    raise SourceError("requires needs an unsigned parameter")
+                bound = self.scalar_bound(params[param])
+                if bound is None:
+                    raise SourceError("expected a comparison after parameter")
+                requires.append((param, *bound))
+            for param in {p for p, _, _ in requires}:
+                self.interval(params[param], [(op, n) for p, op, n in requires if p == param])
             ensures = self.postconditions(params, result_type)
             self.expect("{")
             self.scope = set(params)
+            self.mutable = set()
             body = self.body(tail=True)
             self.expect("}")
             functions[name] = Function(params, self.bang, self.console is not None, type_parameter,
@@ -421,8 +507,9 @@ class Parser:
             specs.append(spec)
         return production_end, specs
 
-    def body(self, tail=False):
+    def body(self, tail=False, loop=False):
         outer_scope = self.scope.copy()
+        outer_mutable = self.mutable.copy()
         statements = []
         while True:
             if self.accept("let"):
@@ -432,16 +519,49 @@ class Parser:
                     raise SourceError(f"duplicate binding {name!r}")
                 if mutable:
                     self.expect(":")
-                    element = self.buffer_element(binding=True)
-                    self.expect("[")
-                    self.expect("]")
-                    initializer = ("buffer", element)
+                    if self.current in SCALARS:
+                        ty = self.take()
+                        bound = self.scalar_bound(ty)
+                        lo, hi = self.interval(ty, [bound] if bound else [])
+                        self.expect("=")
+                        statements.append(("mut", name, ty, lo, hi, self.expression()))
+                        self.mutable.add(name)
+                    else:
+                        element = self.buffer_element(binding=True)
+                        self.expect("[")
+                        self.expect("]")
+                        statements.append(("let", name, ("buffer", element)))
                 else:
                     element = self.element_type() if self.accept(":") else None
                     self.expect("=")
                     initializer = self.array(element) if element is not None else self.expression()
-                statements.append(("let", name, initializer))
+                    statements.append(("let", name, initializer))
                 self.scope.add(name)
+            elif self.accept("for"):
+                if not (tail or loop):
+                    raise SourceError("for requires a function or loop statement list")
+                index = self.name()
+                if index in self.scope or index == self.console:
+                    raise SourceError(f"duplicate binding {index!r}")
+                self.expect("in")
+                start = self.expression()
+                self.expect("..")
+                end = self.expression()
+                self.expect("{")
+                self.scope.add(index)
+                body = self.body(loop=True)
+                self.scope.remove(index)
+                self.expect("}")
+                statements.append(("for", index, start, end, body))
+                continue
+            elif self.following == "=":
+                if not (tail or loop):
+                    raise SourceError("assignment requires a function or loop statement list")
+                target = self.name()
+                if target not in self.mutable:
+                    raise SourceError(f"assignment needs a mutable scalar, found {target!r}")
+                self.expect("=")
+                statements.append(("assign", target, self.expression()))
             elif self.following == "." and self.third in ("push", "set") and self.fourth == "!":
                 receiver = self.name()
                 self.expect(".")
@@ -473,30 +593,28 @@ class Parser:
             else:
                 break
             self.expect(";")
-        result = self.expression(tail)
+        result = ("number", 0) if loop else self.expression(tail)
         self.scope = outer_scope
+        self.mutable = outer_mutable
         return ("block", statements, result)
 
-    def expression(self, tail=False):
-        left = self.product(tail)
-        while self.current in ("+", "-"):
+    def expression(self, tail=False, minimum=1):
+        left = ("!", self.expression(minimum=6)) if self.accept("!") else self.postfix(tail)
+        while PRECEDENCE.get(self.current, 0) >= minimum:
             op = self.take()
-            left = (op, left, self.product())
+            left = (op, left, self.expression(minimum=PRECEDENCE[op] + 1))
+            if op in RELATION and self.current in RELATION:
+                raise SourceError("parenthesize consecutive comparisons")
         return left
-
-    def product(self, tail=False):
-        left = self.postfix(tail)
-        while self.current in ("*", "/", "%"):
-            op = self.take()
-            left = (op, left, self.postfix())
-        return left
-
-    def comparison(self):
-        left = self.expression()
-        op = self.relation()
-        return (op, left, self.expression())
 
     def array(self, element):
+        if element == "u8" and self.current.startswith('"'):
+            raw = self.string()
+            # Each byte needs a literal and an array item in the native
+            # 256-node body, plus a binding and at least one result node.
+            if len(raw) > 127:
+                raise SourceError("byte literal exceeds function node limit")
+            return ("literal", raw)
         self.expect("[")
         items = []
         while not self.accept("]"):
@@ -526,7 +644,7 @@ class Parser:
                 self.expect("|")
                 outer_scope = self.scope
                 self.scope = outer_scope | {binding}
-                condition = self.comparison()
+                condition = self.expression()
                 self.scope = outer_scope
                 self.expect(")")
                 value = ("count", value, binding, condition)
@@ -585,7 +703,7 @@ class Parser:
             self.expect(")")
             return value
         if self.accept("if"):
-            condition = self.comparison()
+            condition = self.expression()
             self.expect("{")
             if self.accept("return"):
                 if not tail:
@@ -604,6 +722,14 @@ class Parser:
             return ("if", condition, yes, no)
         if self.current and self.current[0].isdigit():
             return ("number", self.number())
+        if self.current in ("true", "false"):
+            return ("bool", self.take() == "true")
+        if self.current in UNSIGNED:
+            ty = self.take()
+            self.expect("(")
+            value = self.expression()
+            self.expect(")")
+            return ("cast", ty, value)
         name = self.name()
         if name in self.enums and name not in self.scope and name != self.console:
             tag = self.variant_tag(name)
@@ -682,15 +808,10 @@ class Program:
         main = self.functions.get("main")
         return main is not None and main.result_type == "u64" and tuple(main.params.values()) == ("[u64]",)
 
-    def run(self, name="main", *args, emit=None, write=None, input_bytes=None):
+    def run(self, name="main", *args, emit=None, write=None, input_bytes=None, fuel=DEFAULT_FUEL):
         """Evaluate a bounded call, forwarding decimal values and byte chunks to the supplied sinks."""
-        for arg in args:
-            if isinstance(arg, Record) and arg.name in self.records:
-                self.check_fields(arg.name, arg.values)
-            elif isinstance(arg, Variant):
-                self.check_variant(arg)
-            elif type(arg) is not int or not 0 <= arg <= MAX:
-                raise SourceError("arguments must be u64 integers, records or variants declared by the program")
+        if type(fuel) is not int or fuel < 0:
+            raise ValueError("fuel must be a nonnegative integer")
         if name == "main" and self.is_stream:
             if args or (input_bytes is not None and not isinstance(input_bytes, bytes)):
                 raise SourceError("stream main expects input_bytes as bytes")
@@ -699,10 +820,45 @@ class Program:
             args = (Slice("u64", input_bytes or b""),)
         elif input_bytes is not None:
             raise SourceError("input_bytes requires a stream main")
+        elif args:
+            fn = self.functions.get(name)
+            if fn is None or len(fn.params) != len(args):
+                raise SourceError(f"unknown function or wrong argument count for {name!r}")
+            args = tuple(self.entry_arg(t, arg) for t, arg in zip(fn.params.values(), args))
         try:
-            return self.call(name, args, Execution(emit, write))
+            result = self.call(name, args, Execution(emit, write, fuel))
+            return int(result) if isinstance(result, Narrow) else result
         except RecursionError as exc:
             raise EvaluationLimit("interpreter stack limit exceeded") from exc
+
+    def entry_arg(self, ty, arg):
+        """Decode external values only at the boundary. Internal calls never coerce."""
+        if ty == "bool" and type(arg) in (int, bool) and arg in (0, 1):
+            return bool(arg)
+        if ty in UNSIGNED and type(arg) is int:
+            if not 0 <= arg <= UNSIGNED[ty]:
+                raise SourceError(f"argument {arg} outside {ty}")
+            return checked_word(ty, arg)
+        if ty.startswith("[") and isinstance(arg, (bytes, list, tuple)):
+            if len(arg) > MAX_INPUT:
+                raise SourceError("slice input exceeds 16 Mi elements")
+            element = ty[1:-1]
+            if element not in SCALARS:
+                raise SourceError("external slices must contain scalar values")
+            values = arg if isinstance(arg, bytes) else tuple(arg)
+            if not isinstance(values, bytes) or element == "bool":
+                types = (int, bool) if element == "bool" else (int,)
+                limit = SCALARS[element]
+                if any(type(item) not in types or not 0 <= item <= limit for item in values):
+                    raise SourceError(f"slice input requires {element} elements")
+            return Slice(element, ScalarInput(element, values))
+        if isinstance(arg, Record) and arg.name in self.records:
+            self.check_fields(arg.name, arg.values)
+        elif isinstance(arg, Variant):
+            self.check_variant(arg)
+        elif type(arg) is not int or not 0 <= arg <= MAX:
+            raise SourceError(f"expected an argument of type {ty}")
+        return arg
 
     @staticmethod
     def check_scalar(label, value, bound):
@@ -827,24 +983,37 @@ class Program:
             owner.values[position] = value
 
     def predicate(self, condition, env, execution):
-        op, left, right = condition
-        lhs = self.value(left, env, execution)
-        rhs = self.value(right, env, execution)
-        if type(lhs) is not int or type(rhs) is not int:
-            raise SourceError("comparison requires u64 operands")
-        return RELATION[op](lhs, rhs)
+        value = self.value(condition, env, execution)
+        if type(value) is not bool:
+            raise SourceError("condition requires a bool")
+        return value
 
     def value(self, expr, env, execution):
         execution.fuel -= 1
         if execution.fuel < 0:
             raise EvaluationLimit("interpreter step limit exceeded")
         kind, *parts = expr
-        if kind in ("number", "bytes"):
+        if kind in ("number", "bytes", "bool"):
             return parts[0]
+        if kind == "cast":
+            ty, operand = parts
+            value = self.value(operand, env, execution)
+            if value_type(value) not in UNSIGNED:
+                raise SourceError(f"conversion to {ty} requires an unsigned word")
+            return checked_word(ty, value)
+        if kind == "!":
+            return not self.predicate(parts[0], env, execution)
+        if kind in ("&&", "||"):
+            left = self.predicate(parts[0], env, execution)
+            if left == (kind == "||"):
+                return left
+            return self.predicate(parts[1], env, execution)
         if kind == "name":
             if parts[0] not in env:
                 raise SourceError(f"unknown binding {parts[0]!r}")
             value = env[parts[0]]
+            if isinstance(value, Local):
+                return value.value
             if isinstance(value, Buffer):
                 raise SourceError("a buffer cannot be used as a value")
             if isinstance(value, Slice):
@@ -861,6 +1030,8 @@ class Program:
             return self.call(name, values, execution)
         if kind == "buffer":
             return Buffer(parts[0], [])
+        if kind == "literal":
+            return Slice("u8", tuple(Narrow(b, "u8") for b in parts[0]))
         if kind == "array":
             element, items = parts
             values = tuple(self.value(item, env, execution) for item in items)
@@ -922,23 +1093,44 @@ class Program:
         if kind == "block":
             statements, result = parts
             scope = env.copy()
-            for statement, name, expr in statements:
+            for statement, name, *operands in statements:
+                expr = operands[-1]
                 if statement == "let":
                     if name in scope:
                         raise SourceError(f"duplicate binding {name!r}")
                     scope[name] = self.value(expr, scope, execution)
+                elif statement == "mut":
+                    ty, lo, hi, initializer = operands
+                    cell = Local(ty, lo, hi)
+                    cell.store(name, self.value(initializer, scope, execution))
+                    scope[name] = cell
+                elif statement == "assign":
+                    cell = scope.get(name)
+                    if not isinstance(cell, Local):
+                        raise SourceError(f"assignment needs a mutable scalar, found {name!r}")
+                    cell.store(name, self.value(expr, scope, execution))
+                elif statement == "for":
+                    start, end, body = operands
+                    lo = self.value(start, scope, execution)
+                    hi = self.value(end, scope, execution)
+                    if type(lo) is not int or type(hi) is not int:
+                        raise SourceError("loop bounds must be u64")
+                    # range is lazy. Each iteration evaluates a fresh block,
+                    # charging fuel even when the statement list is empty.
+                    for i in range(lo, hi):
+                        self.value(body, scope | {name: i}, execution)
                 elif statement in ("push", "set"):
                     self.mutate(name, expr, scope, execution)
                 elif statement == "print":
                     value = self.value(expr, scope, execution)
-                    if type(value) is not int:
-                        raise SourceError("print! expects a u64")
+                    if value_type(value) not in UNSIGNED:
+                        raise SourceError("print! expects an unsigned word")
                     if execution.emit is not None:
-                        execution.emit(value)
+                        execution.emit(int(value))
                 else:
                     value = self.value(expr, scope, execution)
                     if not isinstance(value, bytes):
-                        if type(value) is not int:
+                        if value_type(value) not in UNSIGNED:
                             raise SourceError("write! expects a byte value or string literal")
                         if value > 255:
                             raise Trap(f"arithmetic overflow writing byte {value}")
@@ -951,14 +1143,21 @@ class Program:
             branch = yes if self.predicate(condition, env, execution) else no
             return self.value(branch, env, execution)
         left, right = (self.value(part, env, execution) for part in parts)
-        if type(left) is not int or type(right) is not int:
-            raise SourceError("arithmetic requires u64 operands")
+        ty = value_type(left)
+        if ty != value_type(right):
+            raise SourceError(f"{kind} requires operands of the same type")
+        if kind in RELATION:
+            if ty not in UNSIGNED and not (ty == "bool" and kind in ("==", "!=")):
+                raise SourceError("comparison requires unsigned words or boolean equality")
+            return RELATION[kind](left, right)
+        if ty not in UNSIGNED:
+            raise SourceError("arithmetic requires unsigned operands")
         if kind in ("/", "%") and right == 0:
             raise Trap(f"zero divisor in {left} {kind} {right}")
         result = ARITHMETIC[kind](left, right)
-        if not 0 <= result <= MAX:
-            raise Trap(f"u64 overflow in {left} {kind} {right}")
-        return result
+        if not 0 <= result <= UNSIGNED[ty]:
+            raise Trap(f"{ty} overflow in {left} {kind} {right}")
+        return checked_word(ty, result)
 
 
 def main():

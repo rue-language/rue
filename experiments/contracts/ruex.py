@@ -147,6 +147,7 @@ def review(old, new):
 
 
 def main():
+    native_platform = sys.platform == "linux" and platform.machine() == "x86_64"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend", type=Path, help="use an existing Rue experiment executable")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -166,16 +167,22 @@ def main():
     streams.add_argument("--max-length", type=int, required=True)
     for cmd in (verify, streams):
         cmd.add_argument("--backend", choices=["x64", "obj"], default="x64")
-    for mode in ("obj", "check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
+    for mode in ("obj", "flow", "check", "specs", "emit", "asm", "instances", "contracts", "run", "build", "diff"):
         cmd = sub.add_parser(mode)
         cmd.add_argument("source", type=Path)
         if mode == "diff":
             cmd.add_argument("candidate", type=Path)
         if mode in ("build", "run"):
-            cmd.add_argument("--backend", choices=["host", "x64", "obj"], default="host")
+            cmd.add_argument("--backend", choices=["host", "x64", "obj"],
+                             help="default on x86-64 Linux is obj, or x64 with --frontend. "
+                                  "Other systems default to the host seed.")
         if mode == "build":
             cmd.add_argument("-o", required=True, type=Path)
     args = parser.parse_args()
+    if args.mode in ("build", "run") and args.backend is None:
+        # A user-supplied frontend may be the original seed. Both the seed
+        # and the self-hosted compiler understand the assembly interface.
+        args.backend = ("x64" if args.frontend else "obj") if native_platform else "host"
     if args.mode == "verify":
         if bool(args.function) != bool(args.against):
             parser.error("use --function and --against together")
@@ -185,7 +192,9 @@ def main():
         if args.mode == "bootstrap" and args.frontend:
             parser.error("bootstrap always builds from source")
         compiler = Compiler(work, args.frontend)
-        if not args.frontend and (args.mode == "obj" or getattr(args, "backend", None) == "obj"):
+        backend = getattr(args, "backend", None)
+        native = native_platform and args.mode not in ("bootstrap", "emit") and backend != "host"
+        if not args.frontend and (native or args.mode in ("obj", "flow") or backend == "obj"):
             # The original Rue seed emits assembly. Bootstrap the native
             # compiler on demand unless a previous one was supplied.
             from rebuild import build

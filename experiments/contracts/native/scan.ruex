@@ -52,6 +52,14 @@ fn lex_escape(c: u64) -> u64 no_panic {
     if c == 116 { 1 } else { 0 } // t
 }
 
+// String output and fixed byte arrays share exactly one escape mapping.
+fn lex_unescape(c: u64) -> u64 no_panic {
+    if c == 110 { return 10; }
+    if c == 114 { return 13; }
+    if c == 116 { return 9; }
+    c
+}
+
 // Stop on the closing quote, the first invalid byte or EOF. The scalar
 // result keeps the per-byte recursion eligible for a native tail jump.
 fn lex_string_stop(borrow source: [u64], i: u64) -> u64 no_panic {
@@ -87,6 +95,8 @@ fn lex_string(borrow source: [u64], i: u64) -> Lexeme no_panic {
 }
 
 fn lex_pair(first: u64, second: u64) -> u64 no_panic {
+    if first == 124 { return if second == 124 { 266 } else { 0 }; } // ||
+    if first == 46 { return if second == 46 { 267 } else { 0 }; } // ..
     if first == 45 { return if second == 62 { 259 } else { 0 }; } // ->
     if second == 62 { return if first == 61 { 264 } else { 0 }; } // =>
     if second != 61 { return 0; }
@@ -134,6 +144,13 @@ fn lex_token(borrow source: [u64], i: u64) -> Lexeme no_panic {
         return Lexeme.Emit(Token { kind: 257, start: i, end: lex_word_end(borrow source, i + 1, 257) });
     }
     if c == 34 { return lex_string(borrow source, i); }
+    // A single ampersand is never a token.
+    if c == 38 {
+        return if source.len() - i < 2 { Lexeme.InvalidByte(i) } else {
+            if source[i + 1] == 38 { Lexeme.Emit(Token { kind: 265, start: i, end: i + 2 }) }
+            else { Lexeme.InvalidByte(i) }
+        };
+    }
     if lex_is_single(c) == 0 { return Lexeme.InvalidByte(i); }
     let single = Lexeme.Emit(Token { kind: c, start: i, end: i + 1 });
     if source.len() - i < 2 { return single; }

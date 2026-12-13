@@ -14,10 +14,17 @@ fn proof_key(slot:u64, field:u64)->u64 no_panic requires field <= 16 {
     slot * 17 + field
 }
 
+fn proof_stable_key(borrow db:[Node], slot:u64)->u64 no_panic {
+    if slot >= db.len() { return 0; }
+    if db[slot].aux == 5 { return 0; }
+    proof_key(slot, 0)
+}
+
 fn proof_place(borrow db:[Node], id:u64)->u64 no_panic {
     if id >= db.len() { return 0; }
     let e = db[id];
-    if e.op == 11 { return proof_key(e.x, 0); }
+    // A mutable value is never a stable operand of a relational guard.
+    if e.op == 11 { return proof_stable_key(borrow db, e.x); }
     if e.op != 12 { return 0; }
     if e.y >= 16 { return 0; }
     if e.x >= db.len() { return 0; }
@@ -80,15 +87,45 @@ fn proof_member(borrow db:[Node], ty:u64, offset:u64)->u64 no_panic {
     decl.x + offset
 }
 
+// Branch refinements and straight-line assignments can temporarily narrow
+// a mutable local. A loop boundary drops these facts together. The declared
+// interval remains inductive because every reachable write must establish it.
+// A zero-place, zero-op entry is the boundary marker.
+fn proof_loop_head!(inout facts:Buffer<ProofFact>, head:u64)->u64 no_panic {
+    let next = facts.len();
+    facts.push!(ProofFact { prev:head, place:0, lo:0, hi:0, lhs:0, op:0, rhs:0, local:0 });
+    next
+}
+
+fn proof_current(borrow facts:[ProofFact], head:u64, key:u64, fallback:ProofRange)->ProofRange no_panic {
+    if head == 0 { return fallback; }
+    if head >= facts.len() { return fallback; }
+    let f = facts[head];
+    if f.place == 0 { return if f.op == 0 { fallback } else {
+        proof_current(borrow facts, f.prev, key, fallback)
+    }; }
+    if f.place == key { return proof_span(f.lo, f.hi); }
+    proof_current(borrow facts, f.prev, key, fallback)
+}
+
+fn proof_branch_key(borrow db:[Node], id:u64)->u64 no_panic {
+    if id >= db.len() { return 0; }
+    if db[id].op == 11 { return proof_key(db[id].x, 0); }
+    proof_place(borrow db, id)
+}
+
 fn proof_read(borrow db:[Node], borrow facts:[ProofFact], head:u64, id:u64)->ProofRange no_panic {
     if id >= db.len() { return proof_error(0, 399); }
     let e = db[id];
-    if e.ty != 0 { return proof_full(); }
+    if scalar_value(e.ty) == 0 { return proof_full(); }
     if e.x >= db.len() { return proof_error(e.at, 399); }
     let def = if e.op == 11 { e.x } else { proof_member(borrow db, db[e.x].ty, e.y) };
     if def == 0 { return proof_error(e.at, 399); }
     if def >= db.len() { return proof_error(e.at, 399); }
-    proof_fact(borrow facts, head, proof_place(borrow db, id), proof_decl(db[def]))
+    let bounds = proof_decl(db[def]);
+    let base = proof_span(bounds.lo, proof_min(bounds.hi, scalar_max(e.ty)));
+    if db[def].aux == 5 { return proof_current(borrow facts, head, proof_key(def, 0), base); }
+    proof_fact(borrow facts, head, proof_place(borrow db, id), base)
 }
 
 // Re-evaluate only pure interval expressions. A call or branch remains
@@ -97,7 +134,11 @@ fn proof_recompute(borrow db:[Node], borrow facts:[ProofFact], head:u64, id:u64)
     if id >= db.len() { return proof_full(); }
     let e = db[id];
     if e.op == 10 { return proof_exact(e.x); }
-    if e.op == 11 { return proof_read(borrow db, borrow facts, head, id); }
+    // An immutable snapshot of a mutable local must never be recomputed
+    // from a later assignment, even indirectly through arithmetic aliases.
+    if e.op == 11 { return if proof_stable_key(borrow db, e.x) == 0 { proof_full() } else {
+        proof_read(borrow db, borrow facts, head, id)
+    }; }
     if e.op == 12 { return proof_read(borrow db, borrow facts, head, id); }
     if e.op < 37 { return proof_full(); }
     if e.op > 47 { return proof_full(); }
@@ -133,18 +174,34 @@ fn proof_branch!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, stri
     if proof_empty(left) == 1 { return proof_none(); }
     if proof_empty(right) == 1 { return proof_none(); }
     if proof_impossible(borrow db, cond, op) == 1 { return proof_none(); }
-    let h = proof_assume!(inout facts, head, proof_place(borrow db, cond.x), left, 0);
-    let k = proof_assume!(inout facts, h, proof_place(borrow db, cond.y), right, 0);
+    let h = proof_assume!(inout facts, head, proof_branch_key(borrow db, cond.x), left, 0);
+    let k = proof_assume!(inout facts, h, proof_branch_key(borrow db, cond.y), right, 0);
     let path = facts.len();
     facts.push!(ProofFact { prev:k, place:0, lo:0, hi:0, lhs:cond.x, op:op, rhs:cond.y, local:0 });
     let narrowed = proof_replay!(borrow db, inout facts, path, head);
     proof_visit!(borrow db, inout facts, narrowed, body, strict)
 }
 
+// A bool can come from a call, a binding, a short-circuit operation,
+// or any other expression. Only comparisons have two numeric operands.
+fn proof_bool_if!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
+    requires strict <= 1 {
+    let test = proof_visit!(borrow db, inout facts, head, e.x, strict);
+    if test.error != 0 { return test; }
+    let yes = if test.hi == 0 { proof_none() } else {
+        proof_visit!(borrow db, inout facts, head, e.y, strict)
+    };
+    if yes.error != 0 { return yes; }
+    if test.lo != 0 { return yes; }
+    let no = proof_visit!(borrow db, inout facts, head, e.z, strict);
+    proof_join(yes, no)
+}
+
 fn proof_if!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
     requires strict <= 1 {
     if e.x >= db.len() { return proof_error(e.at, 399); }
     let cond = db[e.x];
+    if cond.op < 60 { return proof_bool_if!(borrow db, inout facts, head, e, strict); }
     let a = proof_visit!(borrow db, inout facts, head, cond.x, strict);
     if a.error != 0 { return a; }
     let b = proof_visit!(borrow db, inout facts, head, cond.y, strict);
@@ -320,7 +377,9 @@ fn proof_mutate!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:No
 fn proof_collection!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
     requires strict <= 1 {
     if e.op <= 26 { return proof_full(); }
-    if e.op == 28 { return proof_check_index!(borrow db, inout facts, head, e.x, e.y, strict); }
+    if e.op == 28 {
+        return proof_width(e, proof_check_index!(borrow db, inout facts, head, e.x, e.y, strict), 0);
+    }
     let length = proof_length(borrow db, borrow facts, head, e.x);
     if e.op == 27 { return length; }
     if length.hi == 0 { return proof_exact(0); }
@@ -337,7 +396,10 @@ fn proof_local!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Nod
         proof_args!(borrow db, inout facts, head, strict, e.y, 0, 0, proof_full())
     } else { proof_visit!(borrow db, inout facts, head, e.y, strict) };
     if value.error != 0 { return value; }
-    let path = if db[e.x].ty == 0 { proof_assume!(inout facts, head, proof_key(e.x, 0), value, e.y) } else { head };
+    if db[e.x].aux == 5 {
+        return proof_store!(borrow db, inout facts, head, e, strict, value);
+    }
+    let path = if scalar_value(db[e.x].ty) == 1 { proof_assume!(inout facts, head, proof_key(e.x, 0), value, e.y) } else { head };
     proof_visit!(borrow db, inout facts, path, e.z, strict)
 }
 
@@ -348,6 +410,62 @@ fn proof_output!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:No
     let byte = if e.op == 31 { strict } else { 0 };
     if byte * value.hi > 255 { return proof_error(e.at, 410); }
     proof_visit!(borrow db, inout facts, head, e.y, strict)
+}
+
+fn proof_store!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64, value:ProofRange)->ProofRange no_panic
+    requires strict <= 1 {
+    if value.error != 0 { return value; }
+    if e.x >= db.len() { return proof_error(e.at, 399); }
+    if proof_within(value, proof_decl(db[e.x])) == 0 { return proof_error(e.at, 412); }
+    let path = proof_assume!(inout facts, head, proof_key(e.x, 0), value, 0);
+    proof_visit!(borrow db, inout facts, path, e.z, strict)
+}
+
+// Endpoints are evaluated once in the enclosing scope. Check the body
+// with only the declared mutable invariants, for every possible index.
+// Facts about immutable values and lower bounds on buffer lengths survive.
+fn proof_loop!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
+    requires strict <= 1 {
+    if e.x >= db.len() { return proof_error(e.at, 399); }
+    let slot = db[e.x];
+    let first = proof_visit!(borrow db, inout facts, head, slot.z, strict);
+    if first.error != 0 { return first; }
+    let stop = proof_visit!(borrow db, inout facts, head, slot.other, strict);
+    if stop.error != 0 { return stop; }
+    if first.lo >= stop.hi { return proof_visit!(borrow db, inout facts, head, e.z, strict); }
+    let bounds = proof_below(proof_span(first.lo, 18446744073709551615), stop.hi);
+    let outer = proof_loop_head!(inout facts, head);
+    let inner = proof_assume!(inout facts, outer, proof_key(e.x, 0), bounds, 0);
+    let body = proof_visit!(borrow db, inout facts, inner, e.y, strict);
+    if body.error != 0 { return body; }
+    proof_visit!(borrow db, inout facts, outer, e.z, strict)
+}
+
+// A fallible operation can only return a value in its declared word width.
+// no_panic additionally requires the overflow check to be unreachable.
+fn proof_width(e:Node, r:ProofRange, strict:u64)->ProofRange no_panic {
+    if r.error != 0 { return r; }
+    let limit = scalar_max(e.ty);
+    if r.hi <= limit { return r; }
+    if strict == 0 { return proof_span(0, limit); }
+    proof_error(e.at, if e.op == 33 { 411 } else { 400 })
+}
+
+fn proof_assign!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
+    requires strict <= 1 {
+    let value = proof_visit!(borrow db, inout facts, head, e.y, strict);
+    proof_store!(borrow db, inout facts, head, e, strict, value)
+}
+
+fn proof_scalar!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, e:Node, strict:u64)->ProofRange no_panic
+    requires strict <= 1 {
+    if e.op == 35 { return proof_loop!(borrow db, inout facts, head, e, strict); }
+    if e.op == 34 {
+        return proof_assign!(borrow db, inout facts, head, e, strict);
+    }
+    let result = if e.op == 33 { proof_visit!(borrow db, inout facts, head, e.x, strict) }
+                 else { proof_operation!(borrow db, inout facts, head, e, strict) };
+    proof_width(e, result, strict)
 }
 
 fn proof_visit!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, id:u64, strict:u64)->ProofRange no_panic
@@ -361,7 +479,7 @@ fn proof_visit!(borrow db:[Node], inout facts:Buffer<ProofFact>, head:u64, id:u6
     if e.op <= 24 { return proof_mutate!(borrow db, inout facts, head, e, strict); }
     if e.op <= 29 { return proof_collection!(borrow db, inout facts, head, e, strict); }
     if e.op <= 32 { return proof_output!(borrow db, inout facts, head, e, strict); }
-    proof_operation!(borrow db, inout facts, head, e, strict)
+    proof_scalar!(borrow db, inout facts, head, e, strict)
 }
 
 // Relative length guarantees are a separate structural property, checked
@@ -404,7 +522,9 @@ fn proof_short(borrow db:[Node], borrow ok:[u64], start:u64, slot:u64, e:Node)->
     if e.op < 20 { return 0; }
     if e.op <= 24 { return proof_prior(borrow ok, start, e.z); }
     if e.op < 30 { return 0; }
-    if e.op <= 32 { proof_prior(borrow ok, start, e.y) } else { 0 }
+    if e.op <= 32 { return proof_prior(borrow ok, start, e.y); }
+    if e.op == 34 { return proof_prior(borrow ok, start, e.z); }
+    if e.op == 35 { proof_prior(borrow ok, start, e.z) } else { 0 }
 }
 
 fn proof_lengths!(borrow db:[Node], inout ok:Buffer<u64>, start:u64, f:Node, i:u64)->u64 no_panic {

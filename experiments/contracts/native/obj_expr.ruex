@@ -50,12 +50,36 @@ fn obj_match!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64
 
 fn obj_statement!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
     if e.op == 22 { return obj_buffer!(inout code, borrow db, frame, e); }
-    let action = if e.op >= 23 { obj_mutate!(inout code, borrow db, frame, e) } else {
-        let value = if e.op == 20 { obj_expr!(inout code, borrow db, frame, e.y, 0) } else {
-            obj_arguments!(inout code, borrow db, frame, e.y)
+    let mutate = if e.op == 23 { 1 } else { if e.op == 24 { 1 } else { 0 } };
+    let action = if mutate == 1 { obj_mutate!(inout code, borrow db, frame, e) } else {
+        let value = if e.op == 21 { obj_arguments!(inout code, borrow db, frame, e.y) } else {
+            obj_expr!(inout code, borrow db, frame, e.y, 0)
         };
         obj_bind!(inout code, borrow db, frame, e.x)
     };
+    obj_expr!(inout code, borrow db, frame, e.z, tail)
+}
+
+// The body may make arbitrary calls. Keep the loop variable in its
+// frame slot, and the end value at the top of the enclosing stack.
+fn obj_for!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    let slot = db[e.x];
+    let place = asm_place(borrow db, frame, e.x);
+    let start = obj_expr!(inout code, borrow db, frame, slot.z, 0);
+    let init = obj_store!(inout code, place, 1);
+    let bound = obj_expr!(inout code, borrow db, frame, slot.other, 0);
+    let begin = obj_here(borrow code);
+    let mov = x1!(inout code, 72);
+    let read = obj_mem!(inout code, 139, 5, place, 0); // mov slot,%rax
+    let branch = x6!(inout code, 72, 59, 4, 36, 15, 131); // cmp (%rsp),%rax, jae done
+    let done = obj_hole!(inout code);
+    let body = obj_expr!(inout code, borrow db, frame, e.y, 0);
+    let discard = x2!(inout code, 88, 72); // pop %rax, REX.W
+    let step = obj_mem!(inout code, 255, 5, place, 0); // incq slot
+    let jump = x1!(inout code, 233); // jmp begin
+    let repeat = obj_back!(inout code, begin);
+    let end = obj_patch!(inout code, done);
+    let cleanup = obj_release!(inout code, 1);
     obj_expr!(inout code, borrow db, frame, e.z, tail)
 }
 
@@ -67,5 +91,8 @@ fn obj_expr!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, id:u64,
     if e.op <= 24 { return obj_statement!(inout code, borrow db, frame, e, tail); }
     if e.op <= 29 { return obj_sequence!(inout code, borrow db, frame, id); }
     if e.op <= 32 { return obj_output!(inout code, borrow db, frame, id, tail); }
+    if e.op == 33 { return obj_cast!(inout code, borrow db, frame, e, tail); }
+    if e.op == 34 { return obj_statement!(inout code, borrow db, frame, e, tail); }
+    if e.op == 35 { return obj_for!(inout code, borrow db, frame, e, tail); }
     obj_binary!(inout code, borrow db, frame, e)
 }

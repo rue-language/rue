@@ -154,9 +154,24 @@ fn guard_from_end(borrow db:[Node], slot:u64, id:u64)->u64 no_panic {
     guard_length(borrow db, guard_origin(borrow db, diff.x), slot)
 }
 
+// An index stays below the length sampled on entry, even after push!.
+// A mutable upper bound or a different collection gives no evidence.
+fn guard_range(borrow db:[Node], slot:u64, id:u64)->u64 no_panic {
+    let origin = guard_origin(borrow db, id);
+    if origin >= db.len() { return 0; }
+    let e = db[origin];
+    if e.op != 11 { return 0; }
+    if e.x >= db.len() { return 0; }
+    let index = db[e.x];
+    if index.op != 7 { return 0; }
+    if index.aux != 6 { return 0; }
+    guard_length(borrow db, guard_origin(borrow db, index.other), slot)
+}
+
 fn proof_index(borrow db:[Node], borrow facts:[ProofFact], head:u64,
                slot:u64, id:u64, index:ProofRange)->u64 no_panic {
     if index.hi < proof_min_len(borrow db, borrow facts, head, slot) { return 1; }
     if guard_from_end(borrow db, slot, id) == 1 { return 1; }
+    if guard_range(borrow db, slot, id) == 1 { return 1; }
     guard_index_path(borrow db, borrow facts, head, slot, id, index.hi)
 }

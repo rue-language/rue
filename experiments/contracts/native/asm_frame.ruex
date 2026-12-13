@@ -31,7 +31,7 @@ fn asm_reserve!(borrow out:Console, words:u64)->u64 {
 // Even a one-word aggregate uses a caller-provided result area.
 fn asm_shape(borrow db:[Node], ty:u64, shape:u64)->u64 {
     if ty == 10000000 { return shape; }
-    if ty == 0 { return 0; }
+    if scalar_value(ty) == 1 { return 0; }
     width(borrow db, ty)
 }
 

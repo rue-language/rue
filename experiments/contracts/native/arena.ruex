@@ -31,8 +31,38 @@ fn invalid!(inout db:Buffer<Node>, at:u64, code:u64)->u64 no_panic {
     0
 }
 
-fn width(borrow db:[Node], ty:u64)->u64 no_panic {
+// Keep scalars disjoint from declaration IDs, the generic parameter
+// (10000000) and absent payload (10000001). Each occupies one word.
+fn scalar_type(w:u64)->u64 no_panic {
+    if w == 7681588 { return 0; } // u64
+    if w == 1651470188 { return 10000002; } // bool
+    if w == 30008 { return 10000003; } // u8
+    if w == 7680310 { return 10000004; } // u16
+    if w == 7680818 { return 10000005; } // u32
+    10000001
+}
+
+fn unsigned_type(ty:u64)->u64 no_panic ensures result <= 1 {
     if ty == 0 { return 1; }
+    if ty < 10000003 { return 0; }
+    if ty <= 10000005 { 1 } else { 0 }
+}
+
+fn scalar_value(ty:u64)->u64 no_panic ensures result <= 1 {
+    if ty == 10000002 { 1 } else { unsigned_type(ty) }
+}
+
+// Non-scalars keep the unconstrained range used in the public interface.
+fn scalar_max(ty:u64)->u64 no_panic {
+    if ty == 10000002 { return 1; }
+    if ty == 10000003 { return 255; }
+    if ty == 10000004 { return 65535; }
+    if ty == 10000005 { return 4294967295; }
+    18446744073709551615
+}
+
+fn width(borrow db:[Node], ty:u64)->u64 no_panic {
+    if scalar_value(ty) == 1 { return 1; }
     if ty == 10000000 { return 1; }
     if ty == 10000001 { return 0; }
     if ty >= 200000000 { return 1; }
@@ -194,11 +224,7 @@ fn arena_reserved17(a:u64)->u64 no_panic ensures result <= 1 {
 }
 
 fn arena_reserved35(a:u64)->u64 no_panic ensures result <= 1 {
-    if a == 30008 { return 1; } // u8
-    if a == 7680310 { return 1; } // u16
-    if a == 7680818 { return 1; } // u32
-    if a == 7681588 { return 1; } // u64
-    if a == 1651470188 { return 1; } // bool
+    if scalar_type(a) != 10000001 { return 1; }
     if a == 1954115685 { return 1; } // type
     if a == 6697778 { return 1; } // f32
     if a == 6698548 { return 1; } // f64

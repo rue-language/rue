@@ -7,7 +7,7 @@
 // malformed program can report a different first error than the seed.
 //
 // 200 unexpected token after body      201 expression nesting limit
-// 202 more than 256 syntax nodes       203 arithmetic chain limit
+// 202 more than 256 syntax nodes       203 operator chain limit
 // 204 expected expression              205 decimal literal exceeds u64
 // 206 expected ')'                     207 expected identifier
 // 208 unknown local or parameter       209 array or buffer used as value
@@ -29,6 +29,10 @@
 // 240 expected array declaration       241 invalid collection element
 // 242 expected Buffer<T>               243 expected empty buffer initializer
 // 244 expected '['                     245 expected ':' after mutable name
+// 246 chained comparisons              247 expected 'in' after index
+// 248 expected '..' in range           249 assignment needs mutable scalar
+// 250 assignment/loop in expression    251 expected loop statement or '}'
+// 252 bool cannot have numeric bound
 
 fn parse_next(next: u64, id: u64) -> Parsed {
     Parsed { next: next, id: id }
@@ -92,15 +96,36 @@ fn parse_comparison(op: u64) -> u64 {
     if op <= 263 { 1 } else { 0 }
 }
 
+// Arithmetic classification is also used by the scalar core exporter.
+// Keep that API separate from the precedence of logical operators.
+fn parse_power(op: u64) -> u64 {
+    if op == 266 { return 1; } // ||
+    if op == 265 { return 2; } // &&
+    if parse_comparison(op) == 1 { return 3; }
+    let arithmetic = parse_precedence(op);
+    if arithmetic == 0 { 0 } else { arithmetic + 3 }
+}
+
 fn parse_predicate!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                     c: ParseScope, i: u64) -> Parsed {
-    let lhs = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), i, 0);
-    if lhs.next == 0 { return lhs; }
-    let op = kind(borrow tokens, lhs.next);
-    if parse_comparison(op) == 0 { return parse_fail!(inout db, lhs.next, 215); }
-    let rhs = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), lhs.next + 1, 0);
-    if rhs.next == 0 { return rhs; }
-    parse_add!(inout db, c, rhs.next, node(op, lhs.next, lhs.id, rhs.id, 0, 0))
+    parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), i, 0)
+}
+
+fn parse_bool!(inout db: Buffer<Node>, c: ParseScope, at: u64, n: u64) -> Parsed {
+    parse_add!(inout db, c, at + 1, node(10, at, n, 0, 0, 10000002))
+}
+
+// Use a branch, so the right operand is evaluated only when necessary.
+// The opposite arm is a bool literal, requiring the same type on the RHS.
+fn parse_binary!(inout db: Buffer<Node>, c: ParseScope, lhs: Parsed, op: u64, rhs: Parsed) -> Parsed {
+    if op < 265 {
+        return parse_add!(inout db, c, rhs.next, node(op, lhs.next, lhs.id, rhs.id, 0, 0));
+    }
+    let skip = parse_bool!(inout db, c, lhs.next, op - 265);
+    if skip.next == 0 { return skip; }
+    let yes = if op == 265 { rhs.id } else { skip.id };
+    let no = if op == 265 { skip.id } else { rhs.id };
+    parse_add!(inout db, c, rhs.next, node(17, lhs.next, lhs.id, yes, no, 0))
 }
 
 fn parse_fields!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
@@ -119,13 +144,24 @@ fn parse_infix!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<N
                 c: ParseScope, lhs: Parsed, min: u64, count: u64) -> Parsed {
     if lhs.next == 0 { return lhs; }
     let op = kind(borrow tokens, lhs.next);
-    let bp = parse_precedence(op);
+    let bp = parse_power(op);
     if bp <= min { return lhs; }
-    if count >= 64 { return parse_fail!(inout db, lhs.next, 203); }
-    let rhs = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), lhs.next + 1, bp);
+    // Before comparisons were values each predicate operand had its own
+    // chain budget at the same depth. Keep those limits at this boundary.
+    // Non-associativity prevents recursion at equal comparison power.
+    let steps = if bp == 3 { 0 } else { count };
+    if steps >= 64 { return parse_fail!(inout db, lhs.next, 203); }
+    let inner = if bp == 3 {
+        ParseScope { top: c.top, owner: c.owner, first: c.first, depth: c.depth, tail: 0 }
+    } else { parse_child(c) };
+    let rhs = parse_expr!(borrow source, borrow tokens, inout db, inner, lhs.next + 1, bp);
     if rhs.next == 0 { return rhs; }
-    let sum = parse_add!(inout db, c, rhs.next, node(op, lhs.next, lhs.id, rhs.id, 0, 0));
-    parse_infix!(borrow source, borrow tokens, inout db, c, sum, min, count + 1)
+    // At this binding power the right operand stops at any following
+    // comparison. A parenthesized comparison instead ends inside its own parse.
+    let chain = if bp == 3 { parse_comparison(kind(borrow tokens, rhs.next)) } else { 0 };
+    if chain == 1 { return parse_fail!(inout db, rhs.next, 246); }
+    let sum = parse_binary!(inout db, c, lhs, op, rhs);
+    parse_infix!(borrow source, borrow tokens, inout db, c, sum, min, steps + 1)
 }
 
 fn parse_expr!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
@@ -151,13 +187,37 @@ fn parse_literal!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer
     parse_add!(inout db, c, i + 1, node(10, i, number.value, 0, 0, 0))
 }
 
+fn parse_not!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+              c: ParseScope, i: u64) -> Parsed {
+    let value = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), i + 1, 5);
+    if value.next == 0 { return value; }
+    let yes = parse_bool!(inout db, c, i, 0);
+    if yes.next == 0 { return yes; }
+    let no = parse_bool!(inout db, c, i, 1);
+    if no.next == 0 { return no; }
+    parse_add!(inout db, c, value.next, node(17, i, value.id, yes.id, no.id, 0))
+}
+
+fn parse_cast!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+               c: ParseScope, i: u64, ty: u64) -> Parsed {
+    if kind(borrow tokens, i + 1) != 40 { return parse_fail!(inout db, i + 1, 221); }
+    let value = parse_parentheses!(borrow source, borrow tokens, inout db, c, i + 1);
+    if value.next == 0 { return value; }
+    parse_add!(inout db, c, value.next, node(33, i, value.id, 0, 0, ty))
+}
+
 fn parse_atom!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                c: ParseScope, i: u64) -> Parsed {
     let k = kind(borrow tokens, i);
+    if k == 33 { return parse_not!(borrow source, borrow tokens, inout db, c, i); }
     if k == 40 { return parse_parentheses!(borrow source, borrow tokens, inout db, c, i); }
     if k == 257 { return parse_literal!(borrow source, borrow tokens, inout db, c, i); }
     if k != 256 { return parse_fail!(inout db, i, 204); }
     let kw = word(borrow source, borrow tokens, i);
+    if kw == 1953658213 { return parse_bool!(inout db, c, i, 1); } // true
+    if kw == 439721161573 { return parse_bool!(inout db, c, i, 0); } // false
+    let scalar = scalar_type(kw);
+    if unsigned_type(scalar) == 1 { return parse_cast!(borrow source, borrow tokens, inout db, c, i, scalar); }
     if kw == 26982 { return parse_if!(borrow source, borrow tokens, inout db, c, i); } // if
     if kw == 469786452840 { return parse_match!(borrow source, borrow tokens, inout db, c, i); } // match
     if identifier(borrow source, borrow tokens, i) == 0 { return parse_fail!(inout db, i, 204); }
@@ -201,7 +261,7 @@ fn parse_count!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<N
     if error != 0 { return parse_fail!(inout db, name, error); }
     if kind(borrow tokens, name + 1) != 124 { return parse_fail!(inout db, name + 1, 213); }
     let element = db[slot].ty % 100000000;
-    let local = full_node(7, name, c.top, 0, slot, element, 0, 18446744073709551615, 3, 0, 0, 0);
+    let local = full_node(7, name, c.top, 0, slot, element, 0, scalar_max(element), 3, 0, 0, 0);
     let item = append!(inout db, local);
     let inner = ParseScope { top: item, owner: c.owner, first: c.first, depth: c.depth, tail: 0 };
     let test = parse_predicate!(borrow source, borrow tokens, inout db, inner, name + 2);
@@ -424,7 +484,7 @@ fn parse_match!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<N
 // The false branch consumes the rest of the enclosing block.
 fn parse_guard!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                 c: ParseScope, i: u64, test: Parsed) -> Parsed {
-    if c.tail == 0 { return parse_fail!(inout db, i, 218); }
+    if c.tail != 1 { return parse_fail!(inout db, i, 218); }
     let yes = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), test.next + 2, 0);
     if yes.next == 0 { return yes; }
     if kind(borrow tokens, yes.next) != 59 { return parse_fail!(inout db, yes.next, 219); }
@@ -458,15 +518,47 @@ fn parse_bind!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<No
                c: ParseScope, slot: Node, init: Parsed) -> Parsed {
     if kind(borrow tokens, init.next) != 59 { return parse_fail!(inout db, init.next, 219); }
     let id = append!(inout db, slot);
+    // A mutable scalar's declared invariant applies on entry and on every
+    // assignment. Use exactly the same bounds as a parameter contract.
+    let bound = slot.at + 3;
+    let narrow = if slot.aux == 5 { parse_comparison(kind(borrow tokens, bound)) } else { 0 };
+    let ok = if narrow == 1 { sig_narrow!(borrow source, borrow tokens, inout db, id, bound) } else { 1 };
+    if ok == 0 { return parse_next(0, 0); }
     let inner = parse_nested(c, id, c.tail);
     let rest = parse_block!(borrow source, borrow tokens, inout db, inner, init.next + 1);
     if rest.next == 0 { return rest; }
-    parse_add!(inout db, c, rest.next, node(20 + slot.aux, slot.at, id, init.id, rest.id, 0))
+    let op = if slot.aux == 5 { 20 } else { 20 + slot.aux };
+    parse_add!(inout db, c, rest.next, node(op, slot.at, id, init.id, rest.id, 0))
 }
 
 fn parse_arg_count(borrow db: [Node], id: u64, count: u64) -> u64 {
     if id == 0 { return count; }
     parse_arg_count(borrow db, db[id].y, count + 1)
+}
+
+// Lower a scanned string into the same argument list as an explicit
+// array. Enforce the ordinary per-body syntax budget for each byte.
+fn parse_bytes!(borrow source: [u64], inout db: Buffer<Node>, c: ParseScope,
+                at: u64, i: u64, end: u64, first: u64, previous: u64) -> Parsed {
+    if i >= end { return parse_next(at + 1, first); }
+    let escape = if source[i] == 92 { 1 } else { 0 };
+    let byte = if escape == 1 { lex_unescape(source[i + 1]) } else { source[i] };
+    let value = parse_add!(inout db, c, at + 1, node(10, at, byte, 0, 0, 10000003));
+    if value.next == 0 { return value; }
+    let arg = parse_add!(inout db, c, at + 1, node(16, at, value.id, 0, 0, 0));
+    if arg.next == 0 { return arg; }
+    let head = parse_link!(inout db, first, previous, arg.id);
+    parse_bytes!(borrow source, inout db, c, at, i + 1 + escape, end, head, arg.id)
+}
+
+fn parse_array_init!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+                     c: ParseScope, i: u64, element: u64) -> Parsed {
+    let k = kind(borrow tokens, i);
+    if k == 91 { return parse_list!(borrow source, borrow tokens, inout db, c, i + 1, 2, 0, 0); }
+    if k != 258 { return parse_fail!(inout db, i, 244); }
+    if element != 10000003 { return parse_fail!(inout db, i, 244); }
+    let t = tokens[i];
+    parse_bytes!(borrow source, inout db, c, i, t.start + 1, t.end - 1, 0, 0)
 }
 
 fn parse_array!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
@@ -476,8 +568,7 @@ fn parse_array!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<N
     if element == 10000001 { return parse_fail!(inout db, name + 3, 241); }
     if kind(borrow tokens, name + 4) != 93 { return parse_fail!(inout db, name + 4, 211); }
     if kind(borrow tokens, name + 5) != 61 { return parse_fail!(inout db, name + 5, 239); }
-    if kind(borrow tokens, name + 6) != 91 { return parse_fail!(inout db, name + 6, 244); }
-    let values = parse_list!(borrow source, borrow tokens, inout db, c, name + 7, 2, 0, 0);
+    let values = parse_array_init!(borrow source, borrow tokens, inout db, c, name + 6, element);
     if values.next == 0 { return values; }
     let count = parse_arg_count(borrow db, values.id, 0);
     let slot = full_node(7, name, c.top, count, 0, 100000000 + element, 0, 18446744073709551615, 1, 0, 0, 0);
@@ -508,13 +599,29 @@ fn parse_buffer!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<
     parse_bind!(borrow source, borrow tokens, inout db, c, slot, parse_next(start + 2, 0))
 }
 
+fn parse_mutable!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+                  c: ParseScope, name: u64) -> Parsed {
+    if kind(borrow tokens, name + 1) != 58 { return parse_fail!(inout db, name + 1, 245); }
+    let ty = scalar_type(word(borrow source, borrow tokens, name + 2));
+    if ty == 10000001 { return parse_buffer!(borrow source, borrow tokens, inout db, c, name); }
+    let bound = parse_comparison(kind(borrow tokens, name + 3));
+    let eq = name + 3 + 2 * bound;
+    if kind(borrow tokens, eq) != 61 { return parse_fail!(inout db, eq, 239); }
+    let forbidden = if ty == 10000002 { bound } else { 0 };
+    if forbidden == 1 { return parse_fail!(inout db, name + 3, 252); }
+    let init = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), eq + 1, 0);
+    if init.next == 0 { return init; }
+    let slot = full_node(7, name, c.top, 0, init.id, ty, 0, scalar_max(ty), 5, 0, 0, 0);
+    parse_bind!(borrow source, borrow tokens, inout db, c, slot, init)
+}
+
 fn parse_let!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
               c: ParseScope, i: u64) -> Parsed {
     let mutable = if word(borrow source, borrow tokens, i + 1) == 7173492 { 1 } else { 0 }; // mut
     let name = i + 1 + mutable;
     let error = parse_free_name(borrow source, borrow tokens, borrow db, c, name);
     if error != 0 { return parse_fail!(inout db, name, error); }
-    if mutable == 1 { return parse_buffer!(borrow source, borrow tokens, inout db, c, name); }
+    if mutable == 1 { return parse_mutable!(borrow source, borrow tokens, inout db, c, name); }
     if kind(borrow tokens, name + 1) == 58 { return parse_array!(borrow source, borrow tokens, inout db, c, name); }
     if kind(borrow tokens, name + 1) != 61 { return parse_fail!(inout db, name + 1, 239); }
     let value = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), name + 2, 0);
@@ -587,13 +694,59 @@ fn parse_method(borrow source: [u64], borrow tokens: [Token], borrow db: [Node],
     0
 }
 
+// An assignment always ends in a new statement boundary. Its initializer
+// cannot write any local, including through a nested branch.
+fn parse_assign!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+                 c: ParseScope, i: u64) -> Parsed {
+    if c.tail == 0 { return parse_fail!(inout db, i, 250); }
+    let slot = binding(borrow source, borrow tokens, borrow db, c.top, i);
+    if slot == 0 { return parse_fail!(inout db, i, 208); }
+    if db[slot].aux != 5 { return parse_fail!(inout db, i, 249); }
+    let rhs = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), i + 2, 0);
+    if rhs.next == 0 { return rhs; }
+    if kind(borrow tokens, rhs.next) != 59 { return parse_fail!(inout db, rhs.next, 219); }
+    let rest = parse_block!(borrow source, borrow tokens, inout db, parse_nested(c, c.top, c.tail), rhs.next + 1);
+    if rest.next == 0 { return rest; }
+    parse_add!(inout db, c, rest.next, node(34, i, slot, rhs.id, rest.id, 0))
+}
+
+// Both range endpoints are evaluated once in the outer scope. The index
+// slot is visible only in the loop, and each body ends in an implicit 0.
+fn parse_for!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
+              c: ParseScope, i: u64) -> Parsed {
+    if c.tail == 0 { return parse_fail!(inout db, i, 250); }
+    let name = i + 1;
+    let error = parse_free_name(borrow source, borrow tokens, borrow db, c, name);
+    if error != 0 { return parse_fail!(inout db, name, error); }
+    if word(borrow source, borrow tokens, i + 2) != 26990 { return parse_fail!(inout db, i + 2, 247); }
+    let start = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), i + 3, 0);
+    if start.next == 0 { return start; }
+    if kind(borrow tokens, start.next) != 267 { return parse_fail!(inout db, start.next, 248); }
+    let end = parse_expr!(borrow source, borrow tokens, inout db, parse_child(c), start.next + 1, 0);
+    if end.next == 0 { return end; }
+    let slot = full_node(7, name, c.top, 0, start.id, 0, 0, 18446744073709551615, 6, 0, end.id, 0);
+    let index = append!(inout db, slot);
+    let body = parse_braces!(borrow source, borrow tokens, inout db, parse_nested(c, index, 2), end.next);
+    if body.next == 0 { return body; }
+    let rest = parse_block!(borrow source, borrow tokens, inout db, parse_nested(c, c.top, c.tail), body.next);
+    if rest.next == 0 { return rest; }
+    parse_add!(inout db, c, rest.next, node(35, i, index, body.id, rest.id, 0))
+}
+
 fn parse_block!(borrow source: [u64], borrow tokens: [Token], inout db: Buffer<Node>,
                 c: ParseScope, i: u64) -> Parsed {
     if c.depth >= 64 { return parse_fail!(inout db, i, 201); }
-    if word(borrow source, borrow tokens, i) == 7103860 { // let
-        return parse_let!(borrow source, borrow tokens, inout db, c, i);
-    }
+    let kw = word(borrow source, borrow tokens, i);
+    if kw == 7103860 { return parse_let!(borrow source, borrow tokens, inout db, c, i); } // let
+    if kw == 6713202 { return parse_for!(borrow source, borrow tokens, inout db, c, i); } // for
+    let next = if kind(borrow tokens, i) == 256 { kind(borrow tokens, i + 1) } else { 0 };
+    if next == 61 { return parse_assign!(borrow source, borrow tokens, inout db, c, i); }
     let op = parse_method(borrow source, borrow tokens, borrow db, c, i);
+    let loop_end = if c.tail == 2 { if op == 0 { 1 } else { 0 } } else { 0 };
+    if loop_end == 1 {
+        return if kind(borrow tokens, i) == 125 { parse_add!(inout db, c, i, node(10, i, 0, 0, 0, 0)) }
+               else { parse_fail!(inout db, i, 251) };
+    }
     if op == 0 { return parse_expr!(borrow source, borrow tokens, inout db, c, i, 0); }
     if kind(borrow tokens, i + 3) != 33 { return parse_fail!(inout db, i + 3, 237); }
     if kind(borrow tokens, i + 4) != 40 { return parse_fail!(inout db, i + 4, 221); }

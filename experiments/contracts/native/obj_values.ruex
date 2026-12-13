@@ -123,11 +123,34 @@ fn obj_divide!(inout code:Buffer<Piece>, op:u64)->u64 no_panic {
     if op == 37 { x3!(inout code, 72, 137, 208) } else { 0 } // mov %rdx,%rax
 }
 
+// The existing carry check detects overflow and underflow of the full
+// word. Reject values outside a narrower type before pushing the result.
+fn obj_narrow!(inout code:Buffer<Piece>, ty:u64)->u64 no_panic {
+    if ty == 0 { return 0; }
+    let mov = x1!(inout code, 185); // mov $limit,%ecx (zero extend)
+    let limit = obj_raw!(inout code, scalar_max(ty), 4);
+    let check = x5!(inout code, 72, 57, 200, 15, 135); // cmp %rcx,%rax, ja overflow
+    obj_ref!(inout code, 1)
+}
+
+fn obj_cast!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node, tail:u64)->u64 {
+    if scalar_max(db[e.x].ty) <= scalar_max(e.ty) {
+        return obj_expr!(inout code, borrow db, frame, e.x, tail);
+    }
+    let input = obj_expr!(inout code, borrow db, frame, e.x, 0);
+    let pop = x1!(inout code, 88);
+    let check = obj_narrow!(inout code, e.ty);
+    x1!(inout code, 80)
+}
+
 fn obj_binary!(inout code:Buffer<Piece>, borrow db:[Node], frame:AsmFrame, e:Node)->u64 {
     let left = obj_expr!(inout code, borrow db, frame, e.x, 0);
     let right = obj_expr!(inout code, borrow db, frame, e.y, 0);
     let args = x2!(inout code, 89, 88); // pop %rcx, pop %rax
-    let operation = if e.op < 60 { obj_arithmetic!(inout code, e.op) } else {
+    let operation = if e.op < 60 {
+        let math = obj_arithmetic!(inout code, e.op);
+        obj_narrow!(inout code, e.ty)
+    } else {
         let compare = x6!(inout code, 72, 57, 200, 15, obj_compare(e.op), 192); // cmp %rcx,%rax, setcc %al
         x3!(inout code, 15, 182, 192) // movzbl %al,%eax
     };

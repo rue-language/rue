@@ -17,7 +17,9 @@ fn core_unsupported(borrow db:[Node], calls:u64, id:u64)->u64 {
             else { core_unsupported_args(borrow db, e.y) }
         };
     }
-    if e.op == 20 { return core_unsupported_pair(borrow db, calls, e.y, e.z); }
+    if e.op == 20 {
+        return if db[e.x].aux != 0 { id } else { core_unsupported_pair(borrow db, calls, e.y, e.z) };
+    }
     if parse_precedence(e.op) != 0 { return core_unsupported_pair(borrow db, calls, e.x, e.y); }
     if e.op != 17 { return id; }
     let test = db[e.x];

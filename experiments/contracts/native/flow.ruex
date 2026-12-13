@@ -1,0 +1,332 @@
+// Executable semantics export. The declaration and body checks have
+// finished. Scan the whole arena before emitting any JSON, even for
+// unused definitions and unreachable statements. The driver excludes
+// spec blocks because they live in separate arenas.
+fn flow_bytes_fit(borrow source:[u64], i:u64, end:u64, remaining:u64)->u64 {
+    if i == end { return 1; }
+    if remaining == 0 { return 0; }
+    let step = if source[i] == 92 { 2 } else { 1 };
+    flow_bytes_fit(borrow source, i + step, end, remaining - 1)
+}
+
+fn flow_allowed(borrow source:[u64], borrow tokens:[Token], e:Node)->u64 {
+    if e.op == 3 {
+        return if e.aux > 3 { 0 } else { // generic or inout
+            if e.prev != 0 { 0 } else { scalar_value(e.ty) }
+        };
+    }
+    if e.op == 6 {
+        return if e.ty >= 200000000 { 0 } else { scalar_value(e.ty % 100000000) };
+    }
+    if e.op == 7 { return scalar_value(e.ty % 100000000); }
+    if e.op == 8 { return 1; } // declaration name bucket
+    if e.op == 10 { return 1; }
+    if e.op == 11 { return 1; }
+    if e.op == 15 { return 1; }
+    if e.op == 16 { return 1; }
+    if e.op == 17 { return 1; }
+    if e.op < 20 { return 0; }
+    if e.op == 26 { return 0; }
+    if e.op == 32 {
+        return flow_bytes_fit(borrow source, tokens[e.x].start + 1, tokens[e.x].end - 1, 65536);
+    }
+    if e.op <= 35 { return 1; }
+    if parse_precedence(e.op) != 0 { 1 } else { parse_comparison(e.op) }
+}
+
+fn flow_unsupported(borrow source:[u64], borrow tokens:[Token], borrow db:[Node], i:u64)->u64 {
+    if i >= db.len() { return 0; }
+    if flow_allowed(borrow source, borrow tokens, db[i]) == 0 { return i; }
+    flow_unsupported(borrow source, borrow tokens, borrow db, i + 1)
+}
+
+fn flow_flag!(borrow out:Console, n:u64)->u64 {
+    if n == 0 { out.write!("false"); 0 } else { out.write!("true"); 0 }
+}
+
+fn flow_kind!(borrow out:Console, ty:u64)->u64 {
+    if ty < 100000000 { return json_scalar!(borrow out, ty); }
+    let t = ty - 100000000;
+    if t == 0 { out.write!("\"[u64]\""); 0 } else {
+        if t == 10000002 { out.write!("\"[bool]\""); 0 } else {
+            if t == 10000003 { out.write!("\"[u8]\""); 0 } else {
+                if t == 10000004 { out.write!("\"[u16]\""); 0 } else { out.write!("\"[u32]\""); 0 }
+            }
+        }
+    }
+}
+
+fn flow_params!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                borrow db:[Node], i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    let p = db[i];
+    out.write!("[");
+    let name = json_name!(borrow out, borrow source, tokens[p.at]);
+    out.write!(",");
+    let ty = flow_kind!(borrow out, p.ty);
+    out.write!("]");
+    if i + 1 == end { return 0; }
+    out.write!(",");
+    flow_params!(borrow out, borrow source, borrow tokens, borrow db, i + 1, end)
+}
+
+fn flow_args!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], arg:u64)->u64 {
+    if arg == 0 { return 0; }
+    let a = db[arg];
+    let value = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, a.x);
+    if a.y == 0 { return 0; }
+    out.write!(",");
+    flow_args!(borrow out, borrow source, borrow tokens, borrow db, a.y)
+}
+
+// These functions write the contents of one expression array.
+// Short-circuit operators and guards already have explicit branches.
+fn flow_atom!(borrow out:Console, e:Node)->u64 {
+    if e.ty == 10000002 {
+        out.write!("\"bool\",");
+        flow_flag!(borrow out, e.x)
+    } else {
+        // Byte strings in local arrays were lowered into typed literals.
+        let cast = if e.ty == 0 { 0 } else { out.write!("\"cast\",\"u8\",["); 1 };
+        out.write!("\"number\",");
+        let n = asm_num!(borrow out, e.x);
+        if cast == 1 { out.write!("]"); 0 } else { 0 }
+    }
+}
+
+fn flow_call!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], e:Node)->u64 {
+    out.write!("\"call\",");
+    let name = json_name!(borrow out, borrow source, tokens[db[e.x].at]);
+    out.write!(",[");
+    let args = flow_args!(borrow out, borrow source, borrow tokens, borrow db, e.y);
+    out.write!("],");
+    let bang = flow_flag!(borrow out, e.aux);
+    out.write!(",");
+    flow_flag!(borrow out, e.extra)
+}
+
+fn flow_choice!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                borrow db:[Node], e:Node)->u64 {
+    out.write!("\"if\",");
+    let cond = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.x);
+    out.write!(",");
+    let yes = flow_block!(borrow out, borrow source, borrow tokens, borrow db, e.y);
+    out.write!(",");
+    flow_block!(borrow out, borrow source, borrow tokens, borrow db, e.z)
+}
+
+fn flow_read!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], e:Node)->u64 {
+    let kind_id = if e.op == 11 { out.write!("\"name\","); 0 } else {
+        if e.op == 25 { out.write!("\"borrow\","); 0 } else {
+            if e.op == 27 { out.write!("\"len\","); 0 } else {
+                if e.op == 28 { out.write!("\"index\","); 0 } else { out.write!("\"count\","); 0 }
+            }
+        }
+    };
+    let name = json_name!(borrow out, borrow source, tokens[db[e.x].at]);
+    if e.op < 28 { return 0; }
+    out.write!(",");
+    if e.op == 28 { return flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.y); }
+    let binder = json_name!(borrow out, borrow source, tokens[db[e.y].at]);
+    out.write!(",");
+    flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.z)
+}
+
+fn flow_term!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], e:Node)->u64 {
+    if e.op == 10 { return flow_atom!(borrow out, e); }
+    if e.op == 15 { return flow_call!(borrow out, borrow source, borrow tokens, borrow db, e); }
+    if e.op == 17 { return flow_choice!(borrow out, borrow source, borrow tokens, borrow db, e); }
+    if e.op <= 29 { return flow_read!(borrow out, borrow source, borrow tokens, borrow db, e); }
+    let op = if e.op == 33 {
+        out.write!("\"cast\",");
+        json_scalar!(borrow out, e.ty)
+    } else {
+        json_name!(borrow out, borrow source, tokens[e.at])
+    };
+    out.write!(",");
+    let left = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.x);
+    if e.op == 33 { return 0; }
+    out.write!(",");
+    flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.y)
+}
+
+fn flow_is_statement(op:u64)->u64 {
+    if op < 20 { return 0; }
+    if op <= 24 { return 1; }
+    if op < 30 { return 0; }
+    if op == 33 { return 0; }
+    if op <= 35 { 1 } else { 0 }
+}
+
+fn flow_expr!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], id:u64)->u64 {
+    let e = db[id];
+    if flow_is_statement(e.op) == 1 {
+        return flow_block!(borrow out, borrow source, borrow tokens, borrow db, id);
+    }
+    out.write!("[");
+    let value = flow_term!(borrow out, borrow source, borrow tokens, borrow db, e);
+    out.write!("]");
+    0
+}
+
+fn flow_bytes!(borrow out:Console, borrow source:[u64], i:u64, end:u64)->u64 {
+    if i == end { return 0; }
+    let next = if source[i] == 92 {
+        let byte = asm_num!(borrow out, lex_unescape(source[i + 1]));
+        i + 2
+    } else {
+        let byte = asm_num!(borrow out, source[i]);
+        i + 1
+    };
+    if next == end { return 0; }
+    out.write!(",");
+    flow_bytes!(borrow out, borrow source, next, end)
+}
+
+fn flow_output!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                borrow db:[Node], e:Node)->u64 {
+    let tag = if e.op == 30 { out.write!("\"print\",null,"); 0 } else { out.write!("\"write\",null,"); 0 };
+    if e.op != 32 { return flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.x); }
+    let tok = tokens[e.x];
+    out.write!("[\"bytes\",[");
+    let text = flow_bytes!(borrow out, borrow source, tok.start + 1, tok.end - 1);
+    out.write!("]]");
+    0
+}
+
+fn flow_bind!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+              borrow db:[Node], e:Node, s:Node)->u64 {
+    let tag = if s.aux == 5 { out.write!("\"mut\","); 0 } else { out.write!("\"let\","); 0 };
+    let name = json_name!(borrow out, borrow source, tokens[s.at]);
+    out.write!(",");
+    let limits = if s.aux == 5 {
+        let ty = json_scalar!(borrow out, s.ty);
+        out.write!(",");
+        let lo = asm_num!(borrow out, s.lo);
+        out.write!(",");
+        let hi = asm_num!(borrow out, s.hi);
+        out.write!(",");
+        0
+    } else { 0 };
+    if e.op == 20 { return flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.y); }
+    let form = if e.op == 21 { out.write!("[\"array\","); 0 } else { out.write!("[\"buffer\","); 0 };
+    let element = json_scalar!(borrow out, s.ty % 100000000);
+    let values = if e.op == 21 {
+        out.write!(",[");
+        let items = flow_args!(borrow out, borrow source, borrow tokens, borrow db, e.y);
+        out.write!("]");
+        0
+    } else { 0 };
+    out.write!("]");
+    0
+}
+
+fn flow_change!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                borrow db:[Node], e:Node, s:Node)->u64 {
+    let tag = if e.op == 23 { out.write!("\"push\","); 0 } else {
+        if e.op == 24 { out.write!("\"set\","); 0 } else {
+            if e.op == 34 { out.write!("\"assign\","); 0 } else { out.write!("\"for\","); 0 }
+        }
+    };
+    let name = json_name!(borrow out, borrow source, tokens[s.at]);
+    out.write!(",");
+    if e.op == 34 { return flow_expr!(borrow out, borrow source, borrow tokens, borrow db, e.y); }
+    if e.op == 35 {
+        let start = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, s.z);
+        out.write!(",");
+        let end = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, s.other);
+        out.write!(",");
+        flow_block!(borrow out, borrow source, borrow tokens, borrow db, e.y)
+    } else {
+        out.write!("[");
+        let item = if e.op == 23 {
+            out.write!("null");
+            e.y
+        } else {
+            let index = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, db[e.y].x);
+            db[e.y].y
+        };
+        out.write!(",");
+        let value = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, item);
+        out.write!("]");
+        0
+    }
+}
+
+// Consecutive statement nodes become one block with a final expression.
+fn flow_statements!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                    borrow db:[Node], id:u64)->u64 {
+    let e = db[id];
+    if flow_is_statement(e.op) == 0 { return id; }
+    out.write!("[");
+    let next = if e.op >= 30 {
+        if e.op <= 32 {
+            let write = flow_output!(borrow out, borrow source, borrow tokens, borrow db, e);
+            e.y
+        } else {
+            let stmt = flow_change!(borrow out, borrow source, borrow tokens, borrow db, e, db[e.x]);
+            e.z
+        }
+    } else {
+        let stmt = if e.op <= 22 {
+            flow_bind!(borrow out, borrow source, borrow tokens, borrow db, e, db[e.x])
+        } else {
+            flow_change!(borrow out, borrow source, borrow tokens, borrow db, e, db[e.x])
+        };
+        e.z
+    };
+    out.write!("]");
+    if flow_is_statement(db[next].op) == 0 { return next; }
+    out.write!(",");
+    flow_statements!(borrow out, borrow source, borrow tokens, borrow db, next)
+}
+
+fn flow_block!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+               borrow db:[Node], id:u64)->u64 {
+    out.write!("[\"block\",[");
+    let result = flow_statements!(borrow out, borrow source, borrow tokens, borrow db, id);
+    out.write!("],");
+    let value = flow_expr!(borrow out, borrow source, borrow tokens, borrow db, result);
+    out.write!("]");
+    0
+}
+
+fn flow_functions!(borrow out:Console, borrow source:[u64], borrow tokens:[Token],
+                   borrow db:[Node], i:u64)->u64 {
+    let f = db[i];
+    out.write!("{\"name\":");
+    let name = json_name!(borrow out, borrow source, tokens[f.at]);
+    out.write!(",\"params\":[");
+    let params = flow_params!(borrow out, borrow source, borrow tokens, borrow db, f.x, f.x + f.y);
+    out.write!("],\"result\":");
+    let result = json_scalar!(borrow out, f.ty);
+    out.write!(",\"requires\":[");
+    let args = json_ranges!(borrow out, borrow db, f, 0);
+    out.write!("],\"ensures\":");
+    let post = json_range!(borrow out, f);
+    out.write!(",\"bang\":");
+    let bang = flow_flag!(borrow out, f.aux % 2);
+    out.write!(",\"console\":");
+    let console = flow_flag!(borrow out, f.extra);
+    out.write!(",\"body\":");
+    let body = flow_block!(borrow out, borrow source, borrow tokens, borrow db, f.z);
+    out.write!("}");
+    if i >= db[0].x { return 0; }
+    out.write!(",");
+    flow_functions!(borrow out, borrow source, borrow tokens, borrow db, i + 1)
+}
+
+fn flow!(borrow out:Console, borrow source:[u64], borrow tokens:[Token], borrow db:[Node])->u64 {
+    if db[0].x > 1024 { return report!(borrow out, borrow source, borrow tokens, db[1025].at, 109); }
+    let bad = flow_unsupported(borrow source, borrow tokens, borrow db, 1);
+    if bad != 0 { return report!(borrow out, borrow source, borrow tokens, db[bad].at, 109); }
+    out.write!("{\"functions\":[");
+    let functions = flow_functions!(borrow out, borrow source, borrow tokens, borrow db, 1);
+    out.write!("]}\n");
+    0
+}

@@ -1,5 +1,7 @@
 // Scope is a persistent list of parameter/local slots in the arena.
 // first marks the start of this function's nodes for the syntax budget.
+// tail=0 is expression context, tail=1 the function statement list
+// (including its guards), and tail=2 a loop's statement list.
 struct ParseScope { top: u64, owner: u64, first: u64, depth: u64, tail: u64 }
 
 // next is the next unread token or zero after a diagnostic. Empty
