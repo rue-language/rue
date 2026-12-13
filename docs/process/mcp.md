@@ -97,9 +97,14 @@ Every fact comes from the compiler:
   calls, function references, struct literals and their field initialisers,
   field reads and writes, enum-variant construction and match-arm variants,
   locals and parameters. Type names come from the resolved types of
-  signatures, fields, enum payloads, constants (including type aliases and
-  generic arguments) and annotated locals. Module-binding qualifiers (`m.f`)
-  count when the qualified name resolved into the module the binding imports.
+  signatures, fields, enum payloads, constants (including a type alias's
+  value and the generic arguments written in those positions) and annotated
+  locals. Type names in casts, generic arguments written inside bodies,
+  positions with no written type, and members of structs built by type
+  functions are not resolved. Module-binding qualifiers (`m.f`)
+  count when the qualified name resolved into the module the binding imports,
+  and the enum qualifier of a variant path (`Shape.Circle`) counts as a use of
+  the enum.
 - Where a declaration is written comes from the parser's declaration locator.
 - The lossless syntax tree only narrows a use to its name token and checks
   that a written name is the declaration's own.
@@ -121,7 +126,12 @@ them to a private copy of the program's own files, analyses the executable and
 test roots there, and reports only the diagnostics the change introduces, with
 the changed lines (or the full diff on request). `commit: true` writes the
 files, each through a temporary file and a rename, only when no new
-diagnostic appears and no file changed since the analysis. When a root
+diagnostic appears and no file changed since the analysis. When the edited
+program compiles, `rename` and `change-signature` also refuse as `capture` an
+edit after which a resolved use resolves to a different declaration, or whose
+new name could capture a same-named token with no recorded meaning (a named
+constant's use, a pattern binding, a body no root reaches); an edit that
+breaks compilation is reported by its diagnostics instead. When a root
 already fails to analyse, its errors can hide what the edit breaks: the result
 reports `checked: "partial"` (otherwise `"full"`), and a commit is refused as
 `baseline-errors` unless the caller passes `allowUnchecked: true`. A commit of
