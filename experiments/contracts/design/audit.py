@@ -4,6 +4,7 @@ import io
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -49,7 +50,11 @@ def proofs():
         "Sensor",
     ]
     subprocess.run(
-        ["lake", "env", "leanchecker", "-v", *modules], cwd=FORMAL, check=True, timeout=180
+        ["lake", "env", "leanchecker", "-v", *modules],
+        cwd=FORMAL,
+        check=True,
+        timeout=180,
+        stdout=sys.stderr,
     )
     # Force a fresh read of the JSON even if a prebuilt .olean is present.
     subprocess.run(

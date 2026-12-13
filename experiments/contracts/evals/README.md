@@ -1,5 +1,9 @@
 # Behavioral evaluations
 
+## Ownership and representation changes
+
+Compare [four independent submissions](../design/trials/README.md) to two tasks, one per transfer rule. Run `python3 -m design.audit` from the parent directory to replay the programs and the deliberate failures.
+
 ## Borrowing individual values
 
 [Compare copying and borrowing](loan_cost.md) in emitted x86-64 instructions and CPU time. The [guard-page test](loan_guard.py) runs as part of `python3 review.py --full` from the parent directory.

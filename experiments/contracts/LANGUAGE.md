@@ -1,5 +1,7 @@
 # Experimental Rue language reference
 
+**New language design trial.** See the [separate rules and executable examples](design/README.md) for ownership transfers, semantic types, modules and capabilities. Those files use `python3 -m design`. This page continues to describe programs accepted by the self-hosted compiler.
+
 **Draft for `.ruex` programs on the experimental branch.** Start by asking what a caller can learn without reading a function body. Rue separates which inputs are legal, what a successful return promises, which resources the function may change, and whether it may panic. A separate specification can say **which answer is right**.
 
 **Borrowing one value.** See [the rules](#borrow-one-value) and [a complete example with a proof](formal/data/LOANS.md).

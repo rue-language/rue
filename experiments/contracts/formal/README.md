@@ -1,5 +1,7 @@
 # An executable specification for scalar Rue
 
+For the isolated language-design trial see [the ownership, refinement and capability model](../design/README.md#evidence-and-boundaries). It has a separate [Lake project](../design/formal/lakefile.toml) including the [leak counterexample](../design/formal/EchoCheck.lean).
+
 For nested structs, enums, typed matches and packed storage, see the [data model](data/README.md). It includes a proof for a complete match, a MIDI pitch-bend law and a separate bytecode proof for a short-circuit loop.
 
 For `bool`, narrow integers, mutable state and loops, see the [typed executable semantics](flow/README.md). That project proves two program properties in the interpreter and compares the model to native execution. The word-code proof below retains its original scope.

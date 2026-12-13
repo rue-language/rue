@@ -314,3 +314,16 @@ The open question was how much of a value must cross a call. The next experiment
 * The [cost experiment](evals/loan_cost.md) used a 51-byte record. A function reading two fields needed six bytes of loads and eight bytes of arguments with a loan, compared with 51 and 128 by value. Direct access in the caller was fastest. A single `u8` needed one byte of loads and one argument word either way.
 
 **Next question.** Can passing the first few arguments in registers cut the cost of small helper calls without slowing the compiler down? Compare the same three variants, include a mixed call that spills onto the stack, and check self-compilation and tail calls before changing the default.
+
+## Which transfers should be visible?
+
+We deferred register arguments and isolated [a language trial](design/README.md). Its Python frontend targets a structured instruction plan and C. The earlier self-hosted executable is unchanged. The same plan can be checked and run in Lean. No new backend optimization was needed.
+
+* [Four independent submissions](design/trials/README.md) passed 3,842 program/input comparisons. Both dialects were usable. Retain `move` for review of representation changes. Reconsider the spelling after more trials.
+* [An owning packet](design/examples/echo.ruex) round-trips all 64-bit inputs in Lean. Removing one cleanup changes none of the answers and leaks the buffer every time. The kernel checks both programs and the validator's rejection of the leak.
+* [A calendar and its client](design/examples/booking/README.md) use a range, an ordered interval, two capabilities and an opaque owning type. The interval invariant discharges a subtraction obligation. A different pricing provider changes the bill without a source edit. Each provider matched a separate oracle on 292 files including every possible byte pair grouped by starting slot.
+* The first draft of the [sensor reference](design/examples/sensor.spec) forgot to print the discarded count. The empty stream exposed this. The [booking reference](design/examples/booking/graduated.spec) later exposed a charge of 60 instead of 36 on the 103rd input. Both failures remain regression cases.
+* [Agent review](design/test_design.py) caught stale cache entries after a change in a transitive dependency. A new range could admit an illegal value. A new buffer field could lose a cleanup. Imported interface fingerprints now propagate through intermediate modules.
+* In one run the three-module booking example took 2.93 ms with a new workspace and 1.81 ms reusing checked bodies. These are medians of 31 in-process CPU measurements using the Python prototype. They include parsing and plan construction and exclude disk access, Lean, C emission and linking. [Reproduce the measurement](design/audit.py) before drawing performance conclusions.
+
+**Open question.** Can a generic container own records that themselves own storage? Try a buffer of tracks. What should indexing, removal and early exit do? Compare borrowing an element with consuming iteration. Require the release trace and a counterexample before extending the default rules.
