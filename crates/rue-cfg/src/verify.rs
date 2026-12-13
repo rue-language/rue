@@ -136,6 +136,32 @@ enum ExactDropEvent {
 
 type ExactDropEventIndex = ahash::AHashMap<CfgValue, ahash::AHashMap<usize, Vec<ExactDropEvent>>>;
 
+/// One occurrence an owner-root fact transfers or checks. Within a block the
+/// events keep the order the fact reads it: parameters, then per instruction
+/// its result, a read through the root, its operands, a Drop of the root and a
+/// whole write, then the terminator's operands.
+#[derive(Clone, Copy)]
+enum OwnerRootEvent {
+    Parameter(CfgValue),
+    Read(CfgValue),
+    ReadThrough(CfgValue),
+    Operand {
+        instruction: CfgValue,
+        operand: CfgValue,
+        role: &'static str,
+    },
+    Drop(CfgValue),
+    WholeWrite,
+    TerminatorOperand {
+        operand: CfgValue,
+        role: &'static str,
+    },
+}
+
+/// Per owner root, the reachable blocks holding its events in block order,
+/// each with its events in program order.
+type OwnerRootEventIndex = ahash::AHashMap<OwnerRoot, Vec<(usize, Vec<OwnerRootEvent>)>>;
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 struct SemanticWork {
@@ -153,6 +179,7 @@ struct SemanticWork {
     root_dependency_visits: usize,
     flag_clearing_solves: usize,
     exact_drop_scan_visits: usize,
+    owner_root_event_visits: usize,
 }
 
 #[cfg(test)]
@@ -173,6 +200,7 @@ std::thread_local! {
             root_dependency_visits: 0,
             flag_clearing_solves: 0,
             exact_drop_scan_visits: 0,
+            owner_root_event_visits: 0,
         })
     };
 }
@@ -180,6 +208,11 @@ std::thread_local! {
 #[cfg(test)]
 fn record_exact_drop_scan_visit() {
     SEMANTIC_WORK.with(|work| work.borrow_mut().exact_drop_scan_visits += 1);
+}
+
+#[cfg(test)]
+fn record_owner_root_event_visit() {
+    SEMANTIC_WORK.with(|work| work.borrow_mut().owner_root_event_visits += 1);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,11 +848,13 @@ impl<'a> Verifier<'a> {
                 &entry_edges,
             )?;
         }
+        let owner_root_events =
+            self.owner_root_event_index(&owner_root_set, &drop_roots, &value_roots);
         for root in owner_roots {
             self.verify_owner_root_fact(
                 root,
                 &drop_roots,
-                &value_roots,
+                &owner_root_events,
                 &flag_slots,
                 &entry_edges,
             )?;
@@ -1999,18 +2034,114 @@ impl<'a> Verifier<'a> {
         guarded
     }
 
+    /// Index, for each root in `roots`, the occurrences its owner-root fact
+    /// transfers or checks, in one scan of the reachable blocks. Each fact then
+    /// visits only its own events instead of rescanning every instruction and
+    /// operand of the CFG (RUE-2365). Within a block the events keep the order
+    /// in which [`Self::verify_owner_root_fact_under`] reads them, so the
+    /// first error a fact reports is unchanged.
+    fn owner_root_event_index(
+        &self,
+        roots: &ahash::AHashSet<OwnerRoot>,
+        drop_roots: &[Option<OwnerRoot>],
+        value_roots: &[Option<OwnerRoot>],
+    ) -> OwnerRootEventIndex {
+        let mut events = OwnerRootEventIndex::default();
+        if roots.is_empty() {
+            return events;
+        }
+        let mut record = |root: Option<OwnerRoot>, block_index: usize, event: OwnerRootEvent| {
+            let Some(root) = root.filter(|root| roots.contains(root)) else {
+                return;
+            };
+            let blocks = events.entry(root).or_default();
+            match blocks.last_mut() {
+                Some((last, block_events)) if *last == block_index => block_events.push(event),
+                _ => blocks.push((block_index, vec![event])),
+            }
+        };
+        for block in self.cfg.blocks() {
+            if !self.dominators().is_reachable(block.id) {
+                continue;
+            }
+            let block_index = block.id.as_u32() as usize;
+            for &(parameter, _) in &block.params {
+                #[cfg(test)]
+                record_owner_root_event_visit();
+                record(
+                    value_roots[parameter.as_u32() as usize],
+                    block_index,
+                    OwnerRootEvent::Parameter(parameter),
+                );
+            }
+            for &value in &block.insts {
+                #[cfg(test)]
+                record_owner_root_event_visit();
+                let data = &self.cfg.get_inst(value).data;
+                record(
+                    value_roots[value.as_u32() as usize],
+                    block_index,
+                    OwnerRootEvent::Read(value),
+                );
+                if let CfgInstData::PlaceRead { place } = data {
+                    record(
+                        self.place_owner_root(place),
+                        block_index,
+                        OwnerRootEvent::ReadThrough(value),
+                    );
+                }
+                if let CfgInstData::Drop { value: dropped } = data {
+                    // A Drop's operand is its consumption, not an ordinary use.
+                    record(
+                        drop_roots[dropped.as_u32() as usize],
+                        block_index,
+                        OwnerRootEvent::Drop(value),
+                    );
+                } else {
+                    self.for_each_inst_operand(block.id, value, data, |operand, role| {
+                        #[cfg(test)]
+                        record_owner_root_event_visit();
+                        record(
+                            value_roots[operand.as_u32() as usize],
+                            block_index,
+                            OwnerRootEvent::Operand {
+                                instruction: value,
+                                operand,
+                                role,
+                            },
+                        );
+                    });
+                }
+                record(
+                    self.whole_write_root(data),
+                    block_index,
+                    OwnerRootEvent::WholeWrite,
+                );
+            }
+            self.for_each_terminator_operand(block.id, |operand, role| {
+                #[cfg(test)]
+                record_owner_root_event_visit();
+                record(
+                    value_roots[operand.as_u32() as usize],
+                    block_index,
+                    OwnerRootEvent::TerminatorOperand { operand, role },
+                );
+            });
+        }
+        events
+    }
+
     /// The owner-root consumption fact of `root`, checked first with no
     /// drop-flag exemption like [`Self::verify_exact_drop_fact`].
     fn verify_owner_root_fact(
         &self,
         root: OwnerRoot,
         drop_roots: &[Option<OwnerRoot>],
-        value_roots: &[Option<OwnerRoot>],
+        events: &OwnerRootEventIndex,
         flag_slots: &DropFlagSlots,
         entry_edges: &[Vec<EntryEdge>],
     ) -> Result<(), CfgVerificationError> {
-        let Err(error) = self.verify_owner_root_fact_under(root, drop_roots, value_roots, &[])
-        else {
+        let Err(error) = self.verify_owner_root_fact_under(root, events, &[]) else {
             return Ok(());
         };
         let guarded = self.drop_flag_guarded_blocks(
@@ -2026,152 +2157,161 @@ impl<'a> Verifier<'a> {
         if !guarded.contains(&true) {
             return Err(error);
         }
-        self.verify_owner_root_fact_under(root, drop_roots, value_roots, &guarded)
+        self.verify_owner_root_fact_under(root, events, &guarded)
     }
 
     /// The owner-root fact with the blocks in `guarded` (indexed by block;
     /// missing entries are unguarded) starting fresh.
+    ///
+    /// The fact is solved over the whole CFG, but each block transfers and
+    /// checks only `root`'s indexed events; a block without events passes
+    /// its state through unchanged and cannot report an error.
     fn verify_owner_root_fact_under(
         &self,
         root: OwnerRoot,
-        drop_roots: &[Option<OwnerRoot>],
-        value_roots: &[Option<OwnerRoot>],
+        events: &OwnerRootEventIndex,
         guarded: &[bool],
     ) -> Result<(), CfgVerificationError> {
         const FRESH: u8 = SEMANTIC_STATE_A;
         const CONSUMED: u8 = SEMANTIC_STATE_B;
         let guarded = |block: BlockId| guarded.get(block.as_u32() as usize) == Some(&true);
+        let root_blocks = events.get(&root).map(Vec::as_slice).unwrap_or(&[]);
+        let block_events = |block: BlockId| {
+            let index = block.as_u32() as usize;
+            root_blocks
+                .binary_search_by_key(&index, |&(block, _)| block)
+                .map(|position| root_blocks[position].1.as_slice())
+                .unwrap_or(&[])
+        };
         let inputs = self.solve_semantic_fact(|block, mut state| {
             if guarded(block) {
                 state = FRESH;
             }
-            for &value in &self.cfg.get_block(block).insts {
-                let inst = self.cfg.get_inst(value);
-                if self.whole_write_root(&inst.data) == Some(root) {
-                    state = FRESH;
-                }
-                if let CfgInstData::Drop { value: dropped } = inst.data
-                    && drop_roots[dropped.as_u32() as usize] == Some(root)
-                {
-                    state = CONSUMED;
+            for event in block_events(block) {
+                #[cfg(test)]
+                record_owner_root_event_visit();
+                match event {
+                    OwnerRootEvent::WholeWrite => state = FRESH,
+                    OwnerRootEvent::Drop(_) => state = CONSUMED,
+                    OwnerRootEvent::Parameter(_)
+                    | OwnerRootEvent::Read(_)
+                    | OwnerRootEvent::ReadThrough(_)
+                    | OwnerRootEvent::Operand { .. }
+                    | OwnerRootEvent::TerminatorOperand { .. } => {}
                 }
             }
             state
         });
 
-        for block in self.cfg.blocks() {
-            if !self.dominators().is_reachable(block.id) {
-                continue;
-            }
-            let mut state = inputs[block.id.as_u32() as usize];
-            if guarded(block.id) {
+        // Block order, so the first error reported is the one a scan of the
+        // whole CFG finds.
+        for (block_index, block_events) in root_blocks {
+            let block = self.cfg.blocks()[*block_index].id;
+            let mut state = inputs[*block_index];
+            if guarded(block) {
                 state = FRESH;
             }
-            for &(parameter, _) in &block.params {
-                if value_roots[parameter.as_u32() as usize] == Some(root) && state & CONSUMED != 0 {
-                    return Err(self.semantic_error(
-                        CfgVerificationLocation::Artifact,
-                        format_args!(
-                            "block parameter {} in block {} carries already-consumed owner root {:?}",
-                            parameter, block.id, root
-                        ),
-                    ));
-                }
-            }
-            for &value in &block.insts {
+            for &event in block_events {
                 #[cfg(test)]
-                SEMANTIC_WORK.with(|work| {
-                    work.borrow_mut().validation_instruction_visits += 1;
-                });
-                let inst = self.cfg.get_inst(value);
-                let location = CfgVerificationLocation::Instruction {
-                    block: block.id,
-                    value,
-                };
-                if value_roots[value.as_u32() as usize] == Some(root) && state & CONSUMED != 0 {
-                    return Err(self.semantic_error(
-                        location,
-                        format_args!(
-                            "instruction {} in block {} reads already-consumed owner root {:?}",
-                            value, block.id, root
-                        ),
-                    ));
-                }
-                if let CfgInstData::PlaceRead { place } = &inst.data
-                    && self.place_owner_root(place) == Some(root)
-                    && state & CONSUMED != 0
-                {
-                    return Err(self.semantic_error(
-                        location,
-                        format_args!(
-                            "instruction {} in block {} reads through already-consumed owner root {:?}",
-                            value, block.id, root
-                        ),
-                    ));
-                }
-                if !matches!(inst.data, CfgInstData::Drop { .. }) {
-                    let mut error = None;
-                    self.for_each_inst_operand(block.id, value, &inst.data, |operand, role| {
+                record_owner_root_event_visit();
+                let consumed = state & CONSUMED != 0;
+                match event {
+                    OwnerRootEvent::Parameter(parameter) => {
+                        if consumed {
+                            return Err(self.semantic_error(
+                                CfgVerificationLocation::Artifact,
+                                format_args!(
+                                    "block parameter {} in block {} carries already-consumed owner root {:?}",
+                                    parameter, block, root
+                                ),
+                            ));
+                        }
+                    }
+                    OwnerRootEvent::Read(value) => {
+                        #[cfg(test)]
+                        SEMANTIC_WORK.with(|work| {
+                            work.borrow_mut().validation_instruction_visits += 1;
+                        });
+                        if consumed {
+                            return Err(self.semantic_error(
+                                CfgVerificationLocation::Instruction { block, value },
+                                format_args!(
+                                    "instruction {} in block {} reads already-consumed owner root {:?}",
+                                    value, block, root
+                                ),
+                            ));
+                        }
+                    }
+                    OwnerRootEvent::ReadThrough(value) => {
+                        #[cfg(test)]
+                        SEMANTIC_WORK.with(|work| {
+                            work.borrow_mut().validation_instruction_visits += 1;
+                        });
+                        if consumed {
+                            return Err(self.semantic_error(
+                                CfgVerificationLocation::Instruction { block, value },
+                                format_args!(
+                                    "instruction {} in block {} reads through already-consumed owner root {:?}",
+                                    value, block, root
+                                ),
+                            ));
+                        }
+                    }
+                    OwnerRootEvent::Operand {
+                        instruction,
+                        operand,
+                        role,
+                    } => {
                         #[cfg(test)]
                         SEMANTIC_WORK.with(|work| {
                             work.borrow_mut().instruction_operand_visits += 1;
                         });
-                        if error.is_none()
-                            && value_roots[operand.as_u32() as usize] == Some(root)
-                            && state & CONSUMED != 0
-                        {
-                            error = Some(self.semantic_error(
-                                location,
+                        if consumed {
+                            return Err(self.semantic_error(
+                                CfgVerificationLocation::Instruction {
+                                    block,
+                                    value: instruction,
+                                },
                                 format_args!(
                                     "{} {} in instruction {} in block {} uses already-consumed owner root {:?}",
-                                    role, operand, value, block.id, root
+                                    role, operand, instruction, block, root
                                 ),
                             ));
                         }
-                    });
-                    if let Some(error) = error {
-                        return Err(error);
+                    }
+                    OwnerRootEvent::Drop(value) => {
+                        #[cfg(test)]
+                        SEMANTIC_WORK.with(|work| {
+                            work.borrow_mut().validation_instruction_visits += 1;
+                        });
+                        if consumed {
+                            return Err(self.semantic_error(
+                                CfgVerificationLocation::Instruction { block, value },
+                                format_args!(
+                                    "Drop instruction {} in block {} consumes already-consumed owner root {:?}",
+                                    value, block, root
+                                ),
+                            ));
+                        }
+                        state = CONSUMED;
+                    }
+                    OwnerRootEvent::WholeWrite => state = FRESH,
+                    OwnerRootEvent::TerminatorOperand { operand, role } => {
+                        #[cfg(test)]
+                        SEMANTIC_WORK.with(|work| {
+                            work.borrow_mut().terminator_operand_visits += 1;
+                        });
+                        if consumed {
+                            return Err(self.semantic_error(
+                                CfgVerificationLocation::Terminator { block },
+                                format_args!(
+                                    "{} {} in terminator of block {} carries already-consumed owner root {:?}",
+                                    role, operand, block, root
+                                ),
+                            ));
+                        }
                     }
                 }
-                if let CfgInstData::Drop { value: dropped } = inst.data
-                    && drop_roots[dropped.as_u32() as usize] == Some(root)
-                {
-                    if state & CONSUMED != 0 {
-                        return Err(self.semantic_error(
-                            location,
-                            format_args!(
-                                "Drop instruction {} in block {} consumes already-consumed owner root {:?}",
-                                value, block.id, root
-                            ),
-                        ));
-                    }
-                    state = CONSUMED;
-                }
-                if self.whole_write_root(&inst.data) == Some(root) {
-                    state = FRESH;
-                }
-            }
-            let mut error = None;
-            self.for_each_terminator_operand(block.id, |operand, role| {
-                #[cfg(test)]
-                SEMANTIC_WORK.with(|work| {
-                    work.borrow_mut().terminator_operand_visits += 1;
-                });
-                if error.is_none()
-                    && value_roots[operand.as_u32() as usize] == Some(root)
-                    && state & CONSUMED != 0
-                {
-                    error = Some(self.semantic_error(
-                        CfgVerificationLocation::Terminator { block: block.id },
-                        format_args!(
-                            "{} {} in terminator of block {} carries already-consumed owner root {:?}",
-                            role, operand, block.id, root
-                        ),
-                    ));
-                }
-            });
-            if let Some(error) = error {
-                return Err(error);
             }
         }
         Ok(())
@@ -6267,7 +6407,9 @@ mod tests {
             assert!(work.root_updates <= PHIS * 2);
             assert!(work.root_dependency_visits <= (PHIS - 1) * 2);
             assert!(work.validation_instruction_visits <= work.fact_solves * 9);
-            assert!(work.instruction_operand_visits > 0);
+            // The owner-root fact visits only its indexed events: no operand
+            // of an unrelated value is checked (RUE-2365).
+            assert!(work.owner_root_event_visits > 0);
             assert!(work.instruction_operand_visits <= work.fact_solves * 3);
             // The dropped phi's exact-value fact scans only the blocks its
             // definition reaches (the tail), not the whole chain: fewer
@@ -8057,7 +8199,8 @@ mod tests {
     fn exact_drop_event_index_scales_with_relevant_events() {
         // Every dropped value lives in the same fixed block, alongside six
         // instructions per value. The verifier should visit each target's
-        // definition and Drop, not rescan the entire block for every target.
+        // definition and Drop, and each owner root's own events, not rescan
+        // the entire block for every target or root.
         for count in [16usize, 32, 64, 128] {
             let types = TypeInternPool::new();
             let interner = ThreadedRodeo::default();
@@ -8125,6 +8268,13 @@ mod tests {
                     work.exact_drop_scan_visits <= instruction_count * 8,
                     "count={count}, instructions={instruction_count}, exact visits={}, work={work:?}",
                     work.exact_drop_scan_visits
+                );
+                // Each load is also a distinct owner root (its slot), and
+                // its fact visits only that slot's events (RUE-2365).
+                assert!(
+                    work.owner_root_event_visits <= instruction_count * 8,
+                    "count={count}, instructions={instruction_count}, owner-root visits={}, work={work:?}",
+                    work.owner_root_event_visits
                 );
             });
         }
