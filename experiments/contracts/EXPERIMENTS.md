@@ -18,7 +18,7 @@ Keep the [Rust implementation](design/native/README.md) of the ownership dialect
 
 A second test changed where the caller loaded its operands. The leaf proof still passed. Checking the actual load, relative call and store sequence catches this class of mistakes for one reviewed call. An independent review then zeroed the file headers without touching either sequence. Replay now checks the ELF layout and file length too. Changing the input to the score from velocity to key changed a single instruction byte and picked the wrong track while passing all of those checks.
 
-The [scoring proof](design/native/proof/Score.lean) now starts from a borrowed list of attacks, computes the sum and feeds it to the comparison. [Try the one-byte mistake](design/native/proof/README.md#reproduce-the-scoring-error). The next boundary is the representation of that list in memory, including the runtime helper used to find a record.
+The [scoring proof](design/native/proof/Score.lean) now starts from a borrowed list of attacks, computes the sum and feeds it to the comparison. [Try the one-byte mistake](design/native/proof/README.md#reproduce-the-scoring-error). The [memory proof](design/native/MEMORY.md) connects that list to bytes, checks the runtime lookup and shows that a transferred track survives abstract disposal of its source. One stale pointer remains in the old final slot. The next test is to prove that the actual destructor visits only live children, releases each once in order and removes exactly the intended mappings.
 
 ## Findings from agent trials
 

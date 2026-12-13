@@ -1,6 +1,6 @@
 # Check the source and the installed instructions
 
-The general source translation theorem covers one function called `choose`. The MIDI replay additionally checks its caller and the native loop computing a candidate score. You can supply its source and machine bytes separately. There is no requirement to trust how the compiler produced the bytes. You do need to decide whether the source or its independent mathematical law is what you wanted.
+The general source translation theorem covers one function called `choose`. The MIDI replay additionally checks its caller and the native loop computing a candidate score. The [memory guide](../MEMORY.md) explains how indexed reads and moving a track out of a queue connect to that decision. You can supply its source and machine bytes separately. There is no requirement to trust how the compiler produced the bytes. You do need to decide whether the source or its independent mathematical law is what you wanted.
 
 ## Replay, then try to fool it
 
@@ -16,7 +16,7 @@ dd if="$d/audition" bs=1 skip=13270 count=40 status=none |
 sh design/native/proof/replay.sh --midi "$d/rank.ruex" "$d/rank.bin" "$d/audition"
 ```
 
-Expect four Lean declarations to be checked and a final `PASS`. Now make ties favor the challenger, leaving the machine code untouched.
+Expect six Lean declarations to be checked and a final `PASS`. Now make ties favor the challenger, leaving the machine code untouched.
 
 ```sh
 sed 's/b > d/b >= d/' "$d/rank.ruex" > "$d/wrong.ruex"
@@ -49,10 +49,11 @@ The source file must use exactly the canonical ASCII spelling, including whitesp
 1. [Replay.certified](Replay.lean.in) reduces the checks on the actual function and source in Lean. For every initial register state and arbitrary trailing bytes, the accepted function returns the same result as source evaluation within the function's byte length in instruction steps.
 2. With an image, [Replay.checked_layout](Layout.lean.in) specializes the header and image checks. The script compares the code to the bytes at file offset 4096. The theorem applies to any image with the measured length, headers and those function bytes.
 3. With `--midi`, [Replay.checked_call](Midi.lean.in) additionally checks 40 bytes at file offset `0x33d6` (13270). Four loads take candidate count and sum from RBP minus 152 and 176, then incumbent count and sum from RBP minus 48 and 64. The signed relative call targets offset 4096. The following store writes RAX to RBP minus 184. On return from the sequence the modeled PC is 13310. The other frame words are unchanged. A layout change requires fresh review.
-
 4. [Replay.checked_score](Midi.lean.in) checks the caller's preceding 103 bytes from offset 13167, plus the 278-byte `energy` routine at offset 12604. The inputs are now a valid descriptor at RBP minus 112 and two arbitrary incumbent scores. The candidate score comes from reading the length and summing the third field of each three-word attack. MIDI velocities are seven-bit values, so even 8,192 attacks cannot overflow. The two incumbent words are preserved. The theorem starts from the data structure and expected mathematical operation. It does not verify general translation of `for` loops from source.
+5. [Replay.checked_miss](Midi.lean.in) checks the 22 bytes of `at` and 51 bytes of `take`. For any out-of-bounds 64-bit index into a valid descriptor, control reaches the trap with the modeled memory unchanged.
+6. [Replay.checked_transfer](Midi.lean.in) adds a 26-byte call site. With a valid queue, index and fresh output place, the selected track survives abstract disposal of the source and every sibling. Reading its notes still produces the right ranking decision for up to 8,192 attacks. See [Memory](Memory.lean), [Shift](Shift.lean) and [Transfer](Transfer.lean) for the byte-level argument. [Correspondence](Correspondence.lean) separately compares the operation with the interpreter. Run `sh design/native/proof/compare.sh` after building both Lean projects.
 
-The score model groups instructions into operations on frame slots. Each operation specifies its byte encoding and behavior. The model checks the bytes for initialization, unsigned guard, indexed read, three-word copy, field selection, addition with carry check, increment, back edge and result transfer. It abstracts away scratch registers. It assumes the runtime's `at` helper returns the requested record, an immutable descriptor, a clear direction flag and the compiler's internal argument and result pointer convention.
+The score model groups instructions into operations on frame slots. Each operation specifies its byte encoding and behavior. The model checks the bytes for initialization, unsigned guard, indexed read, three-word copy, field selection, addition with carry check, increment, back edge and result transfer. It abstracts away scratch registers. The [borrow proof](Borrow.lean) establishes that `at` supplies the requested record from memory. It assumes a valid immutable buffer, a clear direction flag and the compiler’s internal argument and result pointer convention.
 
 The combined model also assumes a flat mapping, valid disjoint aligned frame slots, an ordinary call stack with a valid return address, the four-register convention for the leaf and execution reaching the reviewed sequence. Nothing proves how the decoder filled the buffer, that the continuation uses the answer correctly, or that all calls pass through this site. Other instructions can change while the check succeeds. The result does **not** authenticate a file or license running arbitrary executables. Linux, CPU behavior and the rest of the compiler are outside these theorems.
 
@@ -81,4 +82,4 @@ sh audit.sh
 .lake/build/bin/rue-validate --midi /tmp/rue-demo/rank.ruex /tmp/rue-demo/rank.bin /tmp/rue-demo/audition
 ```
 
-`audit.sh` builds with Lean 4.33.1, re-reads the fixtures, replays the libraries with `leanchecker` and checks dependencies of 31 named results. Only `propext`, `Quot.sound` and `Classical.choice` are allowed. There are no proof holes or calls to `native_decide`. The fast command runs compiled code and caps source and function files at 1 MiB and images at 4 MiB. Literal replay is deliberately smaller (4,096 source bytes and 512 function bytes) to bound reduction costs. Require a successful Lean run. A failed replay, including running out of resources, gives no certificate.
+`audit.sh` builds with Lean 4.33.1, re-reads the fixtures, replays the libraries with `leanchecker` and checks dependencies of 64 named results. Only `propext`, `Quot.sound` and `Classical.choice` are allowed. There are no proof holes or calls to `native_decide`. The fast command runs compiled code and caps source and function files at 1 MiB and images at 4 MiB. Literal replay is deliberately smaller (4,096 source bytes and 512 function bytes) to bound reduction costs. Require a successful Lean run. A failed replay, including running out of resources, gives no certificate.

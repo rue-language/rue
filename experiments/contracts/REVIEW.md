@@ -1,6 +1,8 @@
 # How to review experimental Rue
 
-## Check a compiled decision
+## Check a compiled decision and a move
+
+[Follow one track through a removal](design/native/MEMORY.md). The demo below checks the installed instructions, compares a real heap with the Lean model and tests whether a moved child survives destruction of its former queue.
 
 Start in `experiments/contracts` on x86-64 Linux with Rust, GNU binutils and Lean 4.33.1. Run `sh design/native/demo.sh /tmp/rue-demo` with a fresh output path. Expect tracks 3 and 5. [Try changing the tie rule](design/native/proof/README.md) and see which checks fail. This exercises a second implementation of the ownership dialect, a standalone Rust compiler with optional machine code from a compiler written in Rue.
 

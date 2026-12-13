@@ -1,5 +1,11 @@
 # Behavioral evaluations
 
+## Rerouting a shipment
+
+An agent wrote [a dispatch program](../design/native/tests/ownership.ruex) where each shipment owns two buffers. The [test](../design/native/tests/ownership_trial.py) compares 164 input streams against an independent prediction, Lean, C and native execution. It exercises cancellation, rerouting, growth, index 255 and six bounds failures.
+
+Changing `waiting.remove!(arg)` to `waiting.remove!(0)` dispatches the first shipment regardless of the request. One input shows the wrong delivery order. On another, rerouting hides the error in both the output and the return value. The first four release IDs change from `2 3 4 5` to `4 5 2 3`. A check that counts releases would miss this. [Replay the trial](../design/native/MEMORY.md#compare-with-the-processor).
+
 ## Blind decision task
 
 An agent received the four-argument decision grammar and a task to pick the stronger of two channels. Compare the smaller score of each pair first, then the larger score, and award exact ties to channel 1. The agent wrote [its first submission](../design/native/examples/pairs.ruex) without inspecting the compiler or trying the program. The assignment permits either order within each pair.

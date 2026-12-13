@@ -1,6 +1,6 @@
 # Who owns a value after a call?
 
-**Two ways to run these programs.** [Compile directly to x86-64](native/README.md) with the standalone Rust compiler or use the Python reference and generated C below. `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` runs a MIDI example and checks the machine code of its ranking function with Lean.
+**Two ways to run these programs.** [Compile directly to x86-64](native/README.md) with the standalone Rust compiler or use the Python reference and generated C below. `sh design/native/demo.sh /tmp/rue-demo` from `experiments/contracts` runs a MIDI example and checks the machine code of its ranking function with Lean. [Follow a move in memory](native/MEMORY.md) to see how a selected track keeps its notes.
 
 Start with [a queue of tracks](COLLECTIONS.md). Every track owns its notes. Try moving the first track to another queue, then check the exact cleanup order in Lean. [The MIDI application](examples/tracks/README.md) uses the same operations to select two takes from five tracks.
 
