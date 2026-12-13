@@ -369,7 +369,7 @@ Options:
                        Unstable measurement switch (ADR-0099 prototype): build
                        a lossless syntax structure beside every parse
                        Modes: off (default), side-table, tree,
-                       side-table-compact, tree-compact
+                       side-table-compact, tree-compact, trivia-only
   --emit <stage>       Emit intermediate representation and exit
                        Can be specified multiple times for multiple outputs
                        Stages: {emit_stages}

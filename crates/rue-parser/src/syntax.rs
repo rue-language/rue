@@ -320,8 +320,8 @@ fn trivia_capacity(tokens: usize) -> usize {
 
 /// Whether every token (and the end-of-file token) has an index that fits
 /// beside the node/token tag bit of a packed [`Element`].
-fn indexable(tokens: &[Token]) -> bool {
-    tokens.len() < TOKEN_BIT as usize - 1
+fn indexable(token_count: usize) -> bool {
+    token_count < TOKEN_BIT as usize - 1
 }
 
 /// Return an over-reservation larger than a quarter of what is used.
@@ -499,7 +499,7 @@ impl TriviaTable {
     /// fragment partition of `source` once. Fragments omit the EOF token; it
     /// is appended last and owns any trailing trivia.
     pub(crate) fn build(source: &str, file_id: FileId, tokens: &[Token]) -> Option<Self> {
-        if !indexable(tokens) {
+        if !indexable(tokens.len()) {
             return None;
         }
         let fragments = rue_lexer::lossless_fragments(source, tokens, file_id)?;
@@ -752,7 +752,7 @@ pub struct CompactSyntaxTree {
 
 impl CompactTriviaTable {
     pub(crate) fn build(text: Arc<String>, file_id: FileId, tokens: &[Token]) -> Option<Self> {
-        if !indexable(tokens) {
+        if !indexable(tokens.len()) {
             return None;
         }
         let token_count = tokens.len().max(1);
@@ -927,7 +927,7 @@ pub struct TriviaOnlyTable {
 
 impl TriviaOnlyTable {
     pub(crate) fn build(text: Arc<String>, file_id: FileId, tokens: &[Token]) -> Option<Self> {
-        if !indexable(tokens) {
+        if !indexable(tokens.len()) {
             return None;
         }
         let gaps = trivia_capacity(tokens.len());
@@ -1304,6 +1304,21 @@ mod tests {
         }
     }
 
+    /// The token stream plus the appended end-of-file token must leave the
+    /// packed element's tag bit free.
+    #[test]
+    fn token_index_guard_keeps_the_tag_bit_free() {
+        let limit = TOKEN_BIT as usize - 1;
+        assert!(indexable(0));
+        assert!(indexable(limit - 1));
+        assert!(!indexable(limit));
+        assert!(!indexable(usize::MAX));
+        // The largest accepted stream's end-of-file token still packs as a
+        // token, not a node.
+        let eof_index = (limit - 1) as u32;
+        assert_eq!(Element::token(eof_index).as_token(), Some(eof_index));
+    }
+
     #[test]
     fn trivia_only_retains_no_tokens() {
         let source = "// head\nfn f() {\n    1 // one\n}\n";
@@ -1412,6 +1427,15 @@ mod tests {
         }
     }
 
+    /// Corpus floors, with slack below the 1,962 repository files and 9,303
+    /// case sources present when the test was written, so ordinary deletions
+    /// pass while a corpus that silently stops reaching a directory fails.
+    const MIN_REPOSITORY_SOURCES: usize = 1_900;
+    const MIN_CASE_SOURCES: usize = 9_000;
+    /// The case sources rejected by the nesting limit, which have no AST and
+    /// so no tree (seven when the test was written).
+    const MAX_NESTING_REJECTED_CASES: usize = 7;
+
     #[derive(Default)]
     struct RoundTripCounts {
         sources: usize,
@@ -1483,9 +1507,13 @@ mod tests {
             collect_files(&dir, ".rue", &mut files);
         }
         files.sort();
-        // Floors at the corpus size when this test was written: a corpus
-        // that silently shrinks would pass vacuously. Raise them as it grows.
-        assert!(files.len() >= 1962, "found only {} .rue files", files.len());
+        assert!(
+            files.len() >= MIN_REPOSITORY_SOURCES,
+            "found only {} .rue files; if .rue files were deliberately removed, lower \
+             MIN_REPOSITORY_SOURCES in crates/rue-parser/src/syntax.rs, otherwise a corpus \
+             filegroup in crates/rue-parser/BUCK no longer reaches them",
+            files.len()
+        );
         let mut repository = RoundTripCounts::default();
         for path in &files {
             let source = std::fs::read_to_string(path)
@@ -1521,15 +1549,16 @@ mod tests {
             }
         }
         assert!(
-            cases.sources >= 9303,
-            "found only {} case sources",
+            cases.sources >= MIN_CASE_SOURCES,
+            "found only {} case sources; if cases were deliberately removed, lower \
+             MIN_CASE_SOURCES in crates/rue-parser/src/syntax.rs",
             cases.sources
         );
-        // The seven nesting-limit fixtures that produce no AST; any further
-        // source without a tree is a regression in what the tree covers.
         assert!(
-            cases.nesting_rejections <= 7,
-            "{} case sources produced no tree",
+            cases.nesting_rejections <= MAX_NESTING_REJECTED_CASES,
+            "{} case sources were rejected by the nesting limit and have no tree; if a \
+             nesting-limit fixture was added on purpose, raise MAX_NESTING_REJECTED_CASES in \
+             crates/rue-parser/src/syntax.rs",
             cases.nesting_rejections
         );
 

@@ -740,108 +740,37 @@ mod tests {
     use super::*;
 
     /// `tag` must name every kind uniquely: a compact syntax structure
-    /// stores it in place of the kind.
+    /// stores it in place of the kind. One list feeds both an exhaustive
+    /// match, which stops compiling when a variant is added, and the array
+    /// the tags are checked over, so the check cannot miss a kind.
     #[test]
     fn token_kind_tags_are_unique_and_dense() {
-        let kinds = [
-            TokenKind::Fn,
-            TokenKind::Let,
-            TokenKind::Mut,
-            TokenKind::Inout,
-            TokenKind::Borrow,
-            TokenKind::If,
-            TokenKind::Else,
-            TokenKind::Match,
-            TokenKind::While,
-            TokenKind::Loop,
-            TokenKind::For,
-            TokenKind::In,
-            TokenKind::Break,
-            TokenKind::Continue,
-            TokenKind::Return,
-            TokenKind::Yield,
-            TokenKind::True,
-            TokenKind::False,
-            TokenKind::Struct,
-            TokenKind::Enum,
-            TokenKind::Impl,
-            TokenKind::Interface,
-            TokenKind::Drop,
-            TokenKind::Linear,
-            TokenKind::SelfValue,
-            TokenKind::SelfType,
-            TokenKind::Comptime,
-            TokenKind::Pub,
-            TokenKind::Const,
-            TokenKind::Checked,
-            TokenKind::Unchecked,
-            TokenKind::Ptr,
-            TokenKind::Extern,
-            TokenKind::I8,
-            TokenKind::I16,
-            TokenKind::I32,
-            TokenKind::I64,
-            TokenKind::U8,
-            TokenKind::U16,
-            TokenKind::U32,
-            TokenKind::U64,
-            TokenKind::Bool,
-            TokenKind::F32,
-            TokenKind::F64,
-            TokenKind::Type,
-            TokenKind::Underscore,
-            TokenKind::Int(0),
-            TokenKind::Float(Spur::try_from_usize(0).unwrap()),
-            TokenKind::String(Spur::try_from_usize(0).unwrap()),
-            TokenKind::Ident(Spur::try_from_usize(0).unwrap()),
-            TokenKind::Plus,
-            TokenKind::Minus,
-            TokenKind::Star,
-            TokenKind::Slash,
-            TokenKind::Percent,
-            TokenKind::Eq,
-            TokenKind::EqEq,
-            TokenKind::Bang,
-            TokenKind::BangEq,
-            TokenKind::Lt,
-            TokenKind::Gt,
-            TokenKind::LtEq,
-            TokenKind::GtEq,
-            TokenKind::AmpAmp,
-            TokenKind::PipePipe,
-            TokenKind::Amp,
-            TokenKind::Pipe,
-            TokenKind::Caret,
-            TokenKind::Tilde,
-            TokenKind::LtLt,
-            TokenKind::GtGt,
-            TokenKind::PlusEq,
-            TokenKind::MinusEq,
-            TokenKind::StarEq,
-            TokenKind::SlashEq,
-            TokenKind::PercentEq,
-            TokenKind::AmpEq,
-            TokenKind::PipeEq,
-            TokenKind::CaretEq,
-            TokenKind::LtLtEq,
-            TokenKind::GtGtEq,
-            TokenKind::LParen,
-            TokenKind::RParen,
-            TokenKind::LBrace,
-            TokenKind::RBrace,
-            TokenKind::LBracket,
-            TokenKind::RBracket,
-            TokenKind::Arrow,
-            TokenKind::FatArrow,
-            TokenKind::ColonColon,
-            TokenKind::Colon,
-            TokenKind::Semi,
-            TokenKind::Comma,
-            TokenKind::Dot,
-            TokenKind::At,
-            TokenKind::Question,
-            TokenKind::Eof,
-        ];
+        macro_rules! every_kind {
+            (unit: $($unit:ident),*; payload: $($payload:ident = $value:expr),* $(,)?) => {{
+                #[allow(dead_code)]
+                fn exhaustive(kind: TokenKind) {
+                    match kind {
+                        $(TokenKind::$unit => {})*
+                        $(TokenKind::$payload(_) => {})*
+                    }
+                }
+                [$(TokenKind::$unit,)* $(TokenKind::$payload($value),)*]
+            }};
+        }
+        let spur = Spur::try_from_usize(0).unwrap();
+        let kinds = every_kind!(
+            unit:
+                Fn, Let, Mut, Inout, Borrow, If, Else, Match, While, Loop, For, In, Break,
+                Continue, Return, Yield, True, False, Struct, Enum, Impl, Interface, Drop,
+                Linear, SelfValue, SelfType, Comptime, Pub, Const, Checked, Unchecked, Ptr,
+                Extern, I8, I16, I32, I64, U8, U16, U32, U64, Bool, F32, F64, Type, Underscore,
+                Plus, Minus, Star, Slash, Percent, Eq, EqEq, Bang, BangEq, Lt, Gt, LtEq, GtEq,
+                AmpAmp, PipePipe, Amp, Pipe, Caret, Tilde, LtLt, GtGt, PlusEq, MinusEq, StarEq,
+                SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, LtLtEq, GtGtEq, LParen, RParen,
+                LBrace, RBrace, LBracket, RBracket, Arrow, FatArrow, ColonColon, Colon, Semi,
+                Comma, Dot, At, Question, Eof;
+            payload: Int = 0, Float = spur, String = spur, Ident = spur,
+        );
         let mut tags: Vec<u8> = kinds.iter().map(TokenKind::tag).collect();
         tags.sort_unstable();
         tags.dedup();
