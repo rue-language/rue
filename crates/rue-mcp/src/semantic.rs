@@ -2409,19 +2409,32 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                     NewParam::Add { text, .. } => text.clone(),
                 })
                 .collect::<Vec<_>>();
+            // The end of the `self` receiver, which always stays first. It is
+            // written as tokens directly in the parameter list, not as a
+            // parameter node.
+            let after_self = direct_tokens(node)
+                .find(|token| {
+                    token.kind() == rue_lexer::TokenKind::SelfValue
+                        && token.text_range().start >= open_end
+                        && token.text_range().end <= close_start
+                })
+                .map(|token| token.text_range().end);
             if let (Some((_, (first, _))), Some((_, (_, last)))) = (params.first(), params.last()) {
+                // Removing every parameter also removes the separators and
+                // any trailing comma, so no `f(,)` is left.
+                let (start, end) = if new_texts.is_empty() {
+                    (after_self.unwrap_or(open_end), close_start)
+                } else {
+                    (*first, *last)
+                };
                 edits.entry(file).or_default().push(TextEdit {
-                    start: *first,
-                    end: *last,
+                    start,
+                    end,
                     text: join_with(&new_texts, &separators),
                 });
             } else if !new_texts.is_empty() {
                 // `self` alone, or no parameters: insert after `(` or after
                 // the receiver.
-                let after_self = child_nodes(node)
-                    .filter(|child| child.kind() == SyntaxKind::Param)
-                    .last()
-                    .map(|receiver| receiver.text_range().end);
                 let (at, prefix) = match after_self {
                     Some(end) => (end, ", "),
                     None => (open_end, ""),
@@ -2522,9 +2535,19 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 }
                 match (args.first(), args.last()) {
                     (Some((first, _)), Some((_, last))) => {
+                        // Dropping every argument also drops the separators
+                        // and any trailing comma.
+                        let (start, end) = if new_args.is_empty() {
+                            (
+                                receiver_args.last().map_or(open_end, |(_, end)| *end),
+                                close_start,
+                            )
+                        } else {
+                            (*first, *last)
+                        };
                         edits.entry(site.file).or_default().push(TextEdit {
-                            start: *first,
-                            end: *last,
+                            start,
+                            end,
                             text: join_with(&new_args, &separators),
                         })
                     }
