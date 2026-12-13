@@ -378,7 +378,7 @@ def Rec (n : Nat) (ls : List Nat) : Prop := ls.Pairwise (· < ·) ∧ ∀ ℓ �
 
 /-- What a frame of the control stack owes, ordered: a pending `endscope`
 marker's cells, and the drop scope of a suspended caller (`ret(E, φ)`) or
-of a loop boundary (`loopβ(e, φ)`) (helper). -/
+of a loop boundary (`loopβ(E, e, φ)`) (helper). -/
 def Kont.Ordered (n : Nat) : Kont → Prop
   | .endscope ls => Rec n ls
   | .loop _ φ => Rec n φ.scope
@@ -388,7 +388,7 @@ def Kont.Ordered (n : Nat) : Kont → Prop
 /-- **Every drop scope of a configuration is in registration order**, which
 is location order: the current frame's, and every one the control stack
 holds (§6.1's `σ`, §6.7's `endscope`, §6.9's `ret(E, φ)`, §6.10's
-`loopβ(e, φ)`). -/
+`loopβ(E, e, φ)`). -/
 def Config.Ordered : Config → Prop
   | .run H φ K _ _ => Rec H.length φ.scope ∧ ∀ k ∈ K, k.Ordered H.length
   | .panic _ _ => True
@@ -411,7 +411,7 @@ def Config.trace : Config → List Event
 /-- The drop scope the pending `endscope` markers and loop boundaries of
 one activation record account for (§6.7, §6.10): reading the stack top-down, each
 `endscope ℓs` is the tail of what is left of the record, a loop boundary
-`loopβ(e, φs)` has exactly `φs`'s record left, and a caller's frame
+`loopβ(E, e, φs)` has exactly `φs`'s record left, and a caller's frame
 `ret(E, φs)` starts the same reading over for the caller's record `φs`
 (helper). -/
 def Nest : List Nat → List Kont → Prop
