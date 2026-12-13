@@ -276,10 +276,11 @@ impl FuzzTarget for ParserTarget {
 
 /// Fuzz target for the parser-built lossless syntax tree (ADR-0099 Phase 2).
 ///
-/// Goal: for any UTF-8 input that parses to an AST, the compiler's parse path
-/// retains a tree (never a fail-closed `Failed`), and the tree writes back to
-/// the input byte for byte, as do the root's text and every top-level node's
-/// text slice.
+/// Goal: for any UTF-8 input that parses to an AST through the recovering
+/// lexer and `Parser::parse_recovered_with_tree` (the calls the compiler's
+/// parse kernel makes), a tree is retained (never a fail-closed `Failed`),
+/// and it writes back to the input byte for byte, as do the root's text and
+/// every top-level node's text slice.
 pub struct SyntaxTreeTarget;
 
 impl FuzzTarget for SyntaxTreeTarget {

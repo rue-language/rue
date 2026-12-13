@@ -37,6 +37,7 @@ ROOT = Path(os.environ.get("RUE_FUZZ_REPORT_ROOT", SCRIPTS.parent))
 NIGHTLY_MUTATION_TARGETS = (
     "lexer",
     "parser",
+    "syntax_tree",
     "sema",
     "compiler",
     "warm_session",

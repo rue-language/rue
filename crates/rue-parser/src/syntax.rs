@@ -561,12 +561,13 @@ impl SyntaxTree {
         Some(self.token(after.saturating_sub(1) as u32))
     }
 
-    /// The deepest node whose [`SyntaxNode::text_range`] contains `range`,
-    /// or the root when none does (a range inside the file's leading trivia,
-    /// for instance). `None` when `range` is reversed or extends past the end
-    /// of the file.
+    /// For a non-empty range, the deepest node whose
+    /// [`SyntaxNode::text_range`] contains `range`, or the root when none does
+    /// (a range inside the file's leading trivia, for instance). `None` when
+    /// `range` is reversed or extends past the end of the file.
     ///
-    /// An empty range is a cursor. A cursor that touches the end of a token's
+    /// An empty range is a cursor, and the walk starts from the token the
+    /// cursor selects (below) rather than from the byte at the cursor. A cursor that touches the end of a token's
     /// spelling (`foo|` or `foo|.bar`) starts from that left-hand token, so a
     /// cursor just after an identifier names the identifier's node; any other
     /// cursor starts from the token that owns the byte at the cursor, as
