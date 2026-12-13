@@ -1208,6 +1208,18 @@ def edit_fault_tests(process, directory):
     assert result["refused"] == "bad-name", result
 
 
+def enum_rename_tests(process, directory):
+    """An enum rename updates every `Enum.Variant` qualifier in one call."""
+    root = write_program(directory, "enum-rename", {"main.rue": PATTERN_BINDING_SOURCE}) / "main.rue"
+    result = program_call(process, "enum-references", "references", {"root": str(root), "name": "O"})
+    assert "unverified" not in result, result
+    result = program_call(process, "enum-rename", "rename", {"root": str(root), "name": "O", "newName": "Opt", "commit": True})
+    assert result["committed"] is True, result
+    text = root.read_text(encoding="utf-8")
+    assert "O." not in text.replace("Opt.", "") and "fn g(o: Opt) -> i32 {" in text, text
+    assert "Opt.Some(p) => k + p," in text and "g(Opt.Some(1)) + g(Opt.None)" in text, text
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1215,6 +1227,7 @@ def program_tool_tests():
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
         binding_identity_tests(process, directory)
+        enum_rename_tests(process, directory)
         reused_check_dependency_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
