@@ -932,7 +932,8 @@ impl Driver {
         let mut pred_offsets = vec![0u32; block_count + 1];
         let live_reached = |edge: &Edge, source: usize| edge.live && reached[source];
         for source in 0..block_count {
-            for edge in &self.edges[self.out_offsets[source] as usize..self.out_offsets[source + 1] as usize]
+            for edge in &self.edges
+                [self.out_offsets[source] as usize..self.out_offsets[source + 1] as usize]
             {
                 if live_reached(edge, source) {
                     pred_offsets[edge.target.as_u32() as usize + 1] += 1;
@@ -945,7 +946,8 @@ impl Driver {
         let mut fill = pred_offsets.clone();
         let mut preds = vec![0u32; pred_offsets[block_count] as usize];
         for source in 0..block_count {
-            for edge in &self.edges[self.out_offsets[source] as usize..self.out_offsets[source + 1] as usize]
+            for edge in &self.edges
+                [self.out_offsets[source] as usize..self.out_offsets[source + 1] as usize]
             {
                 if live_reached(edge, source) {
                     let at = &mut fill[edge.target.as_u32() as usize];
@@ -976,7 +978,8 @@ impl Driver {
             for (position, block) in rpo.iter().enumerate().skip(1) {
                 let index = block.as_u32() as usize;
                 let mut new_idom = UNSEEN;
-                for &pred in &preds[pred_offsets[index] as usize..pred_offsets[index + 1] as usize] {
+                for &pred in &preds[pred_offsets[index] as usize..pred_offsets[index + 1] as usize]
+                {
                     let pred = order[pred as usize];
                     if idom[pred as usize] == UNSEEN {
                         continue;
@@ -2091,7 +2094,13 @@ mod tests {
         // merge re-queues the users of every value whose class grew, not
         // just those of the two values the new fact names. Before, only y's
         // users were retried, and each such link cost a cleanup round.
-        let mut cfg = Cfg::new(Type::I64, 0, 2, "late_alias".to_string(), vec![false, false]);
+        let mut cfg = Cfg::new(
+            Type::I64,
+            0,
+            2,
+            "late_alias".to_string(),
+            vec![false, false],
+        );
         let entry = cfg.new_block();
         cfg.entry = entry;
         let x = push_in(&mut cfg, entry, CfgInstData::Param { index: 0 }, Type::I64);
@@ -2158,7 +2167,12 @@ mod tests {
             );
             goto(&mut cfg, inner_join, outer_join, vec![inner_y]);
             goto(&mut cfg, outer_else, outer_join, vec![z]);
-            d = push_in(&mut cfg, outer_join, CfgInstData::Sub(outer_y, x), Type::I64);
+            d = push_in(
+                &mut cfg,
+                outer_join,
+                CfgInstData::Sub(outer_y, x),
+                Type::I64,
+            );
             head = outer_join;
         }
         cfg.set_terminator(head, Terminator::Return { value: Some(d) });
@@ -2187,7 +2201,13 @@ mod tests {
     /// zero. Each guard folds only once the loop before it is retired, and a
     /// loop's back edge keeps its header's incoming count above zero.
     fn build_dead_loop_chain(len: usize) -> (Cfg, BlockId, CfgValue) {
-        let mut cfg = Cfg::new(Type::I64, len as u32 + 1, 1, "loops".to_string(), vec![false]);
+        let mut cfg = Cfg::new(
+            Type::I64,
+            len as u32 + 1,
+            1,
+            "loops".to_string(),
+            vec![false],
+        );
         let entry = cfg.new_block();
         cfg.entry = entry;
         let x = push_in(&mut cfg, entry, CfgInstData::Param { index: 0 }, Type::I64);
@@ -2202,9 +2222,19 @@ mod tests {
         }
         let mut head = entry;
         for slot in 1..=len as u32 {
-            let previous = push_in(&mut cfg, head, CfgInstData::Load { slot: slot - 1 }, Type::I64);
+            let previous = push_in(
+                &mut cfg,
+                head,
+                CfgInstData::Load { slot: slot - 1 },
+                Type::I64,
+            );
             let local_zero = push_in(&mut cfg, head, CfgInstData::Const(0), Type::I64);
-            let guard = push_in(&mut cfg, head, CfgInstData::Ne(previous, local_zero), Type::BOOL);
+            let guard = push_in(
+                &mut cfg,
+                head,
+                CfgInstData::Ne(previous, local_zero),
+                Type::BOOL,
+            );
             let header = cfg.new_block();
             let body = cfg.new_block();
             let next = cfg.new_block();
@@ -2221,7 +2251,12 @@ mod tests {
             goto(&mut cfg, body, header, vec![]);
             head = next;
         }
-        let last = push_in(&mut cfg, head, CfgInstData::Load { slot: len as u32 }, Type::I64);
+        let last = push_in(
+            &mut cfg,
+            head,
+            CfgInstData::Load { slot: len as u32 },
+            Type::I64,
+        );
         cfg.set_terminator(head, Terminator::Return { value: Some(last) });
         (cfg, head, last)
     }
@@ -2265,7 +2300,10 @@ mod tests {
         cfg.set_terminator(exit, Terminator::Return { value: Some(x) });
 
         let stats = run(&mut cfg).unwrap();
-        assert!(matches!(cfg.get_inst(to_b).data, CfgInstData::BoolConst(false)));
+        assert!(matches!(
+            cfg.get_inst(to_b).data,
+            CfgInstData::BoolConst(false)
+        ));
         // Only the two loops' headers and bodies die; b stays live.
         assert_eq!(stats.blocks_proven_dead, 4);
         assert!(stats.reachability_walks >= 3);
