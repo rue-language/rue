@@ -1,0 +1,9 @@
+name = "rue-flow"
+defaultTargets = ["RueFlow", "rue-flow"]
+
+[[lean_lib]]
+name = "RueFlow"
+
+[[lean_exe]]
+name = "rue-flow"
+root = "Main"

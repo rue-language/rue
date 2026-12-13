@@ -1,0 +1,222 @@
+import RueFlow.Core
+
+/-! A failing evaluation keeps the prefix of bytes already emitted. Names
+identify storage locations because live bindings cannot be shadowed. Local
+scopes drop bindings introduced inside the scope, preserving writes to older
+cells. Calls provide fresh local environments and share only output and fuel. -/
+
+namespace RueFlow
+
+abbrev Store := List (String × Cell)
+
+structure State where
+  locals : Store := []
+  output : Array UInt8 := #[]
+  fuel : Nat := 200000
+
+abbrev Run := EStateM Fault State
+
+def liftResult {α : Type} : Except Fault α → Run α
+  | .error err => throw err
+  | .ok v => pure v
+
+def tick : Run Unit := do
+  let s ← get
+  match s.fuel with
+  | 0 => throw .budget
+  | n + 1 => set { s with fuel := n }
+
+def readCell (name : String) : Run Cell := do
+  let some c := (← get).locals.lookup name | throw .type
+  return c
+
+def declare (name : String) (c : Cell) : Run Unit := do
+  if ((← get).locals.lookup name).isSome then throw .type
+  modify fun s => {s with locals := (name,c) :: s.locals}
+
+def replace (name : String) (c : Cell) : Store → Store
+  | [] => []
+  | (n,v) :: xs => if name == n then (n,c) :: xs else (n,v) :: replace name c xs
+
+def save (name : String) (c : Cell) : Run Unit :=
+  modify fun s => {s with locals := replace name c s.locals}
+
+def scope {α : Type} (action : Run α) : Run α := do
+  let start := (← get).locals.length
+  let r ← action
+  modify fun s => {s with locals := s.locals.drop (s.locals.length - start)}
+  return r
+
+def asScalar : Value → Run Scalar
+  | .atom x => pure x
+  | _ => throw .type
+
+def asBool (v : Value) : Run Bool := do
+  let x ← asScalar v
+  if x.ty != .bool then throw .type
+  return x.n == 1
+
+def asIndex (v : Value) : Run Nat := do
+  let x ← asScalar v
+  if x.ty != .u64 then throw .type
+  return x.n
+
+def sequenceAt (name : String) : Run (Ty × Array Scalar) := do
+  let .seq ty _ xs := (← readCell name).val | throw .type
+  return (ty, xs)
+
+def updateBuffer (name : String) (index : Option Nat) (x : Scalar) : Run Unit := do
+  let .seq ty true xs := (← readCell name).val | throw .type
+  if x.ty != ty then throw .type
+  let next ← match index with
+    | none => pure (xs.push x)
+    | some i => do
+      if i ≥ xs.size then throw .index
+      pure (xs.setIfInBounds i x)
+  save name {val := .seq ty true next}
+
+def asByte (b : UInt8) : Scalar := ⟨.u8, b.toNat, Nat.le_of_lt_succ b.toBitVec.isLt⟩
+
+def emit (bytes : Array UInt8) : Run Unit :=
+  modify fun s => {s with output := s.output ++ bytes}
+
+def emitByte (x : Scalar) : Run Unit := do
+  if x.ty == .bool then throw .type
+  if x.n > 255 then throw .byte
+  emit #[UInt8.ofNat x.n]
+
+/-- Run a half-open range without allocating its indices. A failed body
+stops the loop. The endpoints are already values and cannot change here. -/
+def iterate (body : Nat → Run Unit) (start : Nat) : Nat → Run Unit
+  | 0 => pure ()
+  | left + 1 => do
+    body start
+    iterate body (start + 1) left
+
+def loop (body : Nat → Run Unit) (first stop : Nat) : Run Unit :=
+  iterate body first (stop - first)
+
+/-- A run action, unlike its result, can be passed before it executes.
+This distinction is observable for both traps and output. -/
+def logical (isOr : Bool) (a b : Run Value) : Run Value := do
+  let p ← asBool (← a)
+  if p == isOr then return .atom (truth p)
+  return .atom (truth (← asBool (← b)))
+
+def enter (params : List Param) (args : List Value) : Run Unit := do
+  if params.length != args.length then throw .type
+  for param in params, arg in args do
+    if arg.kind != param.kind then throw .type
+    if let .atom x := arg then
+      if ¬param.bound.holds x.n then throw .precondition
+    declare param.name {val := arg}
+
+def invoke (evalBody : Expr → Run Value) (f : Fn) (args : List Value) : Run Value := do
+  let old := (← get).locals
+  modify fun s => {s with locals := []}
+  enter f.params args
+  let result ← asScalar (← evalBody f.body)
+  if result.ty != f.result then throw .type
+  if ¬f.post.holds result.n then throw .postcondition
+  modify fun s => {s with locals := old}
+  return .atom result
+
+def executeStmt (eval : Expr → Run Value) (stmt : Stmt) : Run Unit := do
+  tick
+  match stmt with
+  | .bind name init =>
+    let x ← eval init
+    declare name {val := x}
+  | .mutable name ty b init =>
+    let x ← asScalar (← eval init)
+    if x.ty != ty then throw .type
+    let c ← liftResult (assign ⟨.atom x, some b⟩ x)
+    declare name c
+  | .assign name e =>
+    let x ← asScalar (← eval e)
+    let old ← readCell name
+    let c ← liftResult (assign old x)
+    save name c
+  | .loop name firstExpr stopExpr body =>
+    let first ← asIndex (← eval firstExpr)
+    let stop ← asIndex (← eval stopExpr)
+    loop (fun i => scope do
+      let index ← liftResult (checked .u64 i)
+      declare name {val := .atom index}
+      let _ ← eval body) first stop
+  | .write e => emitByte (← asScalar (← eval e))
+  | .print e =>
+    let x ← asScalar (← eval e)
+    if x.ty == .bool then throw .type
+    emit (toString x.n ++ "\n").toUTF8.data
+  | .bytes xs => emit xs.toArray
+  | .push name e => updateBuffer name none (← asScalar (← eval e))
+  | .set name idx e =>
+    let i ← asIndex (← eval idx)
+    let x ← asScalar (← eval e)
+    updateBuffer name (some i) x
+
+/-- Depth bounds call nesting as well as expression nesting. State.fuel
+bounds the total amount of work, independently of the depth bound. -/
+def eval (p : Program) : Nat → Expr → Run Value
+  | 0, _ => throw .budget
+  | depth + 1, expr => do
+    tick
+    let child := eval p depth
+    match expr with
+    | .number n => return .atom (← liftResult (checked .u64 n))
+    | .boolean b => return .atom (truth b)
+    | .name name => return .atom (← asScalar (← readCell name).val)
+    | .cast ty e =>
+      let x ← asScalar (← child e)
+      return .atom (← liftResult (convert ty x))
+    | .binary op a b =>
+      let left ← asScalar (← child a)
+      let right ← asScalar (← child b)
+      return .atom (← liftResult (binary op left right))
+    | .neg e => return .atom (truth (!(← asBool (← child e))))
+    | .and a b => logical false (child a) (child b)
+    | .or a b => logical true (child a) (child b)
+    | .choose condition yes no =>
+      if ← asBool (← child condition) then child yes else child no
+    | .block stmts result =>
+      scope do
+        for stmt in stmts do executeStmt child stmt
+        child result
+    | .call name args bang console =>
+      let some f := getFn p name | throw .type
+      if bang != f.bang || console != f.console then throw .type
+      let values ← args.mapM child
+      invoke child f values
+    | .borrow name =>
+      let (ty, xs) ← sequenceAt name
+      return .seq ty false xs
+    | .array ty items =>
+      let mut xs := #[]
+      for item in items do
+        let x ← asScalar (← child item)
+        if x.ty != ty then throw .type
+        xs := xs.push x
+      return .seq ty false xs
+    | .literal bytes => return .seq .u8 false (bytes.map asByte).toArray
+    | .buffer ty => return .seq ty true #[]
+    | .len name => return .atom (← liftResult (checked .u64 (← sequenceAt name).2.size))
+    | .index name index =>
+      let (_, xs) ← sequenceAt name
+      let i ← asIndex (← child index)
+      let some x := xs[i]? | throw .index
+      return .atom x
+    | .count name binder predicate =>
+      let (_, xs) ← sequenceAt name
+      let mut n := 0
+      for x in xs do
+        let yes ← scope do
+          declare binder {val := .atom x}
+          asBool (← child predicate)
+        if yes then n := n + 1
+      return .atom (← liftResult (checked .u64 n))
+
+def run (p : Program) (entry : Fn) (args : List Value) : EStateM.Result Fault State Value :=
+  invoke (eval p 512) entry args {}
+
+end RueFlow

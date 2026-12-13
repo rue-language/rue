@@ -1,0 +1,16 @@
+// Pack six results into a u64. All 65,536 legal argument pairs fit in
+// one differential run. Use separate widths for sums and products.
+fn pair(a: u64, b: u64) -> u64 no_panic
+    requires a <= 255 requires b <= 255
+{
+    let x = u8(a);
+    let y = u8(b);
+    let diff = if x < y { y - x } else { x - y };
+    let sum = u16(x) + u16(y);
+    let prod = u16(x) * u16(y);
+    let q = if y == u8(0) { u8(0) } else { x / y };
+    let rem = if y == u8(0) { x } else { x % y };
+    let bit = if y != u8(0) && x / y > u8(1) { 1 } else { 0 };
+    u64(diff) + u64(sum) * 256 + u64(prod) * 131072
+        + u64(q) * 8589934592 + u64(rem) * 2199023255552 + bit * 562949953421312
+}

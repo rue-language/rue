@@ -1,0 +1,9 @@
+// Does a byte slice contain a zero? Scan every index, then use short
+// circuiting to skip later reads when the answer is already known.
+fn contains_zero(borrow xs: [u8]) -> bool no_panic {
+    let mut found: bool = false;
+    for i in 0..xs.len() {
+        found = found || xs[i] == u8(0);
+    }
+    found
+}

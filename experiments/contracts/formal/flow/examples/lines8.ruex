@@ -1,0 +1,17 @@
+// Count newline bytes, saturating at 255. An input without a trailing
+// newline contributes nothing for its unfinished last line.
+fn newlines(borrow bytes: [u8]) -> u8 no_panic {
+    let mut count: u8 = u8(0);
+    for i in 0..bytes.len() {
+        let hit = bytes[i] == u8(10);
+        count = if count < u8(255) {
+            if hit { count + u8(1) } else { count }
+        } else { count };
+    }
+    count
+}
+
+fn main() -> u64 no_panic {
+    let text: [u8] = "first\nsecond\nthird";
+    u64(newlines(borrow text))
+}
