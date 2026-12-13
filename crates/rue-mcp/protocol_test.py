@@ -562,6 +562,176 @@ def output_limit_test():
         assert not destination.exists()
         close(process)
 
+MAIN_RUE = """const util = @import("util.rue");
+
+struct Counter {
+    n: i32,
+
+    // Reads the count.
+    fn get(borrow self) -> i32 { self.n }
+
+    fn bump(borrow self, by: i32) -> i32 {
+        self.n + by
+    }
+}
+
+fn helper() -> i32 { 1 }
+
+fn caller() -> i32 { helper() + util.helper() }
+
+fn main() -> i32 {
+    let c = Counter { n: 1 };
+    caller() + c.bump(2) + c.get() - 5
+}
+"""
+UTIL_RUE = "pub fn helper() -> i32 { 2 }\n"
+
+
+def program_call(process, name, arguments):
+    send(process, tool_call(name, name, arguments))
+    response = receive_id(process, name, timeout=60)
+    result = response["result"]
+    structured = result["structuredContent"]
+    # The receipt leads the text: key order is part of the contract.
+    return structured, list(json.loads(result["content"][0]["text"]))
+
+
+def handle_tools_tests():
+    with tempfile.TemporaryDirectory() as directory:
+        main = pathlib.Path(directory) / "main.rue"
+        util = pathlib.Path(directory) / "util.rue"
+        main.write_text(MAIN_RUE, encoding="utf-8")
+        util.write_text(UTIL_RUE, encoding="utf-8")
+        root = str(main)
+        process = server()
+
+        # outline: handles are the shortest unambiguous names.
+        outline, _ = program_call(process, "outline", {"root": root})
+        assert outline["columns"] == ["handle", "kind", "signature"]
+        rows = {row[0]: row for modules in outline["modules"].values() for row in modules}
+        assert rows["Counter"][1] == "struct" and rows["Counter"][2] == "struct Counter"
+        assert rows["Counter.n"][1] == "field"
+        assert rows["Counter::bump"][2] == "fn bump(borrow self, by: i32) -> i32"
+        assert "main.rue::helper" in rows and "util.rue::helper" in rows and "helper" not in rows
+        assert "caller" in rows and "main" in rows
+        assert not any("//" in row[2] for row in rows.values())
+        assert len(outline["modules"]) == 2
+        only_util, _ = program_call(process, "outline", {"root": root, "module": "util.rue", "references": True})
+        assert list(only_util["modules"]) == [str(util)] or len(only_util["modules"]) == 1
+        assert only_util["columns"][-1] == "uses" and only_util["count"] == 1
+        with_uses, _ = program_call(process, "outline", {"root": root, "references": True})
+        uses = {row[0]: row[3] for modules in with_uses["modules"].values() for row in modules}
+        assert uses["Counter::bump"] == 1 and uses["main.rue::helper"] == 1
+
+        # Every handle round-trips into show.
+        shown, _ = program_call(process, "show", {"root": root, "handles": sorted(rows)})
+        assert sorted(entry["handle"] for entry in shown["declarations"]) == sorted(rows)
+
+        # ... and into rename.
+        renamed, _ = program_call(process, "rename", {"root": root, "name": "Counter::get", "newName": "read"})
+        assert renamed["committed"] is False and renamed["newDiagnostics"] == [], renamed
+        renamed, _ = program_call(process, "rename", {"root": root, "name": "util.rue::helper", "newName": "two"})
+        assert renamed["committed"] is False and renamed["newDiagnostics"] == [], renamed
+        ambiguous, _ = program_call(process, "references", {"root": root, "name": "helper"})
+        assert ambiguous["refused"] == "ambiguous"
+
+        # show: exact source keeps the comment; dense drops it and the layout.
+        source, _ = program_call(process, "show", {"root": root, "handles": ["Counter::get", "main"]})
+        get, main_entry = source["declarations"]
+        assert get["source"] == "// Reads the count.\n    fn get(borrow self) -> i32 { self.n }"
+        assert get["uses"] == 1 and main_entry["calls"] == ["Counter::bump", "Counter::get", "caller"]
+        dense, _ = program_call(process, "show", {"root": root, "handles": ["Counter::get"], "form": "dense"})
+        assert dense["declarations"][0]["dense"] == "fn get(borrow self)->i32{\nself.n}"
+        missing, _ = program_call(process, "show", {"root": root, "handles": ["nothing"]})
+        assert missing["refused"] == "not-found"
+
+        # edit: replace-body is a dry run that reports a body change first.
+        body = {"op": "replace-body", "handle": "Counter::bump", "body": "{ self.n - by }"}
+        edited, keys = program_call(process, "edit", {"root": root, "ops": [body], "diff": True})
+        assert keys[:2] == ["behaviour", "changes"], keys
+        assert edited["behaviour"] == "may-change"
+        assert edited["changes"] == [{"handle": "Counter::bump", "change": "body"}]
+        assert edited["committed"] is False and edited["newDiagnostics"] == []
+        assert "self.n - by" in edited["diff"]
+        assert main.read_text(encoding="utf-8") == MAIN_RUE, "a dry run writes nothing"
+
+        # A replacement that changes only a comment changes no behaviour.
+        comment = {"op": "replace", "handle": "Counter::get", "source": "// The count.\nfn get(borrow self) -> i32 { self.n }"}
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [comment]})
+        assert edited["behaviour"] == "unchanged"
+        assert edited["changes"] == [{"handle": "Counter::get", "change": "layout-only"}]
+        signature = {"op": "replace", "handle": "Counter::get", "source": "fn get(borrow self) -> i64 { 0 }"}
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [signature]})
+        assert edited["changes"] == [{"handle": "Counter::get", "change": "signature"}]
+        assert edited["newDiagnostics"], "a changed return type must surface the diagnostics it causes"
+
+        # A different name is a rename, not a replace.
+        renamed_source = {"op": "replace", "handle": "caller", "source": "fn caller2() -> i32 { 0 }"}
+        refused, _ = program_call(process, "edit", {"root": root, "ops": [renamed_source]})
+        assert refused["refused"] == "use-rename" and "rename" in refused["message"]
+        wrong_kind = {"op": "replace", "handle": "caller", "source": "struct caller { x: i32 }"}
+        refused, _ = program_call(process, "edit", {"root": root, "ops": [wrong_kind]})
+        assert refused["refused"] == "kind-mismatch"
+        garbage = {"op": "replace", "handle": "caller", "source": "fn caller( {"}
+        refused, _ = program_call(process, "edit", {"root": root, "ops": [garbage]})
+        assert refused["refused"] == "bad-snippet"
+
+        # Overlapping ops are refused.
+        refused, _ = program_call(process, "edit", {"root": root, "ops": [body, comment | {"handle": "Counter::bump", "source": "fn bump(borrow self, by: i32) -> i32 { 0 }"}]})
+        assert refused["refused"] == "overlap"
+
+        # insert after a method lands inside the struct and compiles; commit writes.
+        method = "fn reset(borrow self) -> i32 {\n    0\n}"
+        insert = {"op": "insert", "after": "Counter::bump", "source": method}
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [insert]})
+        assert edited["changes"] == [{"handle": "Counter::reset", "change": "added"}]
+        assert edited["behaviour"] == "may-change" and edited["newDiagnostics"] == []
+        assert main.read_text(encoding="utf-8") == MAIN_RUE
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
+        assert edited["committed"] is True
+        text = main.read_text(encoding="utf-8")
+        assert "        self.n + by\n    }\n\n    fn reset(borrow self) -> i32 {\n        0\n    }\n}" in text, text
+        outline, _ = program_call(process, "outline", {"root": root})
+        assert any(row[0] == "Counter::reset" for row in outline["modules"][next(iter(outline["modules"]))]) or "Counter::reset" in json.dumps(outline)
+
+        # insert into a module appends with one blank line.
+        extra = {"op": "insert", "module": "util.rue", "source": "pub fn extra() -> i32 { 3 }"}
+        edited, _ = program_call(process, "edit", {"root": root, "ops": [extra], "commit": True})
+        assert edited["changes"] == [{"handle": "extra", "change": "added"}] and edited["committed"] is True
+        assert util.read_text(encoding="utf-8") == UTIL_RUE + "\npub fn extra() -> i32 { 3 }\n"
+
+        # delete is refused while uses remain outside the deleted text.
+        refused, _ = program_call(process, "edit", {"root": root, "ops": [{"op": "delete", "handle": "main.rue::helper"}]})
+        assert refused["refused"] == "still-referenced", refused
+        assert refused["detail"]["sites"][0]["in"] == "caller" and refused["detail"]["sites"][0]["uses"] == "main.rue::helper"
+        assert ":" in refused["detail"]["sites"][0]["at"]
+
+        # ... and accepted when the referencing code goes in the same transaction.
+        before = main.read_text(encoding="utf-8")
+        ops = [
+            {"op": "delete", "handle": "main.rue::helper"},
+            {"op": "delete", "handle": "caller"},
+            {"op": "replace-body", "handle": "main", "body": "{\n    let c = Counter { n: 1 };\n    c.bump(2) + c.get() - 2\n}"},
+        ]
+        edited, keys = program_call(process, "edit", {"root": root, "ops": ops})
+        assert keys[:2] == ["behaviour", "changes"], edited
+        assert edited["newDiagnostics"] == [], edited
+        assert {(row["handle"], row["change"]) for row in edited["changes"]} == {
+            ("main.rue::helper", "removed"), ("caller", "removed"), ("main", "body")}
+        assert main.read_text(encoding="utf-8") == before
+        edited, _ = program_call(process, "edit", {"root": root, "ops": ops, "commit": True})
+        assert edited["committed"] is True
+        text = main.read_text(encoding="utf-8")
+        assert "fn helper" not in text and "fn caller" not in text and "\n\n\n" not in text, text
+        outline, _ = program_call(process, "outline", {"root": root})
+        names = {row[0] for modules in outline["modules"].values() for row in modules}
+        assert "helper" in names and "caller" not in names, names
+
+        refused, _ = program_call(process, "edit", {"root": root, "ops": []})
+        assert refused["refused"] == "bad-arguments"
+        close(process)
+
+
 
 CAPTURE_SOURCE = """enum E { A, B(i32, i32) }
 
@@ -2442,6 +2612,7 @@ def main():
     program_tool_tests()
     agent_surface_tests()
     panic_response_test()
+    handle_tools_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()
 

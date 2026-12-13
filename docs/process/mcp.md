@@ -155,6 +155,12 @@ The tools are:
 - `primer`: the Rue primer for agents (plain markdown).
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.
+- `outline`: the program as a map of handle, kind and one-line signature per
+  declaration, grouped by module. Use it instead of reading files.
+- `show`: read declarations by handle, as exact source or comment-free
+  `form: "dense"` tokens, with use counts and callees.
+- `edit`: replace, replace-body, insert and delete declarations by handle in
+  one transaction, leading with a `behaviour` receipt.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
 bounded build environment should always pass it. Module discovery remains the
@@ -194,8 +200,8 @@ instead of accumulating unbounded memory or process handles.
 
 ## Program-aware tools
 
-`definition`, `references`, `rename`, `change-signature`, `find` and `rewrite`
-(ADR-0099) take the program's `root` and work on the module closure the
+`definition`, `references`, `rename`, `change-signature`, `find`, `rewrite`,
+`outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
@@ -299,6 +305,51 @@ with one of the given paths, and `exclude` skips such files; both compare
 whole path components, relative or absolute (`model.rue` selects `src/model.rue`, never
 `src/bigmodel.rue`). An entry that matches no file of the program, an empty
 entry, and an empty `paths` list are refused.
+
+### Handles: `outline`, `show`, `edit`
+
+A handle names a declaration with the syntax the `name` argument of
+`definition`, `references` and `rename` already takes: `f`, `Type::method`,
+`Type.field`, `Enum::Variant`, or `file.rue::f` when a plain name is ambiguous.
+`outline` always prints the shortest form that resolves to one declaration, so
+every handle it returns works in `show`, `edit` and those tools. Handles are
+names: they stay valid across every edit that does not rename. Standard-library
+declarations are left out unless `includeStd: true`, and `edit` never changes
+them. Tests and destructors have no handle.
+
+`outline` rows are `[handle, kind, signature]`, one list per module; the
+signature is the declaration's header with comments dropped and trivia
+collapsed. `module` filters by path or suffix, `references: true` adds a use
+count (`null` for constants, whose uses the compiler inlines).
+
+`edit` takes `ops`, applied as one transaction through the same checked path
+as `rename`: a dry run by default, new diagnostics only, `commit: true` writes
+atomically.
+
+- `replace {handle, source}`: `source` must parse as exactly one declaration of
+  the same kind and name (a different name is refused with `use-rename`).
+  Leading comments directly above the declaration are part of it.
+- `replace-body {handle, body}`: `body` is one block, braces included.
+- `insert {source, after}` or `{source, module}`: after a declaration, inside
+  the same type for a method, or appended to a module; indentation is matched
+  and one blank line separates.
+- `delete {handle}`: removes the declaration, its leading comments and one
+  adjacent blank line. Refused with `still-referenced`, listing up to 20 sites
+  as the enclosing declaration's handle and `file:line`, while the compiler
+  records uses from text the transaction neither deletes nor rewrites. Uses it
+  does not record (constants, some type positions) surface as new diagnostics
+  in the check instead.
+
+Snippets are parsed with the real parser before anything is applied, and
+overlapping ops are refused (`overlap`). Snippets are re-indented onto the
+declaration they replace or follow, so copying `show` output back works.
+
+The result leads with `behaviour` and `changes`. `behaviour` is `unchanged`
+only when every touched declaration has the same token stream (ignoring
+comments and whitespace) before and after, and `may-change` otherwise.
+`changes` has one `{handle, change}` per declaration: `added`, `removed`,
+`signature` (header tokens changed), `body` (only body tokens changed) or
+`layout-only`. A refused commit carries the same receipt in `detail`.
 
 These tools add no work to compilation: the projection runs only when a tool
 asks for it.
