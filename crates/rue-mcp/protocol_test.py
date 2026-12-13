@@ -1021,9 +1021,35 @@ def change_signature_tests(process, directory):
     assert result["refused"] == "capture" and result["detail"]["problem"] == "no longer resolves", result
 
 
+def definition_tests(process, directory):
+    """definition by name and by position, across modules."""
+    root = write_program(directory, "definition", {
+        "main.rue": 'const util = @import("util.rue");\n\nfn main() -> i32 {\n    util.pick(3, 4)\n}\n',
+        "util.rue": "pub fn pick(a: i32, b: i32) -> i32 { a + b }\n",
+    }) / "main.rue"
+    util = root.parent / "util.rue"
+
+    def definition(request_id, **selector):
+        return program_call(process, request_id, "definition", dict(root=str(root), **selector))
+
+    result = definition("definition-name", name="pick")
+    assert result["target"] == {"kind": "function", "module": "util.rue", "name": "pick"}, result
+    assert pathlib.Path(result["definition"]["path"]).resolve() == util.resolve(), result
+    assert result["definition"]["line"] == 1 and result["definition"]["column"] == 8, result
+    # The cursor on the call's name, and on the module qualifier.
+    result = definition("definition-call", path=str(root), line=4, column=10)
+    assert result["target"]["name"] == "pick", result
+    result = definition("definition-module", path=str(root), line=4, column=5)
+    assert result["target"] == {"kind": "module", "module": "main.rue", "name": "util"}, result
+    assert result["definition"]["line"] == 1 and result["definition"]["column"] == 7, result
+    result = definition("definition-missing", name="nothing")
+    assert result["refused"] == "not-found", result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
+        definition_tests(process, directory)
         rename_capture_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
