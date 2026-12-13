@@ -3,6 +3,46 @@
 use super::*;
 
 impl Parser {
+    /// Record a completed grammar production covering the tokens from
+    /// `start` (a token index) up to the cursor.
+    pub(super) fn finish_node(&mut self, kind: SyntaxKind, start: usize) {
+        if self.record_syntax {
+            self.syntax_records.push(NodeRecord {
+                kind,
+                start: start as u32,
+                end: self.cursor as u32,
+            });
+        }
+    }
+
+    /// Run one grammar production and, if it succeeds, record it as a node.
+    pub(super) fn node<T>(
+        &mut self,
+        kind: SyntaxKind,
+        production: impl FnOnce(&mut Self) -> PResult<T>,
+    ) -> PResult<T> {
+        let start = self.cursor;
+        let result = production(self);
+        if result.is_ok() {
+            self.finish_node(kind, start);
+        }
+        result
+    }
+
+    /// Drop the records of productions that began at or after token `start`,
+    /// before recovery re-covers those tokens with one error node. Records
+    /// are in completion order, so every such record is at the end.
+    pub(super) fn discard_syntax_records_from(&mut self, start: usize) {
+        let start = start as u32;
+        while self
+            .syntax_records
+            .last()
+            .is_some_and(|record| record.start >= start)
+        {
+            self.syntax_records.pop();
+        }
+    }
+
     pub(super) fn kind(&self) -> TokenKind {
         self.tokens
             .get(self.cursor)
@@ -264,6 +304,13 @@ impl Parser {
     /// delimiter. The returned span is the syntax recovery node's source
     /// extent; it does not copy the skipped token text.
     pub(super) fn recover_statement(&mut self, start_cursor: usize) -> Span {
+        self.discard_syntax_records_from(start_cursor);
+        let span = self.recover_statement_tokens(start_cursor);
+        self.finish_node(SyntaxKind::ErrorStatement, start_cursor);
+        span
+    }
+
+    fn recover_statement_tokens(&mut self, start_cursor: usize) -> Span {
         let start = self
             .tokens
             .get(start_cursor)

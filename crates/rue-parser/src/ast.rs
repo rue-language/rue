@@ -53,6 +53,9 @@ pub struct AnonymousStructMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ast {
     pub items: Vec<Item>,
+    /// The lossless structure the parser built beside this AST, if it was
+    /// asked for one. It does not participate in equality.
+    pub syntax: crate::syntax::RetainedSyntax,
 }
 
 impl Ast {

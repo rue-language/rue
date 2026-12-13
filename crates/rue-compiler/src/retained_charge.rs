@@ -308,7 +308,7 @@ fn item_charge(item: &ast::Item) -> u64 {
 
 impl RetainedCharge for ast::Ast {
     fn retained_charge(&self) -> u64 {
-        owned_slice_charge(&self.items, item_charge)
+        owned_slice_charge(&self.items, item_charge).saturating_add(self.syntax.retained_charge())
     }
 }
 

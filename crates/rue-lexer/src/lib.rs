@@ -7,7 +7,9 @@ mod logos_lexer;
 
 use lasso::Key;
 pub use lasso::Spur;
-pub use logos_lexer::{LexedFragment, LexedFragments, LexedSource, LogosLexer as Lexer};
+pub use logos_lexer::{
+    LexedFragment, LexedFragments, LexedSource, LogosLexer as Lexer, lossless_fragments,
+};
 pub use rue_span::FileId;
 use rue_span::Span;
 
@@ -404,6 +406,111 @@ impl TokenKind {
     }
 
     /// Get a human-readable name for this token kind.
+    /// A one-byte tag naming this kind without its payload, in declaration
+    /// order. A compact syntax structure stores it instead of the whole
+    /// kind; the payload is recoverable from the token's spelling.
+    pub fn tag(&self) -> u8 {
+        match self {
+            TokenKind::Fn => 0,
+            TokenKind::Let => 1,
+            TokenKind::Mut => 2,
+            TokenKind::Inout => 3,
+            TokenKind::Borrow => 4,
+            TokenKind::If => 5,
+            TokenKind::Else => 6,
+            TokenKind::Match => 7,
+            TokenKind::While => 8,
+            TokenKind::Loop => 9,
+            TokenKind::For => 10,
+            TokenKind::In => 11,
+            TokenKind::Break => 12,
+            TokenKind::Continue => 13,
+            TokenKind::Return => 14,
+            TokenKind::Yield => 15,
+            TokenKind::True => 16,
+            TokenKind::False => 17,
+            TokenKind::Struct => 18,
+            TokenKind::Enum => 19,
+            TokenKind::Impl => 20,
+            TokenKind::Interface => 21,
+            TokenKind::Drop => 22,
+            TokenKind::Linear => 23,
+            TokenKind::SelfValue => 24,
+            TokenKind::SelfType => 25,
+            TokenKind::Comptime => 26,
+            TokenKind::Pub => 27,
+            TokenKind::Const => 28,
+            TokenKind::Checked => 29,
+            TokenKind::Unchecked => 30,
+            TokenKind::Ptr => 31,
+            TokenKind::Extern => 32,
+            TokenKind::I8 => 33,
+            TokenKind::I16 => 34,
+            TokenKind::I32 => 35,
+            TokenKind::I64 => 36,
+            TokenKind::U8 => 37,
+            TokenKind::U16 => 38,
+            TokenKind::U32 => 39,
+            TokenKind::U64 => 40,
+            TokenKind::Bool => 41,
+            TokenKind::F32 => 42,
+            TokenKind::F64 => 43,
+            TokenKind::Type => 44,
+            TokenKind::Underscore => 45,
+            TokenKind::Int(_) => 46,
+            TokenKind::Float(_) => 47,
+            TokenKind::String(_) => 48,
+            TokenKind::Ident(_) => 49,
+            TokenKind::Plus => 50,
+            TokenKind::Minus => 51,
+            TokenKind::Star => 52,
+            TokenKind::Slash => 53,
+            TokenKind::Percent => 54,
+            TokenKind::Eq => 55,
+            TokenKind::EqEq => 56,
+            TokenKind::Bang => 57,
+            TokenKind::BangEq => 58,
+            TokenKind::Lt => 59,
+            TokenKind::Gt => 60,
+            TokenKind::LtEq => 61,
+            TokenKind::GtEq => 62,
+            TokenKind::AmpAmp => 63,
+            TokenKind::PipePipe => 64,
+            TokenKind::Amp => 65,
+            TokenKind::Pipe => 66,
+            TokenKind::Caret => 67,
+            TokenKind::Tilde => 68,
+            TokenKind::LtLt => 69,
+            TokenKind::GtGt => 70,
+            TokenKind::PlusEq => 71,
+            TokenKind::MinusEq => 72,
+            TokenKind::StarEq => 73,
+            TokenKind::SlashEq => 74,
+            TokenKind::PercentEq => 75,
+            TokenKind::AmpEq => 76,
+            TokenKind::PipeEq => 77,
+            TokenKind::CaretEq => 78,
+            TokenKind::LtLtEq => 79,
+            TokenKind::GtGtEq => 80,
+            TokenKind::LParen => 81,
+            TokenKind::RParen => 82,
+            TokenKind::LBrace => 83,
+            TokenKind::RBrace => 84,
+            TokenKind::LBracket => 85,
+            TokenKind::RBracket => 86,
+            TokenKind::Arrow => 87,
+            TokenKind::FatArrow => 88,
+            TokenKind::ColonColon => 89,
+            TokenKind::Colon => 90,
+            TokenKind::Semi => 91,
+            TokenKind::Comma => 92,
+            TokenKind::Dot => 93,
+            TokenKind::At => 94,
+            TokenKind::Question => 95,
+            TokenKind::Eof => 96,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             TokenKind::Fn => "'fn'",

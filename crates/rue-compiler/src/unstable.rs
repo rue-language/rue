@@ -24,6 +24,9 @@ pub use crate::test_candidates::{
     TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
 };
 pub use crate::warm_fresh_parity::ParityObservation;
+/// The lossless syntax structure a session's parses build (ADR-0099
+/// measurement prototype, RUE-2676).
+pub use rue_parser::syntax::SyntaxMode as LosslessSyntaxMode;
 
 /// Decode one manifest binding reference into its typed origin and escaped
 /// payload. Trusted IDs are minted only by accepted source assembly in the

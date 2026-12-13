@@ -5,6 +5,7 @@
 use crate::ast::*;
 use crate::directives::{DirectiveArgValue, DirectiveName};
 use crate::parser_policy::{condition, diagnostics, nesting, recovery};
+use crate::syntax::{NodeRecord, RetainedSyntax, SyntaxKind, SyntaxMode};
 use lasso::{Spur, ThreadedRodeo};
 use rue_error::{CompileError, CompileErrors, ErrorKind, MultiErrorResult};
 use rue_lexer::{Token, TokenKind};
@@ -38,6 +39,11 @@ pub struct Parser {
     /// `{` takes no operand, so `while return {}` keeps `{}` as its body
     /// (RUE-209); everywhere else `{` begins the operand (4.9:2, RUE-2449).
     condition_head: Option<usize>,
+    /// Whether grammar productions record [`NodeRecord`]s for a lossless tree.
+    record_syntax: bool,
+    /// Completed grammar productions, in completion (post-) order, as token
+    /// ranges. Folded into a [`SyntaxTree`] after the grammar runs.
+    syntax_records: Vec<NodeRecord>,
 }
 struct PrimitiveTypeSpurs {
     i8: Spur,
@@ -142,7 +148,9 @@ impl Parser {
                 Ok(item) => items.push(item),
                 Err(()) => {
                     self.cursor = start;
+                    self.discard_syntax_records_from(start);
                     let span = self.recover_item();
+                    self.finish_node(SyntaxKind::ErrorItem, start);
                     items.push(Item::Error(span));
                 }
             }
@@ -181,6 +189,8 @@ impl Parser {
             anonymous_type_literals: 0,
             paren_close: None,
             condition_head: None,
+            record_syntax: false,
+            syntax_records: Vec::new(),
         }
     }
 
@@ -207,6 +217,8 @@ impl Parser {
             anonymous_type_literals: 0,
             paren_close: None,
             condition_head: None,
+            record_syntax: false,
+            syntax_records: Vec::new(),
         }
     }
 
@@ -252,8 +264,37 @@ impl Parser {
     /// consumers may inspect the retained tree, but must gate semantic and
     /// code-generation work on the returned diagnostics.
     pub fn parse_recovered_preserving_interner_and_tokens(
-        mut self,
+        self,
     ) -> (Option<Ast>, ThreadedRodeo, Vec<Token>, CompileErrors) {
+        self.parse_recovered(None, None, SyntaxMode::Off)
+    }
+
+    /// [`Self::parse_recovered_preserving_interner_and_tokens`], additionally
+    /// building the lossless structure `mode` names from `source`, the text
+    /// the parser's tokens were lexed from, and retaining it in
+    /// [`Ast::syntax`]. A compact structure shares `shared_source` (the same
+    /// text) instead of copying it.
+    pub fn parse_recovered_with_syntax(
+        self,
+        source: &str,
+        shared_source: Option<&std::sync::Arc<String>>,
+        mode: SyntaxMode,
+    ) -> (Option<Ast>, ThreadedRodeo, Vec<Token>, CompileErrors) {
+        self.parse_recovered(Some(source), shared_source, mode)
+    }
+
+    fn parse_recovered(
+        mut self,
+        syntax_source: Option<&str>,
+        shared_source: Option<&std::sync::Arc<String>>,
+        syntax_mode: SyntaxMode,
+    ) -> (Option<Ast>, ThreadedRodeo, Vec<Token>, CompileErrors) {
+        self.record_syntax = syntax_source.is_some() && syntax_mode.records_nodes();
+        if self.record_syntax {
+            // About 0.59 recorded productions per token across the
+            // repository (1.31M nodes for 2.24M tokens).
+            self.syntax_records.reserve(self.tokens.len() * 5 / 8);
+        }
         if let Some(kind) = self.interner_error {
             return (
                 None,
@@ -300,7 +341,23 @@ impl Parser {
         };
         let raw_parse_error_count = self.errors.raw_count();
         let parse_error_count = self.errors.retained_len();
-        let ast = Ast { items };
+        let syntax = match syntax_source {
+            Some(source) if syntax_mode != SyntaxMode::Off => {
+                let _span = info_span!("parser_syntax_build", mode = syntax_mode.name()).entered();
+                RetainedSyntax::build(
+                    syntax_mode,
+                    source,
+                    shared_source,
+                    self.file_id,
+                    &self.tokens,
+                    &self.syntax_records,
+                )
+            }
+            _ => RetainedSyntax::None,
+        };
+        self.syntax_records = Vec::new();
+        let syntax_work = syntax.work();
+        let ast = Ast { items, syntax };
         {
             let _span = info_span!("parser_directive_validation").entered();
             crate::validate::check_directives_into(&ast, &self.interner, &mut self.errors);
@@ -320,6 +377,10 @@ impl Parser {
                 parse_error_count,
                 diagnostic_equality_checks,
                 validation_error_count,
+                syntax_mode = syntax_mode.name(),
+                syntax_nodes = syntax_work.nodes,
+                syntax_trivia = syntax_work.trivia,
+                syntax_retained_bytes = syntax_work.retained_bytes,
                 "parser complete"
             );
             return (
@@ -346,6 +407,10 @@ impl Parser {
             parse_error_count,
             diagnostic_equality_checks,
             validation_error_count = 0,
+            syntax_mode = syntax_mode.name(),
+            syntax_nodes = syntax_work.nodes,
+            syntax_trivia = syntax_work.trivia,
+            syntax_retained_bytes = syntax_work.retained_bytes,
             "parser complete"
         );
         (Some(ast), self.interner, self.tokens, diagnostics)
@@ -363,7 +428,14 @@ impl Parser {
     fn parse_recovered_for_test(mut self) -> (Ast, Vec<CompileError>, ThreadedRodeo) {
         let items = self.parse_items_with_recovery();
         let (errors, _) = std::mem::take(&mut self.errors).finish();
-        (Ast { items }, errors, self.interner)
+        (
+            Ast {
+                items,
+                syntax: RetainedSyntax::None,
+            },
+            errors,
+            self.interner,
+        )
     }
 }
 
@@ -845,6 +917,7 @@ mod tests {
                 "parser_policy/recovery.rs",
                 include_str!("parser_policy/recovery.rs"),
             ),
+            ("syntax.rs", include_str!("syntax.rs")),
             ("validate.rs", include_str!("validate.rs")),
         ];
         let declarations = include_str!("parser/declarations.rs");
@@ -921,6 +994,7 @@ mod tests {
                 "intrinsics",
                 "parser",
                 "parser_policy",
+                "syntax",
                 "validate"
             ]
         );

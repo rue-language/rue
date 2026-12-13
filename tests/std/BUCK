@@ -12,3 +12,12 @@ rue_test(
     srcs = glob(["**/*.rue"]),
     preview_features = ["concurrency"],
 )
+
+# Every Rue source in this package, as an input of the parser's lossless
+# round-trip test (//crates/rue-parser:syntax-round-trip-test, RUE-2676). A
+# glob in another package cannot descend into this one.
+filegroup(
+    name = "syntax-round-trip-sources",
+    srcs = glob(["**/*.rue"]),
+    visibility = ["//crates/rue-parser:"],
+)

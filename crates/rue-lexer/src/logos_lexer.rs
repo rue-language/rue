@@ -934,18 +934,60 @@ impl<'a> LexedSource<'a> {
     /// comments, a leading BOM, and text not attached to a token.  The EOF
     /// token is retained by [`Self::tokens`] but does not produce a fragment.
     pub fn fragments(&self) -> LexedFragments<'a, '_> {
-        LexedFragments {
-            source: self.source,
-            tokens: &self.tokens,
-            file_id: self.file_id,
-            next_token: 0,
-            cursor: 0,
-        }
+        // The view's own tokens were lexed from its own source.
+        lexed_fragments_unchecked(self.source, &self.tokens, self.file_id)
     }
 
     /// Consume the view and return its canonical token vector.
     pub fn into_tokens(self) -> Vec<crate::Token> {
         self.tokens
+    }
+}
+
+/// Partition `source` into the spellings of `tokens` and the gaps between
+/// them: the [`LexedSource::fragments`] partition over any token stream lexed
+/// from `source`.
+///
+/// The stream may come from the recovering lexer, which omits malformed
+/// characters from its tokens; their text then lies in a gap, so the
+/// partition still covers every source byte exactly once. Returns `None`
+/// when `tokens` cannot have been lexed from `source`: a span that is out of
+/// order, past the end, or not on a character boundary.
+pub fn lossless_fragments<'source, 'tokens>(
+    source: &'source str,
+    tokens: &'tokens [crate::Token],
+    file_id: FileId,
+) -> Option<LexedFragments<'source, 'tokens>> {
+    let mut previous_end = 0usize;
+    for token in tokens {
+        if token.kind == crate::TokenKind::Eof {
+            continue;
+        }
+        let (start, end) = (token.span.start as usize, token.span.end as usize);
+        if start < previous_end
+            || end < start
+            || end > source.len()
+            || !source.is_char_boundary(start)
+            || !source.is_char_boundary(end)
+        {
+            return None;
+        }
+        previous_end = end;
+    }
+    Some(lexed_fragments_unchecked(source, tokens, file_id))
+}
+
+fn lexed_fragments_unchecked<'source, 'tokens>(
+    source: &'source str,
+    tokens: &'tokens [crate::Token],
+    file_id: FileId,
+) -> LexedFragments<'source, 'tokens> {
+    LexedFragments {
+        source,
+        tokens,
+        file_id,
+        next_token: 0,
+        cursor: 0,
     }
 }
 
@@ -1404,6 +1446,17 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn lossless_fragments_reject_spans_from_another_source() {
+        let source = "fn main() {}";
+        let (tokens, _) = LogosLexer::new(source).tokenize().unwrap();
+        assert!(crate::lossless_fragments(source, &tokens, FileId::DEFAULT).is_some());
+        assert!(crate::lossless_fragments("fn", &tokens, FileId::DEFAULT).is_none());
+        // The string token ends at byte 6, inside the second `é` here.
+        let (tokens, _) = LogosLexer::new("a \"é\"").tokenize().unwrap();
+        assert!(crate::lossless_fragments("a \"éé\"", &tokens, FileId::DEFAULT).is_none());
     }
 
     #[test]
