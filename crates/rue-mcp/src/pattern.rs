@@ -509,7 +509,7 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     with_program(root, |program, analysis, timing| {
-        let mut matches = Vec::new();
+        let mut matches: Vec<Match> = Vec::new();
         for info in analysis.files.iter().filter(|info| !info.is_std) {
             if !path_selected(&info.path, arguments) {
                 continue;
@@ -517,7 +517,6 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
             let Some(tree) = info.tree() else { continue };
             find_matches(&rules, info.file, tree, info.text(), &mut matches);
         }
-        let mut matches = matches;
         let nesting = nest(&mut matches);
         let mut per_rule = vec![0usize; rules.len()];
         for m in &matches {
@@ -583,7 +582,8 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit, full_diff)?;
+        let outcome =
+            crate::edits::check_and_apply(program, analysis, changes, commit, full_diff, false)?;
         for (key, value) in outcome {
             result[key] = value;
         }

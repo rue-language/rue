@@ -136,15 +136,15 @@ impl FileInfo {
 
 /// One use narrowed to its name token.
 #[derive(Debug, Clone)]
-struct Site {
-    file: u32,
-    start: u32,
-    end: u32,
-    target: ResolvedUseTarget,
+pub(crate) struct Site {
+    pub(crate) file: u32,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) target: ResolvedUseTarget,
     role: &'static str,
     /// False when the name token could not be located inside the use's
     /// expression; `start..end` is then the whole expression.
-    exact: bool,
+    pub(crate) exact: bool,
     /// For a shorthand field initializer (`P { x }`), the one token is both
     /// the field's name and a read of the local.
     shorthand: bool,
@@ -157,9 +157,9 @@ pub(crate) struct Analysis {
     pub(crate) rejected: Vec<(&'static str, Vec<String>)>,
     pub(crate) files: Vec<FileInfo>,
     file_index: HashMap<u32, usize>,
-    sites: Vec<Site>,
+    pub(crate) sites: Vec<Site>,
     /// Name token of each declaration, field and variant.
-    declaration_names: BTreeMap<ResolvedUseTarget, (u32, u32, u32)>,
+    pub(crate) declaration_names: BTreeMap<ResolvedUseTarget, (u32, u32, u32)>,
     analysed_ms: u128,
     revision: Option<rue_compiler::SourceRevision>,
 }
@@ -1833,6 +1833,18 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 "the declaration is in the standard library",
             ));
         }
+        // A local without a declaration site (a match payload binding, a
+        // destructuring pattern) cannot be renamed consistently.
+        if matches!(
+            target,
+            ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }
+        ) && !analysis.declaration_names.contains_key(&target)
+        {
+            return Err(Refusal::new(
+                "no-declaration-site",
+                "this binding's declaration is not resolved (a pattern binding); rename it by hand",
+            ));
+        }
         let references = collect_references(analysis, target.clone());
         if !references.not_covered.is_empty()
             && matches!(&target, ResolvedUseTarget::Definition(id) if id.kind == "const")
@@ -1942,7 +1954,8 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit, full_diff)?;
+        let outcome =
+            crate::edits::check_and_apply(program, analysis, changes, commit, full_diff, true)?;
         let mut result = json!({
             "target": target_label(&target, analysis),
             "from": old_name,
@@ -2439,7 +2452,8 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 )
             })
             .collect::<Vec<_>>();
-        let outcome = crate::edits::check_and_apply(program, analysis, changes, commit, full_diff)?;
+        let outcome =
+            crate::edits::check_and_apply(program, analysis, changes, commit, full_diff, true)?;
         let mut result = json!({"changed": summary});
         if reordered_effectful_sites > 0 {
             result["behaviour"] = json!(format!(
