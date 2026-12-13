@@ -1,0 +1,46 @@
+Refactor the following program. It currently reports the number of zero samples.
+A new requirement is to collect and retain *all zero positions* in a Buffer<u64>
+inside the Report. Keep the words output by the program and its result unchanged.
+Expose a pure last(report) helper that returns the last zero position, or the
+raw input length for an empty set. Avoid a second scan of the input. A Report
+must now be created even for empty input. Use last inside summarize and return
+that result along with the report in a new Envelope struct. Main must read
+the result through Envelope. Pass the report by ownership once to summarize,
+borrow it in last, and borrow the final Envelope from main for printing the
+number of zero samples. No explicit deallocation. No changes to the entry
+signature. Provide source once and explain what transfers were needed.
+For example [1,0,7,0] prints 2 and returns 3. [2] prints 0 and returns 1.
+
+module Archive;
+struct Report { count: u64, raw: u64, position: u64 }
+capability Output { fn emit!(value: u64) }
+fn scan(borrow data: [u64]) -> Report {
+    let mut n: u64 = 0;
+    let mut pos: u64 = data.len();
+    for i in 0..data.len() {
+        if data[i] == 0 {
+            n = n + 1;
+            pos = i;
+        }
+    }
+    return Report { count: n, raw: data.len(), position: pos };
+}
+fn summarize(report: Report) -> u64 { return report.position; }
+fn show!(report: Report, using out: Output) -> u64 {
+    out.emit!(report.count);
+    return report.count;
+}
+pub fn main!(borrow input: [u64], using out: Output) -> u64 {
+    let report = scan(borrow input);
+    let answer = summarize(report);
+    let count = show!(report, using out);
+    return answer;
+}
+
+Use the example syntax. Named fields appear in declaration order, with no trailing commas.
+Declare functions before use. No shadowing. Functions taking capabilities have !.
+Every return is explicit, with a semicolon. Use let mut xs: Buffer<u64> = [];
+and xs.push!(i); then xs.len() and xs[i]. Read projected fields via p.xs.len()
+and p.xs[i]. No if expressions. Use if condition { return expression; } instead.
+Use borrow name at every call to a borrow parameter, and using name for capability
+parameters. No other syntax or explicit free needed.

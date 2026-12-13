@@ -1,0 +1,39 @@
+module Archive;
+struct Report { count: u64, raw: u64, positions: Buffer<u64> }
+struct Envelope { report: Report, answer: u64 }
+capability Output { fn emit!(value: u64) }
+
+fn scan(borrow data: [u64]) -> Report {
+    let mut positions: Buffer<u64> = [];
+    for i in 0..data.len() {
+        if data[i] == 0 {
+            positions.push!(i);
+        }
+    }
+    let count = positions.len();
+    return Report { count: count, raw: data.len(), positions: move positions };
+}
+
+fn last(borrow report: Report) -> u64 {
+    if report.count == 0 {
+        return report.raw;
+    }
+    return report.positions[report.count - 1];
+}
+
+fn summarize(report: Report) -> Envelope {
+    let answer = last(borrow report);
+    return Envelope { report: move report, answer: answer };
+}
+
+fn show!(borrow envelope: Envelope, using out: Output) -> u64 {
+    out.emit!(envelope.report.count);
+    return envelope.report.count;
+}
+
+pub fn main!(borrow input: [u64], using out: Output) -> u64 {
+    let report = scan(borrow input);
+    let envelope = summarize(move report);
+    let count = show!(borrow envelope, using out);
+    return envelope.answer;
+}

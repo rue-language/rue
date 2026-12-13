@@ -1,0 +1,92 @@
+module Calendar;
+
+type Slot = u64 where 0 <= self <= 240;
+struct Window { lo: Slot, hi: Slot, invariant lo < hi }
+
+fn duration(w: Window) -> u64 no_panic {
+    return w.hi - w.lo;
+}
+
+// Each accepted booking deposits one arrival and one departure.
+// Only Calendar can construct the arrays or depend on their representation.
+pub opaque struct Day {
+    arrivals: Buffer<u64>,
+    departures: Buffer<u64>,
+    accepted: u64,
+    rejected: u64,
+    requested: u64
+}
+
+pub fn decode(borrow input: [u64]) -> Day {
+    let mut arrivals: Buffer<u64> = [];
+    let mut departures: Buffer<u64> = [];
+    for t in 0..241 {
+        arrivals.push!(0);
+        departures.push!(0);
+    }
+
+    let pairs = input.len() / 2;
+    let mut accepted: u64 = 0;
+    let mut requested: u64 = 0;
+    for i in 0..pairs {
+        let lo = input[2 * i];
+        let hi = input[2 * i + 1];
+        if hi <= 240 && lo < hi {
+            let w = Window { lo: lo, hi: hi };
+            arrivals.set!(w.lo, arrivals[w.lo] + 1);
+            departures.set!(w.hi, departures[w.hi] + 1);
+            accepted = accepted + 1;
+            requested = requested + duration(w);
+        }
+    }
+
+    let rejected = pairs - accepted + input.len() % 2;
+    return Day {
+        arrivals: move arrivals,
+        departures: move departures,
+        accepted: accepted,
+        rejected: rejected,
+        requested: requested
+    };
+}
+
+struct Load { busy: u64, peak: u64 }
+
+fn sweep(borrow arrivals: [u64], borrow departures: [u64]) -> Load {
+    let mut active: u64 = 0;
+    let mut peak: u64 = 0;
+    let mut busy: u64 = 0;
+    for t in 0..240 {
+        // Departures precede arrivals at the same boundary.
+        active = active - departures[t] + arrivals[t];
+        if active > 0 {
+            busy = busy + 1;
+        }
+        if active > peak {
+            peak = active;
+        }
+    }
+    return Load { busy: busy, peak: peak };
+}
+
+pub struct Summary {
+    accepted: u64,
+    rejected: u64,
+    busy: u64,
+    peak: u64,
+    requested: u64
+}
+
+pub fn tally(day: Day) -> Summary {
+    if day.accepted == 0 {
+        return Summary { accepted: 0, rejected: day.rejected, busy: 0, peak: 0, requested: 0 };
+    }
+    let load = sweep(borrow day.arrivals, borrow day.departures);
+    return Summary {
+        accepted: day.accepted,
+        rejected: day.rejected,
+        busy: load.busy,
+        peak: load.peak,
+        requested: day.requested
+    };
+}

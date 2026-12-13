@@ -106,6 +106,11 @@ def quick():
         require(code == 0 and bytes(out) == want, "MIDI velocity check")
     print("PASS  A 26-byte MIDI frame. Middle C ends at tick 480. The deliberate bug turns it on again.")
 
+    from design import audit as design
+    trial = design.quick()
+    print(f"PASS  {trial['submissions']} ownership submissions and {trial['comparisons']} "
+          "checks of relational facts. The emitted Echo plan matches its proof fixture.")
+
     from applications.midi import polyphony
     readings = Program((ROOT / "formal/data/examples/observe.ruex").read_text())
     value = readings.run("observe", 65535, 1)
@@ -164,6 +169,17 @@ def flow_review(work, native=None):
         print(f"PASS  ELF and assembly matched the reference on {files:,} file cases and"
               f" all {report['all_rgb8']['colors']:,} 8-bit RGB colors.", flush=True)
     data_review(work, native)
+    from design import audit as design
+    report = design.audit(native=native is not None)
+    print(f"PASS  {report['theorems']} design theorem dependency checks. "
+          f"Rejected {report['plans']['rejected']} invalid ownership plans, "
+          "including a leak with the right return value.")
+    n = sum(trial["inputs"] for trial in report["trials"].values())
+    print(f"PASS  {n:,} trial runs and {report['booking']['files_per_provider']} booking files "
+          f"per provider. The {report['booking']['checked']}-input specification caught "
+          "a charge of 60 instead of 36.")
+    if native:
+        print("PASS  C output, results, traps and cleanup traces matched the design model.")
 
 
 def proof(work, build_object):

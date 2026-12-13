@@ -1,0 +1,59 @@
+module Sensor;
+
+type Reading = u64 where 1 <= self <= 127;
+
+struct Packet {
+    readings: Buffer<Reading>,
+    raw: u64
+}
+
+capability Report {
+    fn emit!(value: u64)
+}
+
+fn collect(borrow input: [u64]) -> Packet {
+    let mut accepted: Buffer<Reading> = [];
+    for i in 0..input.len() {
+        let value = input[i];
+        if value >= 1 {
+            if value <= 127 {
+                accepted.push!(value);
+            }
+        }
+    }
+    return Packet { readings: accepted, raw: input.len() };
+}
+
+fn collapse(packet: Packet) -> Packet {
+    let mut kept: Buffer<Reading> = [];
+    if packet.readings.len() <= 1 {
+        return packet;
+    }
+
+    // Zero cannot be a Reading, so the first reading always passes.
+    let mut previous: u64 = 0;
+    for i in 0..packet.readings.len() {
+        let current = packet.readings[i];
+        if current != previous {
+            kept.push!(current);
+            previous = current;
+        }
+    }
+    return Packet { readings: kept, raw: packet.raw };
+}
+
+fn report!(borrow p: Packet, using out: Report) -> u64 {
+    let count = p.readings.len();
+    for i in 0..count {
+        out.emit!(p.readings[i]);
+    }
+    out.emit!(p.raw - count);
+    return count;
+}
+
+pub fn main!(borrow input: [u64], using out: Report) -> u64 {
+    let filtered = collect(borrow input);
+    let packet = collapse(filtered);
+    let answer = report!(borrow packet, using out);
+    return answer;
+}

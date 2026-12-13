@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from itertools import islice, product
 from pathlib import Path
 
@@ -15,7 +16,7 @@ BIN = FORMAL / ".lake/build/bin"
 
 
 def build_lean():
-    subprocess.run(["lake", "build"], cwd=FORMAL, check=True, timeout=300)
+    subprocess.run(["lake", "build"], cwd=FORMAL, check=True, timeout=300, stdout=sys.stderr)
 
 
 def request(tool, rows):
@@ -145,9 +146,12 @@ def verify(candidate, path):
         "reference": digest(reference),
     }
     answers = zip(rows, model(reference[0], rows), model(candidate[0], rows))
+    i = 0
     for i, (data, want, got) in enumerate(answers, 1):
         if want["trap"] or got["trap"] or observation(want) != observation(got):
             return dict(
                 verdict, status="different", checked=i, input=list(data), expected=want, actual=got
             )
-    return dict(verdict, status="equal", checked=len(rows))
+    if i != len(rows):
+        raise Error("incomplete specification comparison")
+    return dict(verdict, status="equal", checked=i)

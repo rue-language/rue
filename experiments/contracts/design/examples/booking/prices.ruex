@@ -1,0 +1,13 @@
+module Prices;
+
+pub fn free(slots: u64) -> u64 {
+    return 0;
+}
+
+// The first hour costs 3 credits per slot, later slots cost 2.
+pub fn graduated(slots: u64) -> u64 {
+    if slots <= 12 {
+        return slots * 3;
+    }
+    return 36 + (slots - 12) * 2;
+}

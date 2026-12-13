@@ -1,0 +1,22 @@
+module Billing;
+use Calendar;
+
+pub capability Tariff { fn price(duration: u64) -> u64 }
+pub capability Report { fn emit!(value: u64) }
+
+fn quote!(borrow summary: Summary, using rate: Tariff, using out: Report) -> u64 {
+    let charge = rate.price(summary.busy);
+    out.emit!(summary.accepted);
+    out.emit!(summary.rejected);
+    out.emit!(summary.busy);
+    out.emit!(summary.peak);
+    out.emit!(summary.requested);
+    out.emit!(charge);
+    return charge;
+}
+
+pub fn main!(borrow input: [u64], using rate: Tariff, using out: Report) -> u64 {
+    let day = decode(borrow input);
+    let summary = tally(move day);
+    return quote!(borrow summary, using rate, using out);
+}
