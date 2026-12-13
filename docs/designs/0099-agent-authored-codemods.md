@@ -40,6 +40,19 @@ measurements and the cost of the shipped tree are in
 internal surface; nothing in the compile pipeline reads it. Acceptance of the
 rest of this ADR is still open.
 
+At a maintainer's request, the first tools landed under RUE-2677 as an
+unstable preview in `rue-mcp`, ahead of acceptance: `definition`,
+`references`, `find`, and the writing tools `rename`, `change-signature` and
+`rewrite`. Writing tools sit in Phase 4, so they landed early. Each one checks
+its edits in a private copy of the program and writes only if no new
+diagnostic appears. A rename or signature change is also refused when it would
+change what an existing name refers to; this is the rename-equivalence gate in
+its single-step form. The facts these tools use come from
+`rue_compiler::unstable::resolved_uses`. That is a whole-program projection of
+the analysed bodies, built on request, rather than the per-key query form P3
+describes. Whether to replace it with that form is still open. None of this is
+a stable surface.
+
 Tracked by the Linear project **Agent-authored codemods** under the RUE-2673
 epic. It would ratify the direction captured in RUE-505.
 
@@ -516,11 +529,15 @@ Each phase ends in a gate the existing test machinery can check. Phases 2 and
   RUE-2677. Exposed through the Rue module and `rue-mcp`. Gate: a Rue program
   and an agent over MCP can each answer "who calls this", "where is this
   value moved", and "which calls match this pattern" with no text search, and
-  every non-match can be explained.
+  every non-match can be explained. The MCP half is in place as an unstable
+  preview (see [Status](#status)); the Rue module and move facts are not.
 - [ ] **Phase 4: Edits, forks, checks, and the test runner (P5, P6, P8, P9)** -
   RUE-2678. Gate: rename, written in Rue, passes its own tests, and random
   renames across the corpus leave bodies equal modulo the rename map with the
-  same test verdicts before and after.
+  same test verdicts before and after. `rename`, `change-signature` and
+  `rewrite` landed early in `rue-mcp` as an unstable preview, with checked
+  writes and the rename-equivalence gate (see [Status](#status)); the Rue
+  authoring surface, forks and the corpus gate are not done.
 - [ ] **Phase 5: The refactoring library and kernel moves (P7)** - RUE-2679.
   Gate: every library entry is Rue source with tests, and random applications
   preserve oracle behaviour under differential fuzzing. Entries that needed
