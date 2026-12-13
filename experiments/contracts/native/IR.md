@@ -8,7 +8,7 @@ All function bodies, including the compiler's own functions, share the usual 256
 
 `source:[u64]` is UTF-8 bytes. `tokens:[Token]` and `pairs:[u64]` are zero indexed. `kind(borrow tokens, i)` returns zero beyond EOF. `word(borrow source, borrow tokens, i)` returns a big-endian ASCII keyword packed into u64 up to 8 bytes, 0 otherwise. `partner(borrow pairs, i)` returns the index AFTER a matched delimiter, 0 for unpaired tokens. `defs:[Declaration]` is the existing outline. The shared `db:Buffer<Node>` is indexed by node ID. Read via `borrow db:[Node]`. No separate pointer storage.
 
-`struct Node { op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64, aux:u64, extra:u64, other:u64, prev:u64 }`. Meaning depends on op. `at` is a token index for diagnostics, usually the spelling of the declaration, operation or binding. `lo,hi` are inclusive, default 0..18446744073709551615. Zero node ID is absent unless referring to the module header. Types are u64 = 0, nominal type = declaration ID, opaque generic parameter = 10000000, no payload = 10000001, bool = 10000002, u8 = 10000003, u16 = 10000004, u32 = 10000005. A scalar takes one machine word at a call and its declared byte width in a collection. Slice = 100000000 + element type, Buffer = 200000000 + element type. Console is erased. The [arena module](arena.ruex) supplies the following helpers.
+`struct Node { op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64, lo:u64, hi:u64, aux:u64, extra:u64, other:u64, prev:u64 }`. Meaning depends on op. `at` is a token index for diagnostics, usually the spelling of the declaration, operation or binding. `lo,hi` are inclusive, default 0..18446744073709551615. Zero node ID is absent unless referring to the module header. Types are u64 = 0, nominal type = declaration ID, opaque generic parameter = 10000000, no payload = 10000001, bool = 10000002, u8 = 10000003, u16 = 10000004, u32 = 10000005. A scalar takes one machine word at a call and its declared byte width in a collection. Slice = 100000000 + element type, Buffer = 200000000 + element type, individual loan expression = 300000000 + element type. Console is erased. The [arena module](arena.ruex) supplies the following helpers.
 
 ```rue
 fn node(op:u64, at:u64, x:u64, y:u64, z:u64, ty:u64)->Node
@@ -33,7 +33,7 @@ fn decimal(borrow source:[u64], borrow tokens:[Token], at:u64)->DecimalValue // 
 * 1 struct or 2 enum. x first contiguous member, y count, z logical width in words (struct sum or enum tag plus widest payload), at name token. extra is the packed stride, prev the maximum named depth and other the vector of byte widths in little-endian base 9. Each digit is 1, 2, 4 or 8. At most 17 digits fit comfortably in a u64.
 * 5 member, at field or variant token, ty scalar / record / enum / absent, lo..hi refinement. A struct member's x gives the starting logical slot in the containing struct. A field expression still uses a declaration ordinal. [layout_field](layout.ruex) maps it to the slot before a copy or a proof lookup.
 * 3 function, at name token, x first contiguous parameter node, y arity excluding Console, z body node ID initially 0. ty result type, lo..hi ensures. aux flags add 1 for bang, 2 for no_panic, 4 for generic, 8 for inout. extra Console name token or 0. other generic name token or 0. prev length guarantee parameter slot ID or 0.
-* 6 parameter, at name, ty, lo..hi requires, x previous parameter slot or 0 (not Console).
+* 6 parameter, at name, ty, lo..hi requires, x previous parameter slot or 0 (not Console). For an individual borrowed parameter aux is 1 and ty is the underlying value type.
 * 7 local slot, at name, x previous slot in scope or 0, y array extent, aux flavor, ty concrete if known. For aux=0 simple let, z initializer ID (typed later). For aux=1 array or 2 buffer, ty slice or buffer, z 0. For aux=3 count_where, z owner slot ID. For aux=4 match payload, z variant member ID, ty and lo..hi from variant. For aux=5 mutable scalar, z initializer ID and lo..hi declared invariant. For aux=6 immutable range index, z start expression and other exclusive end expression. Bindings only appear after their initializer and before uses in db. Sibling scopes reuse no IDs. Parser resolves names with `binding`, rejects duplicate bindings including Console, and records each slot's x. Last signature parameter slot is x+y-1 if y>0, otherwise 0.
 
 ## Body nodes
@@ -57,7 +57,7 @@ The parser processes one function at a time in declaration order. Children prece
 | 22 | empty buffer | slot | | continuation | |
 | 23 | push | slot | value | continuation | |
 | 24 | set | slot | pair node op 16, x index expr and y value expr | continuation | |
-| 25 | borrow | slot | | | |
+| 25 | borrow | root slot | place expression (11, 28 or 12), or 0 for a slice | | |
 | 26 | inout | slot | | | |
 | 27 | len | slot | | | |
 | 28 | index | slot | index expr | | |
@@ -75,9 +75,11 @@ The parser processes one function at a time in declaration order. Children prece
 
 [Layout computation](layout.ruex) visits completed declarations in order. Concatenate field vectors for structs. For enums prepend a one-byte tag to the position-wise maximum of payload vectors. The addressing rule for a packed collection is `end - (index + 1) * stride + slot_offset`. Slot offsets are prefix sums of byte widths. Keep the existing slice base convention, where the base points to `end - 8`. A copy between a collection and the operand stack widens or narrows one slot at a time. [Executable definitions and proofs](../formal/data/README.md) specify exactly which bytes to expect.
 
+An individual loan occupies one word. The handle is either the address of packed byte zero or the bitwise complement of the address of logical stack slot zero. Its high bit distinguishes the two on Linux x86-64. To project a field, add its byte offset in packed storage or eight times its logical slot offset for the complemented address. A tail jump must preserve the storage behind every live handle. See [the calling convention and address proofs](../formal/data/LOANS.md).
+
 ## Typed program export
 
-`layout FILE` reports the checked `types` and their `layouts` as parallel arrays. Each type is `[kind,name,members]`. Members are `[name,type,lo,hi]` with `null` for a missing payload. `data FILE` adds monomorphic function bodies and uses names for references to earlier types. [The data exporter](data.ruex) represents a record by its ordered fields, a projection by its field name, a variant by name and optional payload, and a match by its subject, type and arms in source order. The [Lean decoder](../formal/data/RueData/Wire.lean) reconstructs the terms. The model computes layouts independently.
+`layout FILE` reports the checked `types` and their `layouts` as parallel arrays. Each type is `[kind,name,members]`. Members are `[name,type,lo,hi]` with `null` for a missing payload. `data FILE` adds monomorphic function bodies and uses names for references to earlier types. [The data exporter](data.ruex) represents a record by its ordered fields, a projection by its field name, a variant by name and optional payload, and a match by its subject, type and arms in source order. The [Lean decoder](../formal/data/RueData/Wire.lean) reconstructs the terms. The model computes layouts independently. An individual borrowed parameter has the form `["p","&T"]`. Plain loans and slice arguments use `["borrow","name"]`. A projected argument uses `["loan",expr]`.
 
 `scan-plan FILE NAME` produces a binary artifact for a recognized short-circuit search. [The instruction interpreter and checker](../formal/data/RueData/Scan.lean) define its own 11-byte format separately from the scalar word code.
 

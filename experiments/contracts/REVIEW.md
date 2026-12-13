@@ -2,6 +2,10 @@
 
 Start with the [language reference](LANGUAGE.md). Each of its five programs is a complete, runnable example. The reference describes what the language means today, including which rules are still experimental. The [Lean specification](formal/README.md) gives a narrower set of rules that a computer can check.
 
+## Check borrowing
+
+Read the [snapshot program and its proof](formal/data/LOANS.md). What should happen to a saved reading after the buffer changes? `python3 review.py` checks one example and a four-note chord. With `--lean` it replays the theorem for every pair of 16-bit readings, checks 29 invalid loan terms and compares 30 MIDI inputs with the model. With `--full` it also exercises both native backends on 2,081 note analysis cases each and checks individual loads next to inaccessible memory. The guard-page probes require x86-64 Linux, `cc` and GNU binutils including `nm` and `objcopy`. To inspect generated code or time it, run the separate [benchmark](evals/loan_cost.md).
+
 ## Check the data model
 
 Start with [eleven lines of Rue](formal/data/examples/sample.ruex). Decide what `latest` should do if the second entry is a reading. [The model and reproduction steps](formal/data/README.md) show how Lean checks the result for every valid input. The audit also changes the lookup to index 0. Both indexes are safe. Only one gives the intended answer.

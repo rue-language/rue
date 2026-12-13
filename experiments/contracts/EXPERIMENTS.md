@@ -302,4 +302,15 @@ Can a program carry a nested event across functions, through a growing buffer an
 | [Bytecode proof](formal/data/RueData/Scan.lean) | Changing byte 9 from 0 to 10 makes the loop skip the second byte in `[1,0]`. The kernel checks both the rejection and the resulting wrong answer. |
 | Local compile time | On one shared Linux x86-64 machine, median 3.1 ms to check the MIDI program and 3.6 ms to emit an object. One warmup followed by 31 fresh `stage3` processes per command, stdout discarded. Includes startup and excludes linking, rebuilding and Lean. |
 
-**Next question.** How much of a value must actually cross a call? Compare whole-value copying with borrowing a single element, including what happens to that borrow when a buffer grows. The test must distinguish a saved snapshot from a live reference and reject any use after relocation.
+The open question was how much of a value must cross a call. The next experiment compares copying and borrowing and checks what happens when storage changes.
+
+## Borrow a single value
+
+[The design](formal/data/LOANS.md) lets the caller lend `borrow frames[i]` while keeping the buffer. Readers can pass a field onward. All arguments share the same reservation window, including the code that computes the indexes. A saved value is a copy. A loan expires when the call returns.
+
+* [The snapshot theorem](formal/data/RueData/Observe.lean) covers every pair of 16-bit readings. Moving a read past replacement preserves safety and breaks the specification. [Separate address laws](formal/data/RueData/Handle.lean) cover packed and word layouts.
+* The [data audit](formal/data/audit_data.py) checked 51 theorem dependencies and rejected 29 invalid loan programs alongside 12 earlier malformed terms. Guard pages checked all byte values on both native backends. The compiler reached the same executable from both seeds, with 228 of 596 functions checked for `no_panic`. All 251 compiler tests and 14 word-code tests passed.
+* The [MIDI analysis](applications/midi/README.md#count-overlapping-notes-with-scoped-borrows) added 30 model cases and 2,081 cases per backend. Dropping the channel from the counter index passed the bounds check and changed the answer. The proof requires equality of both channel and key for the counters to coincide.
+* The [cost experiment](evals/loan_cost.md) used a 51-byte record. A function reading two fields needed six bytes of loads and eight bytes of arguments with a loan, compared with 51 and 128 by value. Direct access in the caller was fastest. A single `u8` needed one byte of loads and one argument word either way.
+
+**Next question.** Can passing the first few arguments in registers cut the cost of small helper calls without slowing the compiler down? Compare the same three variants, include a mixed call that spills onto the stack, and check self-compilation and tail calls before changing the default.

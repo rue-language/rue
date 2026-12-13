@@ -2,6 +2,8 @@
 
 **Draft for `.ruex` programs on the experimental branch.** Start by asking what a caller can learn without reading a function body. Rue separates which inputs are legal, what a successful return promises, which resources the function may change, and whether it may panic. A separate specification can say **which answer is right**.
 
+**Borrowing one value.** See [the rules](#borrow-one-value) and [a complete example with a proof](formal/data/LOANS.md).
+
 **Nested structs and enums.** Follow [one complete match](formal/data/README.md) through its type rules, packed bytes and proof. See the [MIDI decoder](applications/midi/events.ruex) for a complete program using them together.
 
 **Iteration.** Try [bounded iteration](#local-state-and-bounded-iteration) and [the executable Lean rules](formal/flow/README.md) for scalar types, local state and loops. On x86-64 Linux run `python3 ruex.py run formal/flow/examples/lines8.ruex` from this directory. Expect `2`. The original bootstrap seed accepts the earlier subset.
@@ -175,6 +177,14 @@ An element is a scalar, record or enum. Owners and views cannot escape a block o
 
 The call `record!(inout log, log.len())` conflicts with its own exclusive access. Bind the length first. A method such as `log.push!(log[0]);` may read its receiver during argument evaluation if the index is valid. It cannot mutate the receiver through a nested call. Types, effect permissions and access conflicts are checked even in unreachable code.
 
+## Borrow one value
+
+A parameter `borrow frame: Frame` grants read access to a single existing value for the duration of a call. The type can be any concrete scalar, struct or enum. A loan cannot target an opaque type parameter. The caller chooses the value with a place such as `borrow frame`, `borrow frames[i]` or `borrow frames[i].position.tick`. A place starts at a binding. Bind a temporary before lending it.
+
+Readers can share storage and forward access to a field. Using the parameter in an ordinary value expression copies its contents. This permits returning a snapshot. Loans themselves can appear only as call arguments. A function cannot return or store the loan.
+
+Before evaluating any argument, reserve all directly borrowed owners for the whole call. For example, `combine(borrow log[0], grow!(inout log))` conflicts even if the arguments are reversed. This protects against relocation and writes to any element of the same buffer, including writes hidden in an index expression. Other owners remain available. Evaluate arguments and indexes once in source order, with the usual bounds checks. The restriction ends when the call returns. The next statement may grow the buffer.
+
 ## Console and entry points
 
 A function may accept `borrow out: Console` as its first parameter. Only the entry point receives this authority from the runner. Other functions can forward it with `borrow out`. A plain function may forward it to another plain function. To print, write or call a console writer, the enclosing function must also carry `!`. A function with `inout` requires `!`. Every bang needs a console or an `inout` parameter, and calls must match the declared spelling.
@@ -195,7 +205,7 @@ fieldType  = unsigned bound? | "bool" | recordName | enumName
 function   = "fn" name "!"? ("<" name ">")? "(" list(param)? ")" "->" valueType
              "no_panic"? ("requires" name bound)*
              ("ensures" "result" (bound | "<=" name ".len()"))* body
-param      = name ":" valueType | "borrow" name ":" ("Console" | "[" element "]")
+param      = name ":" valueType | "borrow" name ":" ("Console" | "[" element "]" | element)
            | "inout" name ":" "Buffer" "<" element ">"
 valueType  = element | typeParam
 element    = scalar | recordName | enumName
@@ -228,7 +238,8 @@ atom       = decimal | name | "(" expr ")" | constructor | collectionRead
            | name "!"? "(" list(argument)? ")"
            | "if" condition block "else" block
            | "match" expr "{" list(pattern "=>" block) "}"
-argument   = expr | "borrow" name | "inout" name
+argument   = expr | "borrow" place | "inout" name
+place      = name ("[" expr "]")? ("." name)*
 constructor = recordName "{" list(name ":" expr) "}"
             | enumName "." name ("(" expr ")")?
 pattern    = enumName "." name ("(" name ")")?
@@ -251,6 +262,7 @@ For scalar comparisons the target has only `u64` inputs and result, with no cons
 | Can a function use that resource? | [Type and access checks](native/resolve.ruex), [console tests](test_effects.py) and [borrow tests](test_buffers.py) | Authority to write does not guarantee successful I/O. |
 | Does the program agree with the reference? | [Finite verification](README.md#executable-specifications-in-source) and [mutation tests](test_specs.py) | The reference or chosen domain can be wrong. Inspect the domain, especially the stream alphabet. |
 | Do checked arithmetic, local state and loops have the expected behavior? | [Typed interpreter and loop laws](formal/flow/README.md), [compiler regressions](test_flow.py) and [pixel proof](applications/ppm/README.md) | Two selected functions have universal semantic proofs. An ordinary differential run covers the supplied inputs. |
+| Does a borrowed element give a stable reading? | [Loan rules, snapshot and address proofs](formal/data/LOANS.md), [compiler tests](test_loans.py) | The modeled examples have proofs. Native stack lifetime and pointer use have tests. |
 | Does a value survive storage? | [Layout laws, interpreter and heap checks](formal/data/README.md), [compiler regressions](test_data.py) | Lean proves reads after successful packing in the model. Actual machine loads, copies, growth and replacement have differential tests. |
 | Does a mathematical law hold for all allowed inputs? | [Lean proofs and replay](formal/README.md) for extracted pure scalar expressions and [acyclic calls](formal/link/README.md) | The parser, native code generation, full type system and resource behavior remain outside the proof. |
 

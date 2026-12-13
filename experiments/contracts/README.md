@@ -1,5 +1,7 @@
 # Experimental Rue compiler
 
+**Borrow one value.** Follow [a borrowed reading from source to machine code](formal/data/LOANS.md), including why a `u8` takes eight argument bytes. The [MIDI analyzer](applications/midi/README.md#count-overlapping-notes-with-scoped-borrows) counts overlapping notes with borrowed frames. [Measured costs](evals/loan_cost.md) compare borrowing, passing a copy and accessing fields directly.
+
 **Start here.** Read [the language reference](LANGUAGE.md) for five complete programs and a compact grammar. Follow [the guided review](REVIEW.md) to check the claims yourself. From this directory `python3 review.py` runs the examples and mutation tests with only Python. Add `--lean` to replay the proofs without building Rue.
 
 **Nested values in the self-hosted compiler.** [Read a MIDI track](applications/midi/README.md) into a `Buffer<Frame>`. A frame holds a timestamp, cursor, running status and one of several kinds of event. It takes nine words across a call and 26 bytes in the buffer. [Follow a seven-byte example](formal/data/README.md) from a struct inside an enum to the Lean proofs and the test that inspects actual native allocations.

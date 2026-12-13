@@ -1,5 +1,9 @@
 # Behavioral evaluations
 
+## Borrowing individual values
+
+[Compare copying and borrowing](loan_cost.md) in emitted x86-64 instructions and CPU time. The [guard-page test](loan_guard.py) runs as part of `python3 review.py --full` from the parent directory.
+
 ## Line-total billing
 
 A wholesale catalog prices items from 0 to 2,500 cents and accepts 0 to 99 units per line. Fewer than 10 units cost the unit price times the quantity. At 10 or more units, charge 85% of the subtotal and round once to the nearest cent, with half-cent ties rounded up. Ten five-cent units therefore cost 43 cents. The result must fit within 0 to 247,500 cents, and valid inputs must avoid arithmetic traps.

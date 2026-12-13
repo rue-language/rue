@@ -2,6 +2,8 @@
 
 The small example here has two independent questions. Does a match recover the reading we stored? How many bytes did the buffer use to store it? We can check both without trusting a layout printed by the compiler.
 
+For [scoped loans](LOANS.md), follow a borrowed reading through a call, a field projection and a replacement. The interpreter models the contents read during the call. Separate [address laws](RueData/Handle.lean) describe how generated code locates them.
+
 ## Follow one value
 
 [This is the whole program](examples/sample.ruex).
@@ -33,7 +35,7 @@ Expect `value` 513, with result bytes `[1,2]` and layouts `[[1,2],[1,4,2]]`. The
 
 ## Follow the bytes
 
-A logical slot holds one scalar or one enum tag. Calls, returns and ordinary locals use a 64-bit word per slot. Arrays and buffers store an element as a sequence of little-endian slots. A slice borrows that storage. Copying a value out preserves it across later replacement or growth.
+A logical slot holds one scalar or one enum tag. By-value calls, returns and ordinary locals use a 64-bit word per slot. Arrays and buffers store an element as a sequence of little-endian slots. A slice borrows that storage. Copying a value out preserves it across later replacement or growth.
 
 1. `bool` and `u8` take one byte, `u16` two, `u32` four and `u64` eight. An interval bound leaves the width unchanged.
 2. A struct concatenates its fields' layouts in source order. `Sample` gives `[1,2]`.
@@ -62,7 +64,7 @@ Elements grow towards lower addresses. For a one-past-the-end address `end`, ele
 
 [The packet program](examples/packets.ruex) exercises a 15-byte stride, including a nested tag, a Boolean and a payload that sometimes has no data. It grows through capacities 8, 16 and 32, replaces four elements and reads an earlier copy. The audit compares all 840 allocated bytes across the three releases, including the untouched pattern in spare capacity. It separately checks all 208 bytes of the [MIDI program](../../applications/midi/README.md)'s initial allocation and the resulting CSV. These tests cover both native backends.
 
-The model is monomorphic. It accepts local buffers, borrowed slices, Console, loops, calls and scalar interval contracts. It excludes generic functions, `inout`, relative length postconditions and embedded `spec` blocks. The compiler's `data` export caps combined declarations at 1,024. Model evaluation starts with 200,000 steps and depth 512. Resource exhaustion gives no evidence of correctness. The model checks bounds dynamically. The compiler's static `no_panic` analysis, source parsing, translation to machine instructions, allocation and I/O remain outside the proofs.
+The model is monomorphic. It accepts local buffers, borrowed slices, individual loans, Console, loops, calls and scalar interval contracts. It excludes generic functions, `inout`, relative length postconditions and embedded `spec` blocks. The compiler's `data` export caps combined declarations at 1,024. Model evaluation starts with 200,000 steps and depth 512. Resource exhaustion gives no evidence of correctness. The model checks bounds dynamically. The compiler's static `no_panic` analysis, source parsing, translation to machine instructions, allocation and I/O remain outside the proofs.
 
 ## Replay and try a broken loop
 
@@ -77,6 +79,6 @@ python3 formal/data/audit_data.py --frontend "$frontend"
 "$frontend" scan-plan formal/flow/examples/contains_zero.ruex contains_zero | od -An -tx1
 ```
 
-See the [rebuild instructions](../../README.md#rebuild-the-compiler). With `--frontend`, source comparisons check the compiler's program and layout export. For `main` the driver also executes both native paths. The audit replays `RueData` through `leanchecker` and inspects the axiom dependencies of 29 named theorems, permitting only `propext`, `Classical.choice` and `Quot.sound`.
+See the [rebuild instructions](../../README.md#rebuild-the-compiler). With `--frontend`, source comparisons check the compiler's program and layout export. For `main` the driver also executes both native paths. The audit replays `RueData` through `leanchecker` and inspects the axiom dependencies of 51 named theorems, permitting only `propext`, `Classical.choice` and `Quot.sound`.
 
 The last command should give `40 0a 41 07 42 43 00 44 45 00 46`. These 11 bytes implement one recognized short-circuit byte search. [Scan.exact](RueData/Scan.lean) proves membership for any needle and any slice whose length `n` fits in a word, with at least `6*n + 2` machine ticks. `Scan.contains_zero` connects the zero case to the [recognized source function](../flow/examples/contains_zero.ruex) given `10*n + 7` interpreter steps. `check_edit` shows that changing any byte fails validation. Changing the jump target at offset 9 from zero to ten makes `[1,0]` incorrectly return false. The audit checks that counterexample in the kernel. This proof covers that specific bytecode family. General loops and the x86-64 instruction streams remain outside its scope.

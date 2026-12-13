@@ -30,9 +30,9 @@ With no arguments the compiler reads stdin and writes assembly. File modes inclu
 
 Run `stage3 layout FILE` for a checked table of declarations and packed byte widths. `stage3 data FILE` also exports the body of each function in the [executable data subset](../formal/data/README.md). `stage3 scan-plan FILE NAME` emits the checked shape of a byte search for validation in Lean. Each command first checks the source.
 
-[Layout](layout.ruex) caches two sizes per type. Calls copy logical words. Arrays, slices and buffers use the packed byte stride. [The IR guide](IR.md#physical-storage) describes the address calculation. A whole value may have up to 17 logical slots across 32 levels of named types.
+[Layout](layout.ruex) caches two sizes per type. Value arguments copy logical words. A [scoped loan](../formal/data/LOANS.md) passes one private address word. Public C exports reject borrowed parameters. Arrays, slices and buffers use the packed byte stride. [The IR guide](IR.md#physical-storage) describes the address calculation. A whole value may have up to 17 logical slots across 32 levels of named types.
 
-In `contracts` output, a `u64` field keeps the original `[name,lo,hi]` representation. Other fields use `[name,type,lo,hi]`. A repeated nested declaration can use `{"ref":"Name"}` after the definition has appeared in that function's contract. This bounds output growth for shared payload trees. Standalone types and direct enum-to-record edges retain their seed-compatible forms.
+In `contracts` output, a borrowed value parameter wraps its type as `{"borrowed_value": …}`. A `u64` field keeps the original `[name,lo,hi]` representation. Other fields use `[name,type,lo,hi]`. A repeated nested declaration can use `{"ref":"Name"}` after the definition has appeared in that function's contract. This bounds output growth for shared payload trees. Standalone types and direct enum-to-record edges retain their seed-compatible forms.
 
 ### Direct objects
 
