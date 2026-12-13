@@ -1993,7 +1993,9 @@ the same argument as the RUE-651 `get` gate), projected further, passed as a
 `borrow` argument, be the receiver of a `borrow self` method, or compared
 (§5.4's compare loan). A `place(exclusive, T)` result, or a place projected
 from one, may also be passed as an `inout` argument or be the receiver of an
-`inout self` method (prose `6.6:10`, `6.6:15`). None of these by-reference
+`inout self` method (prose `6.6:10`, `6.6:15`). (The compiler currently
+rejects the `borrow`-argument form for an exclusive result, though it accepts
+the `borrow self` form; RUE-2661.) None of these by-reference
 uses is a new access of `root(p)`: the call loan `(Call)` takes for a `borrow`
 or `inout` argument, or for a `borrow self` or `inout self` receiver, on a
 place reached through the result is attributed to the result's own
@@ -2002,13 +2004,27 @@ call's `Λ_call` again as an entry on `root(p)`. The (Accessor-Call) premise
 "`Λ_expr ∪ Λ_call` … CONSISTENT" therefore does not set a result against its
 own use: `set(inout v.get_mut(i))` and `v.get_mut(i).reset()` are consistent,
 and so is a `borrow self` method on an exclusive result. The attribution covers
-only places reached through the result. Every other use of `root(p)` in the
-extent is an entry of its own and stays checked against the result's loan: an
-exclusive use (an `inout` argument or `inout self` receiver on `root(p)` or a
-place under it, an assignment to it, a move of it) is inconsistent with any
-accessor result, and a shared use (a `borrow` argument or `borrow self`
-receiver on a place under `root(p)` not reached through the result) is
-inconsistent with an exclusive one, in either order (prose `6.6:10`). A
+only places reached through the result, and it only stops a use from being
+checked against its own result's entry. Every other use of `root(p)` in the
+extent is either an entry of its own or a use checked against `Λ`, and stays
+checked against the result's loan (prose `6.6:10`). For example, an exclusive
+use is rejected against any accessor result: an `inout` argument or
+`inout self` receiver on `root(p)` or a place under it is an entry, while an
+assignment to it or a move of it is caught by the "loaned in `Λ`" premises of
+§5.1/§5.2 (core:5.4:2). A shared use of a place under `root(p)` not reached
+through the result is rejected against an exclusive result, in either order.
+Such a use is a `borrow` argument or `borrow self` receiver, a plain read
+(`two(p.d.v, p.cm().get())`), a compare, or an address formation
+(`@raw`/`@raw_mut`/`@field_ptr`). The calculus states the `borrow`-argument and
+receiver cases as entries. It does not yet state the read case in core:5.4:2,
+which forbids moving and (under a shared loan) mutating but says nothing about
+reading under an exclusive loan (RUE-2662). A conflict between a result's
+attributed use and another argument of the same call, as in
+`use(borrow v.get_ref(i), inout v)`, is still rejected: the result's entry in
+`Λ_expr` and the call's `(root(v), exclusive)` entry are inconsistent. The
+compiler reports that case through its argument-exclusivity check (E0430,
+prose `6.6:10`) rather than E0259. That is a choice of diagnostic, not a
+different rule. A
 `place(shared, T)` result, or a place projected from one, is not mutable, so
 (Call)'s `p mutable` premise fails for it as an `inout` argument or as the
 receiver of an `inout self` method: it is rejected with E0259 when `root(p)` is
