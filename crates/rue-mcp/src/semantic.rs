@@ -146,6 +146,11 @@ pub(crate) struct Site {
     /// For a shorthand field initializer (`P { x }`), the one token is both
     /// the field's name and a read of the local.
     shorthand: bool,
+    /// False when the token reaches the declaration under another name: a
+    /// call through an alias (`const choose = util.pick`) or a named
+    /// constant inlined at its use. Such a token is not a use to list or
+    /// rename, though its resolution is still checked.
+    pub(crate) named: bool,
 }
 
 pub(crate) struct Analysis {
@@ -368,6 +373,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
     };
     narrow_sites(&mut analysis);
     locate_declaration_names(&mut analysis);
+    check_site_names(&mut analysis);
     check_pattern_sites(&mut analysis);
     add_type_sites(&mut analysis);
     add_module_qualifier_sites(&mut analysis);
@@ -722,10 +728,44 @@ fn narrow_sites(analysis: &mut Analysis) {
                 role: role_name(resolved.role),
                 exact,
                 shorthand,
+                named: true,
             });
         }
     }
     analysis.sites = sites;
+}
+
+/// A site whose token does not spell the declaration's own name reaches it
+/// under another name (an alias, an inlined named constant); it is not a
+/// use to list or rename.
+fn check_site_names(analysis: &mut Analysis) {
+    let spelled = |file: u32, start: u32, end: u32| {
+        analysis
+            .file(file)
+            .map(|info| info.text()[start as usize..end as usize].to_owned())
+    };
+    let names = analysis
+        .declaration_names
+        .iter()
+        .filter_map(|(target, (file, start, end))| {
+            Some((target.clone(), spelled(*file, *start, *end)?))
+        })
+        .collect::<HashMap<_, _>>();
+    let misnamed = analysis
+        .sites
+        .iter()
+        .enumerate()
+        .filter(|(_, site)| {
+            site.exact
+                && names.get(&site.target).is_some_and(|name| {
+                    spelled(site.file, site.start, site.end).as_deref() != Some(name.as_str())
+                })
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    for index in misnamed {
+        analysis.sites[index].named = false;
+    }
 }
 
 /// The declaration's own name: the first identifier directly under its node,
@@ -892,6 +932,7 @@ fn add_type_sites(analysis: &mut Analysis) {
                         role: "type",
                         exact: true,
                         shorthand: false,
+                        named: true,
                     });
                 }
             }
@@ -951,6 +992,7 @@ fn add_type_sites(analysis: &mut Analysis) {
                         role: "type",
                         exact: true,
                         shorthand: false,
+                        named: true,
                     });
                 }
             }
@@ -1156,6 +1198,7 @@ fn add_module_qualifier_sites(analysis: &mut Analysis) {
             role: "qualifier",
             exact: true,
             shorthand: false,
+            named: true,
         });
     }
     added.sort_by_key(|site| (site.file, site.start));
@@ -1398,6 +1441,8 @@ struct References<'a> {
     target: ResolvedUseTarget,
     definition: Option<(u32, u32, u32)>,
     sites: Vec<&'a Site>,
+    /// Resolved uses that reach the target under another name.
+    aliased: Vec<&'a Site>,
     unverified: Vec<(u32, u32, u32, &'static str)>,
     not_covered: Vec<&'static str>,
     /// Same-named identifier tokens that are neither uses nor unverified:
@@ -1425,11 +1470,11 @@ fn not_covered(target: &ResolvedUseTarget) -> Vec<&'static str> {
 }
 
 fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> References<'a> {
-    let sites = analysis
+    let (sites, aliased): (Vec<_>, Vec<_>) = analysis
         .sites
         .iter()
         .filter(|site| site.target == target && site.role != "decl")
-        .collect::<Vec<_>>();
+        .partition(|site| site.named);
     let definition = analysis.declaration_names.get(&target).copied();
     let not_covered = not_covered(&target);
     let mut unverified = Vec::new();
@@ -1578,6 +1623,7 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
         target,
         definition,
         sites,
+        aliased,
         unverified,
         not_covered,
         others,
@@ -1647,6 +1693,23 @@ fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
     let mut value = json!({"unanalysedFunctions": unanalysed});
     if !references.not_covered.is_empty() {
         value["notCovered"] = json!(references.not_covered);
+    }
+    if !references.aliased.is_empty() {
+        // Uses under another name are neither listed nor renamed.
+        value["throughOtherNames"] = json!(
+            references
+                .aliased
+                .iter()
+                .take(10)
+                .filter_map(|site| {
+                    let info = analysis.file(site.file)?;
+                    Some(json!([
+                        info.path,
+                        site_row(info, site.start, site.end, site.role, true)
+                    ]))
+                })
+                .collect::<Vec<_>>()
+        );
     }
     if references.sites.iter().any(|site| !site.exact) {
         // Sites whose name token could not be located are reported with the
@@ -2370,8 +2433,9 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 });
             }
 
-            // Every call site.
-            for site in &references.sites {
+            // Every call site, including calls through an alias: only their
+            // arguments change.
+            for site in references.sites.iter().chain(&references.aliased) {
                 let info = analysis.file(site.file).expect("site file");
                 let tree = info
                     .tree()
