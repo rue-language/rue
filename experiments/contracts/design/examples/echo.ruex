@@ -1,0 +1,23 @@
+module Echo;
+
+struct Packet { data: Buffer<u64> }
+
+fn pack(x: u64) -> Packet {
+    let mut xs: Buffer<u64> = [];
+    xs.push!(x);
+    return Packet { data: move xs };
+}
+
+fn probe(borrow p: Packet) -> u64 {
+    return p.data[0];
+}
+
+fn echo(x: u64) -> u64 {
+    let first = pack(x);
+    let second = move first;
+    return probe(borrow second);
+}
+
+pub fn main() -> u64 {
+    return echo(42);
+}
