@@ -152,7 +152,8 @@ impl DurableComptimeHostFailure {
 
 /// The E1200 reason for an unannotated `let` of an array literal that
 /// declaration-time evaluation cannot type ([`ComptimeSemanticRejection::UnannotatedArrayLet`]).
-const UNANNOTATED_ARRAY_LET_REASON: &str = "an array literal bound by a `let` without a type annotation cannot be evaluated at declaration time yet";
+const UNANNOTATED_ARRAY_LET_REASON: &str =
+    "an array literal bound by a `let` without a type annotation did not reduce to a value";
 
 impl DurableComptimeFailure {
     pub(crate) fn failure(failure: SemanticNucleusFailure) -> Self {
@@ -328,6 +329,8 @@ impl DurableComptimeFailure {
         // An interim diagnostic until declaration-time evaluation infers an
         // unannotated array's type from its uses (RUE-2360): it names the
         // literal and the annotation that lets it reduce today (RUE-2352).
+        // The literal may also be ill-typed (`[1, true]`), which this path
+        // cannot tell apart, so the wording does not claim it is valid.
         if let ComptimeSemanticRejection::UnannotatedArrayLet = rejection {
             return Self::kind_at_site_with_metadata(
                 site,
@@ -335,11 +338,11 @@ impl DurableComptimeFailure {
                     reason: UNANNOTATED_ARRAY_LET_REASON.to_owned(),
                 },
                 Some(
-                    "give the `let` an array type annotation, such as `let a: [i32; 2] = [40, 2];`"
+                    "if its elements are well-typed, an array type annotation on the `let` lets it reduce, for example `let a: [i32; 2] = [40, 2];`"
                         .to_owned(),
                 ),
                 Some(
-                    "declaration-time evaluation does not yet infer an unannotated array's type from its uses"
+                    "declaration-time evaluation does not yet infer an unannotated array's type from its uses, so this literal was not type-checked here"
                         .to_owned(),
                 ),
             );

@@ -4826,9 +4826,11 @@ impl<'e, H: ComptimeHost> ComptimeEngine<'e, H> {
         // the enclosing expected result as a hint only (RUE-2407). When that
         // hint is not an array type the literal is runtime-dependent: its
         // type would come from the binding's uses, which this evaluator does
-        // not infer (RUE-2360). The host names that limitation instead of
-        // a bare non-reduction (RUE-2352); the ordinary body host keeps the
-        // outcome runtime-dependent.
+        // not infer (RUE-2360). A literal whose elements do not type-check
+        // under the hint is runtime-dependent the same way, so the host's
+        // wording must not claim the literal is otherwise valid. The host
+        // names the limitation instead of a bare non-reduction (RUE-2352);
+        // the ordinary body host keeps the outcome runtime-dependent.
         if annotation.is_none()
             && matches!(value, ComptimeOutcome::RuntimeDependent)
             && matches!(
