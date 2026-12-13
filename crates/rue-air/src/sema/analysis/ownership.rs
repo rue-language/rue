@@ -3402,9 +3402,11 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
     /// temporary, and the temporary's obligation is discharged once its
     /// linear fields are consumed (see `check_linear_binding_consumed`).
     ///
-    /// A declared-`linear` struct with its own destructor is not recorded:
-    /// projection out of it is rejected (3.9:34), and a pattern discharging
-    /// its obligation would hand the value to that destructor implicitly.
+    /// A declared-`linear` struct with its own destructor is not taken
+    /// apart: projection out of it is rejected (3.9:34), and a pattern
+    /// discharging its obligation would hand the value to that destructor
+    /// implicitly (5.1:24). Its temporary is recorded separately so that the
+    /// must-consume diagnostic names the pattern, not the temporary.
     pub(crate) fn record_linear_pattern_temporary(
         &self,
         local: Spur,
@@ -3414,14 +3416,18 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         let Some(struct_id) = ty.as_struct() else {
             return;
         };
-        if self.struct_declared_linear(struct_id)
-            && self
-                .body_type_pool()
-                .struct_def(struct_id)
-                .destructor
-                .is_none()
+        if !self.struct_declared_linear(struct_id) {
+            return;
+        }
+        if self
+            .body_type_pool()
+            .struct_def(struct_id)
+            .destructor
+            .is_none()
         {
             ctx.linear_pattern_temporaries.insert(local);
+        } else {
+            ctx.linear_pattern_destructor_temporaries.insert(local);
         }
     }
 
@@ -6229,6 +6235,27 @@ impl<H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'_, H> {
         match self.check_array_elementwise_consumption(local.ty, state, symbol, local.span)? {
             ElementwiseConsumption::Complete => return Ok(()),
             ElementwiseConsumption::NotElementwise => {}
+        }
+
+        // A pattern over a declared-linear struct with a destructor never
+        // consumes its temporary (5.1:24). The temporary has no user-visible
+        // name, so the diagnostic names the type at the pattern instead.
+        if ctx.linear_pattern_destructor_temporaries.contains(&symbol) {
+            let type_name = self.format_type_name(local.ty);
+            return Err(CompileError::new(
+                ErrorKind::LinearPatternHeadHasDestructor {
+                    type_name: type_name.clone(),
+                },
+                local.span,
+            )
+            .with_note(format!(
+                "a struct pattern never runs a destructor implicitly, so it cannot \
+                 consume a value of type '{type_name}'"
+            ))
+            .with_help(
+                "consume the value whole instead: pass it to a function that takes \
+                 it by value, or run its destructor with `@drop`",
+            ));
         }
 
         let name = self.body_interner().resolve(&symbol);

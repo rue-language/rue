@@ -3581,6 +3581,15 @@ pub enum ErrorKind {
     /// Linear value was consumed on some control-flow paths but not all of them
     #[error("linear value '{0}' is not consumed on all paths")]
     LinearValueNotConsumedOnAllPaths(String),
+    /// A struct pattern's head is a struct declared `linear` that has a
+    /// destructor (spec 5.1:24): the pattern never runs the destructor
+    /// implicitly, so it cannot discharge the value's obligation. Reported
+    /// under E0406 at the pattern, naming the type rather than the pattern's
+    /// unnameable temporary.
+    #[error(
+        "struct pattern does not consume linear value of type '{type_name}', which has a destructor"
+    )]
+    LinearPatternHeadHasDestructor { type_name: String },
     /// A discarded expression value (e.g. an expression statement or a loop
     /// body result) carries a linear value, which would be implicitly dropped
     #[error("discarded value of type '{type_name}' carries a linear value and must be consumed")]
@@ -4539,7 +4548,10 @@ impl ErrorKind {
             | ErrorKind::DuplicateMixedKindDefinition { .. } => {
                 ErrorCode::DUPLICATE_FUNCTION_DEFINITION
             }
-            ErrorKind::LinearValueNotConsumed(_) => ErrorCode::LINEAR_VALUE_NOT_CONSUMED,
+            ErrorKind::LinearValueNotConsumed(_)
+            | ErrorKind::LinearPatternHeadHasDestructor { .. } => {
+                ErrorCode::LINEAR_VALUE_NOT_CONSUMED
+            }
             ErrorKind::LinearValueNotConsumedOnAllPaths(_) => {
                 ErrorCode::LINEAR_VALUE_NOT_CONSUMED_ON_ALL_PATHS
             }
