@@ -7,6 +7,7 @@
 //! it. The caller's files are never touched by a dry run.
 
 use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse, open_host};
+use rue_compiler::unstable::ResolvedUseTarget;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -158,29 +159,41 @@ fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
 /// falls inside.
 enum Mapped {
     At(u32),
-    Inside(u32, u32),
+    /// Inside the edit at this index, which now starts at `start`.
+    Inside(u32, usize),
 }
 
 fn map_offset(edits: &[TextEdit], offset: u32) -> Mapped {
     let mut delta: i64 = 0;
-    for edit in edits {
+    for (index, edit) in edits.iter().enumerate() {
         if offset < edit.start {
             break;
         }
         let new_start = (edit.start as i64 + delta) as u32;
-        let new_end = new_start + edit.text.len() as u32;
         if offset < edit.end || (offset == edit.start && edit.start == edit.end) {
-            return Mapped::Inside(new_start, new_end);
+            return Mapped::Inside(new_start, index);
         }
         delta += edit.text.len() as i64 - (edit.end - edit.start) as i64;
     }
     Mapped::At((offset as i64 + delta) as u32)
 }
 
-/// The first resolved site whose declaration differs after the edit, or
-/// `None` when every site of the user's files still resolves the same way.
-/// Positions are compared by path relative to the program directory, so the
-/// overlay copy and the original line up.
+fn is_identifier(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The first pre-existing use whose meaning the edit changes, or `None`.
+///
+/// Uses are compared by identity, not by declaration name: each resolved
+/// target of the unedited program owns a set of positions (its uses and its
+/// declaration's name). Mapped into the edited program, that set must
+/// resolve to one target there, and that target must claim no other
+/// pre-existing position. A position that no longer resolves, a set that
+/// splits, and two sets that merge (one name capturing another's uses) are
+/// all refused. Positions are compared by path relative to the program
+/// directory, so the overlay copy and the original line up. A token inside
+/// an edit that rewrote more than one name (a moved argument list) has no
+/// position to compare and is left to the compile check.
 fn resolution_change(
     before: &Analysis,
     after: &Analysis,
@@ -199,86 +212,104 @@ fn resolution_change(
             after_files.insert(path, info.file);
         }
     }
-    // Declaration of each site in the edited program, by file and start.
-    // One token can carry two sites (a shorthand field initialiser is also a
-    // read of the local), so each position keeps every declaration.
-    let mut after_sites: BTreeMap<(u32, u32), Vec<Option<(u32, u32)>>> = BTreeMap::new();
-    for site in after.sites.iter().filter(|site| site.exact) {
-        let declaration = after
-            .declaration_names
-            .get(&site.target)
-            .map(|(file, start, _)| (*file, *start));
-        after_sites
-            .entry((site.file, site.start))
-            .or_default()
-            .push(declaration);
-    }
     let empty = Vec::new();
-    // Map a position of the original program into the edited one.
-    let locate = |file: u32, offset: u32| -> Option<(u32, Mapped)> {
-        let info = before.file(file)?;
-        let rel = relative(&info.physical, base)?;
-        let after_file = *after_files.get(&rel)?;
-        let canonical =
-            std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
-        let edits = edits_by_path.get(&canonical).unwrap_or(&empty);
-        Some((after_file, map_offset(edits, offset)))
+    // Each unedited file's counterpart and edits, resolved once per file.
+    let files = before
+        .files
+        .iter()
+        .filter(|info| !info.is_std)
+        .filter_map(|info| {
+            let rel = relative(&info.physical, base)?;
+            let after_file = *after_files.get(&rel)?;
+            let canonical =
+                std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+            let edits = edits_by_path.get(&canonical).unwrap_or(&empty);
+            Some((info.file, (info, after_file, edits)))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    // Map a position of the unedited program to its key in the edited one.
+    let locate = |file: u32, offset: u32| -> Option<(u32, u32)> {
+        let &(info, after_file, edits) = files.get(&file)?;
+        match map_offset(edits, offset) {
+            Mapped::At(offset) => Some((after_file, offset)),
+            // A renamed token: one name replaced by one name.
+            Mapped::Inside(start, index) => {
+                let edit = &edits[index];
+                let original = info.text().get(edit.start as usize..edit.end as usize)?;
+                (edit.start == offset && is_identifier(original) && is_identifier(&edit.text))
+                    .then_some((after_file, start))
+            }
+        }
     };
-    let describe = |file: u32, offset: u32, why: &str| {
-        let info = before.file(file)?;
-        let (line, column) = info.line_col(offset);
+    // Every target's positions in the unedited program, as edited-program keys.
+    let mut groups: BTreeMap<&ResolvedUseTarget, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    let mut origin: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut add = |target, file: u32, offset: u32| {
+        if let Some(key) = locate(file, offset) {
+            groups.entry(target).or_default().insert(key);
+            origin.entry(key).or_insert((file, offset));
+        }
+    };
+    for site in before.sites.iter().filter(|site| site.exact) {
+        add(&site.target, site.file, site.start);
+    }
+    for (target, (file, start, _)) in &before.declaration_names {
+        add(target, *file, *start);
+    }
+    let preexisting = origin.keys().copied().collect::<BTreeSet<_>>();
+    // The same in the edited program, keyed both ways.
+    let mut after_targets: BTreeMap<(u32, u32), BTreeSet<&ResolvedUseTarget>> = BTreeMap::new();
+    let mut after_groups: BTreeMap<&ResolvedUseTarget, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    let positions = after
+        .sites
+        .iter()
+        .filter(|site| site.exact)
+        .map(|site| (&site.target, site.file, site.start))
+        .chain(
+            after
+                .declaration_names
+                .iter()
+                .map(|(target, (file, start, _))| (target, *file, *start)),
+        );
+    for (target, file, start) in positions {
+        if !preexisting.contains(&(file, start)) {
+            continue;
+        }
+        after_targets
+            .entry((file, start))
+            .or_default()
+            .insert(target);
+        after_groups
+            .entry(target)
+            .or_default()
+            .insert((file, start));
+    }
+    let describe = |key: &(u32, u32), why: &str| {
+        let (file, offset) = origin.get(key)?;
+        let info = before.file(*file)?;
+        let (line, column) = info.line_col(*offset);
         Some(
             json!({"path": info.path, "line": line, "column": column, "problem": why, "text": info.line_text(line).trim()}),
         )
     };
-    for site in before.sites.iter().filter(|site| site.exact) {
-        if before.file(site.file).is_none_or(|info| info.is_std) {
-            continue;
+    for keys in groups.values() {
+        let mut candidates: Option<BTreeSet<&ResolvedUseTarget>> = None;
+        for key in keys {
+            let Some(targets) = after_targets.get(key) else {
+                return describe(key, "no longer resolves");
+            };
+            candidates = Some(match candidates {
+                None => targets.clone(),
+                Some(previous) => previous.intersection(targets).copied().collect(),
+            });
         }
-        let Some(&(decl_file, decl_start, _)) = before.declaration_names.get(&site.target) else {
-            continue;
-        };
-        let Some((after_file, at)) = locate(site.file, site.start) else {
-            continue;
-        };
-        let expected = match locate(decl_file, decl_start) {
-            Some((file, Mapped::At(offset))) => Some((file, offset, offset)),
-            Some((file, Mapped::Inside(start, end))) => Some((file, start, end)),
-            // A declaration outside the user's files (std) does not move.
-            None => None,
-        };
-        let resolves_as_expected = |declaration: &Option<(u32, u32)>| match (declaration, expected)
-        {
-            (Some((file, start)), Some((expected_file, low, high))) => {
-                *file == expected_file && low <= *start && *start <= high
-            }
-            // A standard-library declaration: compare by the unchanged target.
-            (Some(_), None) | (None, _) => true,
-        };
-        match at {
-            Mapped::At(offset) => match after_sites.get(&(after_file, offset)) {
-                Some(declarations) if declarations.iter().any(resolves_as_expected) => {}
-                Some(_) => {
-                    return describe(
-                        site.file,
-                        site.start,
-                        "now refers to a different declaration",
-                    );
-                }
-                None => return describe(site.file, site.start, "no longer resolves"),
-            },
-            Mapped::Inside(low, high) => {
-                let found = after_sites
-                    .range((after_file, low)..(after_file, high))
-                    .any(|(_, declarations)| declarations.iter().any(resolves_as_expected));
-                if !found {
-                    return describe(
-                        site.file,
-                        site.start,
-                        "the edited name refers to a different declaration",
-                    );
-                }
-            }
+        let same = candidates
+            .unwrap_or_default()
+            .into_iter()
+            .any(|target| after_groups.get(target) == Some(keys));
+        if !same {
+            let key = keys.iter().next().expect("a group has a position");
+            return describe(key, "now refers to a different declaration");
         }
     }
     None
@@ -426,14 +457,16 @@ fn unknowable_tokens(
                 .map(|(file, start, _)| (*file, *start)),
         )
         .collect::<BTreeSet<_>>();
+    let by_path = analysis
+        .files
+        .iter()
+        .filter_map(|info| Some((std::fs::canonicalize(&info.physical).ok()?, info.file)))
+        .collect::<BTreeMap<_, _>>();
     let edited = changes
         .iter()
         .filter_map(|(physical, _, _, edits)| {
-            let canonical = std::fs::canonicalize(physical).ok()?;
-            let info = analysis.files.iter().find(|info| {
-                std::fs::canonicalize(&info.physical).is_ok_and(|path| path == canonical)
-            })?;
-            Some((info.file, edits))
+            let file = by_path.get(&std::fs::canonicalize(physical).ok()?)?;
+            Some((*file, edits))
         })
         .collect::<BTreeMap<_, _>>();
     let mut rows = Vec::new();
