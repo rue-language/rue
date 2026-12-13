@@ -245,6 +245,15 @@ fn index_file(tree: &SyntaxTree) -> FileIndex<'_> {
     }
 }
 
+/// A hole bound during matching.
+struct Bound {
+    name: String,
+    text: String,
+    range: (u32, u32),
+    /// First and last token index of the capture.
+    tokens: (usize, usize),
+}
+
 /// Match `pattern[p..]` against `tokens[t..=last]`, binding holes.
 fn match_tokens(
     pattern: &[PatternToken],
@@ -253,7 +262,7 @@ fn match_tokens(
     t: usize,
     last: usize,
     source: &str,
-    bound: &mut Vec<(String, String, u32, u32)>,
+    bound: &mut Vec<Bound>,
 ) -> bool {
     if p == pattern.len() {
         return t == last + 1;
@@ -268,12 +277,18 @@ fn match_tokens(
         }
         PatternToken::Hole(name) => {
             let start = index.tokens[t].0;
-            if let Some((_, text, _, _)) = bound.iter().find(|(hole, ..)| hole == name).cloned() {
-                // A repeated hole must capture the same tokens again.
-                for end_token in t..=last {
+            if let Some(earlier) = bound.iter().find(|bound| bound.name == *name) {
+                // A repeated hole must capture the same token sequence again;
+                // layout and comments between the tokens do not matter.
+                let earlier = &index.tokens[earlier.tokens.0..=earlier.tokens.1];
+                let end_token = t + earlier.len() - 1;
+                if end_token <= last {
                     let end = index.tokens[end_token].1;
-                    let captured = &source[start as usize..end as usize];
-                    if same_tokens(captured, &text)
+                    let same = index.tokens[t..=end_token]
+                        .iter()
+                        .zip(earlier)
+                        .all(|(this, that)| this.2 == that.2);
+                    if same
                         && index.units.contains(&(start, end))
                         && match_tokens(pattern, p + 1, index, end_token + 1, last, source, bound)
                     {
@@ -287,12 +302,12 @@ fn match_tokens(
                 if !index.units.contains(&(start, end)) {
                     continue;
                 }
-                bound.push((
-                    name.clone(),
-                    source[start as usize..end as usize].to_owned(),
-                    start,
-                    end,
-                ));
+                bound.push(Bound {
+                    name: name.clone(),
+                    text: source[start as usize..end as usize].to_owned(),
+                    range: (start, end),
+                    tokens: (t, end_token),
+                });
                 if match_tokens(pattern, p + 1, index, end_token + 1, last, source, bound) {
                     return true;
                 }
@@ -301,11 +316,6 @@ fn match_tokens(
             false
         }
     }
-}
-
-fn same_tokens(left: &str, right: &str) -> bool {
-    let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    squash(left) == squash(right)
 }
 
 fn find_matches(rules: &[Rule], file: u32, tree: &SyntaxTree, source: &str, out: &mut Vec<Match>) {
@@ -360,12 +370,9 @@ fn find_matches(rules: &[Rule], file: u32, tree: &SyntaxTree, source: &str, out:
                     end,
                     holes: bound
                         .iter()
-                        .map(|(name, text, _, _)| (name.clone(), text.clone()))
+                        .map(|bound| (bound.name.clone(), bound.text.clone()))
                         .collect(),
-                    ranges: bound
-                        .iter()
-                        .map(|(_, _, start, end)| (*start, *end))
-                        .collect(),
+                    ranges: bound.iter().map(|bound| bound.range).collect(),
                 });
             }
         }

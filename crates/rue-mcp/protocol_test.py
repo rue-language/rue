@@ -789,6 +789,28 @@ def pattern_tests(process, directory):
     assert holes == {"x": "wrap(a) + wrap(__rue_hole_0) + a"}, holes
 
 
+REPEATED_HOLE_SOURCE = """fn same(x: i32, y: i32) -> i32 {
+    x - y
+}
+
+fn main() -> i32 {
+    let a = 1;
+    let b = 2;
+    same(a+b, a + b) + same(a // sum
+        + b, a + b) + same(a + b, a - b)
+}
+"""
+
+
+def repeated_hole_tests(process, directory):
+    """A repeated hole compares token sequences, not text."""
+    root = str(write_program(directory, "repeated", {"main.rue": REPEATED_HOLE_SOURCE}) / "main.rue")
+    result = program_call(process, "repeated-hole", "find", {"root": root, "rules": [{"pattern": "same($x, $x)"}]})
+    assert result["count"] == 2, result
+    rows = next(iter(result["matches"].values()))
+    assert [row[0:2] for row in rows] == [[8, 5], [8, 24]], rows
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -797,6 +819,7 @@ def program_tool_tests():
         unresolved_position_tests(process, directory)
         baseline_error_tests(process, directory)
         pattern_tests(process, directory)
+        repeated_hole_tests(process, directory)
         std_copy_tests(directory)
     close(process)
 
