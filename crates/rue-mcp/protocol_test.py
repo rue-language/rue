@@ -2095,11 +2095,23 @@ def agent_surface_tests():
     send(process, tool_call("help-all", "help", {}))
     usage = assert_tool_views(receive_id(process, "help-all"))["tools"]
     assert usage["rename"].startswith("(root, newName) ") and "help" in usage, usage
+    assert "path+line+column" in usage["definition"] and "path+line+column" in usage["references"], usage
     # An argument error points at the tool's documentation.
     send(process, tool_call("see-help", "rename", {"root": "main.rue", "newName": 3}))
     response = receive_id(process, "see-help")
     assert_rpc_error(response, -32602)
     assert response["error"]["message"].endswith("; see help rename"), response
+    # An added parameter with an unknown key is rejected by the schema.
+    send(process, tool_call("any-of", "change-signature", {
+        "root": "main.rue", "changes": [{"name": "f", "params": ["a", {"name": "b", "type": "i32", "default": "1", "kind": "x"}]}],
+    }))
+    response = receive_id(process, "any-of")
+    assert_rpc_error(response, -32602)
+    assert "unknown argument: kind" in response["error"]["message"] and response["error"]["message"].endswith("; see help change-signature"), response
+    send(process, tool_call("any-of-type", "change-signature", {
+        "root": "main.rue", "changes": [{"name": "f", "params": [3]}],
+    }))
+    assert_rpc_error(receive_id(process, "any-of-type"), -32602)
     send(process, tool_call("see-help-unknown", "renmae", {}))
     response = receive_id(process, "see-help-unknown")
     assert response["error"]["message"] == "unknown tool: renmae; see help for the list", response
@@ -2108,7 +2120,8 @@ def agent_surface_tests():
     listed = {tool["name"]: tool["inputSchema"] for tool in receive_id(process, "hints")["result"]["tools"]}
     assert "E.Variant" in listed["rename"]["properties"]["name"]["description"], listed["rename"]
     change = listed["change-signature"]["properties"]["changes"]["items"]["properties"]
-    assert "T.method" in change["name"]["description"] and "{name, type, default}" in change["params"]["description"]
+    assert change["name"]["description"] == "f, T.method or file.rue::f", change
+    assert "{name, type, default}" in change["params"]["description"]
     assert change["params"]["items"]["anyOf"][1]["required"] == ["name", "type", "default"], change
     listed_schema_tests(process)
     close(process)
@@ -2129,6 +2142,18 @@ def agent_surface_tests():
     assert assert_tool_views(receive_id(single, "single-help"))["tool"] == "find"
     send(single, tool_call("single-bad", "rue", {"op": "explain-error", "code": "nope"}))
     assert_rpc_error(receive_id(single, "single-bad"), -32602)
+    send(single, tool_call("single-bad-suffix", "rue", {"op": "explain-error", "code": "nope"}))
+    response = receive_id(single, "single-bad-suffix")
+    assert response["error"]["message"].endswith('; see {op: "help", tool: "explain-error"}'), response
+    send(single, tool_call("single-no-op", "rue", {"op": 3}))
+    response = receive_id(single, "single-no-op")
+    assert_rpc_error(response, -32602)
+    assert response["error"]["message"].endswith('see {op: "help"} for the list'), response
+    # Only the listed tool is callable on the single surface.
+    send(single, tool_call("single-direct", "find", {"root": "main.rue", "rules": []}))
+    response = receive_id(single, "single-direct")
+    assert_rpc_error(response, -32602)
+    assert 'call it with {op: "find", ...}' in response["error"]["message"], response
     send(single, tool_call("single-unknown", "rue", {"op": "renmae"}))
     response = receive_id(single, "single-unknown")
     assert_rpc_error(response, -32602)

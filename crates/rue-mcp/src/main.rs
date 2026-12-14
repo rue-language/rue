@@ -809,8 +809,14 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("compile", "Compile root .rue to an executable."),
     ("check", "Check root .rue; returns diagnostics."),
     ("explain-error", "Explain an E-code."),
-    ("definition", "Where a name is declared."),
-    ("references", "Every resolved use of a name."),
+    (
+        "definition",
+        "Declaration of a name (name, or path+line+column).",
+    ),
+    (
+        "references",
+        "Every use of a name (name, or path+line+column).",
+    ),
     (
         "rename",
         "Rename everywhere; checked dry run unless commit. Reports newDiagnostics, behaviour, possibleCaptures.",
@@ -846,6 +852,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
 /// How a target is named, which the listed schema keeps.
 const NAME_FORMS: &str = "f, T.method, T.field, E.Variant or file.rue::f";
 
+/// How change-signature names the function it changes, which the listed
+/// schema keeps.
+const FUNCTION_FORMS: &str = "f, T.method or file.rue::f";
+
 /// How change-signature's new parameter list is written, which the listed
 /// schema keeps.
 const PARAMS_FORMS: &str = "New order: existing names, or {name, type, default} to add";
@@ -869,7 +879,8 @@ fn without_descriptions(schema: &Value) -> Value {
                 .iter()
                 .filter(|(key, value)| {
                     let hint = key.as_str() == "description"
-                        && [NAME_FORMS, PARAMS_FORMS].contains(&value.as_str().unwrap_or_default());
+                        && [NAME_FORMS, FUNCTION_FORMS, PARAMS_FORMS]
+                            .contains(&value.as_str().unwrap_or_default());
                     hint || !DETAIL.contains(&key.as_str())
                 })
                 .map(|(key, value)| {
@@ -1012,12 +1023,12 @@ fn detailed_tools() -> Value {
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "changes": {"type": "array", "items": {"type": "object", "properties": {
-                    "name": {"type": "string", "description": NAME_FORMS},
+                    "name": {"type": "string", "description": FUNCTION_FORMS},
                     "params": {"type": "array", "description": PARAMS_FORMS, "items": {"anyOf": [
                         {"type": "string"},
                         {"type": "object", "properties": {
                             "name": {"type": "string"}, "type": {"type": "string"}, "default": {"type": "string"}
-                        }, "required": ["name", "type", "default"]}
+                        }, "required": ["name", "type", "default"], "additionalProperties": false}
                     ]}},
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "Parameters to drop (omitting one without this is refused)."}
                 }, "required": ["name", "params"]}},
@@ -1229,13 +1240,17 @@ fn call_tool(
             .and_then(Value::as_str)
             .map(str::to_owned)
         else {
-            return rpc_error(id, INVALID_PARAMS, "op must name an operation");
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                "op must be a string naming an operation; see {op: \"help\"} for the list",
+            );
         };
         if !is_tool(&op) {
             return rpc_error(
                 id,
                 INVALID_PARAMS,
-                format!("unknown op: {op}; see help for the list"),
+                format!("unknown op: {op}; see {{op: \"help\"}} for the list"),
             );
         }
         let mut rest = arguments;
@@ -1243,21 +1258,42 @@ fn call_tool(
         let mut forwarded = request.clone();
         forwarded["params"]["name"] = json!(op);
         forwarded["params"]["arguments"] = Value::Object(rest);
+        forwarded[FORWARDED_KEY] = json!(true);
         return call_tool(&forwarded, id, control, shutting_down);
+    }
+    // The single surface lists one tool, and only that one is callable, so
+    // the two surfaces an eval compares offer exactly what they list.
+    if single_surface() && request["params"]["name"] != "rue" && !is_forwarded(request) {
+        return rpc_error(
+            id,
+            INVALID_PARAMS,
+            format!(
+                "unknown tool: {name}; this server has one tool, rue: call it with {{op: \"{name}\", ...}}"
+            ),
+        );
     }
     let mut response = dispatch_tool(name, id, arguments, control, shutting_down);
     // Point an agent that got the arguments wrong at the documentation.
     if response["error"]["code"] == INVALID_PARAMS
         && let Some(message) = response["error"]["message"].as_str()
     {
-        let pointer = if is_tool(name) {
-            format!("see help {name}")
-        } else {
-            "see help for the list".to_owned()
+        let pointer = match (single_surface(), is_tool(name)) {
+            (true, true) => format!("see {{op: \"help\", tool: \"{name}\"}}"),
+            (true, false) => "see {op: \"help\"} for the list".to_owned(),
+            (false, true) => format!("see help {name}"),
+            (false, false) => "see help for the list".to_owned(),
         };
         response["error"]["message"] = json!(format!("{message}; {pointer}"));
     }
     response
+}
+
+/// Marks a request the single surface's `rue` tool forwarded to an op. It
+/// is set on the server's own copy, never read from the client.
+const FORWARDED_KEY: &str = "rue-mcp/forwarded";
+
+fn is_forwarded(request: &Value) -> bool {
+    request[FORWARDED_KEY] == json!(true)
 }
 
 fn is_tool(name: &str) -> bool {
@@ -2276,6 +2312,26 @@ fn validate_arguments(tool: &str, arguments: &Map<String, Value>) -> Result<(), 
 }
 
 fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String> {
+    if let Some(alternatives) = schema.get("anyOf").and_then(Value::as_array) {
+        // The first alternative of the value's JSON type explains a miss.
+        let mut first_error = None;
+        for alternative in alternatives {
+            match validate_value(value, alternative, at) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let same_kind = match alternative.get("type").and_then(Value::as_str) {
+                        Some("object") => value.is_object(),
+                        Some("string") => value.is_string(),
+                        _ => false,
+                    };
+                    if same_kind || first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        return Err(first_error.unwrap_or_else(|| format!("{at} matches none of its forms")));
+    }
     if let Some(choices) = schema.get("enum").and_then(Value::as_array)
         && !choices.contains(value)
     {
