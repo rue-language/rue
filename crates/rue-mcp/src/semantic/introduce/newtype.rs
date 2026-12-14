@@ -1,0 +1,876 @@
+//! `introduce-newtype`: wrap a primitive in a named single-field struct and
+//! retype the slots that hold it (ADR-0099 named refactorings).
+//!
+//! The values are followed with introduce-enum's slot union-find, joined
+//! only through assignment-like flow (let, assignment, argument, field
+//! initializer, return); a comparison or arithmetic between a wrapped value
+//! and a plain one unwraps instead of pulling the plain slot in. At the
+//! family's edge the tool wraps a plain value flowing in
+//! (`Name { value: x }`) and unwraps one used as a number or passed where a
+//! plain value is expected (`x.value`). Both keep the exact value, and `==`
+//! on a single-field struct compares that field, so the edit never changes
+//! what the program does; a slot it cannot retype is never joined.
+
+use super::*;
+
+/// The primitive types a newtype can wrap.
+const WRAPPABLE: &[&str] = &[
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "f32", "f64",
+];
+
+/// Resolve one seed: `T.field`, `f` (its result) or `f(param)`.
+fn seed_slot(analysis: &Analysis, walker: &Walker<'_>, seed: &str) -> Result<Slot, Refusal> {
+    let (name, param) = match seed.strip_suffix(')').and_then(|rest| rest.split_once('(')) {
+        Some((function, param)) => (function, Some(param.trim())),
+        None => (seed, None),
+    };
+    let mut selector = Map::new();
+    selector.insert("name".to_owned(), json!(name));
+    let target = select_target(&selector, analysis)?;
+    refuse_foreign_target(&target, analysis)?;
+    match (&target, param) {
+        (ResolvedUseTarget::Field { .. }, None) => walker.slot_of_target(&target),
+        (ResolvedUseTarget::Definition(id), None)
+            if matches!(id.kind, "function" | "method" | "associated-function") =>
+        {
+            walker.slot_of_target(&target)
+        }
+        (ResolvedUseTarget::Definition(_), Some(param)) => {
+            callee_params_named(analysis, &target, param)
+        }
+        _ => None,
+    }
+    .ok_or_else(|| {
+        Refusal::new(
+            "bad-seed",
+            format!("`{seed}` is not a field (T.field), a function (its result) or a parameter (f(param))"),
+        )
+    })
+}
+
+/// The slot of parameter `param` of the function `target`.
+fn callee_params_named(
+    analysis: &Analysis,
+    target: &ResolvedUseTarget,
+    param: &str,
+) -> Option<Slot> {
+    let ResolvedUseTarget::Definition(id) = target else {
+        return None;
+    };
+    let (file, start, end) = analysis
+        .resolved
+        .declarations
+        .iter()
+        .find(|declaration| declaration.id == *id)?
+        .location?;
+    let info = analysis.file(file)?;
+    let tree = info.tree()?;
+    let node = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))?;
+    let node = find_kind(node, &[SyntaxKind::Function, SyntaxKind::Method])?;
+    child_nodes(node)
+        .filter(|child| child.kind() == SyntaxKind::Param)
+        .filter_map(|param| param.tokens().find(is_ident))
+        .find(|token| token.text() == param)
+        .map(|token| Slot::Decl(file, token.text_range().start))
+}
+
+/// Where a value flowing into the family must be wrapped: the value itself,
+/// or each branch of it, unless it is already a wrapped value.
+fn wrap_points(
+    file: u32,
+    node: SyntaxNode<'_>,
+    wrapped: &dyn Fn(u32, SyntaxNode<'_>) -> bool,
+    out: &mut BTreeSet<(u32, u32, u32, bool)>,
+) {
+    match node.kind() {
+        SyntaxKind::Paren => {
+            if let Some(inner) = child_nodes(node).next() {
+                wrap_points(file, inner, wrapped, out);
+            }
+        }
+        SyntaxKind::Block => {
+            if let Some(tail) = block_tail(node) {
+                wrap_points(file, tail, wrapped, out);
+            }
+        }
+        SyntaxKind::If => {
+            for branch in child_nodes(node).skip(1) {
+                wrap_points(file, branch, wrapped, out);
+            }
+        }
+        SyntaxKind::Match => {
+            for body in child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::MatchArm)
+                .filter_map(|arm| child_nodes(arm).last())
+            {
+                wrap_points(file, body, wrapped, out);
+            }
+        }
+        // `return`, `break` and `continue` produce no value.
+        SyntaxKind::Jump => {}
+        _ if wrapped(file, node) => {}
+        _ => {
+            let range = node.text_range();
+            out.insert((
+                file,
+                range.start,
+                range.end,
+                node.kind() == SyntaxKind::Literal,
+            ));
+        }
+    }
+}
+
+/// The binding and path of an import of `target` that `file` can add: the
+/// target's file name, when nothing at the file's top level has that name.
+fn addable_import(analysis: &Analysis, file: u32, target: &Path) -> Option<(String, String)> {
+    let binding = target.file_stem()?.to_str()?.to_owned();
+    if !valid_identifier(&binding) {
+        return None;
+    }
+    let module = analysis
+        .resolved
+        .modules
+        .iter()
+        .find(|module| module.file == file)?
+        .logical_path
+        .clone();
+    if analysis.resolved.declarations.iter().any(|declaration| {
+        declaration.id.module == module
+            && declaration.id.owner.is_none()
+            && *declaration.id.name == *binding
+    }) {
+        return None;
+    }
+    let from = std::fs::canonicalize(analysis.file(file)?.physical.parent()?).ok()?;
+    let to = std::fs::canonicalize(target).ok()?;
+    let common = from.ancestors().find(|ancestor| to.starts_with(ancestor))?;
+    let ups = from.strip_prefix(common).ok()?.components().count();
+    let down = to.strip_prefix(common).ok()?;
+    let mut path = "../".repeat(ups);
+    path.push_str(&down.to_string_lossy());
+    Some((binding, path))
+}
+
+/// The written type of a slot, as text.
+fn written_type(analysis: &Analysis, slot: Slot) -> Option<String> {
+    let (Slot::Decl(file, _) | Slot::Ret(file, _)) = slot;
+    let tree = analysis.file(file)?.tree()?;
+    slot_type(tree, slot).map(|ty| ty.to_text().trim().to_owned())
+}
+
+/// The function named `main` at the top of a file.
+fn is_main(analysis: &Analysis, slot: Slot) -> bool {
+    let Slot::Ret(file, start) = slot else {
+        return false;
+    };
+    analysis.file(file).is_some_and(|info| {
+        info.text()[start as usize..].starts_with("main")
+            && !info.text()[start as usize + 4..]
+                .starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    })
+}
+
+fn site_label(analysis: &Analysis, file: u32, start: u32, end: u32, reason: &str) -> String {
+    let Some(info) = analysis.file(file) else {
+        return String::new();
+    };
+    let (line, column) = info.line_col(start);
+    let text = info.text()[start as usize..end as usize].replace('\n', " ");
+    let text = if text.chars().count() > 40 {
+        format!("{}…", text.chars().take(40).collect::<String>())
+    } else {
+        text
+    };
+    format!("{}:{line}:{column} `{text}` ({reason})", info.path)
+}
+
+fn bounded(mut labels: Vec<String>) -> Value {
+    const SHOWN: usize = 20;
+    let count = labels.len();
+    labels.truncate(SHOWN);
+    json!({"count": count, "sites": labels, "more": count.saturating_sub(SHOWN)})
+}
+
+pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let type_name = string_arg(arguments, "name")?.to_owned();
+    if !valid_identifier(&type_name) || matches!(type_name.as_str(), "Self" | "self") {
+        return Err(Refusal::new(
+            "bad-name",
+            format!("`{type_name}` is not an identifier"),
+        ));
+    }
+    let field = arguments
+        .get("field")
+        .and_then(Value::as_str)
+        .unwrap_or("value")
+        .to_owned();
+    if !valid_identifier(&field) {
+        return Err(Refusal::new(
+            "bad-name",
+            format!("field `{field}` is not an identifier"),
+        ));
+    }
+    let seeds = arguments
+        .get("seeds")
+        .and_then(Value::as_array)
+        .map(|seeds| {
+            seeds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if seeds.is_empty() {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "name the seeds: fields (T.field), functions (their result) or parameters (f(param)) that should hold the new type",
+        ));
+    }
+    with_program(root, |program, analysis, timing| {
+        let files = analysis
+            .files
+            .iter()
+            .filter(|info| info.editable)
+            .collect::<Vec<_>>();
+        let decls = analysis
+            .declaration_names
+            .iter()
+            .map(|(target, (file, start, _))| (target, (*file, *start)))
+            .collect::<HashMap<_, _>>();
+        let sites = exact_sites(analysis);
+        // Seeds are resolved with a walker that blocks nothing.
+        let plain = Walker {
+            analysis,
+            sites: sites.clone(),
+            decls: decls.clone(),
+            constants: &[],
+            blocked: None,
+            wide_fields: wide_field_sites(analysis),
+        };
+        let mut seed_slots = Vec::new();
+        for seed in &seeds {
+            seed_slots.push(seed_slot(analysis, &plain, seed)?);
+        }
+        if let Some(index) = seed_slots.iter().position(|slot| is_main(analysis, *slot)) {
+            return Err(Refusal::new(
+                "bad-seed",
+                format!(
+                    "`{}` is main's result, the exit code, which must stay a plain integer",
+                    seeds[index]
+                ),
+            ));
+        }
+        let wrapped = written_type(analysis, seed_slots[0]).unwrap_or_default();
+        for (seed, slot) in seeds.iter().zip(&seed_slots) {
+            let ty = written_type(analysis, *slot).unwrap_or_default();
+            if !WRAPPABLE.contains(&ty.as_str()) || ty != wrapped {
+                return Err(Refusal::new(
+                    "bad-seed",
+                    format!(
+                        "`{seed}` is declared as `{ty}`; every seed must be written as the same primitive type ({})",
+                        WRAPPABLE.join(", ")
+                    ),
+                ));
+            }
+        }
+        let (home, seed_start) = match seed_slots[0] {
+            Slot::Decl(file, start) | Slot::Ret(file, start) => (file, start),
+        };
+        let home_info = analysis.file(home).expect("file of a seed");
+        let home_module = analysis
+            .resolved
+            .modules
+            .iter()
+            .find(|module| module.file == home)
+            .map(|module| module.logical_path.clone())
+            .unwrap_or_default();
+        if analysis.resolved.declarations.iter().any(|declaration| {
+            declaration.id.module == home_module
+                && declaration.id.owner.is_none()
+                && *declaration.id.name == *type_name
+        }) {
+            return Err(Refusal::new(
+                "name-taken",
+                format!("`{type_name}` is already declared in {}", home_info.path),
+            ));
+        }
+
+        // --- Value flow --------------------------------------------------
+        // Only a slot the tool can retype joins: editable, written as the
+        // wrapped type (or an unannotated local), and not main's result,
+        // which is the exit code.
+        let joinable = |slot: Slot| {
+            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+            let Some(info) = analysis.file(file) else {
+                return false;
+            };
+            if !info.editable || is_main(analysis, slot) {
+                return false;
+            }
+            let Some(tree) = info.tree() else {
+                return false;
+            };
+            match slot_type(tree, slot) {
+                Some(ty) => ty.to_text().trim() == wrapped,
+                None => {
+                    matches!(slot, Slot::Decl(..))
+                        && tree
+                            .token_at_offset(start)
+                            .is_some_and(|token| token.parent().kind() == SyntaxKind::LetPattern)
+                }
+            }
+        };
+        let blocked = |slot: Slot| !joinable(slot);
+        let walker = Walker {
+            analysis,
+            sites,
+            decls,
+            constants: &[],
+            blocked: Some(&blocked),
+            wide_fields: wide_field_sites(analysis),
+        };
+        let mut flow = Flow::new();
+        build_flow(&walker, &files, &mut flow, false);
+        // Follow values forward only: a slot joins when a wrapped value
+        // flows into it. A plain value flowing into the family is wrapped
+        // where it enters rather than pulling its source in, so a helper's
+        // unrelated callers and a function's other numbers stay plain.
+        let flows = flow
+            .flows
+            .iter()
+            .filter_map(|(file, range, target)| {
+                let tree = analysis.file(*file)?.tree()?;
+                let node = node_at(tree, range.start, range.end)?;
+                let sources = walker
+                    .leaves(*file, node)
+                    .into_iter()
+                    .filter_map(|leaf| match leaf {
+                        Leaf::Slot(slot) => Some(slot),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                Some((*file, range.clone(), *target, sources))
+            })
+            .collect::<Vec<_>>();
+        let mut family_slots = seed_slots.iter().copied().collect::<BTreeSet<_>>();
+        loop {
+            let before = family_slots.len();
+            for (_, _, target, sources) in &flows {
+                if sources.iter().any(|source| family_slots.contains(source)) {
+                    family_slots.insert(*target);
+                }
+            }
+            if family_slots.len() == before {
+                break;
+            }
+        }
+        let family_value = |file: u32, node: SyntaxNode<'_>| matches!(walker.leaves(file, node).as_slice(), [Leaf::Slot(slot)] if family_slots.contains(slot));
+
+        // --- Spelling and decisions --------------------------------------
+        let mut decisions: Vec<Decision> = Vec::new();
+        let mut spellings: HashMap<u32, Option<String>> = HashMap::new();
+        let mut added_imports: BTreeMap<u32, (String, String)> = BTreeMap::new();
+        let mut spelling = |file: u32, decisions: &mut Vec<Decision>, at: (u32, u32)| {
+            let spelled = spellings
+                .entry(file)
+                .or_insert_with(|| {
+                    if file == home {
+                        return Some(type_name.clone());
+                    }
+                    if let Some(binding) = import_binding(analysis, file, &home_info.physical) {
+                        return Some(format!("{binding}.{type_name}"));
+                    }
+                    // Adding the import is safe when its binding names
+                    // nothing else at the file's top level.
+                    let (binding, path) = addable_import(analysis, file, &home_info.physical)?;
+                    let spelled = format!("{binding}.{type_name}");
+                    added_imports.insert(file, (binding, path));
+                    Some(spelled)
+                })
+                .clone();
+            if spelled.is_none() {
+                decisions.push(Decision {
+                    file,
+                    start: at.0,
+                    end: at.1,
+                    reason: format!("this file does not import {}, where the new type is declared, and its file name is already a name here; add the import first", home_info.path),
+                });
+            }
+            spelled
+        };
+        let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
+        // Inserted references: true for a type or construction (the struct),
+        // false for a field read.
+        let mut inserted: Vec<(u32, u32, String, bool)> = Vec::new();
+        for slot in &family_slots {
+            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
+                continue;
+            };
+            if let Some(ty) = slot_type(tree, *slot)
+                && let Some(spelled) = spelling(file, &mut decisions, (start, start))
+            {
+                let range = ty.text_range();
+                inserted.push((file, range.start, spelled.clone(), true));
+                edits.entry(file).or_default().push(TextEdit {
+                    start: range.start,
+                    end: range.end,
+                    text: spelled,
+                });
+            }
+        }
+        // Unwraps go before wraps so that, where both insert at one offset,
+        // `.value` lands inside the construction.
+        let mut unwrapped = Vec::new();
+        for info in &files {
+            let Some(tree) = info.tree() else { continue };
+            let file = info.file;
+            for node in descendants(tree.root()) {
+                // A shorthand initializer's one token is both the field and
+                // a read of the local; look for the field among its sites.
+                if node.kind() == SyntaxKind::FieldInit
+                    && !direct_tokens(node).any(|token| token.kind() == rue_lexer::TokenKind::Colon)
+                    && first_ident(node).is_some_and(|(start, _)| {
+                        analysis.sites.iter().any(|site| {
+                            site.file == file
+                                && site.start == start
+                                && matches!(site.target, ResolvedUseTarget::Field { .. })
+                                && plain
+                                    .slot_of_target(&site.target)
+                                    .is_some_and(|slot| family_slots.contains(&slot))
+                        })
+                    })
+                {
+                    let range = node.text_range();
+                    decisions.push(Decision {
+                        file,
+                        start: range.start,
+                        end: range.end,
+                        reason: "a shorthand initializer of a retyped field; write it as `field: value` first".to_owned(),
+                    });
+                }
+                if !matches!(
+                    node.kind(),
+                    SyntaxKind::Path
+                        | SyntaxKind::FieldAccess
+                        | SyntaxKind::Call
+                        | SyntaxKind::MethodCall
+                ) || !family_value(file, node)
+                {
+                    continue;
+                }
+                // `a.b` is judged as a whole, not by its base.
+                if let Some(parent) = node.parent()
+                    && parent.kind() == SyntaxKind::FieldAccess
+                    && child_nodes(parent).next() == Some(node)
+                {
+                    continue;
+                }
+                let Some((parent, child)) = consumer(node) else {
+                    continue;
+                };
+                let into_family = |place: Option<SyntaxNode<'_>>| {
+                    place.is_some_and(|place| family_value(file, place))
+                };
+                let returns_family = |function: Option<SyntaxNode<'_>>| {
+                    function
+                        .and_then(|function| name_before(function, |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen)))
+                        .is_some_and(|(start, _)| family_slots.contains(&Slot::Ret(file, start)))
+                };
+                let reason = match parent.kind() {
+                    SyntaxKind::ExprStatement => None,
+                    SyntaxKind::Let => {
+                        let local = child_nodes(parent)
+                            .find(|child| child.kind() == SyntaxKind::LetPattern)
+                            .and_then(first_ident)
+                            .map(|(start, _)| Slot::Decl(file, start));
+                        (!local.is_some_and(|slot| family_slots.contains(&slot)))
+                            .then(|| "stored in a variable that keeps the plain type".to_owned())
+                    }
+                    SyntaxKind::Assign => {
+                        let place = child_nodes(parent).next();
+                        let plain_assign = operator(parent).as_deref() == Some("=");
+                        if place == Some(child) {
+                            (!plain_assign).then(|| {
+                                format!("updated with `{}`", operator(parent).unwrap_or_default())
+                            })
+                        } else if plain_assign && into_family(place) {
+                            None
+                        } else {
+                            Some("stored into a place that keeps the plain type".to_owned())
+                        }
+                    }
+                    SyntaxKind::FieldInit => {
+                        let field = first_ident(parent)
+                            .and_then(|name| walker.field_site(file, name.0))
+                            .and_then(|site| plain.slot_of_target(&site.target));
+                        (!field.is_some_and(|slot| family_slots.contains(&slot)))
+                            .then(|| "initializes a field that keeps the plain type".to_owned())
+                    }
+                    SyntaxKind::ArgList => {
+                        let followed = parent
+                            .parent()
+                            .and_then(|call| walker.callee(file, call))
+                            .and_then(|target| callee_params(analysis, target))
+                            .and_then(|params| {
+                                let position = child_nodes(parent).position(|arg| arg == child)?;
+                                params.get(position).copied()
+                            })
+                            .is_some_and(|param| family_slots.contains(&param));
+                        (!followed).then(|| "passed where a plain value is expected".to_owned())
+                    }
+                    SyntaxKind::Function | SyntaxKind::Method => (!returns_family(Some(parent)))
+                        .then(|| "returned as a plain value".to_owned()),
+                    SyntaxKind::Jump => (!returns_family(enclosing_function(parent)))
+                        .then(|| "returned as a plain value".to_owned()),
+                    SyntaxKind::Binary
+                        if matches!(operator(parent).as_deref(), Some("==" | "!=")) =>
+                    {
+                        // The other side is wrapped when every value it can
+                        // be is (an `if` of two wrapped values, say).
+                        let other = child_nodes(parent).find(|side| *side != child);
+                        let wrapped_side = |node: SyntaxNode<'_>| {
+                            let leaves = walker.leaves(file, node);
+                            !leaves.is_empty()
+                                && leaves.iter().all(|leaf| matches!(leaf, Leaf::Slot(slot) if family_slots.contains(slot)))
+                        };
+                        (!other.is_some_and(wrapped_side))
+                            .then(|| "compared with a plain value".to_owned())
+                    }
+                    _ => Some(
+                        numeric_use(parent, child)
+                            .unwrap_or_else(|| "used as a plain value".to_owned()),
+                    ),
+                };
+                if let Some(reason) = reason {
+                    let range = node.text_range();
+                    unwrapped.push(site_label(analysis, file, range.start, range.end, &reason));
+                    inserted.push((file, range.end, format!(".{field}"), false));
+                    edits.entry(file).or_default().push(TextEdit {
+                        start: range.end,
+                        end: range.end,
+                        text: format!(".{field}"),
+                    });
+                }
+            }
+        }
+        // A plain value flowing into the family is wrapped where it enters:
+        // each branch of a value that is not already wrapped.
+        let mut wrapped_sites = Vec::new();
+        let mut points = BTreeSet::new();
+        for (file, range, target, _) in &flows {
+            if !family_slots.contains(target) {
+                continue;
+            }
+            let Some(tree) = analysis.file(*file).and_then(FileInfo::tree) else {
+                continue;
+            };
+            let Some(node) = node_at(tree, range.start, range.end) else {
+                continue;
+            };
+            // A place passed `inout` cannot be wrapped: the callee's writes
+            // would go to a temporary. A `borrow` of a wrapped temporary
+            // reads the same value.
+            let text = analysis.file(*file).map(FileInfo::text).unwrap_or_default();
+            let before = text[..range.start as usize].trim_end();
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::ArgList)
+                && before.ends_with("inout")
+                && !family_value(*file, node)
+            {
+                decisions.push(Decision {
+                    file: *file,
+                    start: range.start,
+                    end: range.end,
+                    reason: format!("a plain variable is passed inout to a retyped parameter; make it {type_name} or seed it"),
+                });
+                continue;
+            }
+            wrap_points(*file, node, &family_value, &mut points);
+        }
+        // Inside a generic function every specialization shares one body,
+        // which the tool cannot follow per specialization.
+        for (file, start, end, _) in &points {
+            let generic = analysis
+                .file(*file)
+                .and_then(FileInfo::tree)
+                .and_then(|tree| tree.token_at_offset(*start))
+                .and_then(|token| enclosing_function(token.parent()))
+                .is_some_and(|function| {
+                    child_nodes(function)
+                        .filter(|child| child.kind() == SyntaxKind::Param)
+                        .any(|param| {
+                            param
+                                .tokens()
+                                .any(|token| token.kind() == rue_lexer::TokenKind::Comptime)
+                        })
+                });
+            if generic {
+                decisions.push(Decision {
+                    file: *file,
+                    start: *start,
+                    end: *end,
+                    reason: "a value to wrap inside a generic function, whose body every specialization shares; the tool cannot follow it per specialization".to_owned(),
+                });
+            }
+        }
+        for (file, start, end, literal) in points {
+            let Some(spelled) = spelling(file, &mut decisions, (start, end)) else {
+                continue;
+            };
+            wrapped_sites.push(site_label(
+                analysis,
+                file,
+                start,
+                end,
+                if literal {
+                    "a literal"
+                } else {
+                    "a plain value"
+                },
+            ));
+            let prefix = format!("{spelled} {{ {field}: ");
+            inserted.push((file, start, prefix.clone(), true));
+            let list = edits.entry(file).or_default();
+            list.push(TextEdit {
+                start,
+                end: start,
+                text: prefix,
+            });
+            list.push(TextEdit {
+                start: end,
+                end,
+                text: " }".to_owned(),
+            });
+        }
+        // Declaring the type in the program's root would make the other
+        // files that need it import the root.
+        let root_is_home = std::fs::canonicalize(program.host.root_path()).ok()
+            == std::fs::canonicalize(&home_info.physical).ok();
+        if root_is_home
+            && let Some((file, offset, ..)) = inserted.iter().find(|(file, ..)| *file != home)
+        {
+            decisions.push(Decision {
+                file: *file,
+                start: *offset,
+                end: *offset,
+                reason: format!("this file would need the new type, which would be declared in the program root {}; seed a slot declared in a library module instead, or move the seed's item out of the root first", home_info.path),
+            });
+        }
+        if !decisions.is_empty() {
+            decisions.sort_by_key(|decision| (decision.file, decision.start));
+            decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
+            let count = decisions.len();
+            let (sites, _, more) = grouped_decisions(analysis, &decisions, 20);
+            return Err(Refusal::new(
+                "needs-decision",
+                format!("{count} sites need a change the tool will not guess; nothing was changed"),
+            )
+            .with(json!({"needsDecision": sites, "count": count, "more": more})));
+        }
+
+        // --- Imports and the declaration ----------------------------------
+        let import_count = added_imports.len();
+        for (file, (binding, path)) in std::mem::take(&mut added_imports) {
+            let Some(info) = analysis.file(file) else {
+                continue;
+            };
+            let text = info.text();
+            let last_import = info.tree().and_then(|tree| {
+                child_nodes(tree.root())
+                    .filter(|item| {
+                        item.kind() == SyntaxKind::Const && item.to_text().contains("@import(")
+                    })
+                    .last()
+                    .map(|item| item.text_range().end)
+            });
+            let edit = match last_import {
+                Some(end) => TextEdit {
+                    start: end,
+                    end,
+                    text: format!(
+                        "{}const {binding} = @import(\"{path}\");",
+                        line_ending(text, end)
+                    ),
+                },
+                None => TextEdit {
+                    start: 0,
+                    end: 0,
+                    text: format!(
+                        "const {binding} = @import(\"{path}\");{nl}{nl}",
+                        nl = line_ending(text, 0)
+                    ),
+                },
+            };
+            edits.entry(file).or_default().push(edit);
+        }
+        let home_text = home_info.text();
+        let item = home_info
+            .tree()
+            .and_then(|tree| tree.token_at_offset(seed_start))
+            .map(|token| {
+                let mut node = token.parent();
+                while let Some(parent) = node.parent() {
+                    if parent.kind() == SyntaxKind::Root {
+                        break;
+                    }
+                    node = parent;
+                }
+                node.text_range().start
+            })
+            .unwrap_or(0);
+        // Above the item's line and the comment lines (`//` or `///`) directly
+        // above it, so a comment stays with the item it describes.
+        let mut at = home_text[..item as usize]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let item_line = at;
+        while at > 0 {
+            let previous = home_text[..at - 1].rfind('\n').map_or(0, |index| index + 1);
+            if !home_text[previous..at].trim_start().starts_with("//") {
+                break;
+            }
+            at = previous;
+        }
+        // A comment block that opens the file (a licence header) stays at
+        // the top: the type goes after it, before the item.
+        if at == 0 && item_line > 0 {
+            at = item_line;
+        }
+        let at = at as u32;
+        let nl = line_ending(home_text, at);
+        let indent = line_indent(home_text, at);
+        // Public when any inserted type, construction or field read is in
+        // another file, or the seed's item is public.
+        let public = inserted.iter().any(|(file, ..)| *file != home)
+            || home_text[item as usize..].starts_with("pub");
+        let declaration = format!(
+            "{indent}@copy{nl}{indent}{}struct {type_name} {{{nl}{indent}    {field}: {wrapped},{nl}{indent}}}{nl}{nl}",
+            if public { "pub " } else { "" }
+        );
+        edits.entry(home).or_default().push(TextEdit {
+            start: at,
+            end: at,
+            text: declaration,
+        });
+
+        // --- Capture -----------------------------------------------------
+        let mut shadowed = Vec::new();
+        for (file, offset, text, is_type) in &inserted {
+            if !is_type {
+                continue;
+            }
+            let Some(info) = analysis.file(*file) else {
+                continue;
+            };
+            let Some(tree) = info.tree() else { continue };
+            let head = text.split(['.', ' ']).next().unwrap_or_default();
+            if let Some((start, name)) = shadowing_binding(tree, *offset, head) {
+                let (line, column) = info.line_col(start);
+                shadowed.push(
+                    json!({"path": info.path, "line": line, "column": column, "binding": name}),
+                );
+            }
+        }
+        let skip_binding_check =
+            cfg!(debug_assertions) && std::env::var_os("RUE_MCP_TEST_SKIP_BINDING_CHECK").is_some();
+        if !shadowed.is_empty() && !skip_binding_check {
+            shadowed.sort_by_key(|site| site.to_string());
+            shadowed.dedup();
+            return Err(Refusal::new(
+                "name-taken",
+                format!(
+                    "a local, parameter or binding named `{}`, which an inserted reference to {type_name} starts with, is in scope where the tool would write it, and would capture it; rename it first or choose another name",
+                    shadowed[0]["binding"].as_str().unwrap_or_default()
+                ),
+            )
+            .with(json!({"count": shadowed.len(), "sites": shadowed.into_iter().take(20).collect::<Vec<_>>()})));
+        }
+        let struct_id = ResolvedDefinitionId {
+            module: home_module.clone(),
+            kind: "struct",
+            owner: None,
+            name: Arc::from(type_name.as_str()),
+        };
+        let probes = inserted
+            .iter()
+            .map(|(file, offset, text, is_type)| crate::edits::Probe {
+                file: *file,
+                edit_start: *offset,
+                offset: 0,
+                len: text.len() as u32,
+                label: text.clone(),
+                expect: Some(crate::edits::Expectation {
+                    target: if *is_type {
+                        ResolvedUseTarget::Definition(struct_id.clone())
+                    } else {
+                        ResolvedUseTarget::Field {
+                            owner: struct_id.clone(),
+                            index: 0,
+                        }
+                    },
+                    // A written type records a resolution only in an analysed
+                    // declaration, and a field read on a temporary
+                    // (`mk().a.id.value`) is not recorded either; a read that
+                    // is recorded must be the new field.
+                    required: *is_type && text.contains('{'),
+                }),
+            })
+            .collect::<Vec<_>>();
+
+        let changes = edits
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(file, list)| {
+                let info = analysis.file(file).expect("file of an edit");
+                (
+                    info.physical.clone(),
+                    info.path.clone(),
+                    info.text().to_owned(),
+                    list,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut options = crate::edits::ApplyOptions::from_arguments(arguments, false);
+        options.probes = probes;
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
+
+        let mut behaviour = vec![format!(
+            "{} plain values are wrapped where they enter and {} unwrapped where a plain {wrapped} is needed; both keep the exact value, and == on {type_name} compares its one field, so the program behaves as before",
+            wrapped_sites.len(),
+            unwrapped.len()
+        )];
+        if import_count > 0 {
+            behaviour.push(format!(
+                "added an import of {} to {import_count} files that use the new type but did not import its module",
+                home_info.path
+            ));
+        }
+        if visible_beyond_reachable(analysis, &family_slots) {
+            behaviour.push(format!(
+                "Only code reachable from this program's roots was checked; unreachable callers and other programs importing {} were not.",
+                home_info.path
+            ));
+        }
+        let mut result = json!({
+            "type": {"name": type_name, "module": home_info.path, "field": field, "wraps": wrapped, "public": public},
+            "retyped": family_slots.len(),
+            "retypedSlots": retyped_slots(analysis, &family_slots),
+            "wrapped": bounded(wrapped_sites),
+            "unwrapped": bounded(unwrapped),
+            "behaviour": behaviour,
+        });
+        if let Some(users) = unreachable_users(analysis, &family_slots) {
+            result["possiblyAffected"] = users;
+        }
+        for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
+            result[key] = value;
+        }
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}

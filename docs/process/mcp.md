@@ -115,10 +115,11 @@ The tools are:
   Literals compare by value (`0x2` equals `2`). The non-constant value
   becomes a variant of its own, as if the family had a constant for it, so
   comparisons still tell it apart, a chain's final `else` stays as the `_`
-  arm, and nothing changes meaning. It needs every non-constant literal in
-  the family to have one value; with several, each is a site and the
+  arm, and nothing changes meaning. A new variant needs every non-constant
+  literal in the family to have one value; with several, each is a site and the
   reason says to add constants for them. Naming an existing variant
-  (`placeholder: "Distance"`) merges the value into that variant: an openly
+  (`placeholder: "Distance"`) merges the value, or all of them when the
+  family holds several (`0` and `7`), into that variant: an openly
   requested behaviour change, the same as rewriting those literals to the
   constant before converting. The tool does not try to prove the merge
   harmless; code can no longer tell the value from the variant, including
@@ -152,6 +153,62 @@ The tools are:
   constants are removed or slots are retyped in more than one file, a
   `behaviour` note says that unreachable callers and other programs
   importing the module were not checked.
+  When more than thirty sites need a decision and one struct field or
+  parameter that something other than the constants flows into (a literal
+  that is none of them, or an untraced value, directly or through other
+  slots) explains at least half of them (cutting it out of the value flow
+  takes those sites out of the family), the refusal names it first under
+  `mixedSlots` (`Expr.a (path:line): holds the constants' values and
+  also other values; N of the sites go through it`), says to give the
+  constants their own field or split the slot, and lists only five sample
+  sites with the exact count. When the flood is numeric uses of a slot that
+  holds only the constants, the message instead says the sites use the
+  constants' values as numbers, mostly through that slot, with no advice to
+  split it, and still lists under `mixedSlots` any mixed slot that explains
+  at least a tenth of the sites (a site can pass through several slots, so
+  the counts need not add up).
+- `introduce-newtype`: wrap a primitive in a named single-field type,
+  declared as `@copy struct Name { value: u64 }` (`field` names the field)
+  before the item holding the first seed, and retype the slots its values
+  flow into. Seeds are fields (`T.field`), functions (their result) or
+  parameters (`f(param)`), all written as the same primitive. Values are
+  followed forward only, through `let`, assignment, argument, field
+  initializer and return: a slot joins when a wrapped value flows into it,
+  and a plain value flowing into the family is wrapped where it enters
+  (`Name { value: x }`) rather than pulling its source in. A wrapped value
+  used as a number, compared with a plain value, or passed or stored where
+  a plain value is expected is unwrapped (`x.value`); `==` between two
+  wrapped values stays, since it compares the one field. Both keep the
+  exact value, so the tool never changes what the program does and has no
+  option that would. Slots it cannot retype (std, outside the root, a
+  different written type such as a generic, `main`'s exit code) never
+  join. A file that needs the type but does not import its module gets the
+  import when the module's file name names nothing at its top level, and
+  is a `needs-decision` site otherwise; a shorthand initializer of a
+  retyped field is one too. Inserted types, constructions and field reads
+  are checked to resolve to the new declaration, and a same-named binding
+  in scope is refused up front as `name-taken`. The result lists retyped
+  slots, wrap sites and unwrap sites with reasons (twenty each, then a
+  count). Also `needs-decision`: a plain variable passed `inout` to a
+  retyped parameter (a `borrow` is wrapped, since the callee only reads it), a value to wrap inside a generic
+  function (every specialization shares the body), and a type that would be
+  declared in the program root while another file needs it (a library
+  would import the root). Only a binding of a whole module
+  (`const m = @import("m.rue");`) spells the type in another file; an item
+  import (`const U = @import("m.rue").U;`) does not. A field read the
+  compiler records no use for (on a temporary, `mk().a.id`) is followed
+  through the written type of its base. The type is public when any
+  inserted reference is in another file, and is declared above the seed's
+  item and any comment lines directly above it, except a comment block that
+  opens the file (a licence header), which stays at the top. Whenever a field,
+  parameter or result is retyped, a note says unreachable code and other
+  programs were not checked, and `possiblyAffected` lists functions no root
+  reaches that build the retyped struct, read its retyped field through a
+  parameter or local written as that struct, or call a retyped function
+  by name: a guess by names and written types, since unreached code has no
+  recorded resolution. Other
+  refusals: `bad-seed` (including `main`, whose result is the exit code),
+  `bad-name` and `bad-arguments`.
 - `primer`: the Rue primer for agents (plain markdown).
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.

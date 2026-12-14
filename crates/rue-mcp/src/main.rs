@@ -769,7 +769,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. To find or change declarations use outline, show and edit by handle, not file reads. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. Wrap a primitive in a named type: introduce-newtype. To find or change declarations use outline, show and edit by handle, not file reads. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
 
 fn discover_result() -> Value {
     json!({
@@ -841,7 +841,11 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "introduce-enum",
-        "Integer constant fns to an enum, retyping where values flow; checked dry run unless commit.",
+        "Integer constant fns to an enum, retyping where values flow; checked dry run unless commit; a placeholder merge is not checked.",
+    ),
+    (
+        "introduce-newtype",
+        "Wrap a primitive in a named type from seed slots; checked dry run unless commit.",
     ),
     ("error-metadata", "All error codes (large)."),
     (
@@ -921,6 +925,7 @@ fn without_descriptions(schema: &Value) -> Value {
 /// accepts and validates them, and `help` documents them.
 const UNLISTED_OPTIONS: &[&str] = &[
     "offset",
+    "field",
     "variants",
     "query",
     "allowUnchecked",
@@ -1138,6 +1143,20 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
+        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": {"type": "string", "description": "The new type's name."},
+                "seeds": {"type": "array", "items": {"type": "string"}, "description": "T.field, f (its result) or f(param): the slots that should hold the new type; all written as the same primitive."},
+                "field": {"type": "string", "description": "The wrapped field's name; default value."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name", "seeds"],
+            "additionalProperties": false
+        })),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId, errorCode or query (words in a title) for detail; filters intersect.", json!({
             "type": "object",
@@ -1221,14 +1240,20 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     // included, so it carries the editing tools' hints.
     let edits_source = matches!(
         name,
-        "rename" | "change-signature" | "rewrite" | "introduce-enum" | "rue" | "edit"
+        "rename"
+            | "change-signature"
+            | "rewrite"
+            | "introduce-enum"
+            | "introduce-newtype"
+            | "rue"
+            | "edit"
     );
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "introduce-enum" | "rue" | "edit"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1382,6 +1407,7 @@ fn dispatch_tool(
         "find" => program_tool(&id, name, arguments, pattern::find_tool),
         "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
         "introduce-enum" => program_tool(&id, name, arguments, semantic::introduce_enum_tool),
+        "introduce-newtype" => program_tool(&id, name, arguments, semantic::introduce_newtype_tool),
         "outline" => program_tool(&id, name, arguments, semantic::outline_tool),
         "show" => program_tool(&id, name, arguments, semantic::show_tool),
         "edit" => program_tool(&id, name, arguments, semantic::edit_tool),
@@ -2664,6 +2690,7 @@ mod tests {
                 "find",
                 "rewrite",
                 "introduce-enum",
+                "introduce-newtype",
                 "error-metadata",
                 "spec",
                 "primer",
@@ -2674,7 +2701,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 6_700,
+            listed.len() <= 7_300,
             "tools/list is {} bytes",
             listed.len()
         );
