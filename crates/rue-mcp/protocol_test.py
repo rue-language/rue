@@ -1340,6 +1340,22 @@ def deleted_dependency_tests(process, directory):
     assert root.read_text(encoding="utf-8") == original
 
 
+def alias_qualifier_tests(process, directory):
+    """A variant qualified through an alias is a use under another name."""
+    root = write_program(directory, "alias-qualifier", {
+        "geo.rue": "pub enum Shape { Box(i32), Dot }\n\npub fn area(s: Shape) -> i32 {\n    match s {\n        Shape.Box(n) => n * n,\n        Shape.Dot => 0,\n    }\n}\n",
+        "main.rue": 'const geo = @import("geo.rue");\nconst Shape = geo.Shape;\n\nfn main() -> i32 {\n    geo.area(Shape.Box(1)) + geo.area(geo.Shape.Dot)\n}\n',
+    }) / "main.rue"
+    result = program_call(process, "alias-qualifier-references", "references", {"root": str(root), "name": "geo.rue::Shape"})
+    assert [row[1][:2] for row in result["coverage"]["throughOtherNames"]] == [[5, 14]], result
+    result = program_call(process, "alias-qualifier-rename", "rename", {
+        "root": str(root), "name": "geo.rue::Shape", "newName": "Form", "commit": True,
+    })
+    assert result["committed"] is True, result
+    text = root.read_text(encoding="utf-8")
+    assert "const Shape = geo.Form;" in text and "geo.area(Shape.Box(1)) + geo.area(geo.Form.Dot)" in text, text
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1350,6 +1366,7 @@ def program_tool_tests():
         parameter_scope_capture_tests(process, directory)
         binding_identity_tests(process, directory)
         enum_rename_tests(process, directory)
+        alias_qualifier_tests(process, directory)
         reused_check_dependency_tests(process, directory)
         deleted_dependency_tests(process, directory)
         foreign_file_tests(process, directory)

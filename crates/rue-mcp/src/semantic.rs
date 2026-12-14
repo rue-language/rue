@@ -1141,6 +1141,15 @@ fn add_variant_qualifier_sites(analysis: &mut Analysis) {
             .and_then(|dot| previous_token(tree, dot))
             .filter(|name| is_ident(name) && name.text() == &*owner.name);
         if let Some(name) = qualifier {
+            // Unqualified outside the enum's own module, the name can only
+            // come from an alias (`const Shape = geo.Shape;`): a use under
+            // another name, reported but never edited.
+            let module_qualified = previous_token(tree, name)
+                .is_some_and(|dot| dot.kind() == rue_lexer::TokenKind::Dot);
+            let own_module = analysis
+                .file(site.file)
+                .is_some_and(|info| info.logical == *owner.module);
+            let named = module_qualified || own_module;
             let range = name.text_range();
             added.push(Site {
                 file: site.file,
@@ -1150,7 +1159,7 @@ fn add_variant_qualifier_sites(analysis: &mut Analysis) {
                 role: "type",
                 exact: true,
                 shorthand: false,
-                named: true,
+                named,
             });
         }
     }
@@ -1540,8 +1549,11 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
             .values()
             .map(|(file, start, _)| (*file, *start))
             .collect::<BTreeSet<_>>();
+        // Uses under another name are accounted for too: they are reported
+        // as such, never as unverified.
         let confirmed = sites
             .iter()
+            .chain(&aliased)
             .map(|site| (site.file, site.start))
             .chain(definition.map(|(file, start, _)| (file, start)))
             .collect::<BTreeSet<_>>();
