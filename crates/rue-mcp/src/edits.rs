@@ -723,6 +723,12 @@ pub(crate) fn check_and_apply(
         analysis.source_revision().hash(&mut hasher);
         for info in &analysis.files {
             (&info.physical, info.text()).hash(&mut hasher);
+            // What is on disk now, so a file deleted or replaced since the
+            // dry run is noticed even when the session still holds its text.
+            std::fs::metadata(&info.physical)
+                .ok()
+                .map(|metadata| (metadata.len(), metadata.modified().ok()))
+                .hash(&mut hasher);
         }
         for introduced in &introduced {
             (&introduced.name, &introduced.scope).hash(&mut hasher);
@@ -797,6 +803,17 @@ pub(crate) fn check_and_apply(
                     ),
                 ));
             }
+        }
+        if let Some(missing) = analysis
+            .files
+            .iter()
+            .filter(|info| !info.is_std)
+            .find(|info| !info.physical.exists())
+        {
+            return Err(Refusal::new(
+                "stale",
+                format!("{} no longer exists; nothing was written", missing.path),
+            ));
         }
         if !crate::claim_current_request() {
             return Err(Refusal::new(

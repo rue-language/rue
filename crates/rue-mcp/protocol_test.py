@@ -1324,6 +1324,22 @@ def block_rewrite_tests(process, directory):
     assert root.read_text(encoding="utf-8") == BLOCK_SOURCE
 
 
+def deleted_dependency_tests(process, directory):
+    """Deleting a file the check read stops a commit from reusing the check."""
+    root = write_program(directory, "deleted-dependency", {
+        "main.rue": 'const u = @import("u.rue");\n\nfn twice(x: i32) -> i32 {\n    u.scale(x) * 2\n}\n\nfn main() -> i32 {\n    twice(3)\n}\n',
+        "u.rue": "pub fn scale(x: i32) -> i32 { x * 3 }\n",
+    }) / "main.rue"
+    original = root.read_text(encoding="utf-8")
+    arguments = {"root": str(root), "name": "twice", "newName": "doubled"}
+    result = program_call(process, "deleted-dependency-dry-run", "rename", arguments)
+    assert result["newDiagnostics"] == [] and "refused" not in result, result
+    (root.parent / "u.rue").unlink()
+    result = program_call(process, "deleted-dependency-commit", "rename", dict(arguments, commit=True))
+    assert result.get("committed") is not True and "refused" in result, result
+    assert root.read_text(encoding="utf-8") == original
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1335,6 +1351,7 @@ def program_tool_tests():
         binding_identity_tests(process, directory)
         enum_rename_tests(process, directory)
         reused_check_dependency_tests(process, directory)
+        deleted_dependency_tests(process, directory)
         foreign_file_tests(process, directory)
         unresolved_position_tests(process, directory)
         baseline_error_tests(process, directory)
