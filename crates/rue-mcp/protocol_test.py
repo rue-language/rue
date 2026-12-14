@@ -1220,12 +1220,53 @@ def enum_rename_tests(process, directory):
     assert "Opt.Some(p) => k + p," in text and "g(Opt.Some(1)) + g(Opt.None)" in text, text
 
 
+MOVED_ARGUMENT_SOURCE = """const K: i32 = 10;
+
+fn g(a: i32, b: i32) -> i32 { a + b }
+
+fn f(a: i32, b: i32) -> i32 {
+    if a <= 0 { b } else { f(a - 1, K) + g(a, K) }
+}
+
+struct S {
+    v: i32,
+    fn rec(borrow self, a: i32, b: i32) -> i32 { if a <= 0 { b } else { self.rec(a - 1, K) } }
+}
+
+fn main() -> i32 {
+    let s = S { v: 1 };
+    f(1, 2) + g(1, 2) + s.rec(1, 2)
+}
+"""
+
+
+def moved_argument_capture_tests(process, directory):
+    """An added parameter may not capture a token inside a rewritten argument list."""
+    root = write_program(directory, "moved-arguments", {"main.rue": MOVED_ARGUMENT_SOURCE}) / "main.rue"
+    added = {"name": "K", "type": "i32", "default": "0"}
+    for request_id, changes in [
+        ("moved-recursive", [{"name": "f", "params": ["a", "b", added]}]),
+        ("moved-method", [{"name": "S::rec", "params": ["a", "b", added]}]),
+        ("moved-reorder", [{"name": "f", "params": ["b", "a", added]}]),
+        ("moved-two-changes", [{"name": "f", "params": ["a", "b", added]}, {"name": "g", "params": ["b", "a"]}]),
+    ]:
+        result = program_call(process, request_id, "change-signature", {"root": str(root), "changes": changes, "commit": True})
+        assert result["refused"] == "capture", result
+    assert root.read_text(encoding="utf-8") == MOVED_ARGUMENT_SOURCE
+    # Moving arguments with no new binding to capture them is still accepted.
+    result = program_call(process, "moved-fresh", "change-signature", {
+        "root": str(root), "changes": [{"name": "f", "params": ["b", "a", {"name": "z", "type": "i32", "default": "0"}]}],
+    })
+    assert "refused" not in result and result["newDiagnostics"] == [], result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         definition_tests(process, directory)
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
+        moved_argument_capture_tests(process, directory)
         binding_identity_tests(process, directory)
         enum_rename_tests(process, directory)
         reused_check_dependency_tests(process, directory)
