@@ -157,7 +157,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 4800
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 5300
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -1783,6 +1783,162 @@ def path_round_trip_tests(directory):
     close(local)
 
 
+ENUM_LIB = """pub fn KIND_NEWS() -> u64 { 1 }
+pub fn KIND_SPORT() -> u64 { 2 }
+pub fn KIND_WEATHER() -> u64 { 3 }
+pub fn LIMIT() -> u64 { 9 }
+"""
+
+ENUM_MAIN = """const lib = @import("lib.rue");
+
+struct Story { kind: u64, words: u64 }
+
+fn score(kind: u64) -> i32 {
+    if kind == lib.KIND_NEWS() { 10 }
+    else if kind == lib.KIND_SPORT() { 20 }
+    else { 30 }
+}
+
+fn pick(first: bool) -> u64 {
+    if first { lib.KIND_SPORT() } else { 3 }
+}
+
+fn main() -> i32 {
+    let story = Story { kind: lib.KIND_WEATHER(), words: 4 };
+    let mut best: u64 = 1;
+    if story.kind != lib.KIND_NEWS() { best = story.kind; }
+    score(best) + score(pick(true)) + score(pick(false)) + @intCast(story.words)
+}
+"""
+
+ENUM_ARITHMETIC = """const lib = @import("lib.rue");
+
+fn next(kind: u64) -> u64 { kind + 1 }
+
+fn main() -> i32 {
+    let k = next(lib.KIND_NEWS());
+    if k == lib.KIND_SPORT() { 1 } else { 0 }
+}
+"""
+
+ENUM_PLACEHOLDER = """const lib = @import("lib.rue");
+
+struct Slot { kind: u64 }
+
+fn main() -> i32 {
+    let empty = Slot { kind: 0 };
+    let full = Slot { kind: lib.KIND_SPORT() };
+    if empty.kind == full.kind { 1 } else { 2 }
+}
+"""
+
+ENUM_STD = """const lib = @import("lib.rue");
+const std = @import("std");
+
+fn main() -> i32 {
+    let text = std.fmt.to_hex(lib.KIND_NEWS());
+    @intCast(text.len())
+}
+"""
+
+ENUM_UNANALYSED = """const lib = @import("lib.rue");
+
+fn never_called() -> u64 { lib.KIND_WEATHER() }
+
+fn main() -> i32 {
+    let k = lib.KIND_NEWS();
+    if k == lib.KIND_SPORT() { 1 } else { 0 }
+}
+"""
+
+
+def compile_and_run(process, request_id, root):
+    output = root.parent / (request_id + "-bin")
+    compiled = program_call(process, request_id, "compile", {"root": str(root), "output": str(output)})
+    assert compiled["success"] is True, compiled
+    return subprocess.run([str(output)], capture_output=True, text=True).returncode
+
+
+def introduce_enum_tests(process, directory):
+    """introduce-enum follows the constants' values, converts if-chains, and
+    refuses where the values are used as numbers."""
+    def program(name, main):
+        return write_program(directory, name, {"main.rue": main, "lib.rue": ENUM_LIB}) / "main.rue"
+
+    root = program("enum-happy", ENUM_MAIN)
+    before = compile_and_run(process, "enum-before", root)
+    arguments = {"root": str(root), "prefix": "KIND_", "name": "Kind"}
+    result = program_call(process, "enum-dry", "introduce-enum", arguments)
+    assert result["newDiagnostics"] == [] and result["committed"] is False, result
+    assert [v["name"] for v in result["enum"]["variants"]] == ["News", "Sport", "Weather"], result
+    # kind, Story.kind, best and pick's result hold kinds; first does not.
+    assert result["retyped"] == 4 and result["matches"] == 1, result
+    assert any("literals that equal a constant's value" in note for note in result["behaviour"]), result
+    assert any("`_` arm is the old final else" in note for note in result["behaviour"]), result
+    assert (root.parent / "lib.rue").read_text(encoding="utf-8") == ENUM_LIB
+    result = program_call(process, "enum-commit", "introduce-enum", dict(arguments, commit=True))
+    assert result["committed"] is True and result["reusedCheck"] is True, result
+    lib = (root.parent / "lib.rue").read_text(encoding="utf-8")
+    main = root.read_text(encoding="utf-8")
+    assert "pub enum Kind { News, Sport, Weather }" in lib and "KIND_" not in lib + main, lib + main
+    assert "LIMIT" in lib and "fn score(kind: lib.Kind) -> i32" in main, main
+    assert "struct Story { kind: lib.Kind, words: u64 }" in main and "fn pick(first: bool) -> lib.Kind" in main, main
+    assert "let mut best: lib.Kind = lib.Kind.News;" in main and "else { lib.Kind.Weather }" in main, main
+    assert "match kind {" in main and "lib.Kind.Sport => { 20 }," in main and "_ => { 30 }," in main, main
+    assert compile_and_run(process, "enum-after", root) == before
+
+    # A value used as a number is refused, with where and why.
+    root = program("enum-arithmetic", ENUM_ARITHMETIC)
+    result = program_call(process, "enum-arithmetic", "introduce-enum", dict(arguments, root=str(root)))
+    assert result["refused"] == "needs-decision", result
+    rows = [row for rows in result["detail"]["needsDecision"].values() for row in rows]
+    assert any(row[0] == 3 and row[2] == "kind" and "arithmetic with `+`" in row[3] for row in rows), rows
+    assert (root.parent / "lib.rue").read_text(encoding="utf-8") == ENUM_LIB
+
+    # A literal that is none of the constants is a decision until a
+    # placeholder variant is named.
+    root = program("enum-placeholder", ENUM_PLACEHOLDER)
+    result = program_call(process, "enum-no-placeholder", "introduce-enum", dict(arguments, root=str(root)))
+    rows = [row for rows in result["detail"]["needsDecision"].values() for row in rows]
+    assert result["refused"] == "needs-decision" and rows[0][2] == "0" and "placeholder" in rows[0][3], result
+    result = program_call(process, "enum-placeholder", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather", commit=True))
+    assert result["committed"] is True and any("placeholder Weather" in note for note in result["behaviour"]), result
+    assert "Slot { kind: lib.Kind.Weather }" in root.read_text(encoding="utf-8")
+    assert compile_and_run(process, "enum-placeholder-run", root) == 2
+
+    # A value that flows into the standard library cannot be retyped, and
+    # nothing is written there.
+    root = program("enum-std", ENUM_STD)
+    result = program_call(process, "enum-std", "introduce-enum", dict(arguments, root=str(root)))
+    assert result["refused"] == "needs-decision", result
+    reasons = [row[3] for rows in result["detail"]["needsDecision"].values() for row in rows]
+    assert any("cannot be edited" in reason for reason in reasons), reasons
+
+    # Uses in code no root reaches are reported, and the constants stay.
+    root = program("enum-unanalysed", ENUM_UNANALYSED)
+    result = program_call(process, "enum-unanalysed", "introduce-enum", dict(arguments, root=str(root), commit=True))
+    assert result["committed"] is True and result["constantsRemoved"] is False, result
+    assert result["unanalysed"]["count"] == 1 and any("kept" in note for note in result["behaviour"]), result
+    lib = (root.parent / "lib.rue").read_text(encoding="utf-8")
+    assert "pub enum Kind { News, Sport, Weather }" in lib and "fn KIND_WEATHER()" in lib, lib
+    assert "fn never_called() -> u64 { lib.KIND_WEATHER() }" in root.read_text(encoding="utf-8")
+
+    # Refusals.
+    root = program("enum-refusals", ENUM_MAIN)
+    for request_id, extra, reason in [
+        ("enum-one", {"prefix": None, "constants": ["KIND_NEWS"]}, "not-a-family"),
+        ("enum-both", {"constants": ["KIND_NEWS", "KIND_SPORT"]}, "bad-arguments"),
+        ("enum-taken", {"name": "LIMIT"}, "name-taken"),
+        ("enum-not-constant", {"prefix": None, "constants": ["KIND_NEWS", "score"]}, "not-a-constant"),
+        ("enum-bad-variants", {"variants": ["A", "A", "B"]}, "bad-name"),
+        ("enum-bad-placeholder", {"placeholder": "Nope"}, "bad-arguments"),
+    ]:
+        call = {key: value for key, value in dict(arguments, root=str(root), **extra).items() if value is not None}
+        result = program_call(process, request_id, "introduce-enum", call)
+        assert result.get("refused") == reason, (request_id, result)
+    assert root.read_text(encoding="utf-8") == ENUM_MAIN
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1814,6 +1970,7 @@ def program_tool_tests():
         alias_name_tests(process, directory)
         change_signature_tests(process, directory)
         change_signature_behaviour_tests(process, directory)
+        introduce_enum_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)
@@ -1831,7 +1988,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "query", "allowUnchecked", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "variants", "query", "allowUnchecked", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):

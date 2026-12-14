@@ -769,7 +769,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Replace integer kind constants with an enum by introduce-enum. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
 
 fn discover_result() -> Value {
     json!({
@@ -823,6 +823,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "rewrite",
         "Rewrite $hole matches by template; checked dry run unless commit.",
+    ),
+    (
+        "introduce-enum",
+        "Integer constant fns to an enum, retyping where values flow; checked dry run unless commit.",
     ),
     ("error-metadata", "All error codes (large)."),
     (
@@ -896,6 +900,7 @@ fn without_descriptions(schema: &Value) -> Value {
 /// accepts and validates them, and `help` documents them.
 const UNLISTED_OPTIONS: &[&str] = &[
     "offset",
+    "variants",
     "query",
     "allowUnchecked",
     "verbose",
@@ -1049,6 +1054,22 @@ fn detailed_tools() -> Value {
             "required": ["root", "rules"],
             "additionalProperties": false
         })),
+        tool("introduce-enum", "Turn a family of integer constant functions (fn MODE_COST() -> u64 { 1 }) into an enum in one call: declares the enum where the first constant is, replaces each constant call with its variant, retypes every local, parameter, field and result the values flow into (followed through resolved uses, not text), turns if-chains testing one place against the constants into matches, and removes the constants. A value used as a number (arithmetic, ordering, indexing, an intrinsic) or a value of unknown origin flowing in is refused as needsDecision, listed with the reason; a literal that equals a constant's value becomes its variant, and placeholder names the variant for literals that match none. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, prefix: \"MODE_\", name: \"Mode\", placeholder: \"Distance\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": {"type": "string", "description": "The enum's name."},
+                "constants": {"type": "array", "items": {"type": "string"}, "description": "The constant functions, by name (f or file.rue::f); or give prefix."},
+                "prefix": {"type": "string", "minLength": 1, "description": "Every editable function whose name starts with this, e.g. MODE_."},
+                "variants": {"type": "array", "items": {"type": "string"}, "description": "Variant names in constant order; by default the constant name without the common prefix, in CamelCase (KIND_HEADLINE becomes Headline)."},
+                "placeholder": {"type": "string", "description": "The variant for integer literals that flow into the family but equal no constant (placeholder defaults)."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name"],
+            "additionalProperties": false
+        })),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId or errorCode for detail.", json!({
             "type": "object",
@@ -1130,13 +1151,16 @@ fn program_tool(
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
     // The single-surface `rue` tool routes every operation, the editing ones
     // included, so it carries the editing tools' hints.
-    let edits_source = matches!(name, "rename" | "change-signature" | "rewrite" | "rue");
+    let edits_source = matches!(
+        name,
+        "rename" | "change-signature" | "rewrite" | "introduce-enum" | "rue"
+    );
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "rue"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "introduce-enum" | "rue"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1264,6 +1288,7 @@ fn dispatch_tool(
         "change-signature" => program_tool(&id, name, arguments, semantic::change_signature_tool),
         "find" => program_tool(&id, name, arguments, pattern::find_tool),
         "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
+        "introduce-enum" => program_tool(&id, name, arguments, semantic::introduce_enum_tool),
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
         _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
@@ -2510,6 +2535,7 @@ mod tests {
                 "change-signature",
                 "find",
                 "rewrite",
+                "introduce-enum",
                 "error-metadata",
                 "spec",
                 "primer",
@@ -2520,7 +2546,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 4_800,
+            listed.len() <= 5_300,
             "tools/list is {} bytes",
             listed.len()
         );

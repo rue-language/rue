@@ -82,6 +82,32 @@ The tools are:
   recorded, and counts call sites that move or drop an argument that is not a
   literal, name or field path.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
+- `introduce-enum`: turn a family of integer constant functions
+  (`pub fn MODE_COST() -> u64 { 1 }`, named by `constants` or `prefix`) into
+  an enum declared where the first constant is, with variant names derived
+  from the constant names (`MODE_COST` becomes `Cost`) unless `variants`
+  names them. The values are followed through the compiler's resolved uses:
+  a local, parameter, field or function result joins the family when a
+  `let`, assignment, argument, field initializer, return or `==` comparison
+  carries a constant's value into it. Each constant call becomes its variant,
+  each family slot's written primitive type becomes the enum, an integer
+  literal that equals a constant's value becomes its variant, and an
+  `if`/`else if` chain of two or more tests of one place against the
+  constants becomes a `match` (the final `else`, if any, becomes the `_`
+  arm; an else after tests of every constant is dropped). The constants are
+  removed unless code the compiler did not analyse still names them; those
+  uses are listed under `unanalysed` and the functions are kept. Rue has no
+  conversion between an enum and an integer, so the tool refuses as
+  `needs-decision`, listing each site with a reason, when a family value is
+  used as a number (arithmetic, ordering, an index, an intrinsic, a method
+  receiver), passed to a call it cannot follow, or flows into a file it
+  cannot edit, and when a value of unknown origin flows into the family. A
+  literal that equals no constant (a placeholder default) is such a site
+  until `placeholder` names the variant to use; the `behaviour` list then
+  says how many sites changed and that code testing them now sees that
+  variant. Other refusals: `not-a-family` (fewer than two constants, mixed
+  modules, types or duplicate values), `not-a-constant` (a body that is not
+  one integer literal), `not-a-call`, `name-taken` and `bad-name`.
 - `primer`: the Rue primer for agents (plain markdown).
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.

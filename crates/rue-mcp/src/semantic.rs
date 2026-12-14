@@ -29,6 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+mod introduce;
+pub(crate) use introduce::introduce_enum_tool;
+
 /// Sites returned per call before the result is cut with a `more` count.
 const DEFAULT_LIMIT: usize = 200;
 
