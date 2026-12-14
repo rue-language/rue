@@ -902,6 +902,10 @@ def argument_validation_tests(process, directory):
             "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], key: [entry],
         })
         assert result["refused"] == reason, result
+    result = program_call(process, "paths-empty-list", "find", {
+        "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "paths": [],
+    })
+    assert result["refused"] == "bad-arguments", result
 
 
 def write_lifecycle_tests(directory):

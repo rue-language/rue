@@ -144,8 +144,15 @@ A `find`/`rewrite` pattern is a Rue snippet with `$name` holes. Matching
 compares tokens, so layout and comments are ignored; the whole match and every
 hole capture must each be exactly one syntax node, and a repeated hole must
 capture the same token sequence. A match inside another match's hole capture is
-rewritten inside that capture. A capture or replacement that is not atomic is
-parenthesised wherever an operator could otherwise bind into it.
+rewritten inside that capture. A capture or replacement that is not atomic (or
+that starts with a block) is parenthesised when an operator or postfix next to
+it could bind into it. Every replacement is re-parsed and must stay one piece
+of code in the place of what it replaces, or the rewrite is refused as
+`bad-rewrite`. `paths` limits `find` and `rewrite` to files whose path ends
+with one of the given paths, and `exclude` skips such files; both compare
+whole path components (`model.rue` selects `src/model.rue`, never
+`src/bigmodel.rue`). An entry that matches no file of the program, an empty
+entry, and an empty `paths` list are refused.
 
 These tools add no work to compilation: the projection runs only when a tool
 asks for it.
