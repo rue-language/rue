@@ -833,12 +833,23 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "primer",
         "Rue for Rust users and which tool fits. Read once first.",
     ),
-    ("help", "Full docs for one tool."),
+    (
+        "help",
+        "Full docs for one tool; without one, every tool's usage.",
+    ),
 ];
 
-/// The listed form of a schema: types, required keys and enums only. The
-/// prose and the range and length bounds stay in the detailed schema, which
-/// `help` returns and the server validates every call against.
+/// How a target is named, which the listed schema keeps.
+const NAME_FORMS: &str = "f, T.method, T.field, E.Variant or file.rue::f";
+
+/// How change-signature's new parameter list is written, which the listed
+/// schema keeps.
+const PARAMS_FORMS: &str = "New order: existing names, or {name, type, default} to add";
+
+/// The listed form of a schema: types, required keys, enums and the two
+/// argument-form hints only. The other prose and the range and length bounds
+/// stay in the detailed schema, which `help` returns and the server validates
+/// every call against.
 fn without_descriptions(schema: &Value) -> Value {
     const DETAIL: &[&str] = &[
         "description",
@@ -852,7 +863,11 @@ fn without_descriptions(schema: &Value) -> Value {
         Value::Object(object) => Value::Object(
             object
                 .iter()
-                .filter(|(key, _)| !DETAIL.contains(&key.as_str()))
+                .filter(|(key, value)| {
+                    let hint = key.as_str() == "description"
+                        && [NAME_FORMS, PARAMS_FORMS].contains(&value.as_str().unwrap_or_default());
+                    hint || !DETAIL.contains(&key.as_str())
+                })
                 .map(|(key, value)| {
                     // The keys of a `properties` map are property names, not
                     // keywords: keep every one, whatever it is called.
@@ -991,8 +1006,13 @@ fn detailed_tools() -> Value {
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "changes": {"type": "array", "items": {"type": "object", "properties": {
-                    "name": {"type": "string", "description": "f, Type::method or file.rue::f."},
-                    "params": {"type": "array", "description": "New order: existing parameter names, or {name, type, default} to add one.", "items": {}},
+                    "name": {"type": "string", "description": NAME_FORMS},
+                    "params": {"type": "array", "description": PARAMS_FORMS, "items": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "object", "properties": {
+                            "name": {"type": "string"}, "type": {"type": "string"}, "default": {"type": "string"}
+                        }, "required": ["name", "type", "default"]}
+                    ]}},
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "Parameters to drop (omitting one without this is refused)."}
                 }, "required": ["name", "params"]}},
                 "commit": {"type": "boolean"},
@@ -1045,8 +1065,7 @@ fn detailed_tools() -> Value {
         })),
         tool("help", "The long description and the fully documented argument schema of one tool.", json!({
             "type": "object",
-            "properties": {"tool": {"type": "string", "description": "A tool name from tools/list."}},
-            "required": ["tool"],
+            "properties": {"tool": {"type": "string", "description": "A tool name from tools/list; without it, every tool with a one-line usage."}},
             "additionalProperties": false
         })),
     ]})
@@ -1062,7 +1081,7 @@ fn program_schema(extra: &[(&str, Value)]) -> Value {
         ),
         (
             "name".to_string(),
-            json!({"type": "string", "description": "f, Type::method, Type.field, Enum::Variant or file.rue::f."}),
+            json!({"type": "string", "description": NAME_FORMS}),
         ),
         (
             "path".to_string(),
@@ -1186,6 +1205,13 @@ fn call_tool(
         else {
             return rpc_error(id, INVALID_PARAMS, "op must name an operation");
         };
+        if !is_tool(&op) {
+            return rpc_error(
+                id,
+                INVALID_PARAMS,
+                format!("unknown op: {op}; see help for the list"),
+            );
+        }
         let mut rest = arguments;
         rest.remove("op");
         let mut forwarded = request.clone();
@@ -1193,6 +1219,34 @@ fn call_tool(
         forwarded["params"]["arguments"] = Value::Object(rest);
         return call_tool(&forwarded, id, control, shutting_down);
     }
+    let mut response = dispatch_tool(name, id, arguments, control, shutting_down);
+    // Point an agent that got the arguments wrong at the documentation.
+    if response["error"]["code"] == INVALID_PARAMS
+        && let Some(message) = response["error"]["message"].as_str()
+    {
+        let pointer = if is_tool(name) {
+            format!("see help {name}")
+        } else {
+            "see help for the list".to_owned()
+        };
+        response["error"]["message"] = json!(format!("{message}; {pointer}"));
+    }
+    response
+}
+
+fn is_tool(name: &str) -> bool {
+    detailed_tools()["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+}
+
+fn dispatch_tool(
+    name: &str,
+    id: Value,
+    arguments: Map<String, Value>,
+    control: &Arc<RequestControl>,
+    shutting_down: &AtomicBool,
+) -> Value {
     match name {
         "primer" => match validate_arguments(name, &arguments) {
             Ok(()) => text_result(PRIMER),
@@ -2242,11 +2296,31 @@ fn help_tool(id: &Value, arguments: &Map<String, Value>) -> Value {
     if let Err(message) = validate_arguments("help", arguments) {
         return rpc_error(id.clone(), INVALID_PARAMS, message);
     }
-    let wanted = arguments
-        .get("tool")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let tools = detailed_tools();
+    let Some(wanted) = arguments.get("tool").and_then(Value::as_str) else {
+        // One line per tool: its required arguments, then what it does.
+        let usage = tools["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry["name"].as_str()?;
+                let short = SHORT_DESCRIPTIONS
+                    .iter()
+                    .find(|(tool, _)| *tool == name)
+                    .map_or("", |(_, short)| short);
+                let required = entry["inputSchema"]["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some((name.to_owned(), json!(format!("({required}) {short}"))))
+            })
+            .collect::<Map<_, _>>();
+        return tool_success(json!({"tools": usage}));
+    };
     match tools["tools"]
         .as_array()
         .and_then(|tools| tools.iter().find(|tool| tool["name"] == wanted))
@@ -2385,7 +2459,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 4_400,
+            listed.len() <= 4_800,
             "tools/list is {} bytes",
             listed.len()
         );

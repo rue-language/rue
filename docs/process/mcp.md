@@ -34,15 +34,20 @@ For agents:
   knows Rust. It is served by the `primer` tool and as the resource
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
-- **Compact tool list.** `tools/list` is kept small, about 4 KB, because a
+- **Compact tool list.** `tools/list` is kept small, under 5 KB, because a
   client re-sends it every turn. Each tool gets one line, and its listed schema
-  keeps names, types, enums and required keys. Rarely needed options
+  keeps names, types, enums and required keys, plus two hints: how a target
+  `name` is written and how change-signature's `params` are. Rarely needed options
   (`offset`, `allowUnchecked`, `verbose`, `limit`, `full`, `sourceManifest`,
   `preview`, `target`, `optimization`) are accepted but not listed.
 - **Full docs.** `help {tool}` returns a tool's full description and
-  documented schema, which the server validates every call against.
+  documented schema, which the server validates every call against. `help`
+  with no tool lists every tool with its required arguments and one line. An
+  argument error (-32602) ends with `see help {tool}`.
 - **Single-tool surface.** `--surface single` exposes one `rue` tool taking
-  `{op, ...arguments}`, for comparing the two surfaces in evals.
+  `{op, ...arguments}`, for comparing the two surfaces in evals. It carries the
+  editing tools' annotations (not read-only, destructive, not idempotent),
+  and an unknown `op` is refused as `unknown op`.
 
 The tools are:
 
@@ -73,7 +78,8 @@ The tools are:
   literal, name or field path.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
 - `primer`: the Rue primer for agents (plain markdown).
-- `help`: one tool's full description and documented argument schema.
+- `help`: one tool's full description and documented argument schema, or
+  with no tool, every tool's usage.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
 bounded build environment should always pass it. Module discovery remains the
