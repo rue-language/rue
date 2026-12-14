@@ -1065,7 +1065,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "rules"],
             "additionalProperties": false
         })),
-        tool("introduce-enum", "Turn a family of integer constant functions (fn MODE_COST() -> u64 { 1 }) into an enum in one call: declares the enum where the first constant is, replaces each constant call with its variant, retypes every local, parameter, field and result the values flow into (followed through resolved uses, not text), turns if-chains testing one place against the constants into matches, and removes the constants. A value used as a number (arithmetic, ordering, indexing, an intrinsic) or a value of unknown origin flowing in is refused as needsDecision, listed with the reason; a literal that equals a constant's value becomes its variant, and placeholder names the variant for literals that match none. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, prefix: \"MODE_\", name: \"Mode\", placeholder: \"Distance\", commit: true}.", json!({
+        tool("introduce-enum", "Turn a family of integer constant functions (fn MODE_COST() -> u64 { 1 }) into an enum in one call: declares the enum where the first constant is, replaces each constant call with its variant, retypes every local, parameter, field and result the values flow into (followed through resolved uses, not text), turns if-chains testing one place against the constants into matches, and removes the constants. A value used as a number (arithmetic, ordering, indexing, an intrinsic) or a value of unknown origin flowing in is refused as needsDecision, listed with the reason; a literal that equals a constant's value becomes its variant, and placeholder names a new variant for the one value that matches none. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, prefix: \"MODE_\", name: \"Mode\", placeholder: \"Unset\", commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1073,7 +1073,7 @@ fn detailed_tools() -> Value {
                 "constants": {"type": "array", "items": {"type": "string"}, "description": "The constant functions, by name (f or file.rue::f); or give prefix."},
                 "prefix": {"type": "string", "minLength": 1, "description": "Every editable function whose name starts with this, e.g. MODE_."},
                 "variants": {"type": "array", "items": {"type": "string"}, "description": "Variant names in constant order; by default the constant name without the common prefix, in CamelCase (KIND_HEADLINE becomes Headline)."},
-                "placeholder": {"type": "string", "description": "The variant for integer literals that flow into the family but equal no constant (placeholder defaults)."},
+                "placeholder": {"type": "string", "description": "A new variant name for the one value that flows into the family but equals no constant (a placeholder default); naming an existing variant is refused."},
                 "commit": {"type": "boolean"},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}

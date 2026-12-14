@@ -996,7 +996,16 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 format!("placeholder `{name}` is not an identifier"),
             ));
         }
-        let placeholder_variant = placeholder.clone().filter(|_| new_variant.is_none());
+        // Merging a non-constant value into an existing variant changes what
+        // the program does wherever it told the two apart.
+        if let Some(name) = placeholder.as_ref().filter(|_| new_variant.is_none()) {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!(
+                    "placeholder must be a new variant name, and `{name}` is already one: merging a value into an existing variant changes behaviour and is not supported yet; pass a new name such as \"Unset\""
+                ),
+            ));
+        }
         let home = constants[0].file;
         let home_info = analysis.file(home).expect("file of a constant");
         let home_module = analysis
@@ -1058,12 +1067,6 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             constants: &constants,
         };
         let mut flow = Flow::new();
-        // Every `==`/`!=`, with the sources of each side.
-        let mut comparisons: Vec<(u32, u32, u32, Vec<Leaf>, Vec<Leaf>)> = Vec::new();
-        // Every equality (`==`, `!=`, `@assert_eq`, `@assert_ne`) and the
-        // ranges of its operands.
-        let mut equalities: Vec<(u32, std::ops::Range<u32>, Vec<std::ops::Range<u32>>)> =
-            Vec::new();
         let files = analysis
             .files
             .iter()
@@ -1172,34 +1175,6 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             })
                             .collect::<Vec<_>>();
                         flow.join(&leaves);
-                        let mut sides = child_nodes(node).map(|side| walker.leaves(file, side));
-                        if let (Some(left), Some(right)) = (sides.next(), sides.next()) {
-                            let range = node.text_range();
-                            comparisons.push((file, range.start, range.end, left, right));
-                        }
-                        equalities.push((
-                            file,
-                            node.text_range(),
-                            child_nodes(node).map(|side| side.text_range()).collect(),
-                        ));
-                    }
-                    // Any intrinsic may compare its operands as `==` does
-                    // (`@assert_eq`, `@assert_ne`, and any added later), so
-                    // each one counts as an equality of its arguments.
-                    SyntaxKind::Intrinsic => {
-                        let args = match child_nodes(node)
-                            .find(|child| child.kind() == SyntaxKind::ArgList)
-                        {
-                            Some(list) => child_nodes(list).collect::<Vec<_>>(),
-                            None => child_nodes(node).collect(),
-                        };
-                        if !args.is_empty() {
-                            equalities.push((
-                                file,
-                                node.text_range(),
-                                args.iter().map(|arg| arg.text_range()).collect(),
-                            ));
-                        }
                     }
                     SyntaxKind::Function | SyntaxKind::Method => {
                         let Some((start, _)) = name_before(
@@ -1243,7 +1218,6 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let mut decisions: Vec<Decision> = Vec::new();
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut literal_matches = 0usize;
-        let mut placeholder_sites = Vec::new();
         // Inserted references: a variant path (its index) or a type.
         let mut inserted: HashMap<(u32, u32, u32), Option<usize>> = HashMap::new();
         let mut unmatched_literals = 0usize;
@@ -1392,22 +1366,16 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             });
                             None
                         }
-                        None => match &placeholder_variant {
-                            Some(variant) => {
-                                placeholder_sites.push((file, start, end, value.clone()));
-                                Some(variant.clone())
-                            }
-                            None => {
-                                unmatched_literals += 1;
-                                decisions.push(Decision {
-                                    file,
-                                    start,
-                                    end,
-                                    reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name (safe) or an existing variant"),
-                                });
-                                None
-                            }
-                        },
+                        None => {
+                            unmatched_literals += 1;
+                            decisions.push(Decision {
+                                file,
+                                start,
+                                end,
+                                reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name for it"),
+                            });
+                            None
+                        }
                     };
                     if let Some(variant) = variant
                         && let Some(spelled) = spelling(file, &mut decisions, (start, end))
@@ -1551,65 +1519,6 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 }
             }
         }
-        // Mapping a non-constant value to an existing variant is sound only
-        // if nothing compares two family values that could hold it.
-        let before_soundness = decisions.len();
-        if !placeholder_sites.is_empty() {
-            let constant_side = |leaves: &[Leaf]| match leaves {
-                [Leaf::Seed(_)] => true,
-                [Leaf::Literal { value, .. }] => {
-                    constants.iter().any(|constant| constant.value == *value)
-                }
-                _ => false,
-            };
-            let family_side = |leaves: &[Leaf]| {
-                leaves
-                    .iter()
-                    .any(|leaf| matches!(leaf, Leaf::Slot(slot) if family_slots.contains(slot)))
-            };
-            for (file, start, end, left, right) in &comparisons {
-                if (family_side(left) || family_side(right))
-                    && !constant_side(left)
-                    && !constant_side(right)
-                    && !matches!(left.as_slice(), [Leaf::Literal { .. }])
-                    && !matches!(right.as_slice(), [Leaf::Literal { .. }])
-                {
-                    decisions.push(Decision {
-                        file: *file,
-                        start: *start,
-                        end: *end,
-                        reason: format!("compares two family values neither of which is a constant; either may hold a placeholder literal, so mapping it to the existing variant {} could change which branch runs; name a new variant instead (placeholder: \"Unset\")", placeholder_variant.clone().unwrap_or_default()),
-                    });
-                }
-            }
-            // A struct holding a family field compares field by field, so an
-            // equality of values whose type may contain such a struct (at
-            // any depth, or through a generic) could also tell them apart.
-            let fields = family_slots
-                .iter()
-                .filter(|slot| slot_holder_kind(analysis, **slot) == Some(SyntaxKind::Field))
-                .count();
-            if fields > 0 {
-                for (file, range, operands) in &equalities {
-                    let Some(tree) = analysis.file(*file).and_then(FileInfo::tree) else {
-                        continue;
-                    };
-                    let aggregate = operands.iter().any(|operand| {
-                        node_at(tree, operand.start, operand.end)
-                            .is_none_or(|node| may_be_aggregate(&walker, analysis, *file, node))
-                    });
-                    if aggregate {
-                        decisions.push(Decision {
-                            file: *file,
-                            start: range.start,
-                            end: range.end,
-                            reason: format!("compares values whose type may contain a struct with a family field ({fields} family fields), field by field; a placeholder literal mapped into {} would compare equal to it there; name a new variant instead (placeholder: \"Unset\")", placeholder_variant.clone().unwrap_or_default()),
-                        });
-                    }
-                }
-            }
-        }
-        let unsound = decisions.len() - before_soundness;
         if decisions.is_empty()
             && let Some(name) = &unused_new_variant
         {
@@ -1633,18 +1542,14 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             let others = count - unmatched_literals;
             // Say exactly what the next call needs.
             let message = match (unmatched_literals, others) {
-                (_, others) if unsound == others && unsound > 0 => format!(
-                    "mapping the placeholder literals onto the existing variant {} would merge their value into it, and {unsound} comparisons could tell the two apart; nothing was changed. Name a new variant instead (placeholder: \"Unset\"), which keeps behaviour",
-                    placeholder_variant.clone().unwrap_or_default()
-                ),
                 (literals, 0) => format!(
-                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<NewName>\" to add a variant for that value (keeps behaviour), or with one of {variants} to map them to it (refused if two family values are compared)"
+                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<NewName>\", a name that is none of {variants}, to add a variant for that value; behaviour does not change"
                 ),
                 (0, others) => format!(
                     "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; nothing was changed. Change those sites first"
                 ),
                 (literals, others) => format!(
-                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<NewName>\" for a new variant, or one of {variants}. Nothing was changed"
+                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<NewName>\", a name that is none of {variants}, for a new variant. Nothing was changed"
                 ),
             };
             return Err(Refusal::new("needs-decision", message)
@@ -1908,30 +1813,6 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "added the variant {name} for the value {value}, which {new_variant_sites} literals held and no constant has; it stays distinct from every other variant, so comparisons and else branches behave as before"
             ));
         }
-        // The one change of meaning the tool makes: name every site.
-        if !placeholder_sites.is_empty() {
-            const NAMED: usize = 20;
-            let variant = placeholder_variant.clone().unwrap_or_default();
-            let mut named = placeholder_sites
-                .iter()
-                .take(NAMED)
-                .filter_map(|(file, start, end, _)| {
-                    analysis.file(*file).map(|info| {
-                        let (line, column) = info.line_col(*start);
-                        let written = &info.text()[*start as usize..*end as usize];
-                        format!("{}:{line}:{column} (was {written})", info.path)
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            if placeholder_sites.len() > NAMED {
-                named.push_str(&format!(" and {} more", placeholder_sites.len() - NAMED));
-            }
-            behaviour.push(format!(
-                "placeholder: {} stored or passed literals that equal no constant became {variant}: {named}. This merges their old value into {variant}, a change of behaviour by request: anything that told the two apart now treats them as the same",
-                placeholder_sites.len()
-            ));
-        }
         if fallbacks > 0 {
             behaviour.push(format!(
                 "{fallbacks} if-chains became matches whose `_` arm is the old final else, covering the variants the chain did not test"
@@ -2069,69 +1950,6 @@ fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
         labels.push(format!("and {more} more"));
     }
     json!(labels)
-}
-
-/// The kind of node a slot's name token sits in.
-fn slot_holder_kind(analysis: &Analysis, slot: Slot) -> Option<SyntaxKind> {
-    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
-    let tree = analysis.file(file)?.tree()?;
-    Some(tree.token_at_offset(start)?.parent().kind())
-}
-
-const PRIMITIVES: &[&str] = &[
-    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "f32", "f64",
-    "str",
-];
-
-/// Whether an operand's value may be an aggregate (a struct, enum, array or
-/// a generic type). Unknown counts as may.
-fn may_be_aggregate(
-    walker: &Walker<'_>,
-    analysis: &Analysis,
-    file: u32,
-    node: SyntaxNode<'_>,
-) -> bool {
-    match node.kind() {
-        SyntaxKind::Literal | SyntaxKind::Binary | SyntaxKind::Unary => false,
-        SyntaxKind::Paren => child_nodes(node)
-            .next()
-            .is_none_or(|inner| may_be_aggregate(walker, analysis, file, inner)),
-        SyntaxKind::Path
-        | SyntaxKind::FieldAccess
-        | SyntaxKind::Call
-        | SyntaxKind::MethodCall
-        | SyntaxKind::If
-        | SyntaxKind::Match
-        | SyntaxKind::Block => {
-            let leaves = walker.leaves(file, node);
-            leaves.is_empty()
-                || leaves.iter().any(|leaf| match leaf {
-                    Leaf::Seed(_) | Leaf::Literal { .. } => false,
-                    Leaf::Slot(slot) => slot_may_hold_aggregate(analysis, *slot),
-                    Leaf::Unknown { .. } => true,
-                })
-        }
-        _ => true,
-    }
-}
-
-/// Whether a slot's type may be an aggregate: its written type is not a
-/// primitive, or, unwritten, the compiler resolved the local to a named type.
-fn slot_may_hold_aggregate(analysis: &Analysis, slot: Slot) -> bool {
-    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
-    let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
-        return true;
-    };
-    match slot_type(tree, slot) {
-        Some(ty) => !PRIMITIVES.contains(&ty.to_text().trim()),
-        // A function without a written result returns unit.
-        None if matches!(slot, Slot::Ret(..)) => false,
-        None => analysis
-            .resolved
-            .local_types
-            .iter()
-            .any(|(local_file, from, to, _)| *local_file == file && *from <= start && start < *to),
-    }
 }
 
 /// The parameter slots a call fills, in order, excluding `self`.
