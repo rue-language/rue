@@ -158,7 +158,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 6800
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 6700
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -2494,7 +2494,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "variants", "query", "allowUnchecked", "allowUnreached", "includeStd", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "variants", "query", "allowUnchecked", "allowUnreached", "includeStd", "unverified", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):
@@ -2819,14 +2819,27 @@ def edit_robustness_tests():
         (base / "app" / "lib.rue").symlink_to(base / "shared" / "lib.rue")
         root = str(base / "app" / "main.rue")
         outline, _ = handle_call(process, "outline", {"root": root, "includeStd": True})
-        handles = [row[0] for modules in outline["modules"].values() for row in modules]
-        shown, _ = handle_call(process, "show", {"root": root, "handles": handles, "includeStd": True})
-        assert [entry["handle"] for entry in shown["declarations"]] == handles, shown
+        rows = [row for modules in outline["modules"].values() for row in modules]
+        shown, _ = handle_call(process, "show", {"root": root, "handles": [row[0] for row in rows], "includeStd": True})
+        assert [(entry["handle"], entry["kind"]) for entry in shown["declarations"]] == [(row[0], row[1]) for row in rows], shown
         shown, _ = handle_call(process, "show", {"root": root, "handles": ["f"]})
         assert shown["declarations"][0]["at"].endswith("main.rue:3"), shown
         refused, _ = handle_call(process, "edit", {"root": root, "ops": [{"op": "replace-body", "handle": "lib.rue::g", "body": "{ 4 }"}]})
         assert refused["refused"] == "outside-project" and "standard" not in refused["message"], refused
         assert (base / "shared" / "lib.rue").read_text(encoding="utf-8").count("{ 3 }") == 1
+
+    # The standard library: every handle round-trips to the same declaration and kind,
+    # including a method that shares a field's name (StrBuf.len / StrBuf::len).
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text('const std = @import("std");\n\nfn main() -> i32 {\n    0\n}\n', encoding="utf-8")
+        outline, _ = handle_call(process, "outline", {"root": str(root), "includeStd": True, "limit": 100000})
+        rows = [row for modules in outline["modules"].values() for row in modules]
+        shown, _ = handle_call(process, "show", {"root": str(root), "handles": [row[0] for row in rows], "includeStd": True})
+        assert [(entry["handle"], entry["kind"]) for entry in shown["declarations"]] == [(row[0], row[1]) for row in rows]
+        kinds = {row[0]: row[1] for row in rows}
+        assert any(kind == "field" and handle.endswith("StrBuf.len") for handle, kind in kinds.items()), "no StrBuf.len field"
+        assert any(kind == "method" and handle.endswith("StrBuf::len") for handle, kind in kinds.items()), "no StrBuf::len method"
 
     # A use through an alias is not edited by rename, but it is still a use: delete counts it.
     with tempfile.TemporaryDirectory() as directory:
