@@ -26,6 +26,24 @@ directory, and stdio transport. The server implements MCP revision
 `tools/list` and `tools/call`. Every request must carry that version and client
 capabilities in `params._meta` as required by that revision.
 
+For agents:
+
+- **Instructions.** `server/discover` returns short `instructions`: read the
+  primer before writing Rue, and pick the tool that fits the job.
+- **Primer.** [Rue for agents](rue-for-agents.md) is a primer for a model that
+  knows Rust. It is served by the `primer` tool and as the resource
+  `rue://primer` (`resources/list`, `resources/read`).
+  `//crates/rue-mcp:primer-test` compiles and runs its examples.
+- **Compact tool list.** `tools/list` is kept small, about 4 KB, because a
+  client re-sends it every turn. Each tool gets one line, and its listed schema
+  keeps names, types, enums and required keys. Rarely needed options
+  (`offset`, `allowUnchecked`, `verbose`, `limit`, `full`, `sourceManifest`,
+  `preview`, `target`, `optimization`) are accepted but not listed.
+- **Full docs.** `help {tool}` returns a tool's full description and
+  documented schema, which the server validates every call against.
+- **Single-tool surface.** `--surface single` exposes one `rue` tool taking
+  `{op, ...arguments}`, for comparing the two surfaces in evals.
+
 The tools are:
 
 - `compile`: compile exactly one root module to a new explicit output path.
@@ -54,6 +72,8 @@ The tools are:
   recorded, and counts call sites that move or drop an argument that is not a
   literal, name or field path.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
+- `primer`: the Rue primer for agents (plain markdown).
+- `help`: one tool's full description and documented argument schema.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
 bounded build environment should always pass it. Module discovery remains the

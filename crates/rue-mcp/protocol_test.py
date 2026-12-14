@@ -45,11 +45,11 @@ def receive_id(process, request_id, timeout=10):
     return response
 
 
-def server(extra_env=None, cwd=None):
+def server(extra_env=None, cwd=None, extra_args=None):
     environment = os.environ.copy()
     environment.update(extra_env or {})
     return subprocess.Popen(
-        [environment["RUE_MCP_BINARY"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        [environment["RUE_MCP_BINARY"]] + (extra_args or []), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, env=environment, cwd=cwd,
     )
 
@@ -141,16 +141,23 @@ def protocol_and_real_producer_tests():
     tools = receive_id(process, "tools")["result"]
     assert tools["ttlMs"] > 0 and tools["cacheScope"] == "public"
     compile_entry = next(tool for tool in tools["tools"] if tool["name"] == "compile")
-    assert compile_entry["annotations"] == {
-        "readOnlyHint": False, "destructiveHint": False,
-        "idempotentHint": True, "openWorldHint": False,
-    }
+    # Hints equal to MCP's defaults are left out, so read them with those
+    # defaults (not read-only, destructive, not idempotent, open-world).
+    def hint(entry, name, default):
+        return entry["annotations"].get(name, default)
+    assert hint(compile_entry, "readOnlyHint", False) is False
+    assert hint(compile_entry, "destructiveHint", True) is False
+    assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
+        assert hint(entry, "openWorldHint", True) is False, entry
         if entry["name"] in ("rename", "change-signature", "rewrite"):
-            assert entry["annotations"]["destructiveHint"] is True, entry
-            assert entry["annotations"]["idempotentHint"] is False, entry
-        elif entry["name"] in ("definition", "references", "find"):
-            assert entry["annotations"]["readOnlyHint"] is True, entry
+            assert hint(entry, "readOnlyHint", False) is False, entry
+            assert hint(entry, "destructiveHint", True) is True, entry
+            assert hint(entry, "idempotentHint", False) is False, entry
+        elif entry["name"] in ("definition", "references", "find", "primer", "help"):
+            assert hint(entry, "readOnlyHint", False) is True, entry
+    # The list is re-sent to the model every turn, so it is kept compact.
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 4400
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -1770,9 +1777,46 @@ def panic_response_test():
     process.stderr.read()
 
 
+def agent_surface_tests():
+    """The primer, the instructions, help, and the single-tool surface."""
+    process = server()
+    send(process, request("discover-agent", "server/discover"))
+    discovered = receive_id(process, "discover-agent")["result"]
+    assert "primer" in discovered["instructions"] and len(discovered["instructions"]) <= 600
+    assert "resources" in discovered["capabilities"]
+    send(process, tool_call("primer", "primer", {}))
+    primer = receive_id(process, "primer")["result"]["content"][0]["text"]
+    assert primer.startswith("# Rue for agents") and "no `::`" in primer and len(primer) <= 4000
+    send(process, request("resources", "resources/list"))
+    listed = receive_id(process, "resources")["result"]["resources"]
+    assert [resource["uri"] for resource in listed] == ["rue://primer"]
+    send(process, request("resource", "resources/read", {"uri": "rue://primer"}))
+    assert receive_id(process, "resource")["result"]["contents"][0]["text"] == primer
+    send(process, request("resource-missing", "resources/read", {"uri": "rue://nothing"}))
+    assert_rpc_error(receive_id(process, "resource-missing"), -32602)
+    # help returns the long description and the documented schema.
+    send(process, tool_call("help", "help", {"tool": "rename"}))
+    helped = assert_tool_views(receive_id(process, "help"))
+    assert "unverified" in helped["inputSchema"]["properties"] and len(helped["description"]) > 100
+    close(process)
+
+    single = server(extra_args=["--surface", "single"])
+    send(single, request("single-tools", "tools/list"))
+    tools = receive_id(single, "single-tools")["result"]["tools"]
+    assert [tool["name"] for tool in tools] == ["rue"] and "rename" in tools[0]["inputSchema"]["properties"]["op"]["enum"]
+    send(single, tool_call("single-primer", "rue", {"op": "primer"}))
+    assert receive_id(single, "single-primer")["result"]["content"][0]["text"] == primer
+    send(single, tool_call("single-help", "rue", {"op": "help", "tool": "find"}))
+    assert assert_tool_views(receive_id(single, "single-help"))["tool"] == "find"
+    send(single, tool_call("single-bad", "rue", {"op": "explain-error", "code": "nope"}))
+    assert_rpc_error(receive_id(single, "single-bad"), -32602)
+    close(single)
+
+
 def main():
     protocol_and_real_producer_tests()
     program_tool_tests()
+    agent_surface_tests()
     panic_response_test()
     cancellation_and_cleanup_tests()
     output_limit_test()

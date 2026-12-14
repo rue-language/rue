@@ -61,3 +61,11 @@ export_file(
     src = "notes/adr-0071-phase-3-linux-compiler-allocator.md",
     visibility = ["//:"],
 )
+
+# The Rue primer rue-mcp serves to agents (RUE-2696), embedded into the server
+# and compiled, example by example, by //crates/rue-mcp:primer-test.
+export_file(
+    name = "rue-for-agents",
+    src = "process/rue-for-agents.md",
+    visibility = ["//crates/rue-mcp/..."],
+)

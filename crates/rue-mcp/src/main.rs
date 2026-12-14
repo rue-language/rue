@@ -321,6 +321,21 @@ fn dispatch(
         Ok(method) => match method {
             "server/discover" => rpc_result(id, discover_result()),
             "tools/list" => rpc_result(id, tools_result()),
+            "resources/list" => rpc_result(
+                id,
+                json!({"resources": [{"uri": PRIMER_URI, "name": "rue-for-agents", "description": "Rue for agents who know Rust, and which tool fits which job.", "mimeType": "text/markdown"}]}),
+            ),
+            "resources/read" => {
+                let uri = request.pointer("/params/uri").and_then(Value::as_str);
+                if uri == Some(PRIMER_URI) {
+                    rpc_result(
+                        id,
+                        json!({"contents": [{"uri": PRIMER_URI, "mimeType": "text/markdown", "text": PRIMER}]}),
+                    )
+                } else {
+                    rpc_error(id, INVALID_PARAMS, "unknown resource uri")
+                }
+            }
             "tools/call" => {
                 // Debug builds only: lets the protocol test exercise the
                 // panic hook.
@@ -501,6 +516,11 @@ fn validate_request_metadata(meta: &Map<String, Value>) -> Result<(), String> {
 
 fn validate_method_params(method: &str, params: &Map<String, Value>) -> Result<(), String> {
     match method {
+        "resources/read" => {
+            if !params.get("uri").is_some_and(Value::is_string) {
+                return Err("params.uri must be a string".to_string());
+            }
+        }
         "tools/list" => {
             if params
                 .get("cursor")
@@ -748,18 +768,191 @@ fn valid_annotations(annotations: &Value) -> bool {
     })
 }
 
+/// What an agent needs before its first call.
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
+
 fn discover_result() -> Value {
     json!({
         "resultType": "complete",
         "supportedVersions": [PROTOCOL_VERSION],
-        "capabilities": {"tools": {}},
-        "instructions": "Compile or check one Rue root module and query canonical Rue error/specification metadata. Imports must be reached from the root; use sourceManifest to bound accepted reads.",
+        "capabilities": {"tools": {}, "resources": {}},
+        "instructions": INSTRUCTIONS,
         "ttlMs": CACHE_TTL_MS,
         "cacheScope": "public",
     })
 }
 
+/// The Rue primer for agents (docs/process/rue-for-agents.md).
+const PRIMER: &str = include_str!("rue_for_agents.md");
+
+/// The resource URI the primer is served under.
+const PRIMER_URI: &str = "rue://primer";
+
+/// Whether the server exposes one `rue` tool with an `op` argument instead
+/// of one tool per operation (`--surface single`), for comparing the two.
+fn single_surface() -> bool {
+    static SINGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SINGLE.get_or_init(|| {
+        let arguments = env::args().collect::<Vec<_>>();
+        arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--surface" && pair[1] == "single")
+            || arguments
+                .iter()
+                .any(|argument| argument == "--surface=single")
+    })
+}
+
+/// One terse line per tool for the default list; `help` returns the long
+/// description and the fully described schema.
+const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
+    ("compile", "Compile root .rue to an executable."),
+    ("check", "Check root .rue; returns diagnostics."),
+    ("explain-error", "Explain an E-code."),
+    ("definition", "Where a name is declared."),
+    ("references", "Every resolved use of a name."),
+    (
+        "rename",
+        "Rename everywhere; checked dry run unless commit. Reports newDiagnostics, behaviour, possibleCaptures.",
+    ),
+    (
+        "change-signature",
+        "Reorder, add or drop parameters at every call; checked dry run unless commit.",
+    ),
+    ("find", "Structural search with $holes."),
+    (
+        "rewrite",
+        "Rewrite $hole matches by template; checked dry run unless commit.",
+    ),
+    ("error-metadata", "All error codes (large)."),
+    (
+        "spec",
+        "Spec rules and errors by section, specId or errorCode.",
+    ),
+    (
+        "primer",
+        "Rue for Rust users and which tool fits. Read once first.",
+    ),
+    ("help", "Full docs for one tool."),
+];
+
+/// The listed form of a schema: types, required keys and enums only. The
+/// prose and the range and length bounds stay in the detailed schema, which
+/// `help` returns and the server validates every call against.
+fn without_descriptions(schema: &Value) -> Value {
+    const DETAIL: &[&str] = &[
+        "description",
+        "minimum",
+        "maximum",
+        "minLength",
+        "pattern",
+        "uniqueItems",
+    ];
+    match schema {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| !DETAIL.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), without_descriptions(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_descriptions).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Options most calls never need. The listed schema leaves them (and the
+/// closed-object marker) out, so the list stays small; the server still
+/// accepts and validates them, and `help` documents them.
+const UNLISTED_OPTIONS: &[&str] = &[
+    "offset",
+    "allowUnchecked",
+    "verbose",
+    "limit",
+    "full",
+    "sourceManifest",
+    "preview",
+    "target",
+    "optimization",
+];
+
+fn listed_schema(schema: &Value) -> Value {
+    let mut listed = without_descriptions(schema);
+    if let Some(object) = listed.as_object_mut() {
+        object.remove("additionalProperties");
+        if let Some(Value::Object(properties)) = object.get_mut("properties") {
+            properties.retain(|name, _| !UNLISTED_OPTIONS.contains(&name.as_str()));
+        }
+    }
+    listed
+}
+
+/// Annotations without the hints that equal MCP's defaults (not read-only,
+/// destructive, not idempotent, open-world), which say nothing when sent.
+fn without_default_hints(annotations: &Value) -> Value {
+    const DEFAULTS: &[(&str, bool)] = &[
+        ("readOnlyHint", false),
+        ("destructiveHint", true),
+        ("idempotentHint", false),
+        ("openWorldHint", true),
+    ];
+    // The destructive and idempotent hints mean nothing for a read-only tool.
+    let read_only = annotations["readOnlyHint"] == json!(true);
+    match annotations {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, value)| {
+                    let default = DEFAULTS
+                        .iter()
+                        .any(|(name, default)| key.as_str() == *name && **value == json!(default));
+                    let moot =
+                        read_only && matches!(key.as_str(), "destructiveHint" | "idempotentHint");
+                    !default && !moot
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn tools_result() -> Value {
+    let detailed = detailed_tools();
+    let tools = detailed["tools"].as_array().cloned().unwrap_or_default();
+    if single_surface() {
+        let ops = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        return json!({"ttlMs": CACHE_TTL_MS, "cacheScope": "public", "tools": [tool(
+            "rue",
+            "All Rue operations: {op, ...that op's arguments}. op help with {tool} documents one; op primer teaches Rue.",
+            json!({
+                "type": "object",
+                "properties": {"op": {"enum": ops}},
+                "required": ["op"],
+                "additionalProperties": true
+            }),
+        )]});
+    }
+    let compact = tools
+        .into_iter()
+        .map(|mut entry| {
+            let name = entry["name"].as_str().unwrap_or_default().to_owned();
+            if let Some((_, short)) = SHORT_DESCRIPTIONS.iter().find(|(tool, _)| *tool == name) {
+                entry["description"] = json!(short);
+            }
+            entry["inputSchema"] = listed_schema(&entry["inputSchema"]);
+            entry["annotations"] = without_default_hints(&entry["annotations"]);
+            entry
+        })
+        .collect::<Vec<_>>();
+    json!({"ttlMs": CACHE_TTL_MS, "cacheScope": "public", "tools": compact})
+}
+
+/// Every tool with its long description and fully described schema.
+fn detailed_tools() -> Value {
     json!({"ttlMs": CACHE_TTL_MS, "cacheScope": "public", "tools": [
         tool("compile", "Compile a single Rue root module with the canonical filesystem driver.", compile_schema(true)),
         tool("check", "Check a single Rue root module without retaining an executable.", compile_schema(false)),
@@ -830,6 +1023,15 @@ fn tools_result() -> Value {
                 "full": {"type": "boolean", "description": "The complete index, in pages."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Continue a paged answer."}
             },
+            "additionalProperties": false
+        })),
+        tool("primer", "Rue for agents who know Rust: what differs (`.` not `::`, enum and match forms, moves, @copy, linear, borrow and inout, comptime generics, imports, tests) and which rue-mcp tool fits which job. Read it once before writing Rue; also served as the resource rue://primer.", json!({
+            "type": "object", "properties": {}, "additionalProperties": false
+        })),
+        tool("help", "The long description and the fully documented argument schema of one tool.", json!({
+            "type": "object",
+            "properties": {"tool": {"type": "string", "description": "A tool name from tools/list."}},
+            "required": ["tool"],
             "additionalProperties": false
         })),
     ]})
@@ -959,7 +1161,27 @@ fn call_tool(
         Some(Value::Object(arguments)) => arguments.clone(),
         Some(_) => return rpc_error(id, INVALID_PARAMS, "params.arguments must be an object"),
     };
+    if name == "rue" && single_surface() {
+        let Some(op) = arguments
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return rpc_error(id, INVALID_PARAMS, "op must name an operation");
+        };
+        let mut rest = arguments;
+        rest.remove("op");
+        let mut forwarded = request.clone();
+        forwarded["params"]["name"] = json!(op);
+        forwarded["params"]["arguments"] = Value::Object(rest);
+        return call_tool(&forwarded, id, control, shutting_down);
+    }
     match name {
+        "primer" => match validate_arguments(name, &arguments) {
+            Ok(()) => text_result(PRIMER),
+            Err(message) => rpc_error(id, INVALID_PARAMS, message),
+        },
+        "help" => help_tool(&id, &arguments),
         "compile" => compile_tool(&id, arguments, true, control, shutting_down),
         "check" => compile_tool(&id, arguments, false, control, shutting_down),
         "explain-error" => explain_tool(&id, arguments),
@@ -1882,7 +2104,7 @@ fn persist_output(staged: tempfile::NamedTempFile, destination: &Path) -> Result
 /// types, enums, integer bounds, required keys and unknown keys, nested
 /// through arrays and objects.
 fn validate_arguments(tool: &str, arguments: &Map<String, Value>) -> Result<(), String> {
-    let tools = tools_result();
+    let tools = detailed_tools();
     let schema = tools["tools"]
         .as_array()
         .and_then(|tools| tools.iter().find(|candidate| candidate["name"] == tool))
@@ -1991,6 +2213,33 @@ fn optional_string<'a>(
         None => Ok(None),
         Some(Value::String(value)) if !value.is_empty() => Ok(Some(value)),
         Some(_) => Err(format!("{key} must be a non-empty string")),
+    }
+}
+
+/// A tool result that is plain text rather than JSON (the primer).
+fn text_result(text: &str) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": false})
+}
+
+fn help_tool(id: &Value, arguments: &Map<String, Value>) -> Value {
+    if let Err(message) = validate_arguments("help", arguments) {
+        return rpc_error(id.clone(), INVALID_PARAMS, message);
+    }
+    let wanted = arguments
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let tools = detailed_tools();
+    match tools["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == wanted))
+    {
+        Some(entry) => tool_success(json!({
+            "tool": wanted,
+            "description": entry["description"],
+            "inputSchema": entry["inputSchema"],
+        })),
+        None => tool_error(format!("no tool named `{wanted}`")),
     }
 }
 
@@ -2110,9 +2359,20 @@ mod tests {
                 "find",
                 "rewrite",
                 "error-metadata",
-                "spec"
+                "spec",
+                "primer",
+                "help"
             ]
         );
+        // The default list is compact: it is re-sent to the model on every
+        // turn. Long prose lives in `help` and the primer.
+        let listed = serde_json::to_string(&tools).unwrap();
+        assert!(
+            listed.len() <= 4_400,
+            "tools/list is {} bytes",
+            listed.len()
+        );
+        assert!(!listed.contains("\"description\":\"Rename a function"));
     }
 
     #[test]
