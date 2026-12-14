@@ -154,16 +154,17 @@ a dry run lists them, and a commit is refused as `new-diagnostics`.
 
 A new field, method or variant name is reached only through a receiver
 (`x.name`) or a field label, so it can never capture a bare identifier, and
-`rename` of a member ignores bare tokens spelled like the new name. A member
-access or field label spelled like it that the compiler records no meaning
-for (in a body no root reaches, say, or a member of a struct built by a type
-function) has a receiver type the tools cannot see. It would read the renamed
-member only if that receiver is the member's own type, in which case the code
-was already an error before the rename, so no reachable program changes
-meaning. Such tokens never refuse: the rename runs the normal check, and the
-result reports them under `possibleCaptures` (`count` is exact, `sites` lists
-at most 10 in the usual grouped shape) with a `behaviour` note; the
-`new-diagnostics` and `baseline-errors` refusals carry them too. A pattern
+`rename` of a member ignores bare tokens spelled like the new name. A token in
+member position (after `.`, or a field label) spelled like the new name that the
+compiler records no resolution for (in a body no root reaches, say) has a
+receiver type the tools cannot see. Only if that receiver is the member's own
+type does the token start naming the renamed member, and the compiler never
+checked that code before or after the rename. Such tokens never refuse: the
+rename runs the normal check, and a dry run or commit reports them under
+`possibleCaptures` (`count` is exact, `sites` lists at most 10 in the usual
+grouped shape) with a `behaviour` note. The `new-diagnostics` and
+`baseline-errors` refusals carry `possibleCaptures` in their detail, without
+the note. A pattern
 binder after a label (`Metric { value: digest }`) is a local, not a member
 name. When a root
 already fails to analyse, its errors can hide what the edit breaks: the result

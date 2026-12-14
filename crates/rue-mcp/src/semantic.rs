@@ -2203,8 +2203,13 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 _ => None,
             }
             .unwrap_or_else(|| "the renamed member's type".to_owned());
+            let (tokens, have, were) = if count == 1 {
+                ("token", "has", "was")
+            } else {
+                ("tokens", "have", "were")
+            };
             result["behaviour"] = json!([format!(
-                "{count} member accesses spelled `{new_name}` are in code the compiler records no resolution for (a body no root reaches, or a member of a struct built by a type function) and were not checked; any whose receiver is `{owner}` now reads the renamed member"
+                "{count} {tokens} spelled `{new_name}` in member position (after `.` or as a field label) {have} no resolution the compiler records and {were} not checked; any whose receiver is `{owner}` now names the renamed member"
             )]);
         }
         result["time"] = timing.value(analysis);

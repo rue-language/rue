@@ -46,9 +46,12 @@ unstable preview in `rue-mcp`, ahead of acceptance: `definition`,
 `rewrite`. Writing tools sit in Phase 4, so they landed early. Each one checks
 its edits in a private copy of the program and writes only if no new
 diagnostic appears. A rename or signature change is also refused when a use
-the compiler resolved would resolve to a different declaration afterwards, and
-when the new name could capture a same-named token the compiler recorded no
-meaning for (a named constant's use, a body no root reaches). This is the
+the compiler resolved would resolve to a different declaration afterwards, and,
+for a local, parameter or item, when the new name could capture a same-named
+token the compiler recorded no meaning for (a named constant's use, a body no
+root reaches). A new field, method or variant name cannot capture a bare token;
+same-named member-position tokens without a recorded meaning are reported with
+the result rather than refused. This is the
 rename-equivalence gate in its single-step form, over resolved uses only:
 tokens the compiler does not resolve are reported, not proved. The facts these tools use come from
 `rue_compiler::unstable::resolved_uses`. That is a whole-program projection of

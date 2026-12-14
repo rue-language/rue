@@ -1647,6 +1647,82 @@ def bounded_edit_result_tests(process, directory):
     assert len(result["lines"]) == 8 and "moreFiles" not in result and "+pub fn common()" in result["diff"], result
 
 
+FUNCTION_CAPTURE_SOURCE = """fn helper() -> i32 { 1 }
+
+fn dead() -> i32 { total() }
+
+fn main() -> i32 { helper() }
+"""
+
+ASSOCIATED_SOURCE = """struct Counter {
+    n: i32,
+    fn make() -> Counter { Counter { n: 0 } }
+}
+
+struct Gauge {
+    v: i32,
+    fn fresh() -> Gauge { Gauge { v: 1 } }
+}
+
+fn dead() -> Gauge {
+    Gauge.fresh()
+}
+
+fn main() -> i32 {
+    let c = Counter.make();
+    c.n
+}
+"""
+
+MANY_SOURCE = """struct Snapshot { checksum: i32 }
+
+struct Metric { digest: i32 }
+
+fn report(m: Metric) -> i32 {
+    m.digest + m.digest + m.digest + m.digest + m.digest + m.digest + m.digest
+        + m.digest + m.digest + m.digest + m.digest + m.digest + m.digest
+}
+
+fn main() -> i32 {
+    let s = Snapshot { checksum: 4 };
+    s.checksum
+}
+"""
+
+
+def member_kind_tests(process, directory):
+    """Which renames are member renames, and what every result path carries."""
+    def write(fixture, source):
+        return write_program(directory, fixture, {"main.rue": source}) / "main.rue"
+
+    # A function is not a member: an unreached bare call spelled like the new
+    # name could be captured, so the rename is refused.
+    root = write("kind-function", FUNCTION_CAPTURE_SOURCE)
+    result = program_call(process, "kind-function", "rename", {"root": str(root), "name": "helper", "newName": "total"})
+    assert result["refused"] == "capture", result
+    # A self-less associated function is a member, reached as `Type.name`.
+    root = write("kind-associated", ASSOCIATED_SOURCE)
+    result = program_call(process, "kind-associated", "rename", {"root": str(root), "name": "Counter::make", "newName": "fresh"})
+    assert "refused" not in result and result["possibleCaptures"]["count"] == 1, result
+    assert possible_lines(result) == [12], result
+    # The count is exact; the sample of sites is capped at ten.
+    root = write("kind-many", MANY_SOURCE)
+    result = program_call(process, "kind-many", "rename", {"root": str(root), "name": "Snapshot.checksum", "newName": "digest"})
+    assert result["possibleCaptures"]["count"] == 13 and len(possible_lines(result)) == 10, result
+    assert result["behaviour"][0].startswith("13 tokens spelled `digest` in member position"), result
+    # Refusals that come after the check carry possibleCaptures too.
+    root = write("kind-new-diagnostics", DUPLICATE_VARIANT_SOURCE)
+    result = program_call(process, "kind-new-diagnostics", "rename", {
+        "root": str(root), "name": "Color.Red", "newName": "Blue", "commit": True,
+    })
+    assert result["refused"] == "new-diagnostics" and result["detail"]["possibleCaptures"]["count"] == 1, result
+    root = write("kind-baseline", MANY_SOURCE + '\ntest "broken" {\n    let wrong: bool = 3;\n}\n')
+    result = program_call(process, "kind-baseline", "rename", {
+        "root": str(root), "name": "Snapshot.checksum", "newName": "digest", "commit": True,
+    })
+    assert result["refused"] == "baseline-errors" and result["detail"]["possibleCaptures"]["count"] == 13, result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1654,6 +1730,7 @@ def program_tool_tests():
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
         member_capture_tests(process, directory)
+        member_kind_tests(process, directory)
         moved_argument_capture_tests(process, directory)
         parameter_scope_capture_tests(process, directory)
         binding_identity_tests(process, directory)
