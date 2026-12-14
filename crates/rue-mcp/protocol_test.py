@@ -1242,7 +1242,7 @@ def edit_fault_tests(process, directory):
     result = program_call(process, "edit-unparseable-commit", "rewrite", {
         "root": str(root), "rules": [{"pattern": "m = $v;", "template": "m = = $v;"}], "commit": True,
     })
-    assert result["refused"] == "new-diagnostics" and result["detail"]["diff"], result
+    assert result["refused"] == "new-diagnostics" and list(result["detail"]["lines"].values()) == [[10]], result
     assert root.read_text(encoding="utf-8") == GROUPING_SOURCE
     result = program_call(process, "rename-wildcard", "rename", {"root": str(root), "name": "id", "newName": "_"})
     assert result["refused"] == "bad-name", result
@@ -1646,10 +1646,20 @@ def bounded_edit_result_tests(process, directory):
     root = write_program(directory, "bounded-result", files) / "main.rue"
     arguments = {"root": str(root), "name": "lib.rue::shared", "newName": "common"}
     result = program_call(process, "bounded-default", "rename", arguments)
-    assert result["files"] == 8 and len(result["lines"]) == 5 and result["moreFiles"] == 3, result
-    assert "diff" not in result, result
+    assert result["files"] == 8 and len(result["lines"]) == 5 and result["moreFiles"]["count"] == 3, result
+    named = {pathlib.Path(name).name for name in [*result["lines"], *result["moreFiles"]["names"]]}
+    assert len(named) == 8 and "lib.rue" in named and "diff" not in result, result
+    # `diff: true` returns the diff alone, as the changed lines are in it.
     result = program_call(process, "bounded-diff", "rename", dict(arguments, diff=True))
-    assert len(result["lines"]) == 8 and "moreFiles" not in result and "+pub fn common()" in result["diff"], result
+    assert "lines" not in result and "moreFiles" not in result and "+pub fn common()" in result["diff"], result
+    # A refused commit shows its change bounded the same way.
+    broken = {"root": str(root), "rules": [{"pattern": "lib.shared()", "template": "lib.shared(1)"}], "commit": True}
+    result = program_call(process, "bounded-refused", "rewrite", broken)
+    detail = result["detail"]
+    assert result["refused"] == "new-diagnostics" and len(detail["lines"]) == 5, result
+    assert detail["moreFiles"]["count"] == 2 and "diff" not in detail, result
+    result = program_call(process, "bounded-refused-diff", "rewrite", dict(broken, diff=True))
+    assert "lib.shared(1)" in result["detail"]["diff"] and "lines" not in result["detail"], result
 
 
 FUNCTION_CAPTURE_SOURCE = """fn helper() -> i32 { 1 }
