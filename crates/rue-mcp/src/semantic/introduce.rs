@@ -607,8 +607,12 @@ fn line_indent(text: &str, offset: u32) -> String {
 /// The range of an item to delete: its text and the line break after it,
 /// and the indentation before it.
 fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
+    let start = doc_start(text, start);
     let before = text[..start as usize].trim_end_matches([' ', '\t']).len() as u32;
-    let after = if text[end as usize..].starts_with('\n') {
+    let rest = &text[end as usize..];
+    let after = if rest.starts_with("\r\n") {
+        end + 2
+    } else if rest.starts_with('\n') {
         end + 1
     } else {
         end
@@ -616,10 +620,36 @@ fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
     (before, after)
 }
 
+/// Where the comment lines directly above an item start (the item's own
+/// start when there are none), so the item goes with its doc comment.
+fn doc_start(text: &str, start: u32) -> u32 {
+    let mut at = start as usize;
+    loop {
+        let line_start = text[..at].rfind('\n').map_or(0, |index| index + 1);
+        if line_start == 0 {
+            return at as u32;
+        }
+        let previous_start = text[..line_start - 1]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let previous = &text[previous_start..line_start - 1];
+        let trimmed = previous.trim_start();
+        if !trimmed.starts_with("//") {
+            return at as u32;
+        }
+        at = previous_start + (previous.len() - trimmed.len());
+    }
+}
+
+/// The line ending a file already uses.
+fn line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
 pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let enum_name = string_arg(arguments, "name")?.to_owned();
-    if !valid_identifier(&enum_name) {
+    if !valid_identifier(&enum_name) || matches!(enum_name.as_str(), "Self" | "self") {
         return Err(Refusal::new(
             "bad-name",
             format!("`{enum_name}` is not an identifier"),
@@ -639,11 +669,20 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         .get("prefix")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    if listed.is_some() == prefix.is_some() {
-        return Err(Refusal::new(
-            "bad-arguments",
-            "give the constants as constants (a list of names) or prefix, not both",
-        ));
+    match (&listed, &prefix) {
+        (Some(_), Some(_)) => {
+            return Err(Refusal::new(
+                "bad-arguments",
+                "give the constants as constants (a list of names) or as prefix, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(Refusal::new(
+                "bad-arguments",
+                "name the constants: constants (a list of names) or prefix (e.g. \"MODE_\")",
+            ));
+        }
+        _ => {}
     }
     let given_variants = arguments
         .get("variants")
@@ -701,9 +740,17 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             _ => unreachable!("checked above"),
         };
         if ids.len() < 2 {
+            let hint = if prefix.is_some() {
+                "; only functions in editable files count (not std, and not a file outside the root's directory, which a symlinked module resolves to)"
+            } else {
+                ""
+            };
             return Err(Refusal::new(
                 "not-a-family",
-                format!("an enum needs at least two constants; found {}", ids.len()),
+                format!(
+                    "an enum needs at least two constants; found {}{hint}",
+                    ids.len()
+                ),
             ));
         }
         let names = ids.iter().map(|id| id.name.as_ref()).collect::<Vec<_>>();
@@ -797,6 +844,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 None => variant_name(&id.name, &derived_prefix),
             };
             if !valid_identifier(&variant)
+                || matches!(variant.as_str(), "Self" | "self")
                 || constants
                     .iter()
                     .any(|other: &Constant| other.variant == variant)
@@ -1263,9 +1311,39 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                         .filter(|param| family_slots.contains(param))
                         .map(|_| ())
                 };
-                let unfollowed = consumer(node).and_then(|(parent, child)| {
-                    (parent.kind() == SyntaxKind::ArgList && followed(parent, child).is_none())
-                        .then(|| "passed to a call the tool cannot follow".to_owned())
+                // A stored value must land in a slot the flow followed.
+                let stored_in_family = |place: SyntaxNode<'_>| matches!(walker.leaves(file, place).as_slice(), [Leaf::Slot(slot)] if family_slots.contains(slot));
+                let returned_from_main = |function: Option<SyntaxNode<'_>>| {
+                    function
+                        .filter(|function| function.kind() == SyntaxKind::Function)
+                        .and_then(|function| name_before(function, |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen)))
+                        .is_some_and(|(start, end)| &info.text()[start as usize..end as usize] == "main")
+                };
+                let unfollowed = consumer(node).and_then(|(parent, child)| match parent.kind() {
+                    SyntaxKind::ArgList if followed(parent, child).is_none() => {
+                        Some("passed to a call the tool cannot follow".to_owned())
+                    }
+                    SyntaxKind::Assign
+                        if child_nodes(parent).next() != Some(child)
+                            && !child_nodes(parent).next().is_some_and(stored_in_family) =>
+                    {
+                        Some("stored into a place the tool cannot retype (an array element, or a field it cannot follow)".to_owned())
+                    }
+                    SyntaxKind::FieldInit => {
+                        let field = first_ident(parent)
+                            .and_then(|name| walker.site(file, name))
+                            .and_then(|site| walker.slot_of_target(&site.target));
+                        (!field.is_some_and(|slot| family_slots.contains(&slot))).then(|| {
+                            "initializes a field the tool cannot follow (for example of a struct built by a type function)".to_owned()
+                        })
+                    }
+                    SyntaxKind::Function if returned_from_main(Some(parent)) => {
+                        Some("returned from main as the exit code".to_owned())
+                    }
+                    SyntaxKind::Jump if returned_from_main(enclosing_function(parent)) => {
+                        Some("returned from main as the exit code".to_owned())
+                    }
+                    _ => None,
                 });
                 if let Some(reason) = unfollowed.or_else(|| {
                     consumer(node).and_then(|(parent, child)| numeric_use(parent, child))
@@ -1328,18 +1406,19 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             let text = info.text();
             let list = edits.entry(chain.file).or_default();
             let indent = line_indent(text, chain.start);
+            let nl = line_ending(text);
             let inner = format!("{indent}    ");
             let Some(spelled) = spelling(chain.file, &mut decisions, (chain.start, chain.end))
             else {
                 continue;
             };
             let mut out = format!(
-                "match {} {{\n",
+                "match {} {{{nl}",
                 rewritten(text, chain.scrutinee.0, chain.scrutinee.1, list)
             );
             for (index, (start, end)) in &chain.arms {
                 out.push_str(&format!(
-                    "{inner}{spelled}.{} => {},\n",
+                    "{inner}{spelled}.{} => {},{nl}",
                     constants[*index].variant,
                     rewritten(text, *start, *end, list)
                 ));
@@ -1353,14 +1432,14 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 Some((start, end)) if covered != all => {
                     fallbacks += 1;
                     out.push_str(&format!(
-                        "{inner}_ => {},\n",
+                        "{inner}_ => {},{nl}",
                         rewritten(text, start, end, list)
                     ));
                 }
                 Some(_) => dropped_fallbacks += 1,
                 None if covered != all => {
                     open_chains += 1;
-                    out.push_str(&format!("{inner}_ => {{}},\n"));
+                    out.push_str(&format!("{inner}_ => {{}},{nl}"));
                 }
                 None => {}
             }
@@ -1393,6 +1472,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let home_text = home_info.text();
         let list = edits.entry(home).or_default();
         let keep_constants = !unanalysed.is_empty();
+        let mut dropped_docs = 0usize;
         let first = constants
             .iter()
             .map(|constant| constant.item)
@@ -1403,13 +1483,16 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             list.push(TextEdit {
                 start: first.0,
                 end: first.0,
-                text: format!("{declaration}\n\n{indent}"),
+                text: format!("{declaration}{nl}{nl}{indent}", nl = line_ending(home_text)),
             });
         } else {
             for constant in &constants {
+                if doc_start(home_text, constant.item.0) != constant.item.0 {
+                    dropped_docs += 1;
+                }
                 if constant.item == first {
                     list.push(TextEdit {
-                        start: first.0,
+                        start: doc_start(home_text, first.0),
                         end: first.1,
                         text: declaration.clone(),
                     });
@@ -1561,6 +1644,16 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "{open_chains} if-chains without an else became matches with an empty `_` arm"
             ));
         }
+        if dropped_docs > 0 {
+            behaviour.push(format!(
+                "{dropped_docs} doc comments of the removed constants were removed with them; the enum and its variants have none"
+            ));
+        }
+        behaviour.push(format!(
+            "only code reachable from this program's roots was followed and checked: callers in functions no root reaches, and other programs whose roots import {}, still pass or compare integers where the retyped signatures now take {enum_name}{}",
+            home_info.path,
+            if keep_constants { "" } else { ", and may call the removed constants" }
+        ));
         if keep_constants {
             behaviour.push(format!(
                 "the constant functions were kept: {} of their uses are in code the compiler did not analyse, listed under unanalysed",
@@ -1574,6 +1667,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "variants": constants.iter().map(|constant| json!({"name": constant.variant, "from": constant.id.name.as_ref(), "value": constant.value})).collect::<Vec<_>>(),
             },
             "retyped": family_slots.len(),
+            "retypedSlots": retyped_slots(analysis, &family_slots),
             "matches": chains.len(),
             "constantsRemoved": !keep_constants,
         });
@@ -1597,6 +1691,57 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         result["time"] = timing.value(analysis);
         Ok(result)
     })
+}
+
+/// The family's slots by name, so a caller sees what the flow pulled in:
+/// `path:line name`, the first thirty, then a count.
+fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
+    const SHOWN: usize = 30;
+    let owner_name = |node: SyntaxNode<'_>, text: &str| {
+        name_before(node, |child| {
+            matches!(child, SyntaxElement::Token(token) if matches!(token.kind(), rue_lexer::TokenKind::LParen | rue_lexer::TokenKind::LBrace))
+        })
+        .map(|(start, end)| text[start as usize..end as usize].to_owned())
+        .unwrap_or_default()
+    };
+    let mut labels = slots
+        .iter()
+        .filter_map(|slot| {
+            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let info = analysis.file(file)?;
+            let tree = info.tree()?;
+            let token = tree.token_at_offset(start)?;
+            let name = token.text();
+            let holder = token.parent();
+            let text = info.text();
+            let label = match (slot, holder.kind()) {
+                (Slot::Ret(..), _) => format!("{name}() result"),
+                (_, SyntaxKind::Param) => {
+                    let function = holder
+                        .parent()
+                        .map(|f| owner_name(f, text))
+                        .unwrap_or_default();
+                    format!("{function}({name})")
+                }
+                (_, SyntaxKind::Field) => {
+                    let owner = holder
+                        .parent()
+                        .map(|f| owner_name(f, text))
+                        .unwrap_or_default();
+                    format!("{owner}.{name}")
+                }
+                _ => format!("let {name}"),
+            };
+            let (line, _) = info.line_col(start);
+            Some(format!("{}:{line} {label}", info.path))
+        })
+        .collect::<Vec<_>>();
+    let more = labels.len().saturating_sub(SHOWN);
+    labels.truncate(SHOWN);
+    if more > 0 {
+        labels.push(format!("and {more} more"));
+    }
+    json!(labels)
 }
 
 /// The parameter slots a call fills, in order, excluding `self`.
