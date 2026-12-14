@@ -3,6 +3,10 @@ load("//:test_defs.bzl", "rue_sh_test")
 
 rue_binary(
     name = "rue-mcp",
+    # The primer the server serves (`primer` tool, rue://primer resource).
+    mapped_srcs = {
+        "//docs:rue-for-agents": "src/rue_for_agents.md",
+    },
     deps = [
         "//crates/rue:rue-driver",
         "//crates/rue-compiler:rue-compiler",
@@ -47,5 +51,22 @@ rue_sh_test(
         "RUE_SPEC_BINARY": "$(exe_target //crates/rue-spec:rue-spec)",
         "RUE_SPEC_CASES": "$(location //crates/rue-spec:cases)/cases",
         "RUE_SPEC_DIR": "$(location //docs:spec-src)",
+    },
+)
+
+python_bootstrap_binary(
+    name = "primer-test-runner",
+    main = "primer_test.py",
+)
+
+# Every code block in the primer compiles and runs, and its tests pass, so
+# the primer cannot drift from the language.
+rue_sh_test(
+    name = "primer-test",
+    test = ":primer-test-runner",
+    env = {
+        "RUE_BINARY": "$(exe_target //crates/rue:rue)",
+        "RUE_STD_PATH": "$(location //std:std)",
+        "RUE_PRIMER": "$(location //docs:rue-for-agents)",
     },
 )
