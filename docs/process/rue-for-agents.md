@@ -11,7 +11,8 @@ server serves this text as its `primer` tool and as the resource
   exhaustive or end with `_`.
 - **No `impl` blocks.** A struct's body holds its fields, then its methods.
   Methods take `self`, `borrow self` or `inout self`; one without `self` is
-  called as `Point.origin()`. No `;` follows an item.
+  called as `Point.origin()`. No `;` follows a `fn`, `struct` or `enum`;
+  a `const` (an import too) ends with one.
 - **Structs move.** Using a moved value is an error. `@copy struct` copies
   (all fields Copy); a `linear struct` must be consumed on every path.
 - **No `&` or `&mut`:** `borrow x: T` reads, `inout x: T` mutates, and the
@@ -23,7 +24,7 @@ server serves this text as its `primer` tool and as the resource
   (`0..3`) and `as` casts. Convert integers with `@intCast(x)`, which takes
   its type from context. Count with `while`, as below.
 - **Types:** `i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`,
-  `bool`; overflow panics. String literals are `str`; `std.strbuf.StrBuf`
+  `bool`; integer overflow panics. String literals are `str`; `std.strbuf.StrBuf`
   grows.
 - **Modules:** `const util = @import("util.rue");` and
   `const std = @import("std");`. Items are private to their directory unless
