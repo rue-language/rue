@@ -58,11 +58,16 @@ The tools are:
 - `error-metadata`: query the complete compiler-owned error inventory.
 - `spec`: query the canonical schema-v1 specification index. With no
   argument it returns a short index (sections with titles and rule counts, and
-  the error codes); `section` (a chapter `4` or a section `4.2`), `specId` and
-  `errorCode` filter it (a rule filter also narrows the errors to those related
-  to the matched rules, and an error code alone selects its related rules), and
-  `full: true` returns the complete index. Every answer is one page of at most
-  about 7 KB; `next.offset` continues it.
+  the error codes); `section` (a chapter `4` or a section `4.2`), `specId`,
+  `errorCode` and `query` (every word in an error's code, name or title, or a
+  rule's id or title, in any case) filter it, and `full: true` returns the
+  complete index. Filters combine: an error code selects its related rules, so
+  with a section it gives the code's rules in that section, and a rule filter
+  narrows the errors to those related to the matched rules. An unknown error
+  code is an error, and an answer nothing matches carries a `note`. Every answer
+  is one page of about 7 KB at most; `next.offset` continues it, and an
+  `offset` without a filter pages the complete index. A single entry larger
+  than the page limit is still returned whole, as a page of its own.
 - `definition`, `references`: where a name is declared and every use of it.
 - `rename`: rename a function, method, field, variant, local, parameter,
   struct, enum or module binding everywhere it is used. Named constants
