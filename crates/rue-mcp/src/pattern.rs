@@ -184,6 +184,23 @@ fn is_atomic(text: &str) -> bool {
     let Ok((tokens, _)) = rue_lexer::Lexer::new(text).tokenize() else {
         return false;
     };
+    // A block or block-like expression at the start reads as a statement
+    // when it begins one, so it is never atomic.
+    if tokens.first().is_some_and(|token| {
+        matches!(
+            token.kind,
+            TokenKind::LBrace
+                | TokenKind::If
+                | TokenKind::Match
+                | TokenKind::Loop
+                | TokenKind::While
+                | TokenKind::Comptime
+                | TokenKind::Checked
+                | TokenKind::Unchecked
+        )
+    }) {
+        return false;
+    }
     let mut depth = 0usize;
     for token in tokens {
         match token.kind {
@@ -585,6 +602,75 @@ fn render(
     instantiate(template, &holes)
 }
 
+/// The kind of the node that contains a whole `start..end` unit: the parent
+/// of the outermost node spanning exactly that range, or of the token when
+/// no node does. `None` when the range is not one syntax unit.
+fn enclosing_kind(
+    tree: &SyntaxTree,
+    start: u32,
+    end: u32,
+) -> Option<rue_parser::syntax::SyntaxKind> {
+    let mut node = tree.covering_node(start..end)?;
+    if node.text_range() != (start..end) {
+        let token = tree.token_at_offset(start)?;
+        return (token.text_range() == (start..end)).then(|| token.parent().kind());
+    }
+    while let Some(parent) = node.parent() {
+        if parent.text_range() != (start..end) {
+            return Some(parent.kind());
+        }
+        node = parent;
+    }
+    None
+}
+
+/// Re-parse each rewritten file and require every replacement to be one
+/// syntax unit in the same kind of enclosing node as the code it replaced,
+/// so a rewrite can never change how the surrounding code parses (a block
+/// that starts a statement splitting `{ 5 } - q` in two, for instance).
+fn check_rewritten_structure(
+    analysis: &crate::semantic::Analysis,
+    edits: &BTreeMap<u32, Vec<TextEdit>>,
+) -> Result<(), Refusal> {
+    for (&file, list) in edits {
+        let info = analysis.file(file).expect("file of an edit");
+        let Some(old_tree) = info.tree() else {
+            continue;
+        };
+        let mut list = list.clone();
+        list.sort_by_key(|edit| edit.start);
+        let text = crate::edits::apply(info.text(), &list)?;
+        let Ok((tokens, interner)) = rue_lexer::Lexer::new(&text).tokenize() else {
+            continue;
+        };
+        let (ast, ..) = rue_parser::Parser::new(tokens, interner).parse_recovered_with_tree(&text);
+        let Some(new_tree) = ast.as_ref().and_then(|ast| ast.syntax.tree()) else {
+            // An unparseable result is reported by the check's diagnostics.
+            continue;
+        };
+        let mut delta: i64 = 0;
+        for edit in &list {
+            let start = (edit.start as i64 + delta) as u32;
+            let end = start + edit.text.len() as u32;
+            delta += edit.text.len() as i64 - (edit.end - edit.start) as i64;
+            if edit.text.trim().is_empty() {
+                continue;
+            }
+            let before = enclosing_kind(old_tree, edit.start, edit.end);
+            let after = enclosing_kind(new_tree, start, end);
+            if before.is_none() || before != after {
+                let (line, column) = info.line_col(edit.start);
+                return Err(Refusal::new(
+                    "bad-rewrite",
+                    "a replacement would not parse as one piece of code in the place of what it replaces; nothing was written",
+                )
+                .with(json!({"path": info.path, "line": line, "column": column, "replacement": short(&edit.text)})));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn path_selected(path: &str, arguments: &Map<String, Value>) -> bool {
     let list = |key: &str| {
         arguments.get(key).and_then(Value::as_array).map(|values| {
@@ -743,6 +829,7 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
                 ),
             });
         }
+        check_rewritten_structure(analysis, &edits)?;
         let changes = edits
             .into_iter()
             .map(|(file, list)| {
