@@ -324,7 +324,9 @@ fn resolution_change(
             origin.entry(key).or_insert((file, offset));
         }
     };
-    for site in before.sites.iter().filter(|site| site.exact) {
+    // A use under another name (an alias) resolves through that alias,
+    // whose own uses are compared; its token never spells the target.
+    for site in before.sites.iter().filter(|site| site.exact && site.named) {
         add(&site.target, site.file, site.start);
     }
     for (target, (file, start, _)) in &before.declaration_names {
@@ -337,7 +339,7 @@ fn resolution_change(
     let positions = after
         .sites
         .iter()
-        .filter(|site| site.exact)
+        .filter(|site| site.exact && site.named)
         .map(|site| (&site.target, site.file, site.start))
         .chain(
             after
