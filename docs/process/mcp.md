@@ -111,28 +111,16 @@ The tools are:
   receiver), passed to a call it cannot follow, or flows into a file it
   cannot edit, and when a value of unknown origin flows into the family. A
   literal that equals no constant (a placeholder default) is such a site
-  until `placeholder` names what it becomes. Literals compare by value
-  (`0x2` equals `2`). The safe form names a new variant (`placeholder:
-  "Unset"`): the non-constant value becomes a variant of its own, as if the
-  family had a constant for it, so comparisons still tell it apart, a
-  chain's final `else` stays as the `_` arm, and nothing changes meaning.
-  It needs every non-constant literal in the family to have one value;
-  with several, each is a site and the reason says to add constants for
-  them. Naming an existing variant maps the literals onto it, which changes
-  meaning where code later tests such a value, so it is refused unless it
-  is sound: a literal the program compares with family values (`m == 0`),
-  any `==`/`!=` between two family values neither of which is a constant
-  (variables, fields, parameters, results), and, when the family includes
-  a struct field, any `==`, `!=` or intrinsic call (`@assert_eq`,
-  `@assert_ne`, and any other) whose operand may be an aggregate (a written type that is not a
-  primitive, a local the compiler resolved to a named type, a struct or
-  array literal, a generic, or anything it cannot type) are sites whose
-  reason says to name a new variant instead, since aggregates compare field
-  by field. The mapping merges the old value into the variant, a change of
-  behaviour by request, and the note says so. When the mapping proceeds, the
-  `behaviour` list names every literal site it mapped (the first twenty,
-  then a count) and says such a value now takes that variant's paths; the
-  refusal's message recommends the new-variant form first. Each constant
+  until `placeholder` names a new variant for it (`placeholder: "Unset"`).
+  Literals compare by value (`0x2` equals `2`). The non-constant value
+  becomes a variant of its own, as if the family had a constant for it, so
+  comparisons still tell it apart, a chain's final `else` stays as the `_`
+  arm, and nothing changes meaning. It needs every non-constant literal in
+  the family to have one value; with several, each is a site and the
+  reason says to add constants for them. Naming an existing variant is
+  refused as `bad-arguments`: merging a value into an existing variant
+  changes behaviour and is not supported. The refusal's message says what
+  to pass. Each constant
   must be a function without parameters whose body is a single integer
   literal: a named `const` is inlined by analysis, so its uses cannot be
   followed. Other refusals: `not-a-family` (fewer than two constants, mixed

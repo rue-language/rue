@@ -1945,11 +1945,11 @@ def introduce_enum_tests(process, directory):
     result = program_call(process, "enum-no-placeholder", "introduce-enum", dict(arguments, root=str(root)))
     rows = [row for rows in result["detail"]["needsDecision"].values() for row in rows]
     assert result["refused"] == "needs-decision" and rows[0][2] == "0" and "placeholder" in rows[0][3], result
-    assert 'Call again with placeholder: "<NewName>" to add a variant' in result["message"], result
-    # The program compares two stored kinds, so mapping 0 onto an existing
-    # variant is refused; a new variant for it keeps behaviour.
+    assert 'Call again with placeholder: "<NewName>", a name that is none of News, Sport, Weather, to add a variant' in result["message"], result
+    # Merging 0 into an existing variant is not supported; a new variant
+    # for it keeps behaviour.
     result = program_call(process, "enum-placeholder-existing", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather", commit=True))
-    assert result["refused"] == "needs-decision" and "name a new variant" in json.dumps(result["detail"]), result
+    assert result["refused"] == "bad-arguments" and "must be a new variant name" in result["message"], result
     result = program_call(process, "enum-placeholder", "introduce-enum", dict(arguments, root=str(root), placeholder="Empty", commit=True))
     assert result["committed"] is True and "Slot { kind: lib.Kind.Empty }" in root.read_text(encoding="utf-8"), result
     assert compile_and_run(process, "enum-placeholder-run", root) == 2
@@ -1998,7 +1998,7 @@ def decision_rows(result):
 
 def introduce_enum_review_tests(process, directory):
     """The review's cases: capture, literal values, tested literals, each
-    needs-decision reason, else handling, the placeholder note's bound."""
+    needs-decision reason, else handling."""
     counter = [0]
 
     def run(source, extra=None, files=None, commit=True):
@@ -2039,8 +2039,8 @@ def introduce_enum_review_tests(process, directory):
     # B3: a literal the program tests for is not a placeholder candidate.
     for test in ["m == 0", "m != 0"]:
         source = K3 + "fn f(m: u64) -> i32 {{ if {} {{ 1 }} else if m == MODE_COST() {{ 2 }} else {{ 3 }} }}\nfn main() -> i32 {{ f(MODE_COST()) }}\n".format(test)
-        root, result = run(source, {"placeholder": "Cost"})
-        assert result.get("refused") == "needs-decision" and "placeholder:" not in result["message"], result
+        root, result = run(source)
+        assert result.get("refused") == "needs-decision", result
         assert any("tells that value apart" in row[3] for row in decision_rows(result)), result
 
     # Each needs-decision reason, as its own site.
@@ -2063,12 +2063,6 @@ def introduce_enum_review_tests(process, directory):
     text = root.read_text(encoding="utf-8")
     assert "        _ => {}," in text and any("without an else" in note for note in result["behaviour"]), text
     assert compile_and_run(process, "enum-review-open", root) == 2
-
-    # The placeholder note names twenty sites, then a count.
-    source = K3 + "struct S { kind: u64 }\nfn main() -> i32 {\n" + "".join("    let s{0} = S {{ kind: 0 }};\n".format(i) for i in range(22)) + "    let t = S { kind: MODE_TIME() };\n    if t.kind == MODE_TIME() { 1 } else { 0 }\n}\n"
-    root, result = run(source, {"placeholder": "Distance"})
-    note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
-    assert note.count("(was 0)") == 20 and "and 2 more" in note, note
 
     # Values that land where the tool cannot retype them are decisions, not
     # failed checks.
@@ -2114,8 +2108,7 @@ PLACEHOLDER_SLOT_CASES = [
 
 
 def introduce_enum_round2_tests(process, directory):
-    """A placeholder mapped onto an existing variant must not change which
-    branch a constant takes; a new variant keeps behaviour. Removal keeps
+    """A placeholder must name a new variant, which keeps behaviour. Removal keeps
     plain comments. An inserted path a binding captures is refused."""
     counter = [0]
 
@@ -2129,7 +2122,7 @@ def introduce_enum_round2_tests(process, directory):
     for index, (functions, call, expected) in enumerate(PLACEHOLDER_SLOT_CASES):
         source = K3 + functions + "fn main() -> i32 {{ {} }}\n".format(call)
         root, result = run(source, {"placeholder": "Cost"})
-        assert result.get("refused") == "needs-decision", (index, result)
+        assert result.get("refused") == "bad-arguments" and "must be a new variant name" in result["message"], (index, result)
         assert root.read_text(encoding="utf-8") == source
         root, result = run(source, {"placeholder": "Unset"})
         assert result.get("committed") is True, (index, result)
@@ -2184,11 +2177,13 @@ AGGREGATE_CASES = [
     (P_STRUCT, "let a = P { mode: MODE_COST(), n: 1 }; let b = P { mode: 0, n: 1 }; @assert_ne(a, b); 0", 0),
     (P_STRUCT, "@assert_ne(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 }); 0", 0),
     (P_STRUCT + "fn f(a: P, b: P) -> i32 { @assert_eq(a, b); 0 }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 101),
+    # Equality inside the standard library.
+    (P_STRUCT, 'let std = @import("std"); let mut xs = std.arraybuf.ArrayBuf(P).new(); xs.push(P { mode: MODE_COST(), n: 1 }); if xs.contains(P { mode: 0, n: 1 }) { 1 } else { 2 }', 2),
 ]
 
 
 def introduce_enum_round3_tests(process, directory):
-    """Aggregate equality guards the existing-variant placeholder; removal
+    """Equality of aggregates keeps working with a new variant; removal
     touches only the constant's own span; every binding form is refused."""
     counter = [0]
 
@@ -2202,16 +2197,10 @@ def introduce_enum_round3_tests(process, directory):
     for index, (items, body, expected) in enumerate(AGGREGATE_CASES):
         source = K3 + items + "fn main() -> i32 {{ {} }}\n".format(body)
         root, result = run(source, {"placeholder": "Cost"})
-        assert result.get("refused") == "needs-decision", (index, result)
-        assert "may contain a struct with a family field" in json.dumps(result["detail"]), (index, result)
+        assert result.get("refused") == "bad-arguments" and "must be a new variant name" in result["message"], (index, result)
         root, result = run(source, {"placeholder": "Unset"})
         assert result.get("committed") is True, (index, result)
         assert compile_and_run(process, "enum-round3-run-{}".format(index), root) == expected, (index, root.read_text(encoding="utf-8"))
-    # Mapping onto an existing variant says it merges values.
-    source = K3 + "struct S { kind: u64 }\nfn main() -> i32 { let s = S { kind: 0 }; let t = S { kind: MODE_TIME() }; if t.kind == MODE_TIME() { 1 } else { 0 } }\n"
-    root, result = run(source, {"placeholder": "Distance"})
-    note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
-    assert "merges their old value into Distance, a change of behaviour by request" in note, note
 
     # Removal takes only the constant's own span.
     layouts = [
