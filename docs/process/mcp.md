@@ -72,8 +72,10 @@ before the request worker is reaped. On non-Unix hosts, Rust's portable process
 API can guarantee termination only of the direct producer; Rue MCP does not
 claim descendant-tree cleanup there.
 
-Tool results contain both `structuredContent` and an equivalent serialized JSON
-text content block for client compatibility. A rejected Rue program is a normal
+A tool result is one compact JSON text content block, with no
+`structuredContent`. The tools declare no output schema, so the structured copy
+is optional in MCP, and clients differ on which of the two copies they pass to
+the model; every client shows text content, so one copy is sent. A rejected Rue program is a normal
 tool result with `success: false` and the diagnostic objects from
 [`--error-format json`](diagnostics.md) preserved. Tool-origin failures use
 `isError: true`; protocol errors use JSON-RPC errors. Closing stdin terminates
