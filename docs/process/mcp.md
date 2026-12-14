@@ -141,7 +141,15 @@ program compiles, `rename` and `change-signature` also refuse as `capture` an
 edit after which a resolved use resolves to a different declaration, or whose
 new name could capture a same-named token with no recorded meaning (a named
 constant's use, a pattern binding, a body no root reaches); an edit that
-breaks compilation is reported by its diagnostics instead. When a root
+breaks compilation is reported by its diagnostics instead. A new field,
+method or variant name is reached only through a receiver or a path, so it
+can never capture a bare identifier; a same-named member access or field
+label with no recorded meaning (in a body no root reaches, say) has a
+receiver type the tools cannot see, and would be captured only if that
+receiver is the renamed member's own type. `rename` refuses such tokens by
+default as `unverified-sites`, with their count under `possibleCaptures`,
+and proceeds with `unverified: "include"` or `"skip"`, still reporting the
+count. When a root
 already fails to analyse, its errors can hide what the edit breaks: the result
 reports `checked: "partial"` (otherwise `"full"`), and a commit is refused as
 `baseline-errors` unless the caller passes `allowUnchecked: true`. A commit of

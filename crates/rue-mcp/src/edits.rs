@@ -425,7 +425,7 @@ fn check_in_overlay(
     changes: &[FileChange],
     edited: &[(PathBuf, String, String)],
     preserve_resolution: bool,
-    introduced: &[Introduced],
+    captures: &[Value],
     probes: &[Probe],
 ) -> Result<(Vec<String>, Value), Refusal> {
     let user_files = analysis
@@ -523,12 +523,12 @@ fn check_in_overlay(
     // A rename or signature change must not change what any other name means:
     // every site resolved before the edit must resolve to the same
     // declaration after it (ADR-0099 Phase 4).
-    if let Some(problem) = unknowable_tokens(analysis, introduced, changes) {
+    if !captures.is_empty() {
         return Err(Refusal::new(
             "capture",
             "the edit binds a name that existing code may already use; nothing was written",
         )
-        .with(problem));
+        .with(capture_detail(captures)));
     }
     let edits_by_path = changes
         .iter()
@@ -662,6 +662,46 @@ fn syntax_errors(path: &str, text: &str) -> Vec<String> {
 pub(crate) struct Introduced {
     pub(crate) name: String,
     pub(crate) scope: Vec<(u32, u32, u32)>,
+    /// A member name (a field, method or variant), reachable only through
+    /// a receiver or a path, never as a bare identifier.
+    pub(crate) member: bool,
+}
+
+/// Whether `token` is written where a member name goes: after `.` or `::`,
+/// or as a field label in a struct literal or pattern.
+fn member_position(
+    tree: &rue_parser::syntax::SyntaxTree,
+    token: &rue_parser::syntax::SyntaxToken<'_>,
+) -> bool {
+    use rue_parser::syntax::SyntaxKind;
+    let after_qualifier = token
+        .full_range()
+        .start
+        .checked_sub(1)
+        .and_then(|offset| tree.token_at_offset(offset))
+        .is_some_and(|previous| {
+            matches!(
+                previous.kind(),
+                rue_lexer::TokenKind::Dot | rue_lexer::TokenKind::ColonColon
+            )
+        });
+    after_qualifier
+        || matches!(
+            token.parent().kind(),
+            SyntaxKind::FieldInit | SyntaxKind::StructPatternField
+        )
+}
+
+/// Same-named tokens a new binding could capture: for a local, parameter
+/// or item, bare tokens in scope; for a member, tokens in member position.
+struct Unknowable {
+    /// Rows for tokens the binding would capture if their meaning is what
+    /// their spelling suggests: refused as capture.
+    captures: Vec<Value>,
+    /// Member-position tokens with no recorded meaning, so whose receiver
+    /// type is not known: a member of a different type cannot capture
+    /// them, but one of the renamed member's own type would.
+    possible: Vec<Value>,
 }
 
 /// Pre-existing tokens spelled like a name the edit binds, inside that
@@ -672,7 +712,7 @@ fn unknowable_tokens(
     analysis: &Analysis,
     introduced: &[Introduced],
     changes: &[FileChange],
-) -> Option<Value> {
+) -> Unknowable {
     let known = analysis
         .sites
         .iter()
@@ -697,7 +737,8 @@ fn unknowable_tokens(
             Some((*file, edits))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut rows = Vec::new();
+    let mut captures = Vec::new();
+    let mut possible = Vec::new();
     for introduced in introduced {
         for &(file, low, high) in &introduced.scope {
             let Some(info) = analysis.file(file) else {
@@ -727,17 +768,30 @@ fn unknowable_tokens(
                 {
                     continue;
                 }
+                // A member name is resolved through its receiver's type, so
+                // it can never capture a bare identifier.
+                let member_token = member_position(tree, &token);
+                if introduced.member && !member_token {
+                    continue;
+                }
                 let (line, column) = info.line_col(range.start);
-                rows.push(json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line).trim()}));
+                let row = json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line).trim()});
+                if introduced.member {
+                    possible.push(row);
+                } else {
+                    captures.push(row);
+                }
             }
         }
     }
-    (!rows.is_empty()).then(|| {
-        json!({
-            "problem": "a token spelled like the new binding has no resolved meaning to compare, so the binding could capture it",
-            "count": rows.len(),
-            "tokens": rows.into_iter().take(10).collect::<Vec<_>>(),
-        })
+    Unknowable { captures, possible }
+}
+
+fn capture_detail(rows: &[Value]) -> Value {
+    json!({
+        "problem": "a token spelled like the new binding has no resolved meaning to compare, so the binding could capture it",
+        "count": rows.len(),
+        "tokens": rows.iter().take(10).collect::<Vec<_>>(),
     })
 }
 
@@ -754,6 +808,9 @@ pub(crate) struct ApplyOptions {
     pub(crate) introduced: Vec<Introduced>,
     /// Inserted text whose resolution across sites is reported.
     pub(crate) probes: Vec<Probe>,
+    /// The caller accepts tokens whose meaning cannot be checked (rename's
+    /// `unverified: include` or `skip`).
+    pub(crate) accept_unverified: bool,
 }
 
 impl ApplyOptions {
@@ -774,6 +831,7 @@ impl ApplyOptions {
             preserve_resolution,
             introduced: Vec::new(),
             probes: Vec::new(),
+            accept_unverified: false,
         }
     }
 }
@@ -793,6 +851,7 @@ pub(crate) fn check_and_apply(
         preserve_resolution,
         introduced,
         probes,
+        accept_unverified,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -851,8 +910,9 @@ pub(crate) fn check_and_apply(
                 .hash(&mut hasher);
         }
         for introduced in &introduced {
-            (&introduced.name, &introduced.scope).hash(&mut hasher);
+            (&introduced.name, &introduced.scope, introduced.member).hash(&mut hasher);
         }
+        accept_unverified.hash(&mut hasher);
         for probe in &probes {
             (
                 probe.file,
@@ -872,6 +932,31 @@ pub(crate) fn check_and_apply(
         }
         hasher.finish()
     };
+    // Tokens a new binding could capture. Member-position tokens of
+    // unknown receiver type are refused by default, like other tokens whose
+    // meaning cannot be checked, and accepted with unverified include/skip.
+    let unknowable = if preserve_resolution {
+        unknowable_tokens(analysis, &introduced, &changes)
+    } else {
+        Unknowable {
+            captures: Vec::new(),
+            possible: Vec::new(),
+        }
+    };
+    if unknowable.captures.is_empty() && !unknowable.possible.is_empty() && !accept_unverified {
+        let count = unknowable.possible.len();
+        return Err(Refusal::new(
+            "unverified-sites",
+            format!(
+                "{count} tokens spelled like the new name are member accesses or field labels whose receiver type is not known (code the compiler does not resolve, such as a body no root reaches); pass unverified: \"include\" or \"skip\" to rename anyway"
+            ),
+        )
+        .with(json!({
+            "possibleCaptures": count,
+            "problem": "a member of the renamed member's own type would capture these if their receiver is that type",
+            "tokens": unknowable.possible.iter().take(10).collect::<Vec<_>>(),
+        })));
+    }
     let reused = commit
         && program
             .last_check
@@ -888,7 +973,7 @@ pub(crate) fn check_and_apply(
             &changes,
             &edited,
             preserve_resolution,
-            &introduced,
+            &unknowable.captures,
             &probes,
         )?
     };
@@ -977,6 +1062,9 @@ pub(crate) fn check_and_apply(
     ];
     if !probed.is_null() {
         outcome.push(("probed", probed));
+    }
+    if !unknowable.possible.is_empty() {
+        outcome.push(("possibleCaptures", json!(unknowable.possible.len())));
     }
     Ok(outcome)
 }
