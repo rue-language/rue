@@ -1260,6 +1260,30 @@ def moved_argument_capture_tests(process, directory):
     assert "refused" not in result and result["newDiagnostics"] == [], result
 
 
+SIGNATURE_SCOPE_SOURCE = """const LEN: i32 = 2;
+
+fn first(comptime n: i32, a: [i32; LEN]) -> i32 {
+    a[0] + n
+}
+
+fn main() -> i32 {
+    first(2, [1, 2])
+}
+"""
+
+
+def parameter_scope_capture_tests(process, directory):
+    """A renamed parameter's scope includes the rest of its signature."""
+    root = write_program(directory, "parameter-scope", {"main.rue": SIGNATURE_SCOPE_SOURCE}) / "main.rue"
+    # `n` -> `LEN` would make the array length read the parameter.
+    result = program_call(process, "parameter-scope-capture", "rename", {
+        "root": str(root), "path": str(root), "line": 3, "column": 19, "newName": "LEN", "commit": True,
+    })
+    assert result["refused"] == "capture", result
+    assert [token["line"] for token in result["detail"]["tokens"]] == [3], result
+    assert root.read_text(encoding="utf-8") == SIGNATURE_SCOPE_SOURCE
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1267,6 +1291,7 @@ def program_tool_tests():
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
         moved_argument_capture_tests(process, directory)
+        parameter_scope_capture_tests(process, directory)
         binding_identity_tests(process, directory)
         enum_rename_tests(process, directory)
         reused_check_dependency_tests(process, directory)

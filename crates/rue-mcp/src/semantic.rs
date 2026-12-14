@@ -2129,13 +2129,31 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         // The new name is a binding in the target's scope: its body for a
         // local or parameter, otherwise any module of the program.
         let scope = match &target {
-            ResolvedUseTarget::Local { body, .. } | ResolvedUseTarget::Param { body, .. } => {
-                analysis
-                    .resolved
-                    .bodies
-                    .get(*body as usize)
-                    .map(|body| vec![(body.file, body.start, body.end)])
-                    .unwrap_or_default()
+            ResolvedUseTarget::Local { body, .. } => analysis
+                .resolved
+                .bodies
+                .get(*body as usize)
+                .map(|body| vec![(body.file, body.start, body.end)])
+                .unwrap_or_default(),
+            // A parameter is visible from its parameter list on: later
+            // parameters' types and the return type can name it too, so its
+            // scope is the whole declaration, as for an added parameter.
+            ResolvedUseTarget::Param { body, .. } => {
+                let body = analysis.resolved.bodies.get(*body as usize);
+                let declaration = body.and_then(|body| {
+                    let owner = body.owner.as_ref()?;
+                    analysis
+                        .resolved
+                        .declarations
+                        .iter()
+                        .find(|declaration| declaration.id == *owner)?
+                        .location
+                });
+                match (declaration, body) {
+                    (Some(location), _) => vec![location],
+                    (None, Some(body)) => vec![(body.file, body.start, body.end)],
+                    (None, None) => Vec::new(),
+                }
             }
             _ => analysis
                 .files
