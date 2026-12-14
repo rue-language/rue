@@ -11,6 +11,8 @@ use rue_compiler::unstable::ResolvedUseTarget;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// One file's edits: its physical path, display path, the text the edits were
@@ -149,15 +151,49 @@ fn common_base(paths: &[PathBuf]) -> Option<PathBuf> {
 /// Write `contents` to `path` through a temporary file in the same directory
 /// and a rename, so a reader never sees a partial file.
 fn write_replacing(path: &Path, contents: &str) -> std::io::Result<()> {
+    prepare_replacement(path, contents.as_bytes())?
+        .persist(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// A temporary file beside `path` holding `contents`, with `path`'s mode
+/// and, where the process may set them, its owner and group: renaming it
+/// over `path` replaces the file without changing its metadata.
+pub(crate) fn prepare_replacement(
+    path: &Path,
+    contents: &[u8],
+) -> std::io::Result<tempfile::NamedTempFile> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::Write::write_all(&mut temporary, contents.as_bytes())?;
+    std::io::Write::write_all(&mut temporary, contents)?;
     temporary.as_file().sync_all()?;
     if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(temporary.path(), metadata.permissions());
+        std::fs::set_permissions(temporary.path(), metadata.permissions())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Only a privileged process may give a file away; otherwise the
+            // owner is already this process's.
+            let _ = std::os::unix::fs::fchown(
+                temporary.as_file(),
+                Some(metadata.uid()),
+                Some(metadata.gid()),
+            );
+        }
     }
-    temporary.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    Ok(temporary)
+}
+
+/// Set by a script, which works on a private copy of the program: an edit
+/// is checked by writing it there and re-analysing the retained program,
+/// not in a fresh overlay. Every editing step of a script commits, and a
+/// refused step ends the script and discards the copy, so a checked edit
+/// is never put back.
+static IN_PLACE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn check_in_place(on: bool) {
+    IN_PLACE.store(on, Ordering::SeqCst);
 }
 
 /// Where `offset` in the original text lands after `edits`, or the edit it
@@ -433,7 +469,7 @@ type Checked = (Vec<String>, Value, Vec<String>);
 /// Mirror the program's own files into a temporary overlay with `edited`
 /// applied, analyse it, and return the diagnostics the edits introduce.
 fn check_in_overlay(
-    program: &Program,
+    program: &mut Program,
     analysis: &Analysis,
     changes: &[FileChange],
     edited: &[(PathBuf, String, String)],
@@ -454,7 +490,6 @@ fn check_in_overlay(
     all.push(root.clone());
     let base = common_base(&all)
         .ok_or_else(|| Refusal::new("io", "no common directory for the program's files"))?;
-    let overlay = tempfile::tempdir().map_err(|error| Refusal::new("io", error.to_string()))?;
     let edited_by_path = edited
         .iter()
         .map(|(physical, _, text)| {
@@ -464,47 +499,75 @@ fn check_in_overlay(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    for (info, canonical) in analysis
-        .files
-        .iter()
-        .filter(|info| !info.is_std)
-        .zip(&user_files)
-    {
-        let relative = canonical.strip_prefix(&base).unwrap_or(canonical);
-        let target = overlay.path().join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
+    // The overlay holds the edited program; `_overlay` keeps it alive.
+    let (_overlay, overlay_dir, check) = if IN_PLACE.load(Ordering::SeqCst) {
+        // A script's private copy: edit it where it is and re-analyse the
+        // retained program, which reuses everything the edit leaves alone.
+        for (physical, _, text) in edited {
+            std::fs::write(physical, text)
                 .map_err(|error| Refusal::new("io", error.to_string()))?;
         }
-        let text = edited_by_path
-            .get(canonical)
-            .copied()
-            .unwrap_or(info.text());
-        let current = std::fs::read_to_string(&target).ok();
-        if current.as_deref() != Some(text) {
-            std::fs::write(&target, text).map_err(|error| Refusal::new("io", error.to_string()))?;
-        }
-    }
-    let overlay_root = overlay
-        .path()
-        .join(root.strip_prefix(&base).unwrap_or(&root));
-    // A program the edit leaves unparseable is the edit's fault: report
-    // the syntax errors of the edited files, with their locations.
-    let check = match open_host(&overlay_root.to_string_lossy()) {
-        Ok(mut host) => analyse(&mut host),
-        Err(refusal) => {
-            let errors = edited
-                .iter()
-                .zip(changes)
-                .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
-                .collect::<Vec<_>>();
-            if !errors.is_empty() {
-                return Ok((errors, Value::Null, Vec::new()));
+        let check = match crate::semantic::reanalyse(program) {
+            Ok(after) => Ok(after),
+            Err(refusal) => {
+                let errors = edited
+                    .iter()
+                    .zip(changes)
+                    .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
+                    .collect::<Vec<_>>();
+                if !errors.is_empty() {
+                    return Ok((errors, Value::Null, Vec::new()));
+                }
+                Err(refusal)
             }
-            Err(refusal)
+        };
+        (None, base.clone(), check)
+    } else {
+        let overlay = tempfile::tempdir().map_err(|error| Refusal::new("io", error.to_string()))?;
+        for (info, canonical) in analysis
+            .files
+            .iter()
+            .filter(|info| !info.is_std)
+            .zip(&user_files)
+        {
+            let relative = canonical.strip_prefix(&base).unwrap_or(canonical);
+            let target = overlay.path().join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| Refusal::new("io", error.to_string()))?;
+            }
+            let text = edited_by_path
+                .get(canonical)
+                .copied()
+                .unwrap_or(info.text());
+            let current = std::fs::read_to_string(&target).ok();
+            if current.as_deref() != Some(text) {
+                std::fs::write(&target, text)
+                    .map_err(|error| Refusal::new("io", error.to_string()))?;
+            }
         }
+        let overlay_root = overlay
+            .path()
+            .join(root.strip_prefix(&base).unwrap_or(&root));
+        // A program the edit leaves unparseable is the edit's fault: report
+        // the syntax errors of the edited files, with their locations.
+        let check = match open_host(&overlay_root.to_string_lossy()) {
+            Ok(mut host) => analyse(&mut host).map(Arc::new),
+            Err(refusal) => {
+                let errors = edited
+                    .iter()
+                    .zip(changes)
+                    .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
+                    .collect::<Vec<_>>();
+                if !errors.is_empty() {
+                    return Ok((errors, Value::Null, Vec::new()));
+                }
+                Err(refusal)
+            }
+        };
+        let overlay_dir = overlay.path().to_path_buf();
+        (Some(overlay), overlay_dir, check)
     };
-    let overlay_dir = overlay.path().to_path_buf();
     let unreached = match &check {
         Ok(after) => touched
             .iter()
@@ -524,7 +587,7 @@ fn check_in_overlay(
         }
     };
     let before = diagnostic_keys(&analysis.rejected);
-    let overlay_prefix = overlay.path().to_string_lossy().into_owned();
+    let overlay_prefix = overlay_dir.to_string_lossy().into_owned();
     let spelling = analysis
         .files
         .iter()
@@ -1095,6 +1158,7 @@ pub(crate) fn check_and_apply(
     changes: Vec<FileChange>,
     options: ApplyOptions,
 ) -> Result<Vec<(&'static str, Value)>, Refusal> {
+    let in_place = IN_PLACE.load(Ordering::SeqCst);
     let ApplyOptions {
         commit,
         full_diff,
@@ -1210,6 +1274,7 @@ pub(crate) fn check_and_apply(
         json!({"count": count, "sites": sites})
     });
     let reused = commit
+        && !in_place
         && program
             .last_check
             .as_ref()
@@ -1237,7 +1302,7 @@ pub(crate) fn check_and_apply(
             &touched,
         )?
     };
-    if !commit {
+    if !commit && !in_place {
         let cached = json!({"probed": probed, "unreached": not_checked});
         program.last_check = Some((key, new_diagnostics.clone(), cached));
     }
@@ -1307,7 +1372,8 @@ pub(crate) fn check_and_apply(
             )
             .with(json!({"unchecked": not_checked, "diff": diffs})));
         }
-        for (physical, original, _) in &edited {
+        // In place, the check already wrote the edits to the script's copy.
+        for (physical, original, _) in edited.iter().filter(|_| !in_place) {
             let current = std::fs::read_to_string(physical)
                 .map_err(|error| Refusal::new("io", error.to_string()))?;
             if current != *original {
@@ -1337,7 +1403,7 @@ pub(crate) fn check_and_apply(
                 "the request was cancelled; nothing was written",
             ));
         }
-        for (physical, _, text) in &edited {
+        for (physical, _, text) in edited.iter().filter(|_| !in_place) {
             write_replacing(physical, text)
                 .map_err(|error| Refusal::new("io", format!("{}: {error}", physical.display())))?;
         }

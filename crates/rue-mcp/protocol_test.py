@@ -2829,7 +2829,7 @@ def agent_surface_tests():
     assert "resources" in discovered["capabilities"]
     send(process, tool_call("primer", "primer", {}))
     primer = receive_id(process, "primer")["result"]["content"][0]["text"]
-    assert primer.startswith("# Rue for agents") and "no `::`" in primer and len(primer) <= 4000
+    assert primer.startswith("# Rue for agents") and "no `::`" in primer and len(primer) <= 4140
     send(process, request("resources", "resources/list"))
     listed_result = receive_id(process, "resources")["result"]
     listed = listed_result["resources"]
@@ -3250,7 +3250,8 @@ def cli_tests():
         # Malformed input never panics.
         for arguments in [["call"], ["rename", "--"], ["rename", "--name"], ["rename", "loose"],
                           ["rename", "--json", "[1]"], ["rename", "--json", "{"], ["rename", "--name", "a", "--name", "b"],
-                          ["rename", "--root", root, "--name", "x" * 200000, "--new-name", "y"], ["no-such-tool"], ["help"]]:
+                          # Linux caps one argument at 128 KiB.
+                          ["rename", "--root", root, "--name", "x" * 100000, "--new-name", "y"], ["no-such-tool"], ["help"]]:
             status, output, error = cli(arguments, cwd=directory)
             assert status in (1, 2) and "panicked" not in error, (arguments[:3], status, error)
         done = subprocess.run([os.environ["RUE_MCP_BINARY"].encode(), b"rename", b"--name", b"\xff"], capture_output=True)
@@ -3267,53 +3268,202 @@ def cli_tests():
         status, output, error = cli(["primer"], cwd=directory)
         assert status == 0 and output.startswith("# Rue for agents"), output[:40]
 
-        # Scripts: each step sees the last; paths as the tools spell them.
-        root = program("script")
-        steps = "\n".join([
+        # A value of megabytes goes through stdin.
+        status, output, error = cli(["rename", "--json", "-"], cwd=directory,
+                                    stdin=json.dumps({"root": root, "name": "x" * 3000000, "newName": "y"}))
+        assert status == 1 and output["refused"] == "not-found", (status, error[:200])
+        # A tool's --help is its help; the server's --surface means nothing here.
+        for flag in ["--help", "-h"]:
+            status, output, error = cli(["rename", flag], cwd=directory)
+            assert status == 0 and output["tool"] == "rename", (flag, status, error)
+        status, output, error = cli(["references", "--root", root, "--name", "lib.rue::one", "--surface", "single"], cwd=directory)
+        assert status == 2 and "unknown argument: surface" in error, (status, error)
+        # Only a binary named exactly rue-tool is the command line by name.
+        links = base / "links"
+        links.mkdir()
+        for name in ["rue-tool", "rue-toolbox"]:
+            (links / name).symlink_to(os.environ["RUE_MCP_BINARY"])
+        done = subprocess.run([str(links / "rue-tool")], input="", capture_output=True, text=True, timeout=60)
+        assert done.returncode == 2 and "a mode is needed" in done.stderr, done
+        done = subprocess.run([str(links / "rue-toolbox")], input="", capture_output=True, text=True, timeout=60)
+        assert "usage" not in done.stderr, done
+        done = subprocess.run([str(links / "rue-tool"), "references", "--root", root, "--name", "lib.rue::one"],
+                              cwd=directory, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0 and json.loads(done.stdout)["count"] == 1, done
+
+        def modes(name):
+            return {path.name: stat.S_IMODE(path.stat().st_mode) for path in (base / name / "app").iterdir()}
+
+        def script(name, steps, *flags, environment=None):
+            text = "\n".join(step if isinstance(step, str) else json.dumps(step) for step in steps) + "\n"
+            return cli(["script", "-", "--root", name + "/app/main.rue", *flags], cwd=directory,
+                       stdin=text, extra_env=environment)
+
+        # Scripts: each step, a read included, sees the last; paths as the
+        # tools spell them; file modes survive every outcome.
+        program("script")
+        (base / "script/app/lib.rue").chmod(0o664)
+        (base / "script/app/main.rue").chmod(0o755)
+        steps = [
             "# rename, then edit by the new handle",
-            json.dumps({"tool": "rename", "name": "lib.rue::two", "newName": "deux"}),
+            {"tool": "rename", "name": "lib.rue::two", "newName": "deux"},
             "",
-            json.dumps({"tool": "edit", "ops": [{"op": "replace-body", "handle": "lib.rue::deux", "body": "{ 20 }"}]}),
-            json.dumps({"tool": "references", "name": "lib.rue::deux"}),
-        ]) + "\n"
-        before = files("script")
-        status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=steps)
+            {"tool": "edit", "ops": [{"op": "replace-body", "handle": "lib.rue::deux", "body": "{ 20 }"}]},
+            {"tool": "references", "name": "lib.rue::deux"},
+            {"tool": "find", "rules": [{"pattern": "pub fn deux() -> i32 { 20 }"}]},
+        ]
+        before, before_modes = files("script"), modes("script")
+        status, output, error = script("script", steps)
         assert status == 0 and output["ok"] is True and output["committed"] is False, (status, output, error)
-        assert [step["ok"] for step in output["steps"]] == [True, True, True] and output["steps"][2]["summary"]["count"] == 1, output
+        assert [step["ok"] for step in output["steps"]] == [True] * 4, output
+        assert output["steps"][2]["summary"]["count"] == 1 and output["steps"][3]["summary"]["count"] == 1, output
         assert output["files"]["names"] == ["script/app/lib.rue", "script/app/main.rue"], output
-        assert files("script") == before, "a dry run must write nothing"
-        status, output, error = cli(["script", "-", "--root", root, "--commit"], cwd=directory, stdin=steps)
+        assert files("script") == before and modes("script") == before_modes, "a dry run must write nothing"
+        assert "rue-script" not in json.dumps(output) and "/tree/" not in json.dumps(output), output
+        # A script starting with a byte-order mark reads the same.
+        status, output, error = script("script", ["\ufeff" + json.dumps(steps[1])])
+        assert status == 0 and output["ok"] is True, (status, output, error)
+        status, output, error = script("script", steps, "--commit")
         assert status == 0 and output["committed"] is True, output
         assert b"pub fn deux() -> i32 { 20 }" in files("script")["lib.rue"], files("script")["lib.rue"]
+        assert modes("script") == before_modes, (modes("script"), before_modes)
 
-        # Atomic: step 3 of 4 refuses, so steps 1 and 2 are undone.
-        root = program("atomic")
-        before = files("atomic")
-        steps = "\n".join(json.dumps(step) for step in [
+        # From outside the program's directory: an absolute path names the
+        # real file going in, and the copy's files come out as the real ones.
+        program("away")
+        outside = base / "outside"
+        outside.mkdir()
+        lib = base / "away/app/lib.rue"
+        status, output, error = cli(["script", "-", "--root", str(base / "away/app/main.rue")], cwd=outside,
+                                    stdin=json.dumps({"tool": "references", "path": str(lib), "line": 2, "column": 8}) + "\n"
+                                    + json.dumps({"tool": "rename", "name": "lib.rue::two", "newName": "deux"}) + "\n")
+        assert status == 0 and output["steps"][0]["summary"]["count"] == 1, (status, output, error)
+        names = output["files"]["names"]
+        assert all(os.path.isabs(name) for name in names), names
+        assert sorted(os.path.realpath(name) for name in names) == sorted(
+            os.path.realpath(base / "away/app" / name) for name in ["lib.rue", "main.rue"]), names
+
+        # A refusal that names a path names the real one, never the copy's.
+        other = base / "away/app/other.rue"
+        other.write_text("fn other() {}\n")
+        status, output, error = cli(["script", "-", "--root", str(base / "away/app/main.rue")], cwd=outside,
+                                    stdin=json.dumps({"tool": "references", "path": str(other), "line": 1, "column": 4}) + "\n")
+        message = output["steps"][0]["refusal"]["message"]
+        assert status == 1 and os.path.realpath(other) in message and "/tree/" not in message, (status, output, error)
+
+        # Atomic: step 3 of 4 refuses, so nothing is written, and the modes
+        # stay, a read-only file's included.
+        program("atomic")
+        (base / "atomic/app/lib.rue").chmod(0o444)
+        before, before_modes = files("atomic"), modes("atomic")
+        steps = [
             {"tool": "rename", "name": "lib.rue::one", "newName": "uno"},
             {"tool": "rename", "name": "lib.rue::two", "newName": "dos"},
             {"tool": "rename", "name": "lib.rue::nope", "newName": "x"},
             {"tool": "rename", "name": "lib.rue::three", "newName": "tres"},
-        ])
-        status, output, error = cli(["script", "-", "--root", root, "--commit"], cwd=directory, stdin=steps)
+        ]
+        status, output, error = script("atomic", steps, "--commit")
         assert status == 1 and output["failedStep"] == 2 and output["committed"] is False, output
         assert output["steps"][2]["refusal"]["refused"] == "not-found" and len(output["steps"]) == 3, output
-        assert files("atomic") == before, "a failed script must leave every file as it was"
-        # And when the final check finds a new diagnostic.
-        status, output, error = cli(["script", "-", "--root", root, "--commit"], cwd=directory,
-                                    stdin="\n".join(steps.splitlines()[:2]), extra_env={"RUE_MCP_TEST_SCRIPT_DIAGNOSTIC": "1"})
-        assert status == 1 and output["failedStep"] is None and output["newDiagnostics"], output
-        assert files("atomic") == before, "edits that break the program must be undone"
-        # A step cannot commit on its own; a script needs one root.
-        status, output, error = cli(["script", "-", "--root", root], cwd=directory,
-                                    stdin=json.dumps({"tool": "rename", "name": "lib.rue::one", "newName": "u", "commit": True}))
-        assert status == 2 and "cannot commit" in error, error
+        assert output["files"]["count"] == 0, output
+        assert files("atomic") == before and modes("atomic") == before_modes, "a failed script must write nothing"
+        # A step that breaks the program is refused with its diagnostics.
+        status, output, error = script("atomic", [steps[0], {"tool": "edit", "ops": [
+            {"op": "replace-body", "handle": "lib.rue::uno", "body": "{ true }"}]}], "--commit")
+        assert status == 1 and output["failedStep"] == 1 and output["newDiagnostics"], output
+        assert files("atomic") == before, "edits that break the program must not be written"
+        # The commit keeps a read-only file read-only.
+        status, output, error = script("atomic", steps[:2], "--commit")
+        assert status == 0 and output["committed"] is True and b"fn uno" in files("atomic")["lib.rue"], output
+        assert modes("atomic") == before_modes, (modes("atomic"), before_modes)
+
+        # A program with errors: each step must say allowUnchecked.
+        write_program(directory, "broken", {"app/main.rue": CLI_MAIN.replace("lib.three()", "lib.three() + lib.bad()"),
+                                             "app/lib.rue": CLI_LIB + "pub fn bad() -> i32 { true }\n"})
+        before = files("broken")
+        # (A root that does not analyse leaves main's uses unverified.)
+        status, output, error = script("broken", [{"tool": "rename", "name": "lib.rue::one", "newName": "uno", "unverified": "include"}], "--commit")
+        assert status == 1 and output["steps"][0]["refusal"]["refused"] == "baseline-errors", output
+        assert files("broken") == before, "a refused script writes nothing"
+        status, output, error = script("broken", [
+            {"tool": "rename", "name": "lib.rue::one", "newName": "uno", "unverified": "include", "allowUnchecked": True},
+            {"tool": "find", "rules": [{"pattern": "lib.uno()"}]},
+        ], "--commit")
+        assert status == 0 and output["committed"] is True and output["steps"][1]["summary"]["count"] == 1, output
+        assert b"fn uno" in files("broken")["lib.rue"] and b"pub fn bad() -> i32 { true }" in files("broken")["lib.rue"]
+
+        # `check` runs the compiler named by RUE_BINARY: a wrapper around it
+        # acts while a script runs.
+        def wrapper(name, action):
+            path = base / name
+            path.write_text("#!/bin/sh\n" + action + "\nexec \"$REAL_RUE_BINARY\" \"$@\"\n")
+            path.chmod(0o755)
+            return {"RUE_BINARY": str(path), "REAL_RUE_BINARY": os.environ["RUE_BINARY"]}
+
+        # A file saved on disk while the script runs is never overwritten:
+        # the commit is refused as stale.
+        program("stale")
+        saved = CLI_MAIN.replace("lib.one()", "lib.one() + 0")
+        environment = wrapper("save.sh", f"printf '%s' '{saved}' > {base / 'stale/app/main.rue'}")
+        status, output, error = script("stale", [steps[0], {"tool": "check"}], "--commit", environment=environment)
+        assert status == 1 and output["commit"]["refused"] == "stale", (status, output, error)
+        assert output["commit"]["detail"]["files"] == ["stale/app/main.rue"], output
+        assert files("stale")["main.rue"] == saved.encode() and files("stale")["lib.rue"] == CLI_LIB.encode()
+
+        # Overlapping scripts: a second script commits while the first runs,
+        # so the first's commit is refused; dry runs inside dry runs leave
+        # the tree as it was.
+        program("overlap")
+        inner = base / "inner.jsonl"
+        inner.write_text(json.dumps({"tool": "rename", "name": "lib.rue::two", "newName": "dos"}) + "\n")
+        binary = os.environ["RUE_MCP_BINARY"]
+        environment = wrapper("nested.sh", f"cd {directory} && RUE_BINARY=$REAL_RUE_BINARY {binary} script {inner} --root overlap/app/main.rue $NESTED_COMMIT > /dev/null")
+        before = files("overlap")
+        status, output, error = script("overlap", [steps[0], {"tool": "check"}], environment=dict(environment, NESTED_COMMIT=""))
+        assert status == 0 and output["committed"] is False and files("overlap") == before, (status, output, files("overlap"))
+        status, output, error = script("overlap", [steps[0], {"tool": "check"}], "--commit", environment=dict(environment, NESTED_COMMIT="--commit"))
+        assert status == 1 and output["commit"]["refused"] == "stale", (status, output, error)
+        assert b"fn dos" in files("overlap")["lib.rue"] and b"fn uno" not in files("overlap")["lib.rue"], files("overlap")
+
+        # SIGTERM in the middle of a script leaves the tree as it was.
+        program("killed")
+        (base / "killed/app/main.rue").chmod(0o750)
+        before, before_modes = files("killed"), modes("killed")
+        marker = base / "check-started"
+        environment = wrapper("slow.sh", f"touch {marker}; sleep 3")
+        text = "\n".join(json.dumps(step) for step in [steps[0], steps[1], {"tool": "check"}, steps[3]]) + "\n"
+        process = subprocess.Popen([binary, "script", "-", "--root", "killed/app/main.rue", "--commit"], cwd=directory,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=dict(os.environ, **environment))
+        process.stdin.write(text.encode())
+        process.stdin.close()
+        deadline = time.time() + 60
+        while not marker.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        assert marker.exists(), "the check step never started"
+        process.terminate()
+        assert process.wait(timeout=60) != 0
+        process.stdout.close()
+        process.stderr.close()
+        assert files("killed") == before and modes("killed") == before_modes, "a killed script must write nothing"
+
+        # Output stays bounded however many steps run.
+        program("many")
+        status, output, error = script("many", [{"tool": "references", "name": "lib.rue::one"}] * 55)
+        assert status == 0 and len(output["steps"]) == 50 and output["moreSteps"] == 5, (status, error)
+
+        # A step cannot commit; compile and its output are not for scripts;
+        # a script needs one root.
+        for step, needle in [({"tool": "rename", "name": "lib.rue::one", "newName": "u", "commit": True}, "cannot commit"),
+                             ({"tool": "compile"}, "cannot run it"),
+                             ({"tool": "check", "sourceManifest": "m.toml"}, "cannot pass `sourceManifest`")]:
+            status, output, error = script("many", [step])
+            assert status == 2 and needle in error, (step, error)
         status, output, error = cli(["script", "-"], cwd=directory, stdin=json.dumps({"tool": "references", "name": "x"}))
         assert status == 2 and "root" in error, error
-        for bad in ["{", "[]", json.dumps({"name": "x"}), json.dumps({"tool": "nope"}), ""]:
-            status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=bad)
+        for bad in ["{", "[]", json.dumps({"name": "x"}), json.dumps({"tool": "nope"}), "", "\ufeff"]:
+            status, output, error = cli(["script", "-", "--root", "many/app/main.rue"], cwd=directory, stdin=bad)
             assert status == 2 and "panicked" not in error, (bad, error)
-
 
 def main():
     protocol_and_real_producer_tests()

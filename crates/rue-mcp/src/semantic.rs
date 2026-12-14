@@ -1969,6 +1969,54 @@ pub(crate) fn with_program<T>(
     work(program, &analysis, timing)
 }
 
+/// Re-observe `program`'s files and analyse them as they are now, keeping
+/// the result as its current analysis (a script's in-place check).
+pub(crate) fn reanalyse(program: &mut Program) -> Result<Arc<Analysis>, Refusal> {
+    program.host.reobserve().map_err(load_refusal)?;
+    let revision = program
+        .host
+        .syntax()
+        .map(|syntax| syntax.source_revision().clone());
+    let mut analysis = analyse(&mut program.host)?;
+    analysis.revision = revision;
+    let analysis = Arc::new(analysis);
+    program.analysis = Some(analysis.clone());
+    Ok(analysis)
+}
+
+/// The files the program at `root` reads, the root included, as absolute
+/// paths: found by loading its sources, without analysing them. The
+/// standard library is acquired only by analysis, so it is not listed.
+pub(crate) fn program_sources(root: &str) -> Result<Vec<PathBuf>, Refusal> {
+    let host = open_host(root)?;
+    let root_path = std::fs::canonicalize(host.root_path())
+        .map_err(|error| Refusal::new("io", format!("{root}: {error}")))?;
+    let root_dir = root_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let syntax = host
+        .syntax()
+        .ok_or_else(|| Refusal::new("not-parsed", "no published syntax for the program"))?;
+    let mut sources = vec![root_path];
+    for module in syntax.modules() {
+        let physical = PathBuf::from(module.path());
+        let physical = if physical.is_absolute() {
+            physical
+        } else if root_dir.join(&physical).exists() {
+            root_dir.join(&physical)
+        } else {
+            host.resolve_path(&physical)
+        };
+        if let Ok(canonical) = std::fs::canonicalize(&physical)
+            && !sources.contains(&canonical)
+        {
+            sources.push(canonical);
+        }
+    }
+    Ok(sources)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
     started: Instant,

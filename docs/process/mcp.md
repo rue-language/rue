@@ -275,27 +275,48 @@ behaves like `rue-tool <mode> ...`.
   and 2 for a usage error or an invalid argument, with the message on
   stderr, the same message an MCP client gets.
 - `rue-tool script [FILE|-] [--root R] [--commit]` runs a JSON Lines
-  script, one `{"tool": ..., ...arguments}` per line (blank lines and `#`
-  lines are skipped), in one process, so the analysis stays warm across
-  steps. Every step works on one program (`--root`, or `root` in each
-  step) and sees the previous steps' edits. A step may not pass `commit`:
-  the script commits as a whole. It is atomic by snapshot and restore:
-  before the first step the tool keeps the bytes of every editable file of
-  the program, each editing step writes its edits so the next step sees
-  them, and unless every step succeeds, the final program has no
-  diagnostic it did not have before, and `--commit` was given, every file
-  is written back byte for byte. A panic (the build aborts on panic) and
-  SIGINT or SIGTERM (checked between steps) also restore. Files are only
-  ever written through a temporary file and a rename, but a reader
-  watching the files while a script runs can see a step's edits before
-  they are undone. The result lists each step (`{step, line, tool, ok,
-  summary | refusal}`, the first fifty), `failedStep`, the files changed
-  (fifty named, then a count), `newDiagnostics` (twenty, then a count),
-  every step's `behaviour` notes with any behaviour change first and
-  `behaviourChanged`, and `time`. Exit status 0 when it succeeded (a dry
-  run included), 1 when a step failed or the edits broke the program.
-- `rue-tool tools`, `rue-tool help <tool>` and `rue-tool primer` print the
-  tool list, a tool's full description and schema, and the primer.
+  script, one `{"tool": ..., ...arguments}` per line (blank lines, `#`
+  lines and a leading byte-order mark are skipped), in one process. Every
+  step works on one program (`--root`, or `root` in each step). A step may
+  not pass `commit`: the script commits as a whole.
+
+  A script never writes the real tree before its commit. It first copies
+  the program's sources into a private directory, laid out as they are
+  around the working directory, and runs every step there, so paths are
+  spelled as in the real tree and each step, a read included, sees the
+  previous steps' edits. Each editing step commits to the copy after its
+  own check, which re-analyses the copy with the retained analysis
+  instead of a fresh one; since every step's check compares the
+  diagnostics with the state before it, a script whose steps all pass
+  ends with no diagnostic the program did not start with, and there is no
+  separate final check. A dry run, a failed step, an interrupt, a kill or
+  a panic leave the real tree untouched (a kill or a panic can leave the
+  copy in the temporary directory). With `--commit`, after every step
+  succeeds, the files the script changed are written once: refused as
+  `stale`, writing nothing, if any source differs on disk from what the
+  script copied (so a concurrent save, or another script's commit, is
+  never overwritten), and otherwise prepared as temporary files beside
+  their targets, with their mode and, where the process may set them,
+  owner and group, checked for staleness again, and then renamed into
+  place. Each file is replaced whole; the set is not atomic, so a kill
+  between two renames leaves the earlier files written and the later ones
+  not. Files the script did not change are never written.
+
+  A script runs every tool except `compile`, which writes a binary outside
+  the program, and refuses the arguments `sourceManifest` and `output`.
+  `check` runs the compiler on the copy.
+
+  The result lists each step (`{step, line, tool, ok, ms, summary |
+  refusal}`, the first fifty, then `moreSteps`), `failedStep`, the files
+  the script changes (fifty named, then a count; none when a step failed),
+  the failing step's `newDiagnostics` (twenty, then a count), every step's
+  `behaviour` notes with any behaviour change first and
+  `behaviourChanged`, a refused commit's reason under `commit`, and
+  `time`. Exit status 0 when it succeeded (a dry run included), 1 when a
+  step failed or the commit was refused.
+- `rue-tool tools`, `rue-tool help <tool>` (or `rue-tool <tool> --help`)
+  and `rue-tool primer` print the tool list, a tool's full description and
+  schema, and the primer.
 
 A three-step script on examples/harbor, run from the repository root:
 
@@ -320,9 +341,10 @@ for name in path_weight edge_weight shortest; do
 done
 ```
 
-The script form is the faster one for many edits (one analysis, one
-process) and the only one that undoes earlier edits when a later one
-fails.
+The script form is the faster one for many edits (one retained
+analysis, one process; three renames on examples/caldera take 21 s as a
+script against 28 s as three calls) and the only one that writes nothing
+when a later edit fails.
 
 ## Program-aware tools
 
