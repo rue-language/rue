@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Black-box MCP stdio tests against real and controllable Rue producers."""
 
+import itertools
 import json
 import os
 import pathlib
@@ -587,9 +588,18 @@ fn main() -> i32 {
 UTIL_RUE = "pub fn helper() -> i32 { 2 }\n"
 
 
+HANDLE_CALLS = itertools.count()
+
+
 def handle_call(process, name, arguments):
-    send(process, tool_call(name, name, arguments))
-    response = receive_id(process, name, timeout=60)
+    # A fresh id per call: the server writes a response before it releases the
+    # request's id, so reusing the id at once can race into "duplicate
+    # in-flight request id" on a slow machine.
+    request_id = "{}-{}".format(name, next(HANDLE_CALLS))
+    send(process, tool_call(request_id, name, arguments))
+    response = receive_id(process, request_id, timeout=60)
+    if "result" not in response:
+        raise AssertionError("{} returned no result: {!r}".format(name, response))
     result = response["result"]
     structured = result["structuredContent"]
     # The receipt leads the text: key order is part of the contract.
