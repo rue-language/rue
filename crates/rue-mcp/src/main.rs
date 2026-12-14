@@ -769,7 +769,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Replace integer kind constants with an enum by introduce-enum. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
 
 fn discover_result() -> Value {
     json!({

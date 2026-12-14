@@ -979,6 +979,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut literal_matches = 0usize;
         let mut placeholder_sites = Vec::new();
+        let mut unmatched_literals = 0usize;
         let family_slots = flow
             .index
             .keys()
@@ -1086,6 +1087,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                                 Some(variant.clone())
                             }
                             None => {
+                                unmatched_literals += 1;
                                 decisions.push(Decision {
                                     file,
                                     start,
@@ -1207,11 +1209,26 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
             let count = decisions.len();
             let (sites, _, more) = grouped_decisions(analysis, &decisions, 50);
-            return Err(Refusal::new(
-                "needs-decision",
-                format!("{count} sites use the constants' values as numbers or feed other values into them; Rue has no enum-integer conversion, so nothing was changed"),
-            )
-            .with(json!({"needsDecision": sites, "count": count, "more": more})));
+            let variants = constants
+                .iter()
+                .map(|constant| constant.variant.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let others = count - unmatched_literals;
+            // Say exactly what the next call needs.
+            let message = match (unmatched_literals, others) {
+                (literals, 0) => format!(
+                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<Variant>\", one of {variants}, to map them to that variant; the result's behaviour lists each site"
+                ),
+                (0, others) => format!(
+                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; nothing was changed. Change those sites first"
+                ),
+                (literals, others) => format!(
+                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<Variant>\", one of {variants}, for them. Nothing was changed"
+                ),
+            };
+            return Err(Refusal::new("needs-decision", message)
+                .with(json!({"needsDecision": sites, "count": count, "more": more})));
         }
 
         // --- Matches -----------------------------------------------------
@@ -1343,20 +1360,27 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "{literal_matches} integer literals that equal a constant's value became that variant"
             ));
         }
+        // The one change of meaning the tool makes: name every site.
         if !placeholder_sites.is_empty() {
-            let (line, column, path) = placeholder_sites
-                .first()
-                .and_then(|(file, start, ..)| {
+            const NAMED: usize = 20;
+            let variant = placeholder_variant.clone().unwrap_or_default();
+            let mut named = placeholder_sites
+                .iter()
+                .take(NAMED)
+                .filter_map(|(file, start, _, value)| {
                     analysis.file(*file).map(|info| {
                         let (line, column) = info.line_col(*start);
-                        (line, column, info.path.clone())
+                        format!("{}:{line}:{column} (was {value})", info.path)
                     })
                 })
-                .unwrap_or_default();
+                .collect::<Vec<_>>()
+                .join(", ");
+            if placeholder_sites.len() > NAMED {
+                named.push_str(&format!(" and {} more", placeholder_sites.len() - NAMED));
+            }
             behaviour.push(format!(
-                "{} literals that match no constant (first at {path}:{line}:{column}) became the placeholder {}; code that tested such a value against the constants now sees that variant instead",
-                placeholder_sites.len(),
-                placeholder_variant.clone().unwrap_or_default()
+                "placeholder: {} literals that equal no constant became {variant}: {named}. Such a value used to match none of the constants; it now takes {variant}'s paths (its match arm, and == tests against {variant} are true)",
+                placeholder_sites.len()
             ));
         }
         if fallbacks > 0 {

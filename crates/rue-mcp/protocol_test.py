@@ -1945,8 +1945,11 @@ def introduce_enum_tests(process, directory):
     result = program_call(process, "enum-no-placeholder", "introduce-enum", dict(arguments, root=str(root)))
     rows = [row for rows in result["detail"]["needsDecision"].values() for row in rows]
     assert result["refused"] == "needs-decision" and rows[0][2] == "0" and "placeholder" in rows[0][3], result
+    assert 'Call again with placeholder: "<Variant>", one of News, Sport, Weather' in result["message"], result
     result = program_call(process, "enum-placeholder", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather", commit=True))
-    assert result["committed"] is True and any("placeholder Weather" in note for note in result["behaviour"]), result
+    note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
+    assert result["committed"] is True and "became Weather" in note and "main.rue:6:30 (was 0)" in note, note
+    assert "it now takes Weather's paths" in note, note
     assert "Slot { kind: lib.Kind.Weather }" in root.read_text(encoding="utf-8")
     assert compile_and_run(process, "enum-placeholder-run", root) == 2
 
