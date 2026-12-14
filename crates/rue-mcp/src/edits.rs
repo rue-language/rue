@@ -1046,6 +1046,9 @@ pub(crate) struct ApplyOptions {
     /// Commit even though the program already had errors, so that the
     /// check covered only part of it.
     pub(crate) allow_unchecked: bool,
+    /// Commit although edited functions no root reaches were not
+    /// type-checked (`edit` only).
+    pub(crate) allow_unreached: bool,
     /// Refuse an edit that changes what an existing name refers to.
     pub(crate) preserve_resolution: bool,
     /// Names the edit binds, checked for capture of unresolved tokens.
@@ -1073,6 +1076,7 @@ impl ApplyOptions {
             commit: flag("commit"),
             full_diff: flag("diff"),
             allow_unchecked: flag("allowUnchecked"),
+            allow_unreached: flag("allowUnreached"),
             preserve_resolution,
             introduced: Vec::new(),
             probes: Vec::new(),
@@ -1093,6 +1097,7 @@ pub(crate) fn check_and_apply(
         commit,
         full_diff,
         allow_unchecked,
+        allow_unreached,
         preserve_resolution,
         introduced,
         probes,
@@ -1239,14 +1244,30 @@ pub(crate) fn check_and_apply(
     } else {
         "partial"
     };
+    let mut partial_because = Vec::new();
+    if !analysis.rejected.is_empty() {
+        partial_because.push("baseline-errors");
+    }
+    if !not_checked.is_empty() {
+        partial_because.push("unreached");
+    }
     let mut committed = false;
     if commit {
         if !analysis.rejected.is_empty() && !allow_unchecked {
+            let unreached_note = if not_checked.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; edited functions no root reaches are also not type-checked ({}), which needs allowUnreached: true as well",
+                    not_checked.join(", ")
+                )
+            };
             return Err(Refusal::new(
                 "baseline-errors",
-                "the program already has errors, so the check could not cover all of it; fix them or pass allowUnchecked: true; nothing was written",
+                format!("the program already has errors, so the check could not cover all of it; fix them or pass allowUnchecked: true{unreached_note}; nothing was written"),
             )
             .with(with_possible(json!({
+                "unchecked": not_checked,
                 "rejected": analysis.rejected.iter().map(|(roots, errors)| json!({"roots": roots, "errors": errors})).collect::<Vec<_>>(),
                 "newDiagnostics": new_diagnostics.iter().take(SHOWN_DIAGNOSTICS).collect::<Vec<_>>(),
                 "moreDiagnostics": new_diagnostics.len().saturating_sub(SHOWN_DIAGNOSTICS),
@@ -1273,17 +1294,10 @@ pub(crate) fn check_and_apply(
                 &possible,
             )));
         }
-        if !not_checked.is_empty() && !allow_unchecked {
+        if !not_checked.is_empty() && !allow_unreached {
             return Err(Refusal::new(
-                "unchecked",
-                "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnchecked: true to write them anyway",
-            )
-            .with(json!({"unchecked": not_checked, "diff": diffs})));
-        }
-        if !not_checked.is_empty() && !allow_unchecked {
-            return Err(Refusal::new(
-                "unchecked",
-                "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnchecked: true to write them anyway",
+                "unreached",
+                "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnreached: true to write them anyway",
             )
             .with(json!({"unchecked": not_checked, "diff": diffs})));
         }
@@ -1360,6 +1374,9 @@ pub(crate) fn check_and_apply(
     }
     if !not_checked.is_empty() {
         outcome.push(("unchecked", json!(not_checked)));
+    }
+    if checked == "partial" {
+        outcome.push(("partialBecause", json!(partial_because)));
     }
     Ok(outcome)
 }

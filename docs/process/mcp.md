@@ -366,13 +366,19 @@ check carries the same receipt in `detail`.
 The compiler type-checks only functions a root reaches (`main`, exports,
 tests), so an inserted or edited function nothing calls would pass unchecked.
 `edit` lists those in `unchecked` and reports `checked: "partial"` (otherwise
-`"full"`). `allowUnchecked: true` means what it means for `rename`: commit
-although the check could not cover everything, whether because the program
-already has errors (`baseline-errors`) or because edited functions are not
-reached (`unchecked`, with their handles in `detail`). Declarations that live
-outside the root's directory or in the standard library are never edited
-(`outside-project`), and a file that changed since the analysis is `stale`.
-Declarations the locator cannot place are `no-declaration-site`. Inserted text keeps the file's line ending and tab
+`"full"`); every partial result carries `partialBecause`, a list of
+`baseline-errors` (a root already fails to analyse) and `unreached`. The two
+causes have separate flags. `allowUnchecked: true` means what it means for
+`rename` and lifts only `baseline-errors`; `allowUnreached: true` lifts only
+`unreached`, the refusal for edited functions no root reaches (their handles
+are in `detail.unchecked`). A `baseline-errors` refusal names the unreached
+handles too, so unreached code is never committed without `allowUnreached`.
+Declarations in files outside the root's directory are never edited
+(`outside-project`, and a name prefers the program's own declarations over
+them); the standard library is `standard-library`. A file that changed since
+the analysis is `stale`, and declarations the locator cannot place are
+`no-declaration-site`. A type whose only change is inside its methods has no
+row of its own in `changes`. Inserted text keeps the file's line ending and tab
 indentation, and a snippet ending in a `//` comment is put on its own line.
 Module arguments match whole path components. `Type.name` selects a field and
 `Type::name` a method, so a field and a method may share a name; variants take
