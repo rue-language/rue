@@ -1421,6 +1421,16 @@ pub(crate) fn select_by_name(
     name: &str,
     analysis: &Analysis,
 ) -> Result<ResolvedUseTarget, Refusal> {
+    select_name(name, analysis, true)
+}
+
+/// `suggest` probes the other spelling once; the probe itself must not
+/// suggest, or `a.b` and `a::b` would retry each other forever.
+fn select_name(
+    name: &str,
+    analysis: &Analysis,
+    suggest: bool,
+) -> Result<ResolvedUseTarget, Refusal> {
     let (module, rest) = match name.rsplit_once(".rue::") {
         Some((module, rest)) => (Some(format!("{module}.rue")), rest),
         None => (None, name),
@@ -1519,8 +1529,9 @@ pub(crate) fn select_by_name(
                 (None, _) => None,
             };
             let mut refusal = Refusal::new("not-found", format!("no declaration named `{name}`"));
-            if let Some(other) = other
-                && select_by_name(&other, analysis).is_ok()
+            if suggest
+                && let Some(other) = other
+                && select_name(&other, analysis, false).is_ok()
             {
                 refusal = refusal.with(json!({
                     "didYouMean": other,

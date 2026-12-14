@@ -6,6 +6,7 @@
 //! queries execute `rue-spec --machine-index`; and explanations project the
 //! compiler-owned `rue-error` records directly.
 
+mod cli;
 mod edits;
 mod pattern;
 mod semantic;
@@ -126,6 +127,12 @@ enum IncomingMessage {
 }
 
 fn main() {
+    // `rue-tool call|script|tools|help|primer`, or `rue-mcp <mode>`; with no
+    // mode this is the MCP server.
+    if let Some(status) = cli::run(env::args_os().collect()) {
+        let _ = io::stdout().flush();
+        std::process::exit(status);
+    }
     let output: Output = Arc::new(Mutex::new(Box::new(io::stdout())));
     let requests: Requests = Arc::new(Mutex::new(HashMap::new()));
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -769,7 +776,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. Wrap a primitive in a named type: introduce-newtype. To find or change declarations use outline, show and edit by handle, not file reads. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. Wrap a primitive in a named type: introduce-newtype. To find or change declarations use outline, show and edit by handle, not file reads. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references, not a scripted search; batch edits with rue-tool script. help {tool} documents a tool.";
 
 fn discover_result() -> Value {
     json!({
@@ -793,7 +800,8 @@ const PRIMER_URI: &str = "rue://primer";
 fn single_surface() -> bool {
     static SINGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SINGLE.get_or_init(|| {
-        let arguments = env::args().collect::<Vec<_>>();
+        // `args_os`: a non-UTF-8 argument must not panic.
+        let arguments = env::args_os().collect::<Vec<_>>();
         arguments
             .windows(2)
             .any(|pair| pair[0] == "--surface" && pair[1] == "single")
