@@ -124,8 +124,12 @@ as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse when any unverified site
 exists; `rename` alone accepts `unverified: "include"` (rename them too) or
 `"skip"` (leave them). A token that reaches the declaration under another
-name, such as a call through an alias or a named constant inlined at its use,
-is reported as `throughOtherNames` and is never renamed.
+name, such as a call through an alias, a named constant inlined at its use, or
+a variant qualified through an alias (`const Shape = geo.Shape;` then
+`Shape.Box`), is reported as `throughOtherNames` and is never renamed. Only a
+direct alias is recognised: a variant reached through a re-exported alias
+(`mid.Shape.Dot`) or an alias of an alias is still taken as a direct use, and a
+rename that would rewrite it is refused.
 
 Edits are checked before anything is written. A dry run (the default) applies
 them to a private copy of the program's own files, analyses the executable and
@@ -153,10 +157,12 @@ capture the same token sequence. A match inside another match's hole capture is
 rewritten inside that capture. A capture or replacement that is not atomic (or
 that starts with a block) is parenthesised when an operator or postfix next to
 it could bind into it. Every replacement is re-parsed and must stay one piece
-of code in the place of what it replaces, or the rewrite is refused as
-`bad-rewrite`. `paths` limits `find` and `rewrite` to files whose path ends
+of code in the place of what it replaces, in the same role (a statement stays
+a statement, a block's value stays its value), or the rewrite is refused as
+`bad-rewrite`; an empty replacement may only delete a whole statement or
+item. `paths` limits `find` and `rewrite` to files whose path ends
 with one of the given paths, and `exclude` skips such files; both compare
-whole path components (`model.rue` selects `src/model.rue`, never
+whole path components, relative or absolute (`model.rue` selects `src/model.rue`, never
 `src/bigmodel.rue`). An entry that matches no file of the program, an empty
 entry, and an empty `paths` list are refused.
 
