@@ -998,14 +998,10 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         }
         // Merging a non-constant value into an existing variant changes what
         // the program does wherever it told the two apart.
-        if let Some(name) = placeholder.as_ref().filter(|_| new_variant.is_none()) {
-            return Err(Refusal::new(
-                "bad-arguments",
-                format!(
-                    "placeholder must be a new variant name, and `{name}` is already one: merging a value into an existing variant changes behaviour and is not supported yet; pass a new name such as \"Unset\""
-                ),
-            ));
-        }
+        // A placeholder naming an existing variant is an openly requested
+        // behaviour change: the value is merged into that variant. The tool
+        // does not try to prove the merge harmless.
+        let merged_variant = placeholder.clone().filter(|_| new_variant.is_none());
         let home = constants[0].file;
         let home_info = analysis.file(home).expect("file of a constant");
         let home_module = analysis
@@ -1221,6 +1217,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         // Inserted references: a variant path (its index) or a type.
         let mut inserted: HashMap<(u32, u32, u32), Option<usize>> = HashMap::new();
         let mut unmatched_literals = 0usize;
+        let mut merged_sites: Vec<(u32, u32, u32, String)> = Vec::new();
         let family_slots = flow
             .index
             .keys()
@@ -1366,13 +1363,17 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             });
                             None
                         }
+                        None if merged_variant.is_some() => {
+                            merged_sites.push((file, start, end, value.clone()));
+                            merged_variant.clone()
+                        }
                         None => {
                             unmatched_literals += 1;
                             decisions.push(Decision {
                                 file,
                                 start,
                                 end,
-                                reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name for it"),
+                                reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name, or an existing variant to merge it into"),
                             });
                             None
                         }
@@ -1543,13 +1544,13 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             // Say exactly what the next call needs.
             let message = match (unmatched_literals, others) {
                 (literals, 0) => format!(
-                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<NewName>\", a name that is none of {variants}, to add a variant for that value; behaviour does not change"
+                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Choose: (1) placeholder: \"<NewName>\" (none of {variants}) adds a variant and keeps behaviour; (2) placeholder: \"<ExistingVariant>\" merges the value into that variant, a behaviour change; (3) or edit those literals to the intended constant and call again"
                 ),
                 (0, others) => format!(
                     "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; nothing was changed. Change those sites first"
                 ),
                 (literals, others) => format!(
-                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<NewName>\", a name that is none of {variants}, for a new variant. Nothing was changed"
+                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<NewName>\", a name that is none of {variants}, for a new variant (or an existing variant to merge into, a behaviour change). Nothing was changed"
                 ),
             };
             return Err(Refusal::new("needs-decision", message)
@@ -1803,6 +1804,36 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
 
         let mut behaviour = Vec::new();
+        // First, so it cannot be missed.
+        if let Some(variant) = merged_variant.as_ref().filter(|_| !merged_sites.is_empty()) {
+            const NAMED: usize = 20;
+            let values = merged_sites
+                .iter()
+                .map(|(.., value)| value.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut named = merged_sites
+                .iter()
+                .take(NAMED)
+                .filter_map(|(file, start, end, _)| {
+                    analysis.file(*file).map(|info| {
+                        let (line, column) = info.line_col(*start);
+                        let written = &info.text()[*start as usize..*end as usize];
+                        format!("{}:{line}:{column} (`{written}`)", info.path)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if merged_sites.len() > NAMED {
+                named.push_str(&format!(" and {} more", merged_sites.len() - NAMED));
+            }
+            behaviour.push(format!(
+                "BEHAVIOUR CHANGE (requested): the value {values} is merged into {enum_name}.{variant} at {} sites: {named}. Code can no longer tell them apart, including comparisons and equality of values that contain it; this is the same as rewriting those literals to the constant before converting. The tool does not check that the merge is harmless",
+                merged_sites.len()
+            ));
+        }
         if literal_matches > 0 {
             behaviour.push(format!(
                 "{literal_matches} integer literals that equal a constant's value became that variant"
@@ -1871,6 +1902,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             },
             "retyped": family_slots.len(),
             "retypedSlots": retyped_slots(analysis, &family_slots),
+            "behaviourChanged": !merged_sites.is_empty(),
             "matches": chains.len(),
             "constantsRemoved": !keep_constants,
         });
