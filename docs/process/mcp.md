@@ -61,10 +61,12 @@ The tools are:
   the error codes); `section` (a chapter `4` or a section `4.2`), `specId`,
   `errorCode` and `query` (every word in an error's code, name or title, or a
   rule's id or title, in any case) filter it, and `full: true` returns the
-  complete index. Filters combine: an error code selects its related rules, so
-  with a section it gives the code's rules in that section, and a rule filter
-  narrows the errors to those related to the matched rules. An unknown error
-  code is an error, and an answer nothing matches carries a `note`. Every answer
+  complete index. Filters combine: an error code, or a query that matches an
+  error, selects the error's related rules (a query also selects rules by
+  title), so with a section it gives those rules in that section, and a rule
+  filter narrows the errors to those related to the matched rules. An unknown
+  error code is an error, a query of only whitespace is an invalid argument,
+  and an answer nothing matches, or an offset past its end, carries a `note`. Every answer
   is one page of about 7 KB at most; `next.offset` continues it, and an
   `offset` without a filter pages the complete index. A single entry larger
   than the page limit is still returned whole, as a page of its own.
