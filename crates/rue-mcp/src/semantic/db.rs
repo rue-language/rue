@@ -151,7 +151,7 @@ impl Catalog {
                 end: range.end,
                 extent: extent_start(node),
                 parent,
-                std: info.is_std,
+                std: !info.editable,
             });
             let (member_kind, member_label) = match declaration.id.kind {
                 "struct" => (SyntaxKind::Field, "field"),
@@ -189,7 +189,7 @@ impl Catalog {
                     end: member_range.end,
                     extent: extent_start(member),
                     parent: Some((range.start, range.end)),
-                    std: info.is_std,
+                    std: !info.editable,
                 });
             }
         }
@@ -258,7 +258,7 @@ impl Catalog {
             .map(|index| &self.decls[*index])
             .ok_or_else(|| {
                 Refusal::new(
-                    "no-source",
+                    "no-declaration-site",
                     format!("`{handle}` has no declaration text the tools can address"),
                 )
             })
@@ -638,6 +638,12 @@ fn module_matches(info: &FileInfo, wanted: &str) -> bool {
 pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let module = arguments.get("module").and_then(Value::as_str);
+    if module.is_some_and(str::is_empty) {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "module must be a non-empty path",
+        ));
+    }
     let references = arguments
         .get("references")
         .and_then(Value::as_bool)
@@ -651,6 +657,18 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
         .and_then(Value::as_u64)
         .map_or(OUTLINE_LIMIT, |limit| limit as usize);
     with_program(root, |_, analysis, timing| {
+        // A module that selects no file is a mistake, not an empty outline.
+        if let Some(wanted) = module
+            && !analysis
+                .files
+                .iter()
+                .any(|info| (include_std || info.editable) && module_matches(info, wanted))
+        {
+            return Err(Refusal::new(
+                "no-such-path",
+                format!("module `{wanted}` matches no file of the program"),
+            ));
+        }
         let catalog = Catalog::build(analysis);
         let mut uses: HashMap<&ResolvedUseTarget, usize> = HashMap::new();
         if references {
@@ -763,14 +781,15 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
                     "the declaration is in the standard library; pass includeStd: true to read it",
                 ));
             }
-            let info = analysis
-                .file(decl.file)
-                .ok_or_else(|| Refusal::new("no-source", "the declaration's file is gone"))?;
-            let tree = info
-                .tree()
-                .ok_or_else(|| Refusal::new("no-source", "the file has no syntax tree"))?;
-            let node = node_of(tree, decl)
-                .ok_or_else(|| Refusal::new("no-source", "the declaration's text moved"))?;
+            let info = analysis.file(decl.file).ok_or_else(|| {
+                Refusal::new("no-declaration-site", "the declaration's file is gone")
+            })?;
+            let tree = info.tree().ok_or_else(|| {
+                Refusal::new("no-declaration-site", "the file has no syntax tree")
+            })?;
+            let node = node_of(tree, decl).ok_or_else(|| {
+                Refusal::new("no-declaration-site", "the declaration's text moved")
+            })?;
             let (line, _) = info.line_col(decl.start);
             let mut entry = json!({
                 "handle": catalog.handle(decl),
@@ -827,7 +846,7 @@ struct Planned {
 }
 
 /// A function the transaction writes: its module, owner, name and handle.
-type Touched = (Arc<str>, Option<String>, String, String);
+type Touched = crate::edits::Touched;
 
 struct Plan {
     edits: Vec<Planned>,
@@ -866,17 +885,26 @@ fn require_user<'a>(decl: &'a Decl, op: &str) -> Result<&'a Decl, Refusal> {
 fn file_of<'a>(analysis: &'a Analysis, decl: &Decl) -> Result<&'a FileInfo, Refusal> {
     analysis
         .file(decl.file)
-        .ok_or_else(|| Refusal::new("no-source", "the declaration's file is gone"))
+        .ok_or_else(|| Refusal::new("no-declaration-site", "the declaration's file is gone"))
 }
 
 fn node_in<'a>(info: &'a FileInfo, decl: &Decl) -> Result<SyntaxNode<'a>, Refusal> {
     info.tree()
         .and_then(|tree| node_of(tree, decl))
-        .ok_or_else(|| Refusal::new("no-source", "the declaration's text moved"))
+        .ok_or_else(|| Refusal::new("no-declaration-site", "the declaration's text moved"))
 }
 
 fn is_member_decl(decl: &Decl) -> bool {
     decl.syntax == SyntaxKind::Method
+}
+
+/// A snippet that cannot replace what it names is a bad rewrite, the code the
+/// other writing tools use for a replacement that does not re-parse.
+fn as_rewrite(mut refusal: Refusal) -> Refusal {
+    if refusal.reason == "bad-snippet" {
+        refusal.reason = "bad-rewrite";
+    }
+    refusal
 }
 
 fn plan_replace(
@@ -898,17 +926,17 @@ fn plan_replace(
     }
     let info = file_of(analysis, decl)?;
     let before = node_in(info, decl)?;
-    let snippet = parse_snippet(source, is_member_decl(decl))?;
-    let items = snippet.items()?;
+    let snippet = parse_snippet(source, is_member_decl(decl)).map_err(as_rewrite)?;
+    let items = snippet.items().map_err(as_rewrite)?;
     let [after] = items.as_slice() else {
         return Err(Refusal::new(
-            "bad-snippet",
+            "bad-rewrite",
             format!("replace takes exactly one declaration, got {}", items.len()),
         ));
     };
     if after.kind() != decl.syntax {
         return Err(Refusal::new(
-            "kind-mismatch",
+            "bad-rewrite",
             format!(
                 "`{handle}` is a {}; the snippet is a different kind of declaration",
                 decl.kind
@@ -974,8 +1002,8 @@ fn plan_replace_body(
         .ok_or_else(|| Refusal::new("no-body", "the declaration has no body block"))?;
     let body = body.trim();
     let prefix = "fn __snippet() ";
-    let snippet = parse_snippet(&format!("{prefix}{body}"), false)?;
-    let items = snippet.items()?;
+    let snippet = parse_snippet(&format!("{prefix}{body}"), false).map_err(as_rewrite)?;
+    let items = snippet.items().map_err(as_rewrite)?;
     let new_block = match items.as_slice() {
         [function] if function.kind() == SyntaxKind::Function => child_nodes(*function)
             .find(|child| child.kind() == SyntaxKind::Block)
@@ -988,7 +1016,7 @@ fn plan_replace_body(
     }
     .ok_or_else(|| {
         Refusal::new(
-            "bad-snippet",
+            "bad-rewrite",
             "body must be exactly one block, braces included",
         )
     })?;
@@ -1105,7 +1133,7 @@ fn plan_insert(
                     format!("ops[{index}].module must be a string"),
                 )
             })?;
-            let user = || analysis.files.iter().filter(|info| !info.is_std);
+            let user = || analysis.files.iter().filter(|info| info.editable);
             let exact = user()
                 .filter(|info| info.path == wanted || info.logical == wanted)
                 .collect::<Vec<_>>();
@@ -1117,7 +1145,7 @@ fn plan_insert(
             let [info] = matched.as_slice() else {
                 return Err(Refusal::new(
                     if matched.is_empty() {
-                        "not-found"
+                        "no-such-path"
                     } else {
                         "ambiguous"
                     },
@@ -1555,9 +1583,6 @@ fn resolve_appends(plan: &mut Plan, analysis: &Analysis) {
 
 pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
-    let flag = |key: &str| arguments.get(key).and_then(Value::as_bool).unwrap_or(false);
-    let (commit, full_diff, allow_unchecked) =
-        (flag("commit"), flag("diff"), flag("allowUnchecked"));
     let unverified = match arguments.get("unverified").and_then(Value::as_str) {
         None | Some("refuse") => "refuse",
         Some("include") => "include",
@@ -1717,29 +1742,10 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             .iter()
             .map(|(handle, change)| json!({"handle": handle, "change": change}))
             .collect::<Vec<_>>();
-        let unchecked = |after: &Analysis| -> Vec<String> {
-            touched
-                .iter()
-                .filter(|(module, owner, name, _)| {
-                    !after.resolved.declarations.iter().any(|declaration| {
-                        declaration.analysed
-                            && declaration.id.module == *module
-                            && declaration.id.owner.as_deref() == owner.as_deref()
-                            && *declaration.id.name == *name
-                    })
-                })
-                .map(|(_, _, _, handle)| handle.clone())
-                .collect()
-        };
-        let outcome = match crate::edits::check_and_apply_gated(
-            program,
-            analysis,
-            file_changes,
-            commit,
-            full_diff,
-            Some(&unchecked),
-            allow_unchecked,
-        ) {
+        let mut options = crate::edits::ApplyOptions::from_arguments(arguments, false);
+        options.touched = touched;
+        let outcome = match crate::edits::check_and_apply(program, analysis, file_changes, options)
+        {
             Ok(outcome) => outcome,
             Err(mut refusal) => {
                 // A refused commit still says what the change would have done.
