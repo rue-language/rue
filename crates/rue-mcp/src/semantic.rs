@@ -1488,7 +1488,7 @@ pub(crate) fn select_by_name(
     candidates.dedup();
     let user = candidates
         .iter()
-        .filter(|target| !target_is_std(target, analysis))
+        .filter(|target| !target_is_foreign(target, analysis))
         .cloned()
         .collect::<Vec<_>>();
     let candidates = if user.is_empty() { candidates } else { user };
@@ -1540,12 +1540,14 @@ pub(crate) fn path_ends_with(path: &str, wanted: &str) -> bool {
     Path::new(path.trim_start_matches('\0')).ends_with(wanted.trim_start_matches('\0'))
 }
 
-fn target_is_std(target: &ResolvedUseTarget, analysis: &Analysis) -> bool {
+/// Whether the declaration is in a file the tools do not edit: the standard
+/// library, or outside the root's directory. A name prefers the program's own.
+fn target_is_foreign(target: &ResolvedUseTarget, analysis: &Analysis) -> bool {
     analysis
         .declaration_names
         .get(target)
         .and_then(|(file, ..)| analysis.file(*file))
-        .is_some_and(|info| info.is_std)
+        .is_some_and(|info| !info.editable)
 }
 
 /// Refuse to edit a declaration that lives in the standard library or

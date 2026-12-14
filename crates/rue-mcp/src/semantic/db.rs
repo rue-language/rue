@@ -47,7 +47,10 @@ struct Decl {
     extent: u32,
     /// The node range of the enclosing type, for members.
     parent: Option<(u32, u32)>,
+    /// Not editable: the standard library or outside the root's directory.
     std: bool,
+    /// In the standard library itself.
+    standard: bool,
 }
 
 struct Catalog {
@@ -152,6 +155,7 @@ impl Catalog {
                 extent: extent_start(node),
                 parent,
                 std: !info.editable,
+                standard: info.is_std,
             });
             let (member_kind, member_label) = match declaration.id.kind {
                 "struct" => (SyntaxKind::Field, "field"),
@@ -190,6 +194,7 @@ impl Catalog {
                     extent: extent_start(member),
                     parent: Some((range.start, range.end)),
                     std: !info.editable,
+                    standard: info.is_std,
                 });
             }
         }
@@ -776,10 +781,17 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
         for handle in handles {
             let decl = catalog.resolve(analysis, handle)?;
             if decl.std && !include_std {
-                return Err(Refusal::new(
-                    "standard-library",
-                    "the declaration is in the standard library; pass includeStd: true to read it",
-                ));
+                return Err(if decl.standard {
+                    Refusal::new(
+                        "standard-library",
+                        "the declaration is in the standard library; pass includeStd: true to read it",
+                    )
+                } else {
+                    Refusal::new(
+                        "outside-project",
+                        "the declaration is in a file outside the root's directory; pass includeStd: true to read it",
+                    )
+                });
             }
             let info = analysis.file(decl.file).ok_or_else(|| {
                 Refusal::new("no-declaration-site", "the declaration's file is gone")
@@ -874,10 +886,17 @@ fn string_field<'a>(
 
 fn require_user<'a>(decl: &'a Decl, op: &str) -> Result<&'a Decl, Refusal> {
     if decl.std {
-        return Err(Refusal::new(
-            "standard-library",
-            format!("{op}: the declaration is in the standard library"),
-        ));
+        return Err(if decl.standard {
+            Refusal::new(
+                "standard-library",
+                format!("{op}: the declaration is in the standard library"),
+            )
+        } else {
+            Refusal::new(
+                "outside-project",
+                format!("{op}: the declaration is in a file outside the root's directory"),
+            )
+        });
     }
     Ok(decl)
 }
@@ -967,7 +986,11 @@ fn plan_replace(
         },
         op: index,
     });
-    plan.changes.push((catalog.handle(decl), change));
+    // A type whose only change is inside its methods has no row of its own:
+    // the method rows carry the change.
+    if !(matches!(decl.syntax, SyntaxKind::Struct | SyntaxKind::Enum) && change == "body") {
+        plan.changes.push((catalog.handle(decl), change));
+    }
     if matches!(decl.kind, "fn" | "method" | "assoc") {
         plan.touched.push((
             decl.module.clone(),

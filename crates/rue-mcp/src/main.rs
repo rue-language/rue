@@ -832,7 +832,8 @@ fn tools_result() -> Value {
                 "commit": {"type": "boolean"},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."},
                 "unverified": {"enum": ["refuse", "include", "skip"], "description": "delete: same-named tokens the compiler cannot resolve. Default refuse; include counts them as uses; skip ignores them."},
-                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors or edited functions are not reached from main or a test, so the check is partial."}
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "allowUnreached": {"type": "boolean", "description": "Commit although edited functions no root reaches (main, exports, tests) were not type-checked."}
             },
             "required": ["root", "ops"],
             "additionalProperties": false
