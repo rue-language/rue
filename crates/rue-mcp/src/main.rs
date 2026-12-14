@@ -964,7 +964,7 @@ fn detailed_tools() -> Value {
             ("limit", json!({"type": "integer", "description": "Default 200."})),
             ("verbose", json!({"type": "boolean", "description": "Include source lines."})),
         ])),
-        tool("rename", "Rename a function, method, field, struct, enum, variant, local, parameter or module binding everywhere in one call. Covers type names, enum variants and match arms; use before changing a type or enum. Named constants and match-pattern bindings are refused. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
+        tool("rename", "Rename a function, method, field, struct, enum, variant, local, parameter or module binding everywhere in one call. Covers type names, enum variants and match arms; use before changing a type or enum. Named constants and match-pattern bindings are refused. A field, method or variant rename reports same-named member-position tokens the compiler records no resolution for under possibleCaptures, with a behaviour note. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
             ("newName", json!({"type": "string"})),
             ("commit", json!({"type": "boolean"})),
             ("allowUnchecked", json!({"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."})),
