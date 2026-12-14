@@ -602,32 +602,66 @@ fn render(
     instantiate(template, &holes)
 }
 
-/// The kind of the node that contains a whole `start..end` unit: the parent
-/// of the outermost node spanning exactly that range, or of the token when
-/// no node does. `None` when the range is not one syntax unit.
-fn enclosing_kind(
+/// How a `start..end` unit sits in its tree: the kind of the node that
+/// contains it, and the kind of the outermost node spanning exactly that
+/// range (`None` for a lone token). `None` when the range is not one unit.
+fn unit_shape(
     tree: &SyntaxTree,
     start: u32,
     end: u32,
-) -> Option<rue_parser::syntax::SyntaxKind> {
+) -> Option<(
+    rue_parser::syntax::SyntaxKind,
+    Option<rue_parser::syntax::SyntaxKind>,
+)> {
     let mut node = tree.covering_node(start..end)?;
     if node.text_range() != (start..end) {
         let token = tree.token_at_offset(start)?;
-        return (token.text_range() == (start..end)).then(|| token.parent().kind());
+        return (token.text_range() == (start..end)).then(|| (token.parent().kind(), None));
     }
     while let Some(parent) = node.parent() {
         if parent.text_range() != (start..end) {
-            return Some(parent.kind());
+            return Some((parent.kind(), Some(node.kind())));
         }
         node = parent;
     }
     None
 }
 
+/// A statement, as opposed to a block's tail expression or any other code.
+fn is_statement(kind: Option<rue_parser::syntax::SyntaxKind>) -> bool {
+    use rue_parser::syntax::SyntaxKind as K;
+    matches!(kind, Some(K::Let | K::Assign | K::ExprStatement))
+}
+
+/// Code that can be deleted outright: a whole statement or item.
+fn is_removable(kind: Option<rue_parser::syntax::SyntaxKind>) -> bool {
+    use rue_parser::syntax::SyntaxKind as K;
+    is_statement(kind)
+        || matches!(
+            kind,
+            Some(
+                K::Function
+                    | K::ExternBlock
+                    | K::ExternFn
+                    | K::Struct
+                    | K::Enum
+                    | K::Interface
+                    | K::Conformance
+                    | K::DropFn
+                    | K::Const
+                    | K::Test
+                    | K::Method
+            )
+        )
+}
+
 /// Re-parse each rewritten file and require every replacement to be one
-/// syntax unit in the same kind of enclosing node as the code it replaced,
-/// so a rewrite can never change how the surrounding code parses (a block
-/// that starts a statement splitting `{ 5 } - q` in two, for instance).
+/// syntax unit in the same kind of enclosing node, and in the same role
+/// (statement or not), as the code it replaced, so a rewrite can never
+/// change how the surrounding code parses (a block that starts a statement
+/// splitting `{ 5 } - q` in two, or `$x;` turning a block's value into a
+/// statement). An empty replacement may only delete a whole statement or
+/// item.
 fn check_rewritten_structure(
     analysis: &crate::semantic::Analysis,
     edits: &BTreeMap<u32, Vec<TextEdit>>,
@@ -639,13 +673,35 @@ fn check_rewritten_structure(
         };
         let mut list = list.clone();
         list.sort_by_key(|edit| edit.start);
+        let refuse = |edit: &TextEdit, why: &str| {
+            let (line, column) = info.line_col(edit.start);
+            Refusal::new(
+                "bad-rewrite",
+                format!("{why}; nothing was written"),
+            )
+            .with(json!({"path": info.path, "line": line, "column": column, "replacement": short(&edit.text)}))
+        };
+        for edit in list.iter().filter(|edit| edit.text.trim().is_empty()) {
+            let before = unit_shape(old_tree, edit.start, edit.end);
+            if !before.is_some_and(|(_, kind)| is_removable(kind)) {
+                return Err(refuse(
+                    edit,
+                    "an empty replacement may only delete a whole statement or item",
+                ));
+            }
+        }
         let text = crate::edits::apply(info.text(), &list)?;
         let Ok((tokens, interner)) = rue_lexer::Lexer::new(&text).tokenize() else {
             continue;
         };
-        let (ast, ..) = rue_parser::Parser::new(tokens, interner).parse_recovered_with_tree(&text);
-        let Some(new_tree) = ast.as_ref().and_then(|ast| ast.syntax.tree()) else {
-            // An unparseable result is reported by the check's diagnostics.
+        let (ast, _, _, errors) =
+            rue_parser::Parser::new(tokens, interner).parse_recovered_with_tree(&text);
+        // An unparseable result is reported by the check's diagnostics.
+        let Some(new_tree) = ast
+            .as_ref()
+            .filter(|_| errors.is_empty())
+            .and_then(|ast| ast.syntax.tree())
+        else {
             continue;
         };
         let mut delta: i64 = 0;
@@ -656,15 +712,19 @@ fn check_rewritten_structure(
             if edit.text.trim().is_empty() {
                 continue;
             }
-            let before = enclosing_kind(old_tree, edit.start, edit.end);
-            let after = enclosing_kind(new_tree, start, end);
-            if before.is_none() || before != after {
-                let (line, column) = info.line_col(edit.start);
-                return Err(Refusal::new(
-                    "bad-rewrite",
-                    "a replacement would not parse as one piece of code in the place of what it replaces; nothing was written",
-                )
-                .with(json!({"path": info.path, "line": line, "column": column, "replacement": short(&edit.text)})));
+            let before = unit_shape(old_tree, edit.start, edit.end);
+            let after = unit_shape(new_tree, start, end);
+            let same = match (before, after) {
+                (Some((old_parent, old_kind)), Some((new_parent, new_kind))) => {
+                    old_parent == new_parent && is_statement(old_kind) == is_statement(new_kind)
+                }
+                _ => false,
+            };
+            if !same {
+                return Err(refuse(
+                    edit,
+                    "a replacement would not parse as one piece of code in the place of what it replaces",
+                ));
             }
         }
     }

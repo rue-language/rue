@@ -1360,6 +1360,43 @@ def alias_qualifier_tests(process, directory):
     assert "const Shape = geo.Form;" in text and "geo.area(Shape.Box(1)) + geo.area(geo.Form.Dot)" in text, text
 
 
+STRUCTURE_SOURCE = """fn dbg(x: i32) -> i32 { x }
+
+fn id(x: i32) -> i32 { x }
+
+fn main() -> i32 {
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let unused = 9;
+    let k = a + dbg(b) - c;
+    { id(k) };
+    k
+}
+"""
+
+
+def rewrite_structure_tests(process, directory):
+    """Deletions and statement/tail changes go through the structure check."""
+    root = write_program(directory, "rewrite-structure", {"main.rue": STRUCTURE_SOURCE}) / "main.rue"
+    # Deleting an expression would leave `a +  - c`.
+    result = program_call(process, "delete-expression", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "dbg($x)", "template": ""}], "commit": True,
+    })
+    assert result["refused"] == "bad-rewrite", result
+    # Turning a block's tail expression into a statement changes its value.
+    result = program_call(process, "tail-to-statement", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "id($x)", "template": "$x;"}], "commit": True,
+    })
+    assert result["refused"] == "bad-rewrite", result
+    assert root.read_text(encoding="utf-8") == STRUCTURE_SOURCE
+    # Deleting a whole statement is a well-formed rewrite.
+    result = program_call(process, "delete-statement", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "let unused = $v;", "template": ""}],
+    })
+    assert "refused" not in result and result["newDiagnostics"] == [], result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1381,6 +1418,7 @@ def program_tool_tests():
         precedence_tests(process, directory)
         grouping_context_tests(process, directory)
         block_rewrite_tests(process, directory)
+        rewrite_structure_tests(process, directory)
         edit_fault_tests(process, directory)
         argument_validation_tests(process, directory)
         alias_name_tests(process, directory)
