@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use ahash::{AHashMap, AHashSet};
@@ -115,6 +115,9 @@ pub(crate) struct BatchValidationAuthority {
     /// publication would add write traffic with nothing to read it.
     concurrent: bool,
     pub(crate) state: RwLock<BatchValidationAuthorityState>,
+    /// The task that spawned this batch, read through for proofs it had
+    /// already made (ADR-0077 §1, copy-on-read). See [`Self::seed_from_task`].
+    seed: OnceLock<Arc<Task>>,
 }
 
 #[derive(Default)]
@@ -122,12 +125,6 @@ pub(crate) struct BatchValidationAuthorityState {
     pub(crate) endorsements: AHashSet<(u64, u64, Revision)>,
     pub(crate) fallbacks: Vec<Arc<RetainedPinSet>>,
     pub(crate) leases: BatchValidationLeases,
-    /// Exact terminals the spawning task already leases (RUE-1584). They are
-    /// backed by the parent's held leases — which outlive this authority
-    /// because the parent joins every child before its rooted request can
-    /// release anything — so children may skip revalidating them without the
-    /// authority holding pins of its own.
-    seeded_leases: AHashSet<(u64, u64, Revision)>,
 }
 
 #[derive(Default)]
@@ -527,6 +524,7 @@ impl BatchValidationAuthority {
             parent,
             concurrent,
             state: RwLock::new(BatchValidationAuthorityState::default()),
+            seed: OnceLock::new(),
         }
     }
 
@@ -599,36 +597,43 @@ impl BatchValidationAuthority {
         }
     }
 
-    /// Seeds this batch's shared authority with every identity the spawning
-    /// task has already proven. A batch child starts with no task-local
-    /// endorsements, so without the seed every batch begins blind to the
-    /// parent's proofs and each child re-demands ubiquitous shared leaves —
-    /// primitive layouts, standard-library producers — the parent proved
-    /// moments earlier. The seeded identities carry no leases of their own:
-    /// they are backed by the parent task's held leases, which outlive this
-    /// authority because the parent joins every child before its rooted
-    /// request can release them.
-    pub(crate) fn seed_from_task(&self, task: &Task) {
-        let seeded: Vec<(u64, u64, Revision)> = {
-            let scopes = lock(&task.validation_endorsements);
-            scopes
-                .first()
-                .map(|scope| scope.identities.iter().copied().collect())
-                .unwrap_or_default()
+    /// Makes every identity the spawning task has already proven, and every
+    /// exact terminal it already leases, visible to this batch's children. A
+    /// batch child starts with no task-local endorsements, so without this
+    /// every batch begins blind to the parent's proofs and each child
+    /// re-demands ubiquitous shared leaves — primitive layouts,
+    /// standard-library producers — the parent proved moments earlier.
+    ///
+    /// The batch reads the parent's sets through rather than copying them
+    /// (ADR-0077's copy-on-read representation). A copy cost the size of the
+    /// parent's proof universe per batch, and a task that issues many small
+    /// batches while that universe grows (body reachability walking a whole
+    /// program) paid it quadratically. The view carries the same authority:
+    /// every identity it exposes is backed by the parent's held leases or by
+    /// the fallback Arcs its scope retains, and the parent joins every child
+    /// before its rooted request can release them. Identities the parent
+    /// proves after the batch starts are equally backed, so exposing them
+    /// widens nothing.
+    pub(crate) fn seed_from_task(&self, task: &Arc<Task>) {
+        let _ = self.seed.set(task.clone());
+    }
+
+    /// Whether the spawning task has proven or leases this exact terminal.
+    /// Lock order: a caller holds at most its own task's endorsement scopes,
+    /// and the spawning task is a strict structured ancestor of every child
+    /// that can ask, so ancestor locks are only ever taken after descendant
+    /// ones, one at a time and never while this authority's state is held.
+    fn seed_retains(&self, caller: &Task, identity: (u64, u64, Revision)) -> bool {
+        let Some(seed) = self.seed.get() else {
+            return false;
         };
-        // The parent's held leases carry proofs that are not endorsable —
-        // shared leaves whose validation cannot participate in a
-        // registered-only proof — under the same structured-lifetime backing
-        // as the endorsements above (RUE-1584). Without them every batch
-        // re-leases those leaves once per child.
-        let seeded_leases: Vec<(u64, u64, Revision)> =
-            lock(&task.leases).observed.iter().copied().collect();
-        if seeded.is_empty() && seeded_leases.is_empty() {
-            return;
+        if std::ptr::eq(Arc::as_ptr(seed), caller) {
+            return false;
         }
-        let mut state = write(&self.state);
-        state.endorsements.extend(seeded);
-        state.seeded_leases.extend(seeded_leases);
+        lock(&seed.validation_endorsements)
+            .first()
+            .is_some_and(|scope| scope.identities.contains(&identity))
+            || lock(&seed.leases).observed.contains(&identity)
     }
 
     /// Atomically publishes one completed child's proof and its retention
@@ -683,6 +688,7 @@ impl BatchValidationAuthority {
 
     pub(crate) fn retains_endorsement(
         &self,
+        caller: &Task,
         incarnation: u64,
         stamp: u64,
         exact_revision: Revision,
@@ -706,13 +712,14 @@ impl BatchValidationAuthority {
                     .observed
                     .contains(&(incarnation, stamp, exact_revision))
                 || state
-                    .seeded_leases
-                    .contains(&(incarnation, stamp, exact_revision))
-                || state
                     .fallbacks
                     .iter()
                     .any(|fallback| fallback.retains_stamp(incarnation, stamp))
             {
+                return true;
+            }
+            drop(state);
+            if current.seed_retains(caller, (incarnation, stamp, exact_revision)) {
                 return true;
             }
             authority = current.parent.as_deref();
@@ -1933,7 +1940,7 @@ impl Task {
                 .batch_validation_authority
                 .as_ref()
                 .is_some_and(|authority| {
-                    authority.retains_endorsement(incarnation, stamp, exact_revision)
+                    authority.retains_endorsement(self, incarnation, stamp, exact_revision)
                 })
         {
             ValidationEndorsementAuthority::Borrowed
@@ -2470,5 +2477,39 @@ impl Drop for Task {
                 Ordering::Relaxed,
             );
         }
+    }
+}
+
+#[cfg(test)]
+impl Task {
+    /// A task with no frames, scopes or leases, for driving task-level APIs
+    /// directly in tests.
+    pub(crate) fn bare(core: &Arc<RuntimeCore>, id: u64, at: Revision) -> Arc<Task> {
+        Arc::new(Task {
+            id: TaskId(id),
+            core: core.clone(),
+            revision: at,
+            revision_epoch: 0,
+            cancellation: CancellationToken::new(),
+            owns_permit: AtomicBool::new(false),
+            permit_timing: Mutex::new(PermitTiming::default()),
+            longest_query_dependency_chain: AtomicU64::new(0),
+            publish_critical_path: true,
+            stack: Mutex::new(Vec::new()),
+            ancestry: Arc::from([]),
+            nested_attempts: Mutex::new(Vec::new()),
+            nested_attempt_filters: Mutex::new(Vec::new()),
+            validation_endorsements: Mutex::new(Vec::new()),
+            batch_validation_authority: None,
+            validation_proof_parent: None,
+            validation_proofs: Mutex::new(ValidationProofStack::new()),
+            validation_work: AtomicValidationWork::default(),
+            leases: Mutex::new(TaskLeases::default()),
+            query_cache: Mutex::new(TaskQueryCache::default()),
+            observed_handoffs: Mutex::new(Vec::new()),
+            checked_handoffs: Mutex::new(AHashSet::new()),
+            handoff_validation_visits: AtomicUsize::new(0),
+            validation_endorsement_index_probes: AtomicUsize::new(0),
+        })
     }
 }
