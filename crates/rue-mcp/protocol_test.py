@@ -363,7 +363,24 @@ def protocol_and_real_producer_tests():
     assert all(item["spec_id"].startswith("4.2:") for item in section["error_spec_relationships"])
     related = {item["error_code"] for item in section["error_spec_relationships"]}
     assert related and {error["code"] for error in section["errors"]} == related, section["errors"]
-    assert len(section["errors"]) < len(short["errors"])
+    assert len(section["errors"]) < len(short["errors"].split())
+    # A chapter selects its sections' rules; an error code alone selects the
+    # rules related to it, not the whole index.
+    send(process, tool_call("spec-chapter", "spec", {"section": "4"}))
+    chapter = assert_tool_views(receive_id(process, "spec-chapter"))
+    assert chapter["spec_rules"] and all(rule["id"].startswith("4.") for rule in chapter["spec_rules"])
+    send(process, tool_call("spec-code-rules", "spec", {"errorCode": "E0201"}))
+    code_rules = assert_tool_views(receive_id(process, "spec-code-rules"))
+    related = {item["spec_id"] for item in code_rules["error_spec_relationships"]}
+    assert {rule["id"] for rule in code_rules["spec_rules"]} <= related
+    # Every answer is one bounded page with a continuation.
+    send(process, tool_call("spec-full", "spec", {"full": True}))
+    first = receive_id(process, "spec-full")
+    page = assert_tool_views(first)
+    assert len(first["result"]["content"][0]["text"]) <= 8 * 1024 and page["next"]["offset"] > 0
+    send(process, tool_call("spec-next", "spec", {"full": True, "offset": page["next"]["offset"]}))
+    second = assert_tool_views(receive_id(process, "spec-next"))
+    assert second["errors"] != page["errors"] or second["spec_rules"] != page["spec_rules"]
 
     process.stdin.write(" " * (1024 * 1024 + 1) + "\n")
     process.stdin.flush()
