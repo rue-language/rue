@@ -832,7 +832,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("show", "Read declarations by handle."),
     (
         "edit",
-        "Replace, insert or delete declarations by handle; checked dry run unless commit. Leads with behaviour.",
+        "Replace, insert or delete declarations by handle; checked dry run unless commit.",
     ),
     ("find", "Structural search with $holes."),
     (
@@ -926,6 +926,7 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "allowUnchecked",
     "allowUnreached",
     "includeStd",
+    "unverified",
     "verbose",
     "limit",
     "full",
@@ -1063,7 +1064,7 @@ fn detailed_tools() -> Value {
             "required": ["root"],
             "additionalProperties": false
         })),
-        tool("show", "Read declarations by handle: exact source, or form: \"dense\" for comment-free tokens, with the use count and the declarations a function calls. Use instead of reading files. Example: {root, handles: [\"Router::route\", \"Scenario\"]}.", json!({
+        tool("show", "Read declarations by handle: exact source, or form: \"dense\" for comment-free tokens, with the use count and the declarations a function calls. Use instead of reading files. Example: {root, handles: [\"Router.route\", \"Scenario\"]}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1074,13 +1075,13 @@ fn detailed_tools() -> Value {
             "required": ["root", "handles"],
             "additionalProperties": false
         })),
-        tool("edit", "Change the program by declaration handle, no paths or line numbers: replace, replace-body, insert and delete in one transaction. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. Example: {root, ops: [{op: \"replace-body\", handle: \"Router::route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router::route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
+        tool("edit", "Change the program by declaration handle, no paths or line numbers: replace, replace-body, insert and delete in one transaction. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. Example: {root, ops: [{op: \"replace-body\", handle: \"Router.route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router.route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "ops": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
                     "op": {"enum": ["replace", "replace-body", "insert", "delete"]},
-                    "handle": {"type": "string", "description": NAME_FORMS},
+                    "handle": {"type": "string"},
                     "source": {"type": "string", "description": "replace: one declaration of the same kind and name. insert: one or more declarations."},
                     "body": {"type": "string", "description": "replace-body: the block, braces included."},
                     "after": {"type": "string", "description": "insert: the handle of the declaration to follow (a method stays in its type)."},
@@ -2673,7 +2674,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 6_800,
+            listed.len() <= 6_700,
             "tools/list is {} bytes",
             listed.len()
         );

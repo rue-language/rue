@@ -15,6 +15,7 @@
 use super::*;
 use rue_lexer::TokenKind;
 use rue_parser::syntax::{SyntaxToken, TriviaKind};
+use std::collections::HashSet;
 
 /// Characters of signature text kept per row before it is cut.
 const SIGNATURE_LIMIT: usize = 200;
@@ -58,6 +59,9 @@ struct Catalog {
     by_target: HashMap<ResolvedUseTarget, usize>,
     /// How many user declarations share an (owner, name), for handle length.
     counts: HashMap<(Option<String>, String, bool), usize>,
+    /// Every (owner, name) that a field or variant has, standard library
+    /// included, so a method sharing it is spelled with `::`.
+    dotted: HashSet<(String, String)>,
 }
 
 fn kind_label(kind: &str) -> Option<(&'static str, SyntaxKind)> {
@@ -213,10 +217,16 @@ impl Catalog {
                 ))
                 .or_insert(0) += 1;
         }
+        let dotted = decls
+            .iter()
+            .filter(|decl| matches!(decl.kind, "field" | "variant"))
+            .filter_map(|decl| Some((decl.owner.clone()?, decl.name.clone())))
+            .collect();
         Self {
             decls,
             by_target,
             counts,
+            dotted,
         }
     }
 
@@ -224,10 +234,7 @@ impl Catalog {
     /// variant shares a method's name: `Owner.name` then names that one, and
     /// the method is `Owner::name`.
     fn spelled(&self, owner: &str, name: &str, method: bool) -> String {
-        let shadowed = method
-            && self
-                .counts
-                .contains_key(&(Some(owner.to_owned()), name.to_owned(), true));
+        let shadowed = method && self.dotted.contains(&(owner.to_owned(), name.to_owned()));
         let separator = if shadowed { "::" } else { "." };
         format!("{owner}{separator}{name}")
     }
