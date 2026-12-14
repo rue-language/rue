@@ -587,7 +587,7 @@ fn main() -> i32 {
 UTIL_RUE = "pub fn helper() -> i32 { 2 }\n"
 
 
-def program_call(process, name, arguments):
+def handle_call(process, name, arguments):
     send(process, tool_call(name, name, arguments))
     response = receive_id(process, name, timeout=60)
     result = response["result"]
@@ -606,7 +606,7 @@ def handle_tools_tests():
         process = server()
 
         # outline: handles are the shortest unambiguous names.
-        outline, _ = program_call(process, "outline", {"root": root})
+        outline, _ = handle_call(process, "outline", {"root": root})
         assert outline["columns"] == ["handle", "kind", "signature"]
         rows = {row[0]: row for modules in outline["modules"].values() for row in modules}
         assert rows["Counter"][1] == "struct" and rows["Counter"][2] == "struct Counter"
@@ -616,38 +616,38 @@ def handle_tools_tests():
         assert "caller" in rows and "main" in rows
         assert not any("//" in row[2] for row in rows.values())
         assert len(outline["modules"]) == 2
-        only_util, _ = program_call(process, "outline", {"root": root, "module": "util.rue", "references": True})
+        only_util, _ = handle_call(process, "outline", {"root": root, "module": "util.rue", "references": True})
         assert list(only_util["modules"]) == [str(util)] or len(only_util["modules"]) == 1
         assert only_util["columns"][-1] == "uses" and only_util["count"] == 1
-        with_uses, _ = program_call(process, "outline", {"root": root, "references": True})
+        with_uses, _ = handle_call(process, "outline", {"root": root, "references": True})
         uses = {row[0]: row[3] for modules in with_uses["modules"].values() for row in modules}
         assert uses["Counter::bump"] == 1 and uses["main.rue::helper"] == 1
 
         # Every handle round-trips into show.
-        shown, _ = program_call(process, "show", {"root": root, "handles": sorted(rows)})
+        shown, _ = handle_call(process, "show", {"root": root, "handles": sorted(rows)})
         assert sorted(entry["handle"] for entry in shown["declarations"]) == sorted(rows)
 
         # ... and into rename.
-        renamed, _ = program_call(process, "rename", {"root": root, "name": "Counter::get", "newName": "read"})
+        renamed, _ = handle_call(process, "rename", {"root": root, "name": "Counter::get", "newName": "read"})
         assert renamed["committed"] is False and renamed["newDiagnostics"] == [], renamed
-        renamed, _ = program_call(process, "rename", {"root": root, "name": "util.rue::helper", "newName": "two"})
+        renamed, _ = handle_call(process, "rename", {"root": root, "name": "util.rue::helper", "newName": "two"})
         assert renamed["committed"] is False and renamed["newDiagnostics"] == [], renamed
-        ambiguous, _ = program_call(process, "references", {"root": root, "name": "helper"})
+        ambiguous, _ = handle_call(process, "references", {"root": root, "name": "helper"})
         assert ambiguous["refused"] == "ambiguous"
 
         # show: exact source keeps the comment; dense drops it and the layout.
-        source, _ = program_call(process, "show", {"root": root, "handles": ["Counter::get", "main"]})
+        source, _ = handle_call(process, "show", {"root": root, "handles": ["Counter::get", "main"]})
         get, main_entry = source["declarations"]
         assert get["source"] == "// Reads the count.\n    fn get(borrow self) -> i32 { self.n }"
         assert get["uses"] == 1 and main_entry["calls"] == ["Counter::bump", "Counter::get", "caller"]
-        dense, _ = program_call(process, "show", {"root": root, "handles": ["Counter::get"], "form": "dense"})
+        dense, _ = handle_call(process, "show", {"root": root, "handles": ["Counter::get"], "form": "dense"})
         assert dense["declarations"][0]["dense"] == "fn get(borrow self)->i32{\nself.n}"
-        missing, _ = program_call(process, "show", {"root": root, "handles": ["nothing"]})
+        missing, _ = handle_call(process, "show", {"root": root, "handles": ["nothing"]})
         assert missing["refused"] == "not-found"
 
         # edit: replace-body is a dry run that reports a body change first.
         body = {"op": "replace-body", "handle": "Counter::bump", "body": "{ self.n - by }"}
-        edited, keys = program_call(process, "edit", {"root": root, "ops": [body], "diff": True})
+        edited, keys = handle_call(process, "edit", {"root": root, "ops": [body], "diff": True})
         assert keys[:2] == ["behaviour", "changes"], keys
         assert edited["behaviour"] == "may-change"
         assert edited["changes"] == [{"handle": "Counter::bump", "change": "body"}]
@@ -657,57 +657,57 @@ def handle_tools_tests():
 
         # A replacement that changes only a comment changes no behaviour.
         comment = {"op": "replace", "handle": "Counter::get", "source": "// The count.\nfn get(borrow self) -> i32 { self.n }"}
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [comment]})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [comment]})
         assert edited["behaviour"] == "unchanged"
         assert edited["changes"] == [{"handle": "Counter::get", "change": "layout-only"}]
         signature = {"op": "replace", "handle": "Counter::get", "source": "fn get(borrow self) -> i64 { 0 }"}
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [signature]})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [signature]})
         assert edited["changes"] == [{"handle": "Counter::get", "change": "signature"}]
         assert edited["newDiagnostics"], "a changed return type must surface the diagnostics it causes"
 
         # A different name is a rename, not a replace.
         renamed_source = {"op": "replace", "handle": "caller", "source": "fn caller2() -> i32 { 0 }"}
-        refused, _ = program_call(process, "edit", {"root": root, "ops": [renamed_source]})
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [renamed_source]})
         assert refused["refused"] == "use-rename" and "rename" in refused["message"]
         wrong_kind = {"op": "replace", "handle": "caller", "source": "struct caller { x: i32 }"}
-        refused, _ = program_call(process, "edit", {"root": root, "ops": [wrong_kind]})
-        assert refused["refused"] == "kind-mismatch"
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [wrong_kind]})
+        assert refused["refused"] == "bad-rewrite"
         garbage = {"op": "replace", "handle": "caller", "source": "fn caller( {"}
-        refused, _ = program_call(process, "edit", {"root": root, "ops": [garbage]})
-        assert refused["refused"] == "bad-snippet"
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [garbage]})
+        assert refused["refused"] == "bad-rewrite"
 
         # Overlapping ops are refused.
-        refused, _ = program_call(process, "edit", {"root": root, "ops": [body, comment | {"handle": "Counter::bump", "source": "fn bump(borrow self, by: i32) -> i32 { 0 }"}]})
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [body, comment | {"handle": "Counter::bump", "source": "fn bump(borrow self, by: i32) -> i32 { 0 }"}]})
         assert refused["refused"] == "overlap"
 
         # insert after a method lands inside the struct and compiles; commit writes.
         method = "fn reset(borrow self) -> i32 {\n    0\n}"
         insert = {"op": "insert", "after": "Counter::bump", "source": method}
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [insert]})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert]})
         assert edited["changes"] == [{"handle": "Counter::reset", "change": "added"}]
         assert edited["behaviour"] == "may-change" and edited["newDiagnostics"] == []
         # Nothing calls reset, so the compiler never type-checked it: loud, and no commit.
         assert edited["unchecked"] == ["Counter::reset"], edited
         assert main.read_text(encoding="utf-8") == MAIN_RUE
-        refused, _ = program_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
         assert refused["refused"] == "unchecked" and refused["detail"]["unchecked"] == ["Counter::reset"]
         assert refused["detail"]["behaviour"] == "may-change"
         assert main.read_text(encoding="utf-8") == MAIN_RUE
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnchecked": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnchecked": True})
         assert edited["committed"] is True
         text = main.read_text(encoding="utf-8")
         assert "        self.n + by\n    }\n\n    fn reset(borrow self) -> i32 {\n        0\n    }\n}" in text, text
-        outline, _ = program_call(process, "outline", {"root": root})
+        outline, _ = handle_call(process, "outline", {"root": root})
         assert any(row[0] == "Counter::reset" for row in outline["modules"][next(iter(outline["modules"]))]) or "Counter::reset" in json.dumps(outline)
 
         # insert into a module appends with one blank line.
         extra = {"op": "insert", "module": "util.rue", "source": "pub fn extra() -> i32 { 3 }"}
-        edited, _ = program_call(process, "edit", {"root": root, "ops": [extra], "commit": True, "allowUnchecked": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [extra], "commit": True, "allowUnchecked": True})
         assert edited["changes"] == [{"handle": "extra", "change": "added"}] and edited["committed"] is True
         assert util.read_text(encoding="utf-8") == UTIL_RUE + "\npub fn extra() -> i32 { 3 }\n"
 
         # delete is refused while uses remain outside the deleted text.
-        refused, _ = program_call(process, "edit", {"root": root, "ops": [{"op": "delete", "handle": "main.rue::helper"}]})
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [{"op": "delete", "handle": "main.rue::helper"}]})
         assert refused["refused"] == "still-referenced", refused
         assert refused["detail"]["sites"][0]["in"] == "caller" and refused["detail"]["sites"][0]["uses"] == "main.rue::helper"
         assert ":" in refused["detail"]["sites"][0]["at"]
@@ -719,21 +719,21 @@ def handle_tools_tests():
             {"op": "delete", "handle": "caller"},
             {"op": "replace-body", "handle": "main", "body": "{\n    let c = Counter { n: 1 };\n    c.bump(2) + c.get() - 2\n}"},
         ]
-        edited, keys = program_call(process, "edit", {"root": root, "ops": ops})
+        edited, keys = handle_call(process, "edit", {"root": root, "ops": ops})
         assert keys[:2] == ["behaviour", "changes"], edited
         assert edited["newDiagnostics"] == [], edited
         assert {(row["handle"], row["change"]) for row in edited["changes"]} == {
             ("main.rue::helper", "removed"), ("caller", "removed"), ("main", "body")}
         assert main.read_text(encoding="utf-8") == before
-        edited, _ = program_call(process, "edit", {"root": root, "ops": ops, "commit": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": ops, "commit": True})
         assert edited["committed"] is True
         text = main.read_text(encoding="utf-8")
         assert "fn helper" not in text and "fn caller" not in text and "\n\n\n" not in text, text
-        outline, _ = program_call(process, "outline", {"root": root})
+        outline, _ = handle_call(process, "outline", {"root": root})
         names = {row[0] for modules in outline["modules"].values() for row in modules}
         assert "helper" in names and "caller" not in names, names
 
-        refused, _ = program_call(process, "edit", {"root": root, "ops": []})
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": []})
         assert refused["refused"] == "bad-arguments"
         close(process)
 
@@ -2622,7 +2622,7 @@ def edit_case(process, files, ops, **extra):
         root = str(pathlib.Path(directory) / "main.rue")
         arguments = {"root": root, "ops": ops}
         arguments.update(extra)
-        result, _ = program_call(process, "edit", arguments)
+        result, _ = handle_call(process, "edit", arguments)
         return result, pathlib.Path(root).read_bytes().decode("utf-8")
 
 
@@ -2672,7 +2672,7 @@ def edit_robustness_tests():
     # Module names match whole path components.
     result, _ = edit_case(process, {"main.rue": "const data = @import(\"data.rue\");\n\nfn main() -> i32 { data.f() }\n", "data.rue": "pub fn f() -> i32 { 0 }\n"},
                           [{"op": "insert", "module": "a.rue", "source": "pub fn g() -> i32 { 1 }"}])
-    assert result["refused"] == "not-found", result
+    assert result["refused"] == "no-such-path", result
 
     # delete consults the unverified sites like rename does.
     broken = "fn broken() -> i32 { true }\n\nfn helper() -> i32 { 1 }\n\nfn main() -> i32 {\n    helper() + broken()\n}\n"
@@ -2708,9 +2708,9 @@ def edit_robustness_tests():
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(with_test, encoding="utf-8")
-        shown, _ = program_call(process, "show", {"root": str(root), "handles": ["h"]})
+        shown, _ = handle_call(process, "show", {"root": str(root), "handles": ["h"]})
         assert shown["declarations"][0]["handle"] == "h", shown
-        found, _ = program_call(process, "references", {"root": str(root), "name": "h"})
+        found, _ = handle_call(process, "references", {"root": str(root), "name": "h"})
         assert "refused" not in found, found
 
     # Deleting neighbouring declarations together: no overlap, no stray blank lines.
@@ -2732,15 +2732,60 @@ def edit_robustness_tests():
         {"op": "insert", "after": "main", "source": "fn z() -> i32 { 1 }"}], **commit)
     assert text == "fn main() -> i32 { 0 } // tail\n\nfn z() -> i32 { 1 }\n", repr(text)
 
+    # The base contract: one allowUnchecked, `checked`, `reusedCheck`, strict schemas.
+    spare = "fn main() -> i32 {\n    0\n}\n\nfn spare() -> i32 { 1 }\n"
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text(spare, encoding="utf-8")
+        ops = [{"op": "replace-body", "handle": "spare", "body": "{ 2 }"}]
+        dry, _ = handle_call(process, "edit", {"root": str(root), "ops": ops})
+        assert dry["checked"] == "partial" and dry["unchecked"] == ["spare"] and dry["reusedCheck"] is False, dry
+        refused, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True})
+        assert refused["refused"] == "unchecked", refused
+        handle_call(process, "edit", {"root": str(root), "ops": ops})
+        done, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnchecked": True})
+        assert done["committed"] is True and done["reusedCheck"] is True and done["checked"] == "partial", done
+        reached = [{"op": "replace-body", "handle": "main", "body": "{ 3 }"}]
+        dry, _ = handle_call(process, "edit", {"root": str(root), "ops": reached})
+        assert dry["checked"] == "full" and "unchecked" not in dry, dry
+        done, _ = handle_call(process, "edit", {"root": str(root), "ops": reached, "commit": True})
+        assert done["committed"] is True and done["reusedCheck"] is True, done
+        # A program that already has errors: commit needs allowUnchecked, as in the other writing tools.
+        root.write_text("fn broken() -> i32 { true }\n\nfn main() -> i32 {\n    broken()\n}\n", encoding="utf-8")
+        fix = [{"op": "replace-body", "handle": "main", "body": "{ 0 }"}]
+        refused, _ = handle_call(process, "edit", {"root": str(root), "ops": fix, "commit": True})
+        assert refused["refused"] == "baseline-errors", refused
+        # outline/show/edit refuse unknown arguments like every other tool.
+        for tool, arguments in [("outline", {"root": str(root), "nope": 1}), ("show", {"root": str(root), "handles": ["main"], "nope": 1}),
+                                ("edit", {"root": str(root), "ops": fix, "nope": 1}),
+                                ("edit", {"root": str(root), "ops": [{"op": "delete", "handle": "main", "nope": 1}]})]:
+            send(process, tool_call("strict", tool, arguments))
+            assert_rpc_error(receive_id(process, "strict"), -32602)
+        # A module filter must name a file of the program, whole components only.
+        for module in ["a.rue", "ain.rue"]:
+            result, _ = handle_call(process, "outline", {"root": str(root), "module": module})
+            assert result["refused"] == "no-such-path", result
+        result, _ = handle_call(process, "outline", {"root": str(root), "module": ""})
+        assert result["refused"] == "bad-arguments", result
+
+    # A use through an alias is not edited by rename, but it is still a use: delete counts it.
+    with tempfile.TemporaryDirectory() as directory:
+        main = pathlib.Path(directory) / "main.rue"
+        main.write_text('const util = @import("util.rue");\nconst choose = util.pick;\n\nfn main() -> i32 {\n    choose(1, 2)\n}\n', encoding="utf-8")
+        (pathlib.Path(directory) / "util.rue").write_text("pub fn pick(a: i32, b: i32) -> i32 { a + b }\n", encoding="utf-8")
+        result, _ = handle_call(process, "edit", {"root": str(main), "ops": [{"op": "delete", "handle": "util.rue::pick"}], "commit": True})
+        assert result["refused"] in ("still-referenced", "unverified-sites"), result
+        assert (pathlib.Path(directory) / "util.rue").read_text(encoding="utf-8").startswith("pub fn pick")
+
     # A field and a method with one name: `.` is the field, `::` the method.
     both = "struct Box {\n    len: i32,\n\n    fn len(borrow self) -> i32 { self.len }\n}\n\nfn main() -> i32 {\n    let b = Box { len: 3 };\n    b.len()\n}\n"
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(both, encoding="utf-8")
-        outline, _ = program_call(process, "outline", {"root": str(root)})
+        outline, _ = handle_call(process, "outline", {"root": str(root)})
         rows = {row[0]: row[1] for modules in outline["modules"].values() for row in modules}
         assert rows["Box.len"] == "field" and rows["Box::len"] == "method", rows
-        shown, _ = program_call(process, "show", {"root": str(root), "handles": ["Box.len", "Box::len"]})
+        shown, _ = handle_call(process, "show", {"root": str(root), "handles": ["Box.len", "Box::len"]})
         assert [entry["kind"] for entry in shown["declarations"]] == ["field", "method"]
         assert outline.get("warning") is None
     # The wrong separator for a member names the spelling that resolves.
@@ -2749,14 +2794,14 @@ def edit_robustness_tests():
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(near, encoding="utf-8")
         for wrong, right in (("P::x", "P.x"), ("P.get", "P::get")):
-            shown, _ = program_call(process, "show", {"root": str(root), "handles": [wrong]})
+            shown, _ = handle_call(process, "show", {"root": str(root), "handles": [wrong]})
             assert shown["refused"] == "not-found", shown
             assert shown["detail"]["didYouMean"] == right, shown
     # Programs with compile errors say their counts are incomplete.
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(broken, encoding="utf-8")
-        outline, _ = program_call(process, "outline", {"root": str(root), "references": True})
+        outline, _ = handle_call(process, "outline", {"root": str(root), "references": True})
         assert "compile errors" in outline["warning"]
     # edit is destructive and not idempotent.
     send(process, request("tools", "tools/list"))

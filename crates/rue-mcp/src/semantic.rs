@@ -106,6 +106,22 @@ pub(crate) struct FileInfo {
 }
 
 impl Analysis {
+    /// Whether some analysed body belongs to the declaration `owner::name`
+    /// of `module`: the compiler type-checked it.
+    pub(crate) fn analysed_declaration(
+        &self,
+        module: &str,
+        owner: Option<&str>,
+        name: &str,
+    ) -> bool {
+        self.resolved.declarations.iter().any(|declaration| {
+            declaration.analysed
+                && &*declaration.id.module == module
+                && declaration.id.owner.as_deref() == owner
+                && &*declaration.id.name == name
+        })
+    }
+
     /// The source revision this analysis was computed from.
     pub(crate) fn source_revision(&self) -> Option<&rue_compiler::SourceRevision> {
         self.revision.as_ref()
@@ -1526,10 +1542,8 @@ pub(crate) fn select_by_name(
 /// Whether `path` is `wanted` or ends with it at a path-component boundary
 /// (`sub/data.rue` ends with `data.rue`; `data.rue` does not end with `a.rue`).
 pub(crate) fn path_ends_with(path: &str, wanted: &str) -> bool {
-    path == wanted
-        || path
-            .strip_suffix(wanted)
-            .is_some_and(|rest| rest.ends_with(['/', '\\', '\0']))
+    // The standard library's logical paths start with a NUL byte.
+    Path::new(path.trim_start_matches('\0')).ends_with(wanted.trim_start_matches('\0'))
 }
 
 fn target_is_std(target: &ResolvedUseTarget, analysis: &Analysis) -> bool {
