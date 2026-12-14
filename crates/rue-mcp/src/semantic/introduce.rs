@@ -150,9 +150,15 @@ struct Walker<'a> {
     /// Declaration name token of each declaration, field and parameter.
     decls: HashMap<&'a ResolvedUseTarget, (u32, u32)>,
     constants: &'a [Constant],
+    /// Slots the flow must not join: a value in one is a boundary.
+    blocked: Option<&'a dyn Fn(Slot) -> bool>,
 }
 
 impl<'a> Walker<'a> {
+    fn joins(&self, slot: Slot) -> bool {
+        self.blocked.is_none_or(|blocked| !blocked(slot))
+    }
+
     fn site(&self, file: u32, token: (u32, u32)) -> Option<&'a Site> {
         self.sites.get(&(file, token.0)).copied()
     }
@@ -171,6 +177,7 @@ impl<'a> Walker<'a> {
                 .map(|(file, start)| Slot::Ret(*file, *start)),
             ResolvedUseTarget::Variant { .. } => None,
         }
+        .filter(|slot| self.joins(*slot))
     }
 
     /// The function a call node calls, when the compiler resolved it.
@@ -1061,6 +1068,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 .map(|(target, (file, start, _))| (target, (*file, *start)))
                 .collect(),
             constants: &constants,
+            blocked: None,
         };
         let mut flow = Flow::new();
         let files = analysis
@@ -1068,147 +1076,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             .iter()
             .filter(|info| info.editable)
             .collect::<Vec<_>>();
-        for info in &files {
-            let Some(tree) = info.tree() else { continue };
-            let file = info.file;
-            for node in descendants(tree.root()) {
-                match node.kind() {
-                    SyntaxKind::Let => {
-                        let Some(pattern) =
-                            child_nodes(node).find(|child| child.kind() == SyntaxKind::LetPattern)
-                        else {
-                            continue;
-                        };
-                        let Some((start, _)) = first_ident(pattern) else {
-                            continue;
-                        };
-                        let Some(init) = child_nodes(node)
-                            .filter(|child| {
-                                !matches!(child.kind(), SyntaxKind::LetPattern | SyntaxKind::Type)
-                            })
-                            .last()
-                        else {
-                            continue;
-                        };
-                        let mut leaves = walker.leaves(file, init);
-                        leaves.push(Leaf::Slot(Slot::Decl(file, start)));
-                        flow.join(&leaves);
-                    }
-                    SyntaxKind::Assign if operator(node).as_deref() == Some("=") => {
-                        let mut children = child_nodes(node);
-                        let (Some(place), Some(value)) = (children.next(), children.next()) else {
-                            continue;
-                        };
-                        let place = walker.leaves(file, place);
-                        if let [Leaf::Slot(slot)] = place.as_slice() {
-                            let mut leaves = walker.leaves(file, value);
-                            leaves.push(Leaf::Slot(*slot));
-                            flow.join(&leaves);
-                        }
-                    }
-                    SyntaxKind::FieldInit => {
-                        let Some(name) = first_ident(node) else {
-                            continue;
-                        };
-                        let Some(site) = walker.site(file, name) else {
-                            continue;
-                        };
-                        let Some(slot) = walker.slot_of_target(&site.target) else {
-                            continue;
-                        };
-                        let Some(value) = child_nodes(node).last() else {
-                            continue;
-                        };
-                        let mut leaves = walker.leaves(file, value);
-                        leaves.push(Leaf::Slot(slot));
-                        flow.join(&leaves);
-                    }
-                    SyntaxKind::Call | SyntaxKind::MethodCall => {
-                        let Some(target) = walker.callee(file, node) else {
-                            continue;
-                        };
-                        if walker.seed(target).is_some() {
-                            continue;
-                        }
-                        let Some(params) = callee_params(analysis, target) else {
-                            continue;
-                        };
-                        let Some(args) =
-                            child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList)
-                        else {
-                            continue;
-                        };
-                        let args = child_nodes(args).collect::<Vec<_>>();
-                        if args.len() != params.len() {
-                            continue;
-                        }
-                        for (arg, param) in args.into_iter().zip(params) {
-                            let mut leaves = walker.leaves(file, arg);
-                            leaves.push(Leaf::Slot(param));
-                            flow.join(&leaves);
-                        }
-                    }
-                    SyntaxKind::Binary
-                        if matches!(operator(node).as_deref(), Some("==" | "!=")) =>
-                    {
-                        let leaves = child_nodes(node)
-                            .flat_map(|side| walker.leaves(file, side))
-                            .map(|leaf| match leaf {
-                                Leaf::Literal {
-                                    value,
-                                    file,
-                                    start,
-                                    end,
-                                    ..
-                                } => Leaf::Literal {
-                                    value,
-                                    file,
-                                    start,
-                                    end,
-                                    tested: true,
-                                },
-                                other => other,
-                            })
-                            .collect::<Vec<_>>();
-                        flow.join(&leaves);
-                    }
-                    SyntaxKind::Function | SyntaxKind::Method => {
-                        let Some((start, _)) = name_before(
-                            node,
-                            |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen),
-                        ) else {
-                            continue;
-                        };
-                        let Some(body) =
-                            child_nodes(node).find(|child| child.kind() == SyntaxKind::Block)
-                        else {
-                            continue;
-                        };
-                        let mut leaves = walker.leaves(file, body);
-                        leaves.push(Leaf::Slot(Slot::Ret(file, start)));
-                        flow.join(&leaves);
-                    }
-                    SyntaxKind::Jump => {
-                        let Some(value) = child_nodes(node).next() else {
-                            continue;
-                        };
-                        let Some(function) = enclosing_function(node) else {
-                            continue;
-                        };
-                        let Some((start, _)) = name_before(
-                            function,
-                            |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen),
-                        ) else {
-                            continue;
-                        };
-                        let mut leaves = walker.leaves(file, value);
-                        leaves.push(Leaf::Slot(Slot::Ret(file, start)));
-                        flow.join(&leaves);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        build_flow(&walker, &files, &mut flow, true);
 
         // --- Decisions ---------------------------------------------------
         let mut decisions: Vec<Decision> = Vec::new();
@@ -1982,6 +1850,165 @@ fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
         labels.push(format!("and {more} more"));
     }
     json!(labels)
+}
+
+/// Join the slots that values flow between, in every editable file: `let`,
+/// assignment, argument, field initializer and return, and, with
+/// `join_equality`, the two sides of `==` and `!=`.
+fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_equality: bool) {
+    for info in files {
+        let Some(tree) = info.tree() else { continue };
+        let file = info.file;
+        for node in descendants(tree.root()) {
+            match node.kind() {
+                SyntaxKind::Let => {
+                    let Some(pattern) =
+                        child_nodes(node).find(|child| child.kind() == SyntaxKind::LetPattern)
+                    else {
+                        continue;
+                    };
+                    let Some((start, _)) = first_ident(pattern) else {
+                        continue;
+                    };
+                    let Some(init) = child_nodes(node)
+                        .filter(|child| {
+                            !matches!(child.kind(), SyntaxKind::LetPattern | SyntaxKind::Type)
+                        })
+                        .last()
+                    else {
+                        continue;
+                    };
+                    let mut leaves = walker.leaves(file, init);
+                    if walker.joins(Slot::Decl(file, start)) {
+                        leaves.push(Leaf::Slot(Slot::Decl(file, start)));
+                        flow.join(&leaves);
+                    }
+                }
+                SyntaxKind::Assign if operator(node).as_deref() == Some("=") => {
+                    let mut children = child_nodes(node);
+                    let (Some(place), Some(value)) = (children.next(), children.next()) else {
+                        continue;
+                    };
+                    let place = walker.leaves(file, place);
+                    if let [Leaf::Slot(slot)] = place.as_slice() {
+                        if walker.joins(*slot) {
+                            let mut leaves = walker.leaves(file, value);
+                            leaves.push(Leaf::Slot(*slot));
+                            flow.join(&leaves);
+                        }
+                    }
+                }
+                SyntaxKind::FieldInit => {
+                    let Some(name) = first_ident(node) else {
+                        continue;
+                    };
+                    let Some(site) = walker.site(file, name) else {
+                        continue;
+                    };
+                    let Some(slot) = walker.slot_of_target(&site.target) else {
+                        continue;
+                    };
+                    let Some(value) = child_nodes(node).last() else {
+                        continue;
+                    };
+                    if walker.joins(slot) {
+                        let mut leaves = walker.leaves(file, value);
+                        leaves.push(Leaf::Slot(slot));
+                        flow.join(&leaves);
+                    }
+                }
+                SyntaxKind::Call | SyntaxKind::MethodCall => {
+                    let Some(target) = walker.callee(file, node) else {
+                        continue;
+                    };
+                    if walker.seed(target).is_some() {
+                        continue;
+                    }
+                    let Some(params) = callee_params(walker.analysis, target) else {
+                        continue;
+                    };
+                    let Some(args) =
+                        child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList)
+                    else {
+                        continue;
+                    };
+                    let args = child_nodes(args).collect::<Vec<_>>();
+                    if args.len() != params.len() {
+                        continue;
+                    }
+                    for (arg, param) in args.into_iter().zip(params) {
+                        if walker.joins(param) {
+                            let mut leaves = walker.leaves(file, arg);
+                            leaves.push(Leaf::Slot(param));
+                            flow.join(&leaves);
+                        }
+                    }
+                }
+                SyntaxKind::Binary
+                    if join_equality && matches!(operator(node).as_deref(), Some("==" | "!=")) =>
+                {
+                    let leaves = child_nodes(node)
+                        .flat_map(|side| walker.leaves(file, side))
+                        .map(|leaf| match leaf {
+                            Leaf::Literal {
+                                value,
+                                file,
+                                start,
+                                end,
+                                ..
+                            } => Leaf::Literal {
+                                value,
+                                file,
+                                start,
+                                end,
+                                tested: true,
+                            },
+                            other => other,
+                        })
+                        .collect::<Vec<_>>();
+                    flow.join(&leaves);
+                }
+                SyntaxKind::Function | SyntaxKind::Method => {
+                    let Some((start, _)) = name_before(
+                        node,
+                        |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen),
+                    ) else {
+                        continue;
+                    };
+                    let Some(body) =
+                        child_nodes(node).find(|child| child.kind() == SyntaxKind::Block)
+                    else {
+                        continue;
+                    };
+                    if walker.joins(Slot::Ret(file, start)) {
+                        let mut leaves = walker.leaves(file, body);
+                        leaves.push(Leaf::Slot(Slot::Ret(file, start)));
+                        flow.join(&leaves);
+                    }
+                }
+                SyntaxKind::Jump => {
+                    let Some(value) = child_nodes(node).next() else {
+                        continue;
+                    };
+                    let Some(function) = enclosing_function(node) else {
+                        continue;
+                    };
+                    let Some((start, _)) = name_before(
+                        function,
+                        |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen),
+                    ) else {
+                        continue;
+                    };
+                    if walker.joins(Slot::Ret(file, start)) {
+                        let mut leaves = walker.leaves(file, value);
+                        leaves.push(Leaf::Slot(Slot::Ret(file, start)));
+                        flow.join(&leaves);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The parameter slots a call fills, in order, excluding `self`.
