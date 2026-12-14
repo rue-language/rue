@@ -192,7 +192,7 @@ impl Analysis {
     }
 }
 
-fn display_path(physical: &Path) -> String {
+pub(crate) fn display_path(physical: &Path) -> String {
     let cwd = std::env::current_dir().ok();
     cwd.as_ref()
         .and_then(|cwd| physical.strip_prefix(cwd).ok())
@@ -238,10 +238,13 @@ pub(crate) fn load_refusal(error: rue_driver::SourceLoadError) -> Refusal {
     }
 }
 
+/// Errors rendered per rejected root selection; results list fewer.
+const RENDERED_ERRORS: usize = 200;
+
 pub(crate) fn render_errors(errors: &CompileErrors, files: &[FileInfo]) -> Vec<String> {
     errors
         .iter()
-        .take(20)
+        .take(RENDERED_ERRORS)
         .map(|error| {
             let location = error
                 .span()

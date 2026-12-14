@@ -198,7 +198,9 @@ them to a private copy of the program's own files, analyses the executable and
 test roots there, and reports only the diagnostics the change introduces, with
 a bounded summary: edit and file counts, the changed lines of the first five
 files (`moreFiles` gives the count of the rest and names up to fifty of
-them), new diagnostics, `behaviour` notes and `possibleCaptures`. `diff: true`
+them; files with a new diagnostic are listed first), new diagnostics (the
+first twenty, each `path:line:column: code: message`, with `moreDiagnostics`
+counting the rest), `behaviour` notes and `possibleCaptures`. `diff: true`
 returns the full diff in place of the changed lines. A commit refused as
 `new-diagnostics` shows its change the same way. Paths are spelled as everywhere else: as the server's working directory
 reaches them, which is also what `path` accepts. `commit: true` writes the
