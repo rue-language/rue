@@ -1409,6 +1409,54 @@ def rewrite_structure_tests(process, directory):
     assert "refused" not in result and result["newDiagnostics"] == [], result
 
 
+DEFAULT_SCOPE_SOURCE = """const limit: i32 = 100;
+
+fn bump(inout c: i32) -> i32 {
+    c = c + 1;
+    c
+}
+
+fn f(a: i32) -> i32 { a }
+
+fn g(a: i32, b: i32) -> i32 { a }
+
+fn c1() -> i32 {
+    let limit = 5;
+    f(1) + limit
+}
+
+fn c2() -> i32 { f(2) }
+
+fn main() -> i32 {
+    let mut c = 0;
+    c1() + c2() + g(1, bump(inout c)) + c
+}
+"""
+
+
+def change_signature_behaviour_tests(process, directory):
+    """change-signature says what runs differently at its call sites."""
+    root = write_program(directory, "default-scope", {"main.rue": DEFAULT_SCOPE_SOURCE}) / "main.rue"
+    # The default resolves per call site: c1's local, c2's constant.
+    result = program_call(process, "default-per-site", "change-signature", {
+        "root": str(root), "changes": [{"name": "f", "params": ["a", {"name": "x", "type": "i32", "default": "limit"}]}],
+    })
+    notes = result["behaviour"]
+    assert len(notes) == 1 and "evaluated there" in notes[0] and "1 resolve its names to a different declaration" in notes[0], result
+    # A literal default needs no note.
+    result = program_call(process, "default-literal", "change-signature", {
+        "root": str(root), "changes": [{"name": "f", "params": ["a", {"name": "x", "type": "i32", "default": "0"}]}],
+    })
+    assert "behaviour" not in result, result
+    # Dropping `bump(inout c)` removes its effect, and bump's only call: the
+    # result says so instead of refusing over bump's now-unanalysed body.
+    result = program_call(process, "drop-effect", "change-signature", {
+        "root": str(root), "changes": [{"name": "g", "params": ["a"], "remove": ["b"]}],
+    })
+    assert "refused" not in result, result
+    assert result["behaviour"] == ["1 call sites drop an argument that is not a literal, name or field path; it is no longer evaluated"], result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1435,6 +1483,7 @@ def program_tool_tests():
         argument_validation_tests(process, directory)
         alias_name_tests(process, directory)
         change_signature_tests(process, directory)
+        change_signature_behaviour_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)

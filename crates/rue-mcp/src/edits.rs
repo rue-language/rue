@@ -368,7 +368,33 @@ fn resolution_change(
             json!({"path": info.path, "line": line, "column": column, "problem": why, "text": info.line_text(line).trim()}),
         )
     };
-    for keys in groups.values() {
+    // Code the edited program no longer analyses (a function whose only
+    // call was in a dropped argument) records no resolution to compare; it
+    // is unreachable now, so its uses are left out rather than reported as
+    // no longer resolving.
+    let analysed = after
+        .resolved
+        .bodies
+        .iter()
+        .map(|body| (body.file, body.start, body.end))
+        .chain(
+            after
+                .resolved
+                .declarations
+                .iter()
+                .filter(|declaration| declaration.analysed)
+                .filter_map(|declaration| declaration.location),
+        )
+        .collect::<Vec<_>>();
+    let in_analysed = |(file, offset): (u32, u32)| {
+        analysed
+            .iter()
+            .any(|&(body_file, start, end)| body_file == file && start <= offset && offset < end)
+    };
+    for keys in groups.values_mut() {
+        keys.retain(|key| after_targets.contains_key(key) || in_analysed(*key));
+    }
+    for keys in groups.values().filter(|keys| !keys.is_empty()) {
         let mut candidates: Option<BTreeSet<&ResolvedUseTarget>> = None;
         for key in keys {
             let Some(targets) = after_targets.get(key) else {
@@ -400,7 +426,8 @@ fn check_in_overlay(
     edited: &[(PathBuf, String, String)],
     preserve_resolution: bool,
     introduced: &[Introduced],
-) -> Result<Vec<String>, Refusal> {
+    probes: &[Probe],
+) -> Result<(Vec<String>, Value), Refusal> {
     let user_files = analysis
         .files
         .iter()
@@ -458,7 +485,7 @@ fn check_in_overlay(
                 .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
                 .collect::<Vec<_>>();
             if !errors.is_empty() {
-                return Ok(errors);
+                return Ok((errors, Value::Null));
             }
             Err(refusal)
         }
@@ -483,12 +510,16 @@ fn check_in_overlay(
         .collect::<Vec<_>>();
     // An edit that breaks compilation is reported by its diagnostics; the
     // capture gate compares meanings only in a program that still compiles.
-    if !new_diagnostics.is_empty() || !preserve_resolution {
-        return Ok(new_diagnostics);
+    if !new_diagnostics.is_empty() {
+        return Ok((new_diagnostics, Value::Null));
     }
     let Ok(after) = &check else {
-        return Ok(new_diagnostics);
+        return Ok((new_diagnostics, Value::Null));
     };
+    let probed = probe_resolutions(analysis, after, &base, &overlay_dir, changes, probes);
+    if !preserve_resolution {
+        return Ok((new_diagnostics, probed));
+    }
     // A rename or signature change must not change what any other name means:
     // every site resolved before the edit must resolve to the same
     // declaration after it (ADR-0099 Phase 4).
@@ -517,7 +548,90 @@ fn check_in_overlay(
         )
         .with(problem));
     }
-    Ok(new_diagnostics)
+    Ok((new_diagnostics, probed))
+}
+
+/// Text a tool inserted at a call site whose resolution it wants reported:
+/// `len` bytes at `offset` into the edit that started at `edit_start` in
+/// the unedited `file`, grouped under `label`.
+pub(crate) struct Probe {
+    pub(crate) file: u32,
+    pub(crate) edit_start: u32,
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
+    pub(crate) label: String,
+}
+
+/// For each probe label: at how many sites it was inserted, at how many its
+/// names resolve to different declarations than at the first site, and at
+/// how many they resolve to nothing the compiler records.
+fn probe_resolutions(
+    before: &Analysis,
+    after: &Analysis,
+    base: &Path,
+    overlay_dir: &Path,
+    changes: &[FileChange],
+    probes: &[Probe],
+) -> Value {
+    if probes.is_empty() {
+        return Value::Null;
+    }
+    let relative = |physical: &Path, root: &Path| {
+        let canonical = std::fs::canonicalize(physical).unwrap_or_else(|_| physical.to_path_buf());
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        canonical.strip_prefix(&root).ok().map(Path::to_path_buf)
+    };
+    let after_files = after
+        .files
+        .iter()
+        .filter_map(|info| Some((relative(&info.physical, overlay_dir)?, info.file)))
+        .collect::<BTreeMap<_, _>>();
+    let mut grouped: BTreeMap<&str, Vec<BTreeSet<String>>> = BTreeMap::new();
+    for probe in probes {
+        let Some(info) = before.file(probe.file) else {
+            continue;
+        };
+        let Some(after_file) = relative(&info.physical, base).and_then(|rel| after_files.get(&rel))
+        else {
+            continue;
+        };
+        let canonical =
+            std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+        let delta: i64 = changes
+            .iter()
+            .filter(|(physical, ..)| {
+                std::fs::canonicalize(physical).is_ok_and(|path| path == canonical)
+            })
+            .flat_map(|(.., edits)| edits)
+            .filter(|edit| edit.start < probe.edit_start)
+            .map(|edit| edit.text.len() as i64 - (edit.end - edit.start) as i64)
+            .sum();
+        let low = (probe.edit_start as i64 + delta) as u32 + probe.offset;
+        let high = low + probe.len;
+        let targets = after
+            .sites
+            .iter()
+            .filter(|site| {
+                site.exact && site.file == *after_file && low <= site.start && site.end <= high
+            })
+            .map(|site| format!("{:?}", site.target))
+            .collect::<BTreeSet<_>>();
+        grouped.entry(&probe.label).or_default().push(targets);
+    }
+    Value::Object(
+        grouped
+            .into_iter()
+            .map(|(label, sites)| {
+                let first = sites.first().cloned().unwrap_or_default();
+                let differ = sites.iter().filter(|targets| **targets != first).count();
+                let unrecorded = sites.iter().filter(|targets| targets.is_empty()).count();
+                (
+                    label.to_owned(),
+                    json!({"sites": sites.len(), "differ": differ, "unrecorded": unrecorded}),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// `path:line:column: E0000: message` for each syntax error in `text`.
@@ -638,6 +752,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) preserve_resolution: bool,
     /// Names the edit binds, checked for capture of unresolved tokens.
     pub(crate) introduced: Vec<Introduced>,
+    /// Inserted text whose resolution across sites is reported.
+    pub(crate) probes: Vec<Probe>,
 }
 
 impl ApplyOptions {
@@ -657,6 +773,7 @@ impl ApplyOptions {
             allow_unchecked: flag("allowUnchecked"),
             preserve_resolution,
             introduced: Vec::new(),
+            probes: Vec::new(),
         }
     }
 }
@@ -675,6 +792,7 @@ pub(crate) fn check_and_apply(
         allow_unchecked,
         preserve_resolution,
         introduced,
+        probes,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -735,6 +853,16 @@ pub(crate) fn check_and_apply(
         for introduced in &introduced {
             (&introduced.name, &introduced.scope).hash(&mut hasher);
         }
+        for probe in &probes {
+            (
+                probe.file,
+                probe.edit_start,
+                probe.offset,
+                probe.len,
+                &probe.label,
+            )
+                .hash(&mut hasher);
+        }
         for (physical, _, original, edits) in &changes {
             physical.hash(&mut hasher);
             original.hash(&mut hasher);
@@ -748,9 +876,10 @@ pub(crate) fn check_and_apply(
         && program
             .last_check
             .as_ref()
-            .is_some_and(|(last, _)| *last == key);
-    let new_diagnostics = if reused {
-        program.last_check.take().expect("checked").1
+            .is_some_and(|(last, ..)| *last == key);
+    let (new_diagnostics, probed) = if reused {
+        let (_, diagnostics, probed) = program.last_check.take().expect("checked");
+        (diagnostics, probed)
     } else {
         program.last_check = None;
         check_in_overlay(
@@ -760,10 +889,11 @@ pub(crate) fn check_and_apply(
             &edited,
             preserve_resolution,
             &introduced,
+            &probes,
         )?
     };
     if !commit {
-        program.last_check = Some((key, new_diagnostics.clone()));
+        program.last_check = Some((key, new_diagnostics.clone(), probed.clone()));
     }
     let check_ms = started.elapsed().as_millis();
 
@@ -829,7 +959,7 @@ pub(crate) fn check_and_apply(
         }
         committed = true;
     }
-    Ok(vec![
+    let mut outcome = vec![
         ("files", json!(edited.len())),
         ("edits", json!(edit_count)),
         ("newDiagnostics", json!(new_diagnostics)),
@@ -844,5 +974,9 @@ pub(crate) fn check_and_apply(
         },
         ("checkMs", json!(check_ms)),
         ("reusedCheck", json!(reused)),
-    ])
+    ];
+    if !probed.is_null() {
+        outcome.push(("probed", probed));
+    }
+    Ok(outcome)
 }
