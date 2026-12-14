@@ -31959,6 +31959,22 @@
       "platform": "x86_64-linux",
       "run": "69d23762568783c4060635249129adfc1fbff531e8461382bea53d0c507481dc",
       "suite_revision": 4
+    },
+    {
+      "commit": "4272f7f1a568db76fd53f61df1fe9bf3b88bac9b",
+      "epoch": 6,
+      "finished_at": "2026-12-14T15:50:02Z",
+      "platform": "aarch64-linux",
+      "run": "bea750dd7991ba16257da0dd24986982067c4c271d2c3867dc550b2513adc744",
+      "suite_revision": 4
+    },
+    {
+      "commit": "4272f7f1a568db76fd53f61df1fe9bf3b88bac9b",
+      "epoch": 6,
+      "finished_at": "2026-12-14T15:51:27Z",
+      "platform": "x86_64-linux",
+      "run": "0b3e58dc5d00fc1ce7178036fa9e59f32a446a01c5098522e2bcbf31cdd118b0",
+      "suite_revision": 4
     }
   ],
   "runtime": [
@@ -49000,6 +49016,22 @@
       "finished_at": "2026-12-14T12:52:23Z",
       "platform": "aarch64-linux",
       "report": "878605da52abc940990e393633f38d86162a12beda859bf9b8f6bf42963ac744",
+      "suite_revision": 6
+    },
+    {
+      "commit": "4272f7f1a568db76fd53f61df1fe9bf3b88bac9b",
+      "epoch": 6,
+      "finished_at": "2026-12-14T15:48:11Z",
+      "platform": "aarch64-linux",
+      "report": "14c68fec563b9815d6f1617e2dcff50f2fd763785e246f12cd1266ce88125068",
+      "suite_revision": 6
+    },
+    {
+      "commit": "4272f7f1a568db76fd53f61df1fe9bf3b88bac9b",
+      "epoch": 6,
+      "finished_at": "2026-12-14T15:51:58Z",
+      "platform": "x86_64-linux",
+      "report": "e8b704b5b3b128afc37f61bd65a7fee683e3d0abc6ea8ccb1b4c70d0ad8e2d57",
       "suite_revision": 6
     }
   ],
