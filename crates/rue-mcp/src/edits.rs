@@ -417,6 +417,14 @@ fn resolution_change(
     None
 }
 
+/// A function the edit writes: its module, owner, name and handle.
+pub(crate) type Touched = (std::sync::Arc<str>, Option<String>, String, String);
+
+/// What the overlay check found: the diagnostics the edit introduces, the
+/// probes' report, and the touched functions the analysis of the edited
+/// program never reached (so the compiler did not type-check them), by handle.
+type Checked = (Vec<String>, Value, Vec<String>);
+
 /// Mirror the program's own files into a temporary overlay with `edited`
 /// applied, analyse it, and return the diagnostics the edits introduce.
 fn check_in_overlay(
@@ -427,7 +435,8 @@ fn check_in_overlay(
     preserve_resolution: bool,
     introduced: &[Introduced],
     probes: &[Probe],
-) -> Result<(Vec<String>, Value), Refusal> {
+    touched: &[Touched],
+) -> Result<Checked, Refusal> {
     let user_files = analysis
         .files
         .iter()
@@ -485,12 +494,22 @@ fn check_in_overlay(
                 .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
                 .collect::<Vec<_>>();
             if !errors.is_empty() {
-                return Ok((errors, Value::Null));
+                return Ok((errors, Value::Null, Vec::new()));
             }
             Err(refusal)
         }
     };
     let overlay_dir = overlay.path().to_path_buf();
+    let unreached = match &check {
+        Ok(after) => touched
+            .iter()
+            .filter(|(module, owner, name, _)| {
+                !after.analysed_declaration(module, owner.as_deref(), name)
+            })
+            .map(|(_, _, _, handle)| handle.clone())
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
     let after = match &check {
         Ok(after) => diagnostic_keys(&after.rejected),
         Err(refusal) => {
@@ -511,14 +530,14 @@ fn check_in_overlay(
     // An edit that breaks compilation is reported by its diagnostics; the
     // capture gate compares meanings only in a program that still compiles.
     if !new_diagnostics.is_empty() {
-        return Ok((new_diagnostics, Value::Null));
+        return Ok((new_diagnostics, Value::Null, unreached));
     }
     let Ok(after) = &check else {
-        return Ok((new_diagnostics, Value::Null));
+        return Ok((new_diagnostics, Value::Null, unreached));
     };
     let probed = probe_resolutions(analysis, after, &base, &overlay_dir, changes, probes);
     if !preserve_resolution {
-        return Ok((new_diagnostics, probed));
+        return Ok((new_diagnostics, probed, unreached));
     }
     // A rename or signature change must not change what any other name means:
     // every site resolved before the edit must resolve to the same
@@ -548,7 +567,7 @@ fn check_in_overlay(
         )
         .with(problem));
     }
-    Ok((new_diagnostics, probed))
+    Ok((new_diagnostics, probed, unreached))
 }
 
 /// Text a tool inserted at a call site whose resolution it wants reported:
@@ -754,6 +773,10 @@ pub(crate) struct ApplyOptions {
     pub(crate) introduced: Vec<Introduced>,
     /// Inserted text whose resolution across sites is reported.
     pub(crate) probes: Vec<Probe>,
+    /// Functions the edit writes. After the check, those the edited program's
+    /// roots do not reach are reported as `unchecked`, and block a commit
+    /// unless `allow_unreached`.
+    pub(crate) touched: Vec<Touched>,
 }
 
 impl ApplyOptions {
@@ -774,6 +797,7 @@ impl ApplyOptions {
             preserve_resolution,
             introduced: Vec::new(),
             probes: Vec::new(),
+            touched: Vec::new(),
         }
     }
 }
@@ -793,6 +817,7 @@ pub(crate) fn check_and_apply(
         preserve_resolution,
         introduced,
         probes,
+        touched,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -877,9 +902,16 @@ pub(crate) fn check_and_apply(
             .last_check
             .as_ref()
             .is_some_and(|(last, ..)| *last == key);
-    let (new_diagnostics, probed) = if reused {
-        let (_, diagnostics, probed) = program.last_check.take().expect("checked");
-        (diagnostics, probed)
+    // The cached value holds what the probes reported and the unreached list.
+    let (new_diagnostics, probed, not_checked) = if reused {
+        let (_, diagnostics, cached) = program.last_check.take().expect("checked");
+        let unreached = cached["unreached"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|handle| handle.as_str().map(str::to_owned))
+            .collect();
+        (diagnostics, cached["probed"].clone(), unreached)
     } else {
         program.last_check = None;
         check_in_overlay(
@@ -890,23 +922,25 @@ pub(crate) fn check_and_apply(
             preserve_resolution,
             &introduced,
             &probes,
+            &touched,
         )?
     };
     if !commit {
-        program.last_check = Some((key, new_diagnostics.clone(), probed.clone()));
+        let cached = json!({"probed": probed, "unreached": not_checked});
+        program.last_check = Some((key, new_diagnostics.clone(), cached));
     }
     let check_ms = started.elapsed().as_millis();
 
     // When a root does not analyse, its errors can hide what the edit
     // breaks: the check is partial, and committing on it must be explicit.
-    let checked = if analysis.rejected.is_empty() {
+    let checked = if analysis.rejected.is_empty() && not_checked.is_empty() {
         "full"
     } else {
         "partial"
     };
     let mut committed = false;
     if commit {
-        if checked == "partial" && !allow_unchecked {
+        if !analysis.rejected.is_empty() && !allow_unchecked {
             return Err(Refusal::new(
                 "baseline-errors",
                 "the program already has errors, so the check could not cover all of it; fix them or pass allowUnchecked: true; nothing was written",
@@ -922,6 +956,13 @@ pub(crate) fn check_and_apply(
                 "the change introduces diagnostics; nothing was written",
             )
             .with(json!({"newDiagnostics": new_diagnostics, "diff": diffs})));
+        }
+        if !not_checked.is_empty() && !allow_unchecked {
+            return Err(Refusal::new(
+                "unchecked",
+                "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnchecked: true to write them anyway",
+            )
+            .with(json!({"unchecked": not_checked, "diff": diffs})));
         }
         if !not_checked.is_empty() && !allow_unchecked {
             return Err(Refusal::new(
@@ -984,6 +1025,9 @@ pub(crate) fn check_and_apply(
     ];
     if !probed.is_null() {
         outcome.push(("probed", probed));
+    }
+    if !not_checked.is_empty() {
+        outcome.push(("unchecked", json!(not_checked)));
     }
     Ok(outcome)
 }

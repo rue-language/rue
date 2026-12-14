@@ -185,15 +185,20 @@ them. Tests and destructors have no handle.
 
 `outline` rows are `[handle, kind, signature]`, one list per module; the
 signature is the declaration's header with comments dropped and trivia
-collapsed. `module` filters by path or suffix, `references: true` adds a use
-count (`null` for constants, whose uses the compiler inlines).
+collapsed. `module` filters by path or suffix, comparing whole path components
+like `paths` does for `find`; an empty or unmatched `module` is refused
+(`bad-arguments`, `no-such-path`). `references: true` adds a use count (`null`
+for constants, whose uses the compiler inlines). `outline`, `show` and `edit`
+refuse unknown arguments like the other tools.
 
 `edit` takes `ops`, applied as one transaction through the same checked path
 as `rename`: a dry run by default, new diagnostics only, `commit: true` writes
-atomically.
+atomically. The result reports `checked` and `reusedCheck` as the other writing
+tools do.
 
-- `replace {handle, source}`: `source` must parse as exactly one declaration of
-  the same kind and name (a different name is refused with `use-rename`).
+- `replace {handle, source}`: `source` must re-parse as exactly one declaration
+  of the same kind and name, or the edit is refused as `bad-rewrite` (a
+  different name is refused with `use-rename`, which points at `rename`).
   Leading comments directly above the declaration are part of it.
 - `replace-body {handle, body}`: `body` is one block, braces included.
 - `insert {source, after}` or `{source, module}`: after a declaration, inside
@@ -226,8 +231,14 @@ check carries the same receipt in `detail`.
 
 The compiler type-checks only functions a root reaches (`main`, exports,
 tests), so an inserted or edited function nothing calls would pass unchecked.
-`edit` lists those in `unchecked` and refuses `commit` while any remain, unless
-`allowUnchecked: true`. Inserted text keeps the file's line ending and tab
+`edit` lists those in `unchecked` and reports `checked: "partial"` (otherwise
+`"full"`). `allowUnchecked: true` means what it means for `rename`: commit
+although the check could not cover everything, whether because the program
+already has errors (`baseline-errors`) or because edited functions are not
+reached (`unchecked`, with their handles in `detail`). Declarations that live
+outside the root's directory or in the standard library are never edited
+(`outside-project`), and a file that changed since the analysis is `stale`.
+Declarations the locator cannot place are `no-declaration-site`. Inserted text keeps the file's line ending and tab
 indentation, and a snippet ending in a `//` comment is put on its own line.
 Module arguments match whole path components. `Type.name` selects a field and
 `Type::name` a method, so a field and a method may share a name; variants take
