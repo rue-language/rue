@@ -160,9 +160,10 @@ Edits are checked before anything is written. A dry run (the default) applies
 them to a private copy of the program's own files, analyses the executable and
 test roots there, and reports only the diagnostics the change introduces, with
 a bounded summary: edit and file counts, the changed lines of the first five
-files (`moreFiles` counts the rest), new diagnostics, `behaviour` notes and
-`possibleCaptures`. `diff: true` adds every file's changed lines and the full
-diff. Paths are spelled as everywhere else: as the server's working directory
+files (`moreFiles` gives the count of the rest and names up to fifty of
+them), new diagnostics, `behaviour` notes and `possibleCaptures`. `diff: true`
+returns the full diff in place of the changed lines. A commit refused as
+`new-diagnostics` shows its change the same way. Paths are spelled as everywhere else: as the server's working directory
 reaches them, which is also what `path` accepts. `commit: true` writes the
 files, each through a temporary file and a rename, only when no new
 diagnostic appears and no file changed since the analysis. When the edited

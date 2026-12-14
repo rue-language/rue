@@ -812,6 +812,35 @@ fn with_possible(mut detail: Value, possible: &Option<Value>) -> Value {
 /// Files whose changed lines an edit result lists unless `diff: true`.
 const SHOWN_FILES: usize = 5;
 
+/// Further files an edit result names, without their lines.
+const NAMED_FILES: usize = 50;
+
+/// What an edit result shows of the change. An edit across a large program
+/// touches hundreds of files: by default this is the changed lines of the
+/// first few files and the names of the next ones, and `diff: true` returns
+/// the full diff instead.
+fn change_summary(
+    full_diff: bool,
+    changed_lines: BTreeMap<String, Vec<usize>>,
+    diffs: &[String],
+) -> Vec<(&'static str, Value)> {
+    if full_diff {
+        return vec![("diff", json!(diffs.concat()))];
+    }
+    let more = changed_lines.len().saturating_sub(SHOWN_FILES);
+    let mut files = changed_lines.into_iter();
+    let first = files.by_ref().take(SHOWN_FILES).collect::<BTreeMap<_, _>>();
+    let mut summary = vec![("lines", json!(first))];
+    if more > 0 {
+        let names = files
+            .take(NAMED_FILES)
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        summary.push(("moreFiles", json!({"count": more, "names": names})));
+    }
+    summary
+}
+
 /// How a writing tool's edits are checked and applied.
 pub(crate) struct ApplyOptions {
     pub(crate) commit: bool,
@@ -1015,7 +1044,12 @@ pub(crate) fn check_and_apply(
                 "the change introduces diagnostics; nothing was written",
             )
             .with(with_possible(
-                json!({"newDiagnostics": new_diagnostics, "diff": diffs}),
+                Value::Object(
+                    std::iter::once(("newDiagnostics", json!(new_diagnostics)))
+                        .chain(change_summary(full_diff, changed_lines, &diffs))
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
+                ),
                 &possible,
             )));
         }
@@ -1064,23 +1098,7 @@ pub(crate) fn check_and_apply(
         ("checkMs", json!(check_ms)),
         ("reusedCheck", json!(reused)),
     ];
-    // An edit across a large program touches hundreds of files: by default
-    // the result lists the changed lines of the first few files only, and
-    // `diff: true` returns every file's changed lines and the full diff.
-    if full_diff {
-        outcome.push(("lines", json!(changed_lines)));
-        outcome.push(("diff", json!(diffs.concat())));
-    } else {
-        let more = changed_lines.len().saturating_sub(SHOWN_FILES);
-        let first = changed_lines
-            .into_iter()
-            .take(SHOWN_FILES)
-            .collect::<BTreeMap<_, _>>();
-        outcome.push(("lines", json!(first)));
-        if more > 0 {
-            outcome.push(("moreFiles", json!(more)));
-        }
-    }
+    outcome.extend(change_summary(full_diff, changed_lines, &diffs));
     if !probed.is_null() {
         outcome.push(("probed", probed));
     }
@@ -1088,4 +1106,26 @@ pub(crate) fn check_and_apply(
         outcome.push(("possibleCaptures", possible));
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_summary_names_a_bounded_number_of_further_files() {
+        let changed = (0..80)
+            .map(|i| (format!("m{i:02}.rue"), vec![1]))
+            .collect::<BTreeMap<_, _>>();
+        let summary = change_summary(false, changed.clone(), &[])
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(summary["lines"].as_object().unwrap().len(), SHOWN_FILES);
+        assert_eq!(summary["moreFiles"]["count"], 80 - SHOWN_FILES);
+        let names = summary["moreFiles"]["names"].as_array().unwrap();
+        assert_eq!(names.len(), NAMED_FILES);
+        assert_eq!(names[0], "m05.rue");
+        let diffed = change_summary(true, changed, &["a".to_owned(), "b".to_owned()]);
+        assert_eq!(diffed, vec![("diff", json!("ab"))]);
+    }
 }
