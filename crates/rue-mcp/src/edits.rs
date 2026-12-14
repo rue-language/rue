@@ -883,29 +883,11 @@ pub(crate) fn check_and_apply(
             .with(json!({"path": path})));
         }
     }
-    // Results name files relative to the root's directory.
-    let root_dir = program
-        .host
-        .root_path()
-        .parent()
-        .and_then(|dir| std::fs::canonicalize(dir).ok());
-    let shown = |physical: &Path, fallback: &str| -> String {
-        std::fs::canonicalize(physical)
-            .ok()
-            .zip(root_dir.as_ref())
-            .and_then(|(path, root)| {
-                path.strip_prefix(root)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| fallback.to_owned())
-    };
     let mut edited = Vec::new();
     let mut diffs = Vec::new();
     let mut changed_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut edit_count = 0;
     for (physical, path, original, edits) in &changes {
-        let path = &shown(physical, path);
         let mut edits = edits.clone();
         edits.sort_by_key(|edit| (edit.start, edit.end));
         let new_text = apply(original, &edits)?;
@@ -981,22 +963,6 @@ pub(crate) fn check_and_apply(
             10,
             false,
         );
-        // Name the sites' files the way the rest of the result does.
-        let sites = match sites {
-            Value::Object(rows) => Value::Object(
-                rows.into_iter()
-                    .map(|(path, rows)| {
-                        let key = analysis
-                            .files
-                            .iter()
-                            .find(|info| info.path == path)
-                            .map_or(path.clone(), |info| shown(&info.physical, &path));
-                        (key, rows)
-                    })
-                    .collect(),
-            ),
-            other => other,
-        };
         json!({"count": count, "sites": sites})
     });
     let reused = commit
