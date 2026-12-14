@@ -774,16 +774,17 @@ fn batch_authority_publishes_proofs_atomically_with_backing() {
         concurrent.as_ref()
     ));
 
-    assert!(!concurrent.retains_endorsement(identity.0, identity.1, identity.2));
+    let caller = Task::bare(&runtime.core, 77, revision);
+    assert!(!concurrent.retains_endorsement(&caller, identity.0, identity.1, identity.2));
     concurrent.publish_proof(
         identity,
         Box::new(leaf.pin_terminal(&terminal).unwrap()),
         true,
     );
-    assert!(concurrent.retains_endorsement(identity.0, identity.1, identity.2));
+    assert!(concurrent.retains_endorsement(&caller, identity.0, identity.1, identity.2));
     // Visibility probes walk the parent chain, so a sequential batch
     // nested inside the concurrent one sees the published proof too.
-    assert!(nested_sequential.retains_endorsement(identity.0, identity.1, identity.2));
+    assert!(nested_sequential.retains_endorsement(&caller, identity.0, identity.1, identity.2));
 
     // A racing duplicate publication keeps exactly one backing lease and
     // releases the redundant pin outside the authority's write lock.

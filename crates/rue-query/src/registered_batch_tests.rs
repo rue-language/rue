@@ -2216,3 +2216,52 @@ fn registered_batch_panic_restores_the_parent_permit() {
         .unwrap();
     assert_eq!(recovered.outcome(), &QueryOutcome::Success(1));
 }
+
+/// ADR-0077 copy-on-read: a batch reads the spawning task's proofs through
+/// instead of copying them, so seeding costs the same whatever the size of
+/// the parent's proof universe, and the authority it exposes is exactly the
+/// parent's live, lease-backed authority.
+#[test]
+fn batch_authority_reads_the_spawning_tasks_proofs_through() {
+    let runtime = QueryRuntime::new(1);
+    let at = Revision::new(61, 1);
+    runtime.publish_revision(at, []).unwrap();
+    let parent = Task::bare(&runtime.core, 1, at);
+    let child = Task::bare(&runtime.core, 2, at);
+    let proved_before = (10, 1, at);
+    let proved_after = (11, 1, at);
+    let leased = (12, 1, at);
+    let unknown = (13, 1, at);
+    lock(&parent.validation_endorsements).push(ValidationEndorsementScope::default());
+    lock(&parent.validation_endorsements)[0]
+        .identities
+        .insert(proved_before);
+    lock(&parent.leases).observed.insert(leased);
+
+    let authority = BatchValidationAuthority::new(runtime.core.clone(), None, true);
+    authority.seed_from_task(&parent);
+    // Seeding copies nothing into the batch's own state.
+    assert!(read(&authority.state).endorsements.is_empty());
+    let retains = |task: &Task, identity: (u64, u64, Revision)| {
+        authority.retains_endorsement(task, identity.0, identity.1, identity.2)
+    };
+    assert!(retains(&child, proved_before));
+    assert!(retains(&child, leased));
+    assert!(!retains(&child, unknown));
+    // A proof the parent makes after the batch starts is backed by the same
+    // structured lifetime, and is visible too.
+    lock(&parent.validation_endorsements)[0]
+        .identities
+        .insert(proved_after);
+    assert!(retains(&child, proved_after));
+    // The spawning task never reads its own sets back through the view: it
+    // already holds them, and its scope lock is held by the caller.
+    let _held = lock(&parent.validation_endorsements);
+    assert!(!retains(&parent, proved_before));
+    drop(_held);
+    // Nested batches reach every ancestor's view through the parent chain.
+    let nested =
+        BatchValidationAuthority::new(runtime.core.clone(), Some(Arc::new(authority)), false);
+    nested.seed_from_task(&child);
+    assert!(nested.retains_endorsement(&child, proved_before.0, proved_before.1, proved_before.2));
+}

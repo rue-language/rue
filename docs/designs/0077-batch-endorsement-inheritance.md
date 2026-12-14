@@ -25,6 +25,24 @@ exactly the structured-lifetime grounds §1 states. The remaining gap is
 the intra-batch first-touch race (RUE-1584), which lives inside §2's
 sibling-to-sibling direction.
 
+RUE-2693 changed the representation of the parent-to-child edge from
+snapshot-at-spawn to copy-on-read. The snapshot copied the spawning task's
+proved identities and observed leases into every new batch, and a task that
+issues many small batches while its proof universe grows paid that copy
+quadratically: body reachability over the caldera example spent 3.3 s of a
+6.7 s re-analysis in it, and most of a 23 s cold compile. The batch authority
+now holds the spawning task and reads its oldest endorsement scope and
+observed leases through on a miss. The trust edge is unchanged: every
+identity the view exposes is backed by the parent's held leases or retained
+fallbacks, and the parent joins every child before its rooted request can
+release them, which is §1's structured-lifetime argument. Locks are taken
+descendant to ancestor, one at a time, and never while the authority's own
+state is held; the spawning task never reads its own sets through the view.
+The falsifier tests are
+`registered_batch_seeds_parent_proofs_into_its_shared_authority` (a later
+batch still borrows the parent's proofs) and
+`batch_authority_reads_the_spawning_tasks_proofs_through`.
+
 Follows the measurement note
 `docs/notes/compiler-worker-scaling.md` (RUE-1577): the first
 characterization of worker scaling found that adding workers makes
