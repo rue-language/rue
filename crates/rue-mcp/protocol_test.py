@@ -157,7 +157,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 4400
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 4800
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -1862,6 +1862,25 @@ def agent_surface_tests():
     send(process, tool_call("help", "help", {"tool": "rename"}))
     helped = assert_tool_views(receive_id(process, "help"))
     assert "unverified" in helped["inputSchema"]["properties"] and len(helped["description"]) > 100
+    # Without a tool, help lists every tool with its required arguments.
+    send(process, tool_call("help-all", "help", {}))
+    usage = assert_tool_views(receive_id(process, "help-all"))["tools"]
+    assert usage["rename"].startswith("(root, newName) ") and "help" in usage, usage
+    # An argument error points at the tool's documentation.
+    send(process, tool_call("see-help", "rename", {"root": "main.rue", "newName": 3}))
+    response = receive_id(process, "see-help")
+    assert_rpc_error(response, -32602)
+    assert response["error"]["message"].endswith("; see help rename"), response
+    send(process, tool_call("see-help-unknown", "renmae", {}))
+    response = receive_id(process, "see-help-unknown")
+    assert response["error"]["message"] == "unknown tool: renmae; see help for the list", response
+    # The listed schemas keep how a target and new parameters are written.
+    send(process, request("hints", "tools/list"))
+    listed = {tool["name"]: tool["inputSchema"] for tool in receive_id(process, "hints")["result"]["tools"]}
+    assert "E.Variant" in listed["rename"]["properties"]["name"]["description"], listed["rename"]
+    change = listed["change-signature"]["properties"]["changes"]["items"]["properties"]
+    assert "T.method" in change["name"]["description"] and "{name, type, default}" in change["params"]["description"]
+    assert change["params"]["items"]["anyOf"][1]["required"] == ["name", "type", "default"], change
     listed_schema_tests(process)
     close(process)
 
@@ -1881,6 +1900,10 @@ def agent_surface_tests():
     assert assert_tool_views(receive_id(single, "single-help"))["tool"] == "find"
     send(single, tool_call("single-bad", "rue", {"op": "explain-error", "code": "nope"}))
     assert_rpc_error(receive_id(single, "single-bad"), -32602)
+    send(single, tool_call("single-unknown", "rue", {"op": "renmae"}))
+    response = receive_id(single, "single-unknown")
+    assert_rpc_error(response, -32602)
+    assert response["error"]["message"].startswith("unknown op: renmae;"), response
     close(single)
 
 
