@@ -831,7 +831,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("error-metadata", "All error codes (large)."),
     (
         "spec",
-        "Spec rules and errors by section, specId or errorCode.",
+        "Spec rules and errors by section, specId, errorCode or query (title words).",
     ),
     (
         "primer",
@@ -1071,7 +1071,7 @@ fn detailed_tools() -> Value {
             "additionalProperties": false
         })),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
-        tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId or errorCode for detail.", json!({
+        tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId, errorCode or query (words in a title) for detail; filters intersect.", json!({
             "type": "object",
             "properties": {
                 "section": {"type": "string", "minLength": 1, "description": "e.g. \"4.2\"."},
@@ -1573,6 +1573,9 @@ fn spec_index_tool(
         Err(error) => return rpc_error(id.clone(), INVALID_PARAMS, error),
     };
     let query = match optional_string(&arguments, "query") {
+        Ok(Some(value)) if value.trim().is_empty() => {
+            return rpc_error(id.clone(), INVALID_PARAMS, "query must contain a word");
+        }
         Ok(value) => value.map(str::to_lowercase),
         Err(error) => return rpc_error(id.clone(), INVALID_PARAMS, error),
     };
@@ -1676,33 +1679,7 @@ fn spec_index_tool(
                 .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('.'))
         })
     };
-    // An error code selects the rules it is related to; with a section or
-    // specId, the rules must satisfy both.
-    let code_rules = error_code.map(|code| {
-        filtered_array(index_object, "error_spec_relationships", |entry| {
-            entry.get("error_code").and_then(Value::as_str) == Some(code)
-        })
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .get("spec_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect::<HashSet<_>>()
-    });
-    let rules = filtered_array(index_object, "spec_rules", |entry| {
-        let rule = entry.get("id").and_then(Value::as_str);
-        spec_id.is_none_or(|id| rule == Some(id))
-            && rule.is_some_and(in_section)
-            && code_rules
-                .as_ref()
-                .is_none_or(|related| rule.is_some_and(|rule| related.contains(rule)))
-            && matches_query(entry, &["id", "title"])
-    });
-    // A rule filter narrows the relationships to those rules, and the
-    // errors to the codes those relationships name.
-    let rule_filter = spec_id.is_some() || section.is_some();
+    // The errors the code and the query select.
     let errors = filtered_array(index_object, "errors", |entry| {
         error_code.is_none_or(|wanted| entry.get("code").and_then(Value::as_str) == Some(wanted))
             && matches_query(entry, &["code", "name", "title"])
@@ -1711,24 +1688,48 @@ fn spec_index_tool(
         .iter()
         .filter_map(|entry| entry.get("code").and_then(Value::as_str))
         .collect::<HashSet<_>>();
+    // An error code or a query selects the rules related to the errors it
+    // matched (a query also selects rules by their own title); a section or
+    // specId then narrows those, so the filters intersect.
+    let selects_errors = error_code.is_some() || query.is_some();
+    let related_rules = filtered_array(index_object, "error_spec_relationships", |entry| {
+        entry
+            .get("error_code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| error_codes.contains(code))
+    })
+    .iter()
+    .filter_map(|entry| {
+        entry
+            .get("spec_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+    .collect::<HashSet<_>>();
+    let rules = filtered_array(index_object, "spec_rules", |entry| {
+        let rule = entry.get("id").and_then(Value::as_str);
+        spec_id.is_none_or(|id| rule == Some(id))
+            && rule.is_some_and(in_section)
+            && (!selects_errors
+                || rule.is_some_and(|rule| related_rules.contains(rule))
+                || (error_code.is_none()
+                    && query.is_some()
+                    && matches_query(entry, &["id", "title"])))
+    });
+    let rule_filter = spec_id.is_some() || section.is_some();
     let rule_ids = rules
         .iter()
         .filter_map(|rule| rule.get("id").and_then(Value::as_str))
         .collect::<HashSet<_>>();
-    // A query keeps the relationships between the errors and rules it
-    // matched.
+    // The relationships between the selected errors and rules.
     let relationships = filtered_array(index_object, "error_spec_relationships", |entry| {
         let code = entry.get("error_code").and_then(Value::as_str);
         let rule = entry.get("spec_id").and_then(Value::as_str);
-        (error_code.is_none() && query.is_none()
-            || code.is_some_and(|code| error_codes.contains(code)))
-            && (query.is_none() || rule.is_some_and(|rule| rule_ids.contains(rule)))
-            && (!rule_filter
-                || entry
-                    .get("spec_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| rule_ids.contains(id)))
+        (!selects_errors || code.is_some_and(|code| error_codes.contains(code)))
+            && (!(selects_errors || rule_filter)
+                || rule.is_some_and(|rule| rule_ids.contains(rule)))
     });
+    // A rule filter narrows the errors to the codes its rules relate to.
     let related_codes = relationships
         .iter()
         .filter_map(|entry| entry.get("error_code").and_then(Value::as_str))
@@ -1743,11 +1744,15 @@ fn spec_index_tool(
                     .is_some_and(|code| related_codes.contains(code))
         })
         .collect::<Vec<_>>();
-    let empty = errors.is_empty() && rules.is_empty() && relationships.is_empty();
+    let total = errors.len() + rules.len() + relationships.len();
     let mut page = spec_page(errors, rules, relationships, offset);
-    if empty {
+    if total == 0 {
         page["note"] =
             json!("nothing matches every filter given; filters combine, so drop one to widen");
+    } else if offset >= total {
+        page["note"] = json!(format!(
+            "offset {offset} is past the end: the answer has {total} entries"
+        ));
     }
     tool_success(page)
 }

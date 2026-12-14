@@ -399,6 +399,19 @@ def protocol_and_real_producer_tests():
     send(process, tool_call("spec-query", "spec", {"query": "Unexpected CHARACTER"}))
     found = assert_tool_views(receive_id(process, "spec-query"))
     assert [error["code"] for error in found["errors"]] == ["E0001"], found
+    # A query matching an error selects its related rules, as errorCode
+    # does, and a section then narrows them.
+    send(process, tool_call("spec-query-code", "spec", {"query": "E0201"}))
+    by_query = assert_tool_views(receive_id(process, "spec-query-code"))
+    assert {rule["id"] for rule in by_query["spec_rules"]} == {rule["id"] for rule in code_rules["spec_rules"]}, by_query
+    send(process, tool_call("spec-query-section", "spec", {"query": "E0201", "section": chapter}))
+    narrowed = assert_tool_views(receive_id(process, "spec-query-section"))
+    assert {rule["id"] for rule in narrowed["spec_rules"]} == ids, narrowed
+    send(process, tool_call("spec-query-blank", "spec", {"query": "   "}))
+    assert_rpc_error(receive_id(process, "spec-query-blank"), -32602)
+    send(process, tool_call("spec-offset-past", "spec", {"errorCode": "E0201", "offset": 10000}))
+    past = assert_tool_views(receive_id(process, "spec-offset-past"))
+    assert "past the end" in past["note"], past
     # An offset alone pages the full index rather than being ignored.
     send(process, tool_call("spec-offset", "spec", {"offset": 1}))
     paged = assert_tool_views(receive_id(process, "spec-offset"))
