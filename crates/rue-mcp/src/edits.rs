@@ -883,6 +883,10 @@ pub(crate) fn check_and_apply(
         for introduced in &introduced {
             (&introduced.name, &introduced.scope).hash(&mut hasher);
         }
+        // The unreached gate depends on which declarations the caller says it
+        // touched, so a check cached by a tool that names none (`rewrite`)
+        // must not stand in for an `edit` producing the same text.
+        touched.hash(&mut hasher);
         for probe in &probes {
             (
                 probe.file,
