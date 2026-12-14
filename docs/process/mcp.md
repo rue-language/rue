@@ -255,6 +255,75 @@ on other hosts, reader supervision times out rather than hanging if a
 descendant retains a writer. Requests over those bounds fail deterministically
 instead of accumulating unbounded memory or process handles.
 
+## Command line and scripts
+
+The same program is also a command-line tool, built as `rue-tool`
+(`./buck2 build --target-platforms //platforms:release
+//crates/rue-mcp:rue-tool`). Invoked as `rue-tool` it never starts the
+server; `rue-mcp` with no mode is the server, and `rue-mcp <mode> ...`
+behaves like `rue-tool <mode> ...`.
+
+- `rue-tool call <tool> [--key value ...] [--json '{...}' | --json -]`, or
+  just `rue-tool <tool> ...`, runs one tool. The flags are the tool's
+  arguments, taken from the same schemas the server validates against:
+  `--new-name` or `--newName` for `newName`, a boolean flag alone for
+  `true`, an array argument by repeating its flag, and an object or
+  alternative (a `rules` entry, a `params` item) as JSON. `--json` gives
+  the whole argument object (`-` reads it from stdin); flags add to it.
+  The output is the compact JSON the MCP tool returns. The exit status is
+  0 when the tool ran, 1 when it refused (the refusal is still on stdout)
+  and 2 for a usage error or an invalid argument, with the message on
+  stderr, the same message an MCP client gets.
+- `rue-tool script [FILE|-] [--root R] [--commit]` runs a JSON Lines
+  script, one `{"tool": ..., ...arguments}` per line (blank lines and `#`
+  lines are skipped), in one process, so the analysis stays warm across
+  steps. Every step works on one program (`--root`, or `root` in each
+  step) and sees the previous steps' edits. A step may not pass `commit`:
+  the script commits as a whole. It is atomic by snapshot and restore:
+  before the first step the tool keeps the bytes of every editable file of
+  the program, each editing step writes its edits so the next step sees
+  them, and unless every step succeeds, the final program has no
+  diagnostic it did not have before, and `--commit` was given, every file
+  is written back byte for byte. A panic (the build aborts on panic) and
+  SIGINT or SIGTERM (checked between steps) also restore. Files are only
+  ever written through a temporary file and a rename, but a reader
+  watching the files while a script runs can see a step's edits before
+  they are undone. The result lists each step (`{step, line, tool, ok,
+  summary | refusal}`, the first fifty), `failedStep`, the files changed
+  (fifty named, then a count), `newDiagnostics` (twenty, then a count),
+  every step's `behaviour` notes with any behaviour change first and
+  `behaviourChanged`, and `time`. Exit status 0 when it succeeded (a dry
+  run included), 1 when a step failed or the edits broke the program.
+- `rue-tool tools`, `rue-tool help <tool>` and `rue-tool primer` print the
+  tool list, a tool's full description and schema, and the primer.
+
+A three-step script on examples/harbor, run from the repository root:
+
+```text
+# steps.jsonl
+{"tool": "rename", "name": "routing.rue::edge_weight", "newName": "edge_cost"}
+{"tool": "change-signature", "changes": [{"name": "routing.rue::edge_cost", "params": ["mode", "scenario", "route_index", "at"]}]}
+{"tool": "references", "name": "routing.rue::edge_cost"}
+```
+
+```sh
+rue-tool script steps.jsonl --root examples/harbor/main.rue            # dry run
+rue-tool script steps.jsonl --root examples/harbor/main.rue --commit   # write
+```
+
+A shell loop that renames a family of functions, one call each:
+
+```sh
+for name in path_weight edge_weight shortest; do
+  rue-tool rename --root examples/harbor/main.rue \
+    --name "routing.rue::$name" --new-name "route_$name" --commit || break
+done
+```
+
+The script form is the faster one for many edits (one analysis, one
+process) and the only one that undoes earlier edits when a later one
+fails.
+
 ## Program-aware tools
 
 `definition`, `references`, `rename`, `change-signature`, `find`, `rewrite`,

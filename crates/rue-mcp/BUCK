@@ -19,6 +19,19 @@ rue_binary(
     ],
 )
 
+# The command-line surface, the same program under the name agents type:
+# `rue-tool call|script|tools|help|primer`. Invoked as `rue-tool` it never
+# starts the MCP server.
+genrule(
+    name = "rue-tool",
+    out = "rue-tool",
+    # `exe_target`, not `exe`: the binary built for the target platform (a
+    # release build under //platforms:release), not the host tool.
+    cmd = "cp $(exe_target :rue-mcp) $OUT && chmod +x $OUT",
+    executable = True,
+    visibility = ["PUBLIC"],
+)
+
 # The runnable surface supplies the two canonical producer binaries. Keeping
 # those paths in Buck avoids PATH discovery and makes every MCP result come
 # from the same source authorities as the ordinary developer commands.

@@ -3184,6 +3184,137 @@ def edit_robustness_tests():
     close(process)
 
 
+
+CLI_MAIN = """const lib = @import("lib.rue");
+
+fn main() -> i32 { lib.one() + lib.two() + lib.three() }
+"""
+CLI_LIB = """pub fn one() -> i32 { 1 }
+pub fn two() -> i32 { 2 }
+pub fn three() -> i32 { 3 }
+"""
+
+
+def cli(arguments, cwd=None, stdin=None, extra_env=None):
+    """Run the binary in a command-line mode: (status, stdout JSON or text, stderr)."""
+    environment = dict(os.environ, **(extra_env or {}))
+    done = subprocess.run([os.environ["RUE_MCP_BINARY"]] + arguments, cwd=cwd, input=stdin,
+                          capture_output=True, text=True, env=environment, timeout=120)
+    try:
+        output = json.loads(done.stdout)
+    except ValueError:
+        output = done.stdout
+    return done.returncode, output, done.stderr
+
+
+def cli_tests():
+    """rue-tool call and script: the tools' own vocabulary, exit statuses,
+    and scripts that are atomic."""
+    with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+        base = pathlib.Path(directory)
+
+        def program(name):
+            write_program(directory, name, {"app/main.rue": CLI_MAIN, "app/lib.rue": CLI_LIB})
+            return name + "/app/main.rue"
+
+        def files(name):
+            return {path.name: path.read_bytes() for path in (base / name / "app").iterdir()}
+
+        # Every listed tool is reachable by name; none is unknown to the CLI.
+        send_list = server()
+        send(send_list, request("cli-tools", "tools/list"))
+        listed = [tool["name"] for tool in receive_id(send_list, "cli-tools")["result"]["tools"]]
+        close(send_list)
+        for tool in listed:
+            status, output, error = cli(["call", tool, "--json", "{}"], cwd=directory)
+            assert "unknown mode or tool" not in error and "no tool named" not in error, (tool, error)
+            assert status in (0, 1, 2), (tool, status)
+        status, output, error = cli(["tools"], cwd=directory)
+        assert status == 0 and all(tool in output for tool in listed), output
+
+        root = program("call")
+        # One call, flags from the schema, the tool's own JSON out.
+        status, output, error = cli(["call", "references", "--root", root, "--name", "lib.rue::two"], cwd=directory)
+        assert status == 0 and output["count"] == 1, (status, output, error)
+        # A tool name alone works as `call`; a refusal is exit 1 on stdout.
+        status, output, error = cli(["rename", "--root", root, "--name", "nope", "--new-name", "x"], cwd=directory)
+        assert status == 1 and output["refused"] == "not-found", (status, output)
+        # A missing `a.b` is retried once as `a::b` for a hint, not back and
+        # forth until the stack runs out.
+        for name in ["lib.rue", "lib.x", "lib::x"]:
+            status, output, error = cli(["rename", "--root", root, "--name", name, "--new-name", "x"], cwd=directory)
+            assert status == 1 and output["refused"] == "not-found", (name, status, output, error)
+        # An unknown flag is refused like an unknown argument: exit 2, stderr.
+        status, output, error = cli(["rename", "--root", root, "--name", "lib.rue::two", "--new-name", "x", "--bogus", "1"], cwd=directory)
+        assert status == 2 and "unknown argument: bogus; see help rename" in error, (status, error)
+        # Malformed input never panics.
+        for arguments in [["call"], ["rename", "--"], ["rename", "--name"], ["rename", "loose"],
+                          ["rename", "--json", "[1]"], ["rename", "--json", "{"], ["rename", "--name", "a", "--name", "b"],
+                          ["rename", "--root", root, "--name", "x" * 200000, "--new-name", "y"], ["no-such-tool"], ["help"]]:
+            status, output, error = cli(arguments, cwd=directory)
+            assert status in (1, 2) and "panicked" not in error, (arguments[:3], status, error)
+        done = subprocess.run([os.environ["RUE_MCP_BINARY"].encode(), b"rename", b"--name", b"\xff"], capture_output=True)
+        assert done.returncode == 2 and b"UTF-8" in done.stderr, done.stderr
+        # --json from stdin; booleans by flag; a dry run writes nothing.
+        status, output, error = cli(["rename", "--json", "-"], cwd=directory,
+                                    stdin=json.dumps({"root": root, "name": "lib.rue::two", "newName": "deux"}))
+        assert status == 0 and output["committed"] is False and files("call")["lib.rue"] == CLI_LIB.encode(), output
+        status, output, error = cli(["rename", "--root", root, "--name", "lib.rue::two", "--new-name", "deux", "--commit"], cwd=directory)
+        assert status == 0 and output["committed"] is True and b"fn deux" in files("call")["lib.rue"], output
+        # Help and the primer print what the server serves.
+        status, output, error = cli(["help", "rename"], cwd=directory)
+        assert status == 0 and output["tool"] == "rename" and "unverified" in output["inputSchema"]["properties"], output
+        status, output, error = cli(["primer"], cwd=directory)
+        assert status == 0 and output.startswith("# Rue for agents"), output[:40]
+
+        # Scripts: each step sees the last; paths as the tools spell them.
+        root = program("script")
+        steps = "\n".join([
+            "# rename, then edit by the new handle",
+            json.dumps({"tool": "rename", "name": "lib.rue::two", "newName": "deux"}),
+            "",
+            json.dumps({"tool": "edit", "ops": [{"op": "replace-body", "handle": "lib.rue::deux", "body": "{ 20 }"}]}),
+            json.dumps({"tool": "references", "name": "lib.rue::deux"}),
+        ]) + "\n"
+        before = files("script")
+        status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=steps)
+        assert status == 0 and output["ok"] is True and output["committed"] is False, (status, output, error)
+        assert [step["ok"] for step in output["steps"]] == [True, True, True] and output["steps"][2]["summary"]["count"] == 1, output
+        assert output["files"]["names"] == ["script/app/lib.rue", "script/app/main.rue"], output
+        assert files("script") == before, "a dry run must write nothing"
+        status, output, error = cli(["script", "-", "--root", root, "--commit"], cwd=directory, stdin=steps)
+        assert status == 0 and output["committed"] is True, output
+        assert b"pub fn deux() -> i32 { 20 }" in files("script")["lib.rue"], files("script")["lib.rue"]
+
+        # Atomic: step 3 of 4 refuses, so steps 1 and 2 are undone.
+        root = program("atomic")
+        before = files("atomic")
+        steps = "\n".join(json.dumps(step) for step in [
+            {"tool": "rename", "name": "lib.rue::one", "newName": "uno"},
+            {"tool": "rename", "name": "lib.rue::two", "newName": "dos"},
+            {"tool": "rename", "name": "lib.rue::nope", "newName": "x"},
+            {"tool": "rename", "name": "lib.rue::three", "newName": "tres"},
+        ])
+        status, output, error = cli(["script", "-", "--root", root, "--commit"], cwd=directory, stdin=steps)
+        assert status == 1 and output["failedStep"] == 2 and output["committed"] is False, output
+        assert output["steps"][2]["refusal"]["refused"] == "not-found" and len(output["steps"]) == 3, output
+        assert files("atomic") == before, "a failed script must leave every file as it was"
+        # And when the final check finds a new diagnostic.
+        status, output, error = cli(["script", "-", "--root", root, "--commit"], cwd=directory,
+                                    stdin="\n".join(steps.splitlines()[:2]), extra_env={"RUE_MCP_TEST_SCRIPT_DIAGNOSTIC": "1"})
+        assert status == 1 and output["failedStep"] is None and output["newDiagnostics"], output
+        assert files("atomic") == before, "edits that break the program must be undone"
+        # A step cannot commit on its own; a script needs one root.
+        status, output, error = cli(["script", "-", "--root", root], cwd=directory,
+                                    stdin=json.dumps({"tool": "rename", "name": "lib.rue::one", "newName": "u", "commit": True}))
+        assert status == 2 and "cannot commit" in error, error
+        status, output, error = cli(["script", "-"], cwd=directory, stdin=json.dumps({"tool": "references", "name": "x"}))
+        assert status == 2 and "root" in error, error
+        for bad in ["{", "[]", json.dumps({"name": "x"}), json.dumps({"tool": "nope"}), ""]:
+            status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=bad)
+            assert status == 2 and "panicked" not in error, (bad, error)
+
+
 def main():
     protocol_and_real_producer_tests()
     program_tool_tests()
@@ -3193,6 +3324,7 @@ def main():
     edit_robustness_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()
+    cli_tests()
 
 
 if __name__ == "__main__":

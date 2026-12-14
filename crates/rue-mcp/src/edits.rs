@@ -109,7 +109,7 @@ fn diff(path: &str, old: &str, edits: &[TextEdit]) -> String {
 /// so a diagnostic both report counts once: the count is the larger of the
 /// two, not their sum.
 /// `path:line:col: E0000: message` -> `path: E0000: message`.
-fn diagnostic_key(error: &str) -> String {
+pub(crate) fn diagnostic_key(error: &str) -> String {
     match error.split_once(": ") {
         Some((location, rest)) => {
             let path = location.split(':').next().unwrap_or(location);
@@ -119,7 +119,9 @@ fn diagnostic_key(error: &str) -> String {
     }
 }
 
-fn diagnostic_keys(analysis_rejected: &[(&'static str, Vec<String>)]) -> BTreeMap<String, usize> {
+pub(crate) fn diagnostic_keys(
+    analysis_rejected: &[(&'static str, Vec<String>)],
+) -> BTreeMap<String, usize> {
     let mut keys: BTreeMap<String, usize> = BTreeMap::new();
     for (_, errors) in analysis_rejected {
         let mut selection: BTreeMap<String, usize> = BTreeMap::new();

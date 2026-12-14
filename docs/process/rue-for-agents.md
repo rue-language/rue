@@ -1,8 +1,6 @@
 # Rue for agents
 
-Rue reads like Rust. These are the differences that cost turns. The rue-mcp
-server serves this text as its `primer` tool and as the resource
-`rue://primer`. `//crates/rue-mcp:primer-test` compiles every code block.
+Rue reads like Rust. These are the differences that cost turns.
 
 - **`.` is the only separator:** `Color.Red`, `Point.origin()`,
   `util.helper()`. Rue source has no `::`.
@@ -24,7 +22,7 @@ server serves this text as its `primer` tool and as the resource
   (`0..3`) and `as` casts. Convert integers with `@intCast(x)`, which takes
   its type from context. Count with `while`, as below.
 - **Types:** `i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`,
-  `bool`; integer overflow panics. String literals are `str`; `std.strbuf.StrBuf`
+  `bool`; integer overflow panics. Literals are `str`; `std.strbuf.StrBuf`
   grows.
 - **Modules:** `const util = @import("util.rue");` and
   `const std = @import("std");`. Items are private to their directory unless
@@ -34,8 +32,7 @@ server serves this text as its `primer` tool and as the resource
   `println("hi")` is a plain function.
 - **Loops:** `while`, `loop`, `for x in array`.
 - **Reserved words** that bite as names: `type`, `in`, `const`, `pub`,
-  `borrow`, `inout`, `linear`, `comptime`, `checked`, `unchecked`, `drop`,
-  `ptr`, `yield`, `extern`, `interface`, `impl`.
+  `borrow`, `inout`, `linear`, `comptime`, `checked`, `drop`, `ptr`, `impl`.
 - **Tests** are `test "name" { ... }` items, run by `rue test root.rue`.
 
 ```rue
@@ -115,3 +112,6 @@ test "larger picks the bigger value" {
 - **A primitive that should be its own type:** use `introduce-newtype`.
 - **Errors:** read the dry run's `newDiagnostics` instead of looping on
   compile and fix.
+- **Scripts:** `rue-tool <tool> --flag value` runs one tool in a shell;
+  `rue-tool script steps.jsonl --root main.rue` runs a `{"tool": ...}` per
+  line, each seeing the last, and writes only if all succeed with `--commit`.
