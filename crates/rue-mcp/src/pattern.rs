@@ -731,7 +731,21 @@ fn check_rewritten_structure(
     Ok(())
 }
 
-fn path_selected(path: &str, arguments: &Map<String, Value>) -> bool {
+/// Whether a `paths`/`exclude` entry names this file: a suffix of whole path
+/// components (`model.rue` selects `src/model.rue`, never `src/bigmodel.rue`)
+/// of its displayed, physical or canonical path, so a relative or an
+/// absolute entry works.
+fn entry_selects(info: &crate::semantic::FileInfo, entry: &str) -> bool {
+    let entry = std::path::Path::new(entry);
+    std::path::Path::new(&info.path).ends_with(entry)
+        || info.physical.ends_with(entry)
+        || std::fs::canonicalize(&info.physical).is_ok_and(|canonical| {
+            canonical.ends_with(entry)
+                || std::fs::canonicalize(entry).is_ok_and(|wanted| wanted == canonical)
+        })
+}
+
+fn path_selected(info: &crate::semantic::FileInfo, arguments: &Map<String, Value>) -> bool {
     let list = |key: &str| {
         arguments.get(key).and_then(Value::as_array).map(|values| {
             values
@@ -741,9 +755,7 @@ fn path_selected(path: &str, arguments: &Map<String, Value>) -> bool {
                 .collect::<Vec<_>>()
         })
     };
-    // Whole path components: `model.rue` selects `src/model.rue`, never
-    // `src/bigmodel.rue`.
-    let ends_with = |suffix: &String| std::path::Path::new(path).ends_with(suffix);
+    let ends_with = |entry: &String| entry_selects(info, entry);
     let included = list("paths").is_none_or(|paths| paths.iter().any(ends_with));
     let excluded = list("exclude").is_some_and(|paths| paths.iter().any(ends_with));
     included && !excluded
@@ -804,7 +816,7 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
                 if !analysis
                     .files
                     .iter()
-                    .any(|info| info.editable && std::path::Path::new(&info.path).ends_with(entry))
+                    .any(|info| info.editable && entry_selects(info, entry))
                 {
                     return Err(Refusal::new(
                         "no-such-path",
@@ -815,7 +827,7 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         }
         let mut matches: Vec<Match> = Vec::new();
         for info in analysis.files.iter().filter(|info| info.editable) {
-            if !path_selected(&info.path, arguments) {
+            if !path_selected(info, arguments) {
                 continue;
             }
             let Some(tree) = info.tree() else { continue };
