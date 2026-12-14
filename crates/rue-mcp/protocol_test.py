@@ -1685,6 +1685,37 @@ def bounded_edit_result_tests(process, directory):
     assert "lib.shared(1)" in result["detail"]["diff"] and "lines" not in result["detail"], result
 
 
+def refused_diagnostics_tests(process, directory):
+    """A refused commit lists located diagnostics, counts the ones it does
+    not list, and shows the changed lines of the files that have them."""
+    files = {"main.rue": "".join('const m{0} = @import("m{0}.rue");\n'.format(i) for i in range(6))
+             + 'const z = @import("z.rue");\n\nfn main() -> i32 {\n    '
+             + " + ".join("m{0}.use_it()".format(i) for i in range(6)) + " + z.use_it()\n}\n",
+             "lib.rue": "pub fn shared() -> i32 { 1 }\npub fn shared2() -> i32 { 2 }\n",
+             "other.rue": "pub fn shared() -> i32 { 1 }\n",
+             "z.rue": 'const lib = @import("other.rue");\n\npub fn use_it() -> i32 { lib.shared() }\n'}
+    for i in range(6):
+        files["m{0}.rue".format(i)] = 'const lib = @import("lib.rue");\n\npub fn use_it() -> i32 { lib.shared() }\n'
+    root = write_program(directory, "refused-diagnostics", files) / "main.rue"
+    result = program_call(process, "refused-located", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "lib.shared()", "template": "lib.shared2()"}], "commit": True,
+    })
+    detail = result["detail"]
+    assert result["refused"] == "new-diagnostics" and len(detail["newDiagnostics"]) == 1, result
+    path, line, column = detail["newDiagnostics"][0].split(":")[:3]
+    assert path.endswith("z.rue") and (line, column) == ("3", "26"), detail
+    assert any(name.endswith("z.rue") for name in detail["lines"]), detail
+
+    many = ("fn f() -> i32 { 1 }\n\n" + "".join("fn g{0}() -> i32 {{ f() }}\n".format(i) for i in range(25))
+            + "\nfn main() -> i32 {\n    " + " + ".join("g{0}()".format(i) for i in range(25)) + "\n}\n")
+    root = write_program(directory, "many-diagnostics", {"main.rue": many}) / "main.rue"
+    result = program_call(process, "refused-many", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "f()", "template": "f(1)"}], "commit": True,
+    })
+    detail = result["detail"]
+    assert len(detail["newDiagnostics"]) == 20 and detail["moreDiagnostics"] == 5, detail
+
+
 FUNCTION_CAPTURE_SOURCE = """fn helper() -> i32 { 1 }
 
 fn dead() -> i32 { total() }
@@ -1961,6 +1992,7 @@ def program_tool_tests():
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
         bounded_edit_result_tests(process, directory)
+        refused_diagnostics_tests(process, directory)
         path_round_trip_tests(directory)
         grouping_context_tests(process, directory)
         block_rewrite_tests(process, directory)

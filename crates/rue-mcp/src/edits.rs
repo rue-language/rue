@@ -6,7 +6,7 @@
 //! only for one check, so the directory is removed on every path out of
 //! it. The caller's files are never touched by a dry run.
 
-use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse, open_host};
+use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse, display_path, open_host};
 use rue_compiler::unstable::ResolvedUseTarget;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,20 +108,23 @@ fn diff(path: &str, old: &str, edits: &[TextEdit]) -> String {
 /// do not count as new. The executable and test analyses share most bodies,
 /// so a diagnostic both report counts once: the count is the larger of the
 /// two, not their sum.
+/// `path:line:col: E0000: message` -> `path: E0000: message`.
+fn diagnostic_key(error: &str) -> String {
+    match error.split_once(": ") {
+        Some((location, rest)) => {
+            let path = location.split(':').next().unwrap_or(location);
+            format!("{path}: {rest}")
+        }
+        None => error.to_owned(),
+    }
+}
+
 fn diagnostic_keys(analysis_rejected: &[(&'static str, Vec<String>)]) -> BTreeMap<String, usize> {
     let mut keys: BTreeMap<String, usize> = BTreeMap::new();
     for (_, errors) in analysis_rejected {
         let mut selection: BTreeMap<String, usize> = BTreeMap::new();
         for error in errors {
-            // `path:line:col: E0000: message` -> `path: E0000: message`.
-            let key = match error.split_once(": ") {
-                Some((location, rest)) => {
-                    let path = location.split(':').next().unwrap_or(location);
-                    format!("{path}: {rest}")
-                }
-                None => error.clone(),
-            };
-            *selection.entry(key).or_insert(0) += 1;
+            *selection.entry(diagnostic_key(error)).or_insert(0) += 1;
         }
         for (key, count) in selection {
             let entry = keys.entry(key).or_insert(0);
@@ -501,11 +504,71 @@ fn check_in_overlay(
     };
     let before = diagnostic_keys(&analysis.rejected);
     let overlay_prefix = overlay.path().to_string_lossy().into_owned();
+    let spelling = analysis
+        .files
+        .iter()
+        .filter(|info| !info.is_std)
+        .zip(&user_files)
+        .map(|(info, canonical)| (canonical.clone(), info.path.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let root_dir = root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| base.clone());
+    // Diagnostics are compared without their line and column, which an
+    // edit shifts, but reported with them, under the program's own paths.
+    let located = match &check {
+        Ok(after) => {
+            let mut seen = BTreeSet::new();
+            after
+                .rejected
+                .iter()
+                .flat_map(|(_, errors)| errors)
+                .filter(|error| seen.insert(error.as_str()))
+                .map(|error| {
+                    // The overlay names a file relative to its root's
+                    // directory, or by its absolute overlay path.
+                    let (path, tail) = error.split_once(':').unwrap_or((error, ""));
+                    let real = match path.strip_prefix(overlay_prefix.as_str()) {
+                        Some(rest) => base.join(rest.trim_start_matches('/')),
+                        None if Path::new(path).is_relative() => root_dir.join(path),
+                        None => return error.clone(),
+                    };
+                    // Spelled as the program's own results spell the file.
+                    let spelled = spelling
+                        .get(&std::fs::canonicalize(&real).unwrap_or_else(|_| real.clone()))
+                        .cloned()
+                        .unwrap_or_else(|| display_path(&real));
+                    format!("{spelled}:{tail}")
+                })
+                .collect::<Vec<_>>()
+        }
+        Err(_) => Vec::new(),
+    };
     let new_diagnostics = after
         .iter()
         .flat_map(|(key, count)| {
             let extra = count.saturating_sub(before.get(key).copied().unwrap_or(0));
-            std::iter::repeat_n(key.replace(&overlay_prefix, ""), extra)
+            let unlocated = key.replace(&overlay_prefix, "");
+            let relative = unlocated.trim_start_matches('/');
+            let mut matching = located
+                .iter()
+                .filter(|error| {
+                    let located = diagnostic_key(error);
+                    located == relative || located.ends_with(&format!("/{relative}"))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if matching.len() < extra {
+                matching = vec![unlocated; extra];
+            }
+            matching
+                .into_iter()
+                .rev()
+                .take(extra)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
         })
         .collect::<Vec<_>>();
     // An edit that breaks compilation is reported by its diagnostics; the
@@ -812,6 +875,28 @@ fn with_possible(mut detail: Value, possible: &Option<Value>) -> Value {
 /// Files whose changed lines an edit result lists unless `diff: true`.
 const SHOWN_FILES: usize = 5;
 
+/// New diagnostics a result lists; `moreDiagnostics` counts the rest.
+const SHOWN_DIAGNOSTICS: usize = 20;
+
+fn diagnostic_fields(diagnostics: &[String]) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![(
+        "newDiagnostics",
+        json!(
+            diagnostics
+                .iter()
+                .take(SHOWN_DIAGNOSTICS)
+                .collect::<Vec<_>>()
+        ),
+    )];
+    if diagnostics.len() > SHOWN_DIAGNOSTICS {
+        fields.push((
+            "moreDiagnostics",
+            json!(diagnostics.len() - SHOWN_DIAGNOSTICS),
+        ));
+    }
+    fields
+}
+
 /// Further files an edit result names, without their lines.
 const NAMED_FILES: usize = 50;
 
@@ -823,12 +908,22 @@ fn change_summary(
     full_diff: bool,
     changed_lines: BTreeMap<String, Vec<usize>>,
     diffs: &[String],
+    diagnostics: &[String],
 ) -> Vec<(&'static str, Value)> {
     if full_diff {
         return vec![("diff", json!(diffs.concat()))];
     }
     let more = changed_lines.len().saturating_sub(SHOWN_FILES);
-    let mut files = changed_lines.into_iter();
+    // Files with a new diagnostic come first, so their lines are shown.
+    let diagnosed = diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.split_once(':').map(|(path, _)| path))
+        .collect::<BTreeSet<_>>();
+    let (mut ordered, rest): (Vec<_>, Vec<_>) = changed_lines
+        .into_iter()
+        .partition(|(path, _)| diagnosed.contains(path.as_str()));
+    ordered.extend(rest);
+    let mut files = ordered.into_iter();
     let first = files.by_ref().take(SHOWN_FILES).collect::<BTreeMap<_, _>>();
     let mut summary = vec![("lines", json!(first))];
     if more > 0 {
@@ -1035,7 +1130,8 @@ pub(crate) fn check_and_apply(
             )
             .with(with_possible(json!({
                 "rejected": analysis.rejected.iter().map(|(roots, errors)| json!({"roots": roots, "errors": errors})).collect::<Vec<_>>(),
-                "newDiagnostics": new_diagnostics,
+                "newDiagnostics": new_diagnostics.iter().take(SHOWN_DIAGNOSTICS).collect::<Vec<_>>(),
+                "moreDiagnostics": new_diagnostics.len().saturating_sub(SHOWN_DIAGNOSTICS),
             }), &possible)));
         }
         if !new_diagnostics.is_empty() {
@@ -1045,8 +1141,14 @@ pub(crate) fn check_and_apply(
             )
             .with(with_possible(
                 Value::Object(
-                    std::iter::once(("newDiagnostics", json!(new_diagnostics)))
-                        .chain(change_summary(full_diff, changed_lines, &diffs))
+                    diagnostic_fields(&new_diagnostics)
+                        .into_iter()
+                        .chain(change_summary(
+                            full_diff,
+                            changed_lines,
+                            &diffs,
+                            &new_diagnostics,
+                        ))
                         .map(|(key, value)| (key.to_owned(), value))
                         .collect(),
                 ),
@@ -1092,13 +1194,32 @@ pub(crate) fn check_and_apply(
     let mut outcome = vec![
         ("files", json!(edited.len())),
         ("edits", json!(edit_count)),
-        ("newDiagnostics", json!(new_diagnostics)),
+        (
+            "newDiagnostics",
+            json!(
+                new_diagnostics
+                    .iter()
+                    .take(SHOWN_DIAGNOSTICS)
+                    .collect::<Vec<_>>()
+            ),
+        ),
         ("checked", json!(checked)),
         ("committed", json!(committed)),
         ("checkMs", json!(check_ms)),
         ("reusedCheck", json!(reused)),
     ];
-    outcome.extend(change_summary(full_diff, changed_lines, &diffs));
+    if new_diagnostics.len() > SHOWN_DIAGNOSTICS {
+        outcome.push((
+            "moreDiagnostics",
+            json!(new_diagnostics.len() - SHOWN_DIAGNOSTICS),
+        ));
+    }
+    outcome.extend(change_summary(
+        full_diff,
+        changed_lines,
+        &diffs,
+        &new_diagnostics,
+    ));
     if !probed.is_null() {
         outcome.push(("probed", probed));
     }
@@ -1117,7 +1238,7 @@ mod tests {
         let changed = (0..80)
             .map(|i| (format!("m{i:02}.rue"), vec![1]))
             .collect::<BTreeMap<_, _>>();
-        let summary = change_summary(false, changed.clone(), &[])
+        let summary = change_summary(false, changed.clone(), &[], &[])
             .into_iter()
             .collect::<BTreeMap<_, _>>();
         assert_eq!(summary["lines"].as_object().unwrap().len(), SHOWN_FILES);
@@ -1125,7 +1246,7 @@ mod tests {
         let names = summary["moreFiles"]["names"].as_array().unwrap();
         assert_eq!(names.len(), NAMED_FILES);
         assert_eq!(names[0], "m05.rue");
-        let diffed = change_summary(true, changed, &["a".to_owned(), "b".to_owned()]);
+        let diffed = change_summary(true, changed, &["a".to_owned(), "b".to_owned()], &[]);
         assert_eq!(diffed, vec![("diff", json!("ab"))]);
     }
 }
