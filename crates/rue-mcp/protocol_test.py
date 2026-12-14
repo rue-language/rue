@@ -1875,10 +1875,14 @@ def agent_surface_tests():
     primer = receive_id(process, "primer")["result"]["content"][0]["text"]
     assert primer.startswith("# Rue for agents") and "no `::`" in primer and len(primer) <= 4000
     send(process, request("resources", "resources/list"))
-    listed = receive_id(process, "resources")["result"]["resources"]
+    listed_result = receive_id(process, "resources")["result"]
+    listed = listed_result["resources"]
+    # Both resource results are CacheableResult in 2026-07-28.
+    assert listed_result["ttlMs"] >= 0 and listed_result["cacheScope"] == "public", listed_result
     assert [resource["uri"] for resource in listed] == ["rue://primer"]
     send(process, request("resource", "resources/read", {"uri": "rue://primer"}))
-    assert receive_id(process, "resource")["result"]["contents"][0]["text"] == primer
+    read = receive_id(process, "resource")["result"]
+    assert read["contents"][0]["text"] == primer and read["cacheScope"] == "public" and read["ttlMs"] >= 0, read
     send(process, request("resource-missing", "resources/read", {"uri": "rue://nothing"}))
     assert_rpc_error(receive_id(process, "resource-missing"), -32602)
     # help returns the long description and the documented schema.
