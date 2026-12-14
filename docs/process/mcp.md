@@ -109,9 +109,15 @@ The tools are:
   receiver), passed to a call it cannot follow, or flows into a file it
   cannot edit, and when a value of unknown origin flows into the family. A
   literal that equals no constant (a placeholder default) is such a site
-  until `placeholder` names the variant to use; the `behaviour` list then
-  says how many sites changed and that code testing them now sees that
-  variant. Other refusals: `not-a-family` (fewer than two constants, mixed
+  until `placeholder` names the variant to use; the refusal's message says
+  to call again with `placeholder: "<Variant>"` and lists the variants. With
+  a placeholder, the `behaviour` list names every literal site it mapped
+  (the first twenty, then a count) and says that such a value, which used
+  to match none of the constants, now takes that variant's paths. This is
+  the one place the tool can change what the program does. Each constant
+  must be a function without parameters whose body is a single integer
+  literal: a named `const` is inlined by analysis, so its uses cannot be
+  followed. Other refusals: `not-a-family` (fewer than two constants, mixed
   modules, types or duplicate values), `not-a-constant` (a body that is not
   one integer literal), `not-a-call`, `name-taken` and `bad-name`.
 - `primer`: the Rue primer for agents (plain markdown).
