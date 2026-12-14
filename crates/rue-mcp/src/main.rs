@@ -776,7 +776,7 @@ fn tools_result() -> Value {
             ("commit", json!({"type": "boolean"})),
             ("allowUnchecked", json!({"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."})),
             ("diff", json!({"type": "boolean", "description": "Return the diff, not just changed lines."})),
-            ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For same-named tokens the compiler cannot resolve. Default refuse."})),
+            ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For tokens spelled like the old name that the compiler cannot resolve: refuse (default), rename them too, or leave them."})),
         ])),
         tool("change-signature", "Change function parameters and update every call site in one call: reorder, drop, or add with a default argument. Several functions per call. An added parameter's default is inserted as text at each call site and evaluated there, so its names resolve in each caller; `behaviour` notes that, and arguments with side effects that move or are dropped. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, changes: [{name: \"routing.rue::path_weight\", params: [\"scenario\", \"mode\", \"path\", \"now\"]}], commit: true}.", json!({
             "type": "object",

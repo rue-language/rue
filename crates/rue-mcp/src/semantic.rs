@@ -1705,7 +1705,7 @@ fn site_row(info: &FileInfo, start: u32, end: u32, role: &str, verbose: bool) ->
     }
 }
 
-fn grouped(
+pub(crate) fn grouped(
     analysis: &Analysis,
     rows: impl Iterator<Item = (u32, u32, u32, String)>,
     limit: usize,
@@ -2186,7 +2186,6 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
                 _ => false,
             },
         }];
-        options.accept_unverified = unverified_policy != "refuse";
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({
             "target": target_label(&target, analysis),
@@ -2195,6 +2194,18 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         });
         for (key, value) in outcome {
             result[key] = value;
+        }
+        if let Some(count) = result["possibleCaptures"]["count"].as_u64() {
+            let owner = match &target {
+                ResolvedUseTarget::Field { owner, .. }
+                | ResolvedUseTarget::Variant { owner, .. } => Some(owner.name.to_string()),
+                ResolvedUseTarget::Definition(id) => id.owner.as_deref().map(str::to_owned),
+                _ => None,
+            }
+            .unwrap_or_else(|| "the renamed member's type".to_owned());
+            result["behaviour"] = json!([format!(
+                "{count} member accesses spelled `{new_name}` are in code the compiler records no resolution for (a body no root reaches, or a member of a struct built by a type function) and were not checked; any whose receiver is `{owner}` now reads the renamed member"
+            )]);
         }
         result["time"] = timing.value(analysis);
         Ok(result)
