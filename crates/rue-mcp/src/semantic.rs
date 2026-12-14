@@ -1426,8 +1426,9 @@ pub(crate) fn select_by_name(
         None => (None, name),
     };
     // `Owner::member` selects methods and variants; `Owner.member` selects
-    // fields and variants. A field and a method may share a name, so the
-    // separator is what tells them apart.
+    // fields and variants, and a method when it names no field or variant
+    // (the form the listed schemas document: `T.method`). A field and a
+    // method may share a name, so `::` is how the method is named then.
     let (owner, member, colons) = match rest.rsplit_once("::") {
         Some((owner, member)) => (Some(owner), member, true),
         None => match rest.rsplit_once('.') {
@@ -1445,47 +1446,53 @@ pub(crate) fn select_by_name(
             .any(|declaration| &*declaration.id.module == module)
     });
     let mut candidates = Vec::new();
-    for declaration in &analysis.resolved.declarations {
-        let id = &declaration.id;
-        // Tests are named by strings, not addressed like declarations: a test
-        // called `h` must not make function `h` ambiguous.
-        if id.kind == "test" {
-            continue;
+    // `Owner.name` that no field or variant answers tries the methods.
+    for with_methods in [colons || owner.is_none(), true] {
+        if !candidates.is_empty() {
+            break;
         }
-        if module.as_deref().is_some_and(|module| {
-            if exact_module {
-                &*id.module != module
-            } else {
-                !path_ends_with(&id.module, module)
+        for declaration in &analysis.resolved.declarations {
+            let id = &declaration.id;
+            // Tests are named by strings, not addressed like declarations: a test
+            // called `h` must not make function `h` ambiguous.
+            if id.kind == "test" {
+                continue;
             }
-        }) {
-            continue;
-        }
-        if id.name.as_ref() == member && id.owner.as_deref() == owner && (colons || owner.is_none())
-        {
-            candidates.push(ResolvedUseTarget::Definition(id.clone()));
-        }
-        if let Some(owner) = owner
-            && id.name.as_ref() == owner
-            && matches!(id.kind, "struct" | "enum")
-        {
-            for (target, _) in analysis.declaration_names.range(
-                ResolvedUseTarget::Field {
-                    owner: id.clone(),
-                    index: 0,
-                }..,
-            ) {
-                let (ResolvedUseTarget::Field { owner: o, .. }
-                | ResolvedUseTarget::Variant { owner: o, .. }) = target
-                else {
-                    continue;
-                };
-                let wanted_kind = !colons || matches!(target, ResolvedUseTarget::Variant { .. });
-                if o == id
-                    && wanted_kind
-                    && member_name(target, analysis).as_deref() == Some(member)
-                {
-                    candidates.push(target.clone());
+            if module.as_deref().is_some_and(|module| {
+                if exact_module {
+                    &*id.module != module
+                } else {
+                    !path_ends_with(&id.module, module)
+                }
+            }) {
+                continue;
+            }
+            if id.name.as_ref() == member && id.owner.as_deref() == owner && with_methods {
+                candidates.push(ResolvedUseTarget::Definition(id.clone()));
+            }
+            if let Some(owner) = owner
+                && id.name.as_ref() == owner
+                && matches!(id.kind, "struct" | "enum")
+            {
+                for (target, _) in analysis.declaration_names.range(
+                    ResolvedUseTarget::Field {
+                        owner: id.clone(),
+                        index: 0,
+                    }..,
+                ) {
+                    let (ResolvedUseTarget::Field { owner: o, .. }
+                    | ResolvedUseTarget::Variant { owner: o, .. }) = target
+                    else {
+                        continue;
+                    };
+                    let wanted_kind =
+                        !colons || matches!(target, ResolvedUseTarget::Variant { .. });
+                    if o == id
+                        && wanted_kind
+                        && member_name(target, analysis).as_deref() == Some(member)
+                    {
+                        candidates.push(target.clone());
+                    }
                 }
             }
         }
@@ -1517,7 +1524,7 @@ pub(crate) fn select_by_name(
             {
                 refusal = refusal.with(json!({
                     "didYouMean": other,
-                    "hint": "`Type.member` names fields; `Type::member` names methods; variants take either",
+                    "hint": "`Type.member` names fields, variants and methods no field shares a name with; `Type::member` names methods and variants",
                 }));
             }
             Err(refusal)

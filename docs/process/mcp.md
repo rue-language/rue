@@ -309,13 +309,15 @@ entry, and an empty `paths` list are refused.
 ### Handles: `outline`, `show`, `edit`
 
 A handle names a declaration with the syntax the `name` argument of
-`definition`, `references` and `rename` already takes: `f`, `Type::method`,
-`Type.field`, `Enum::Variant`, or `file.rue::f` when a plain name is ambiguous.
+`definition`, `references` and `rename` already takes: `f`, `Type.method`,
+`Type.field`, `Enum.Variant`, or `file.rue::f` when a plain name is ambiguous.
 `outline` always prints the shortest form that resolves to one declaration, so
-every handle it returns works in `show`, `edit` and those tools. Handles are
-names: they stay valid across every edit that does not rename. Standard-library
-declarations are left out unless `includeStd: true`, and `edit` never changes
-them. Tests and destructors have no handle.
+every handle it returns works in `show`, `edit` and those tools. `Type.name`
+names a field or variant, and a method when no field or variant has the name;
+when one does, the method is `Type::name`, which names methods and variants
+only. Handles are names: they stay valid across every edit that does not
+rename. Standard-library declarations are left out unless `includeStd: true`,
+and `edit` never changes them. Tests and destructors have no handle.
 
 `outline` rows are `[handle, kind, signature]`, one list per module; the
 signature is the declaration's header with comments dropped and trivia
@@ -351,7 +353,9 @@ Snippets are parsed with the real parser before anything is applied, and
 overlapping ops are refused (`overlap`). Snippets are re-indented onto the
 declaration they replace or follow, so copying `show` output back works.
 
-The result leads with `behaviour` and `changes`. `behaviour` is `unchanged`
+The result, one compact JSON text like every tool's, leads with `behaviour`
+and `changes` (the keys are written in sorted order, and these two sort
+first). The rest is the shared bounded summary the other writing tools return. `behaviour` is `unchanged`
 only when every touched declaration has the same token stream (ignoring
 comments and whitespace) before and after, and `may-change` otherwise.
 `changes` has one `{handle, change}` per declaration: `added`, `removed`,
@@ -380,9 +384,7 @@ the analysis is `stale`, and declarations the locator cannot place are
 `no-declaration-site`. A type whose only change is inside its methods has no
 row of its own in `changes`. Inserted text keeps the file's line ending and tab
 indentation, and a snippet ending in a `//` comment is put on its own line.
-Module arguments match whole path components. `Type.name` selects a field and
-`Type::name` a method, so a field and a method may share a name; variants take
-either form.
+Module arguments match whole path components.
 
 These tools add no work to compilation: the projection runs only when a tool
 asks for it.

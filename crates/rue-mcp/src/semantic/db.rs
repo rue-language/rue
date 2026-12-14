@@ -206,7 +206,11 @@ impl Catalog {
         let mut counts: HashMap<(Option<String>, String, bool), usize> = HashMap::new();
         for decl in decls.iter().filter(|decl| !decl.std) {
             *counts
-                .entry((decl.owner.clone(), decl.name.clone(), decl.kind == "field"))
+                .entry((
+                    decl.owner.clone(),
+                    decl.name.clone(),
+                    matches!(decl.kind, "field" | "variant"),
+                ))
                 .or_insert(0) += 1;
         }
         Self {
@@ -216,20 +220,37 @@ impl Catalog {
         }
     }
 
-    fn plain(decl: &Decl) -> String {
-        match (&decl.owner, decl.kind) {
-            (None, _) => decl.name.clone(),
-            (Some(owner), "field") => format!("{owner}.{}", decl.name),
-            (Some(owner), _) => format!("{owner}::{}", decl.name),
+    /// `Owner.name`, the form the listed schemas document, unless a field or
+    /// variant shares a method's name: `Owner.name` then names that one, and
+    /// the method is `Owner::name`.
+    fn spelled(&self, owner: &str, name: &str, method: bool) -> String {
+        let shadowed = method
+            && self
+                .counts
+                .contains_key(&(Some(owner.to_owned()), name.to_owned(), true));
+        let separator = if shadowed { "::" } else { "." };
+        format!("{owner}{separator}{name}")
+    }
+
+    fn plain(&self, decl: &Decl) -> String {
+        match &decl.owner {
+            None => decl.name.clone(),
+            Some(owner) => {
+                self.spelled(owner, &decl.name, !matches!(decl.kind, "field" | "variant"))
+            }
         }
     }
 
     /// The shortest name that resolves to `decl` alone.
     fn handle(&self, decl: &Decl) -> String {
-        let plain = Self::plain(decl);
+        let plain = self.plain(decl);
         let shared = self
             .counts
-            .get(&(decl.owner.clone(), decl.name.clone(), decl.kind == "field"))
+            .get(&(
+                decl.owner.clone(),
+                decl.name.clone(),
+                matches!(decl.kind, "field" | "variant"),
+            ))
             .is_some_and(|count| *count > 1);
         if decl.std || shared {
             // The standard library's logical paths start with a NUL byte;
@@ -243,7 +264,7 @@ impl Catalog {
     /// The handle a not-yet-written declaration would have.
     fn new_handle(&self, module: &str, owner: Option<&str>, name: &str) -> String {
         let plain = match owner {
-            Some(owner) => format!("{owner}::{name}"),
+            Some(owner) => self.spelled(owner, name, true),
             None => name.to_owned(),
         };
         if self
