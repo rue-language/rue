@@ -2156,8 +2156,10 @@ def introduce_enum_round2_tests(process, directory):
     assert any("3 doc comments" in note for note in result["behaviour"]) and any("2 comments at the end" in note for note in result["behaviour"]), result
 
     # A type function's comptime parameter named like the enum would capture
-    # `Mode.A` in its method: refused up front, and, with that check off, by
-    # the resolution check in the edited program.
+    # `Mode.A` in its method: refused up front, and, with that check off
+    # (a test-only switch), by the resolution check in the edited program.
+    # That check does not see paths inside rebuilt matches, so for bindings
+    # around a converted chain the up-front check is the only defence.
     source = K2 + "enum Other { B, A }\nfn Make(comptime Mode: type) -> type { struct { x: i32, fn g(self) -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } } } }\nfn main() -> i32 { let T = Make(Other); let s = T { x: 0 }; s.g() }\n"
     root, result = run(source)
     assert result.get("refused") == "name-taken", result
@@ -2166,6 +2168,84 @@ def introduce_enum_round2_tests(process, directory):
     close(unchecked)
     assert result.get("refused") == "capture" and result["detail"]["sites"][0]["inserted"] == "Mode.A", result
     assert root.read_text(encoding="utf-8") == source
+
+
+P_STRUCT = "struct P { mode: u64, n: i32 }\n"
+AGGREGATE_CASES = [
+    (P_STRUCT + "fn f(a: P, b: P) -> i32 { if a == b { 1 } else { 2 } }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 2),
+    (P_STRUCT + "fn f(a: P, b: P) -> i32 { if a != b { 1 } else { 2 } }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 1),
+    (P_STRUCT + "fn f(a: P, b: P) -> i32 { @assert(a != b); 0 }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 0),
+    (P_STRUCT + "struct Q { p: P, n: i32 }\nfn f(a: Q, b: Q) -> i32 { if a == b { 1 } else { 2 } }\n", "f(Q { p: P { mode: MODE_COST(), n: 1 }, n: 1 }, Q { p: P { mode: 0, n: 1 }, n: 1 })", 2),
+    (P_STRUCT + "enum W { Some(P), None }\nfn f(a: W, b: W) -> i32 { if a == b { 1 } else { 2 } }\n", "f(W.Some(P { mode: MODE_COST(), n: 1 }), W.Some(P { mode: 0, n: 1 }))", 2),
+    (P_STRUCT, "if [P { mode: MODE_COST(), n: 1 }] == [P { mode: 0, n: 1 }] { 1 } else { 2 }", 2),
+    (P_STRUCT + "fn eq(comptime T: type, a: T, b: T) -> bool { a == b }\nfn f(a: P, b: P) -> i32 { if eq(P, a, b) { 1 } else { 2 } }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 2),
+]
+
+
+def introduce_enum_round3_tests(process, directory):
+    """Aggregate equality guards the existing-variant placeholder; removal
+    touches only the constant's own span; every binding form is refused."""
+    counter = [0]
+
+    def run(source, extra=None):
+        counter[0] += 1
+        name = "enum-round3-{}".format(counter[0])
+        root = write_program(directory, name, {"main.rue": source}) / "main.rue"
+        arguments = dict({"root": str(root), "prefix": "MODE_", "name": "Mode", "commit": True}, **(extra or {}))
+        return root, program_call(process, name, "introduce-enum", arguments)
+
+    for index, (items, body, expected) in enumerate(AGGREGATE_CASES):
+        source = K3 + items + "fn main() -> i32 {{ {} }}\n".format(body)
+        root, result = run(source, {"placeholder": "Cost"})
+        assert result.get("refused") == "needs-decision", (index, result)
+        assert "may contain a struct with a family field" in json.dumps(result["detail"]), (index, result)
+        root, result = run(source, {"placeholder": "Unset"})
+        assert result.get("committed") is True, (index, result)
+        assert compile_and_run(process, "enum-round3-run-{}".format(index), root) == expected, (index, root.read_text(encoding="utf-8"))
+    # Mapping onto an existing variant says it merges values.
+    source = K3 + "struct S { kind: u64 }\nfn main() -> i32 { let s = S { kind: 0 }; let t = S { kind: MODE_TIME() }; if t.kind == MODE_TIME() { 1 } else { 0 } }\n"
+    root, result = run(source, {"placeholder": "Distance"})
+    note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
+    assert "merges their old value into Distance, a change of behaviour by request" in note, note
+
+    # Removal takes only the constant's own span.
+    layouts = [
+        ("fn MODE_A() -> u64 { 1 }\n/// exported for other programs\npub fn api() -> i32 { 3 } fn MODE_B() -> u64 { 2 }\n" + "fn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
+         "enum Mode { A, B }\n/// exported for other programs\npub fn api() -> i32 { 3 }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
+        ("pub fn api() -> i32 { 3 } fn MODE_A() -> u64 { 1 }\nfn MODE_B() -> u64 { 2 }\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
+         "pub fn api() -> i32 { 3 } enum Mode { A, B }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
+        ("fn MODE_A() -> u64 { 1 }\n/// A point.\nstruct S { x: i32 } fn MODE_B() -> u64 { 2 }\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
+         "enum Mode { A, B }\n/// A point.\nstruct S { x: i32 }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
+        ("fn MODE_A() -> u64 { 1 } fn MODE_B() -> u64 { 2 }\n/// The entry point.\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
+         "enum Mode { A, B }\n/// The entry point.\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
+        ("fn MODE_A() -> u64 { 1 }\nfn other() -> i32 { 4 } fn MODE_B() -> u64 { 2 }\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { other() } else { 0 } }\n",
+         "enum Mode { A, B }\nfn other() -> i32 { 4 }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { other() } else { 0 } }\n"),
+        ("fn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n\nfn MODE_A() -> u64 { 1 }\n\n@allow(unused_function)\n/// B.\nfn MODE_B() -> u64 { 2 }\n\n\n",
+         "fn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n\nenum Mode { A, B }\n"),
+    ]
+    for index, (source, expected) in enumerate(layouts):
+        root, result = run(source)
+        assert result.get("committed") is True, (index, result)
+        assert root.read_text(encoding="utf-8") == expected, (index, repr(root.read_text(encoding="utf-8")))
+    assert any("1 doc comments" in note for note in result["behaviour"]) and any("attribute lines" in note for note in result["behaviour"]), result
+
+    # A new-variant placeholder that no followed literal needs reports why.
+    root, result = run(K3 + "fn main() -> i32 { let a: [u64; 3] = [0, 0, 0]; let m = MODE_TIME(); if a[0] == m { 1 } else { 0 } }\n", {"placeholder": "Unset"})
+    assert result.get("refused") == "needs-decision", result
+
+    # Every binding form around an inserted path is refused up front.
+    chain = "let m = MODE_A(); if m == MODE_B() { 1 } else { 0 }"
+    for request, source in [
+        ("for", K2 + "fn f() -> i32 {{ for Mode in [1, 2] {{ }} {} }}\nfn main() -> i32 {{ f() }}\n".format(chain)),
+        ("let-arm", K2 + "enum W {{ Some(i32), None }}\nfn f(w: W) -> i32 {{ match w {{ W.Some(v) => {{ let Mode = v; Mode }}, W.None => {{ {} }} }} }}\nfn main() -> i32 {{ f(W.None) }}\n".format(chain)),
+        ("let-block", K2 + "fn f() -> i32 {{ {{ let Mode = 3; }} {} }}\nfn main() -> i32 {{ f() }}\n".format(chain)),
+        ("payload", K2 + "enum W {{ Some(i32), None }}\nfn f(w: W) -> i32 {{ match w {{ W.Some(Mode) => Mode, W.None => {{ {} }} }} }}\nfn main() -> i32 {{ f(W.None) }}\n".format(chain)),
+        ("inout", K2 + "struct S {{ x: i32 }}\nfn f(inout Mode: S) -> i32 {{ {} }}\nfn main() -> i32 {{ let mut s = S {{ x: 1 }}; f(inout s) }}\n".format(chain)),
+        ("method", K2 + "struct S {{ x: i32, fn g(self, Mode: i32) -> i32 {{ {} }} }}\nfn main() -> i32 {{ let s = S {{ x: 1 }}; s.g(2) }}\n".format(chain)),
+    ]:
+        root, result = run(source)
+        assert result.get("refused") == "name-taken", (request, result)
+        assert root.read_text(encoding="utf-8") == source, request
 
 
 def program_tool_tests():
@@ -2203,6 +2283,7 @@ def program_tool_tests():
         introduce_enum_tests(process, directory)
         introduce_enum_review_tests(process, directory)
         introduce_enum_round2_tests(process, directory)
+        introduce_enum_round3_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)

@@ -399,11 +399,22 @@ fn shadowing_binding(tree: &SyntaxTree, offset: u32, name: &str) -> Option<(u32,
         .filter(|node| {
             matches!(
                 node.kind(),
-                SyntaxKind::Param | SyntaxKind::LetPattern | SyntaxKind::Pattern
+                SyntaxKind::Param
+                    | SyntaxKind::LetPattern
+                    | SyntaxKind::Pattern
+                    | SyntaxKind::PatternElement
+                    | SyntaxKind::For
             )
         })
         .flat_map(|node| {
             let tokens = node.tokens().collect::<Vec<_>>();
+            // A `for` loop binds the name after `for`, written directly in it.
+            if node.kind() == SyntaxKind::For {
+                return direct_tokens(node)
+                    .filter(is_ident)
+                    .take(1)
+                    .collect::<Vec<_>>();
+            }
             if node.kind() == SyntaxKind::Param {
                 return tokens
                     .into_iter()
@@ -620,32 +631,81 @@ fn line_indent(text: &str, offset: u32) -> String {
 /// The range of an item to delete: its text and the line break after it,
 /// and the indentation before it.
 fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
-    let start = doc_start(text, start);
-    let before = text[..start as usize].trim_end_matches([' ', '\t']).len();
-    // A comment after the item on its line goes with it.
-    let line_end = text[end as usize..]
+    let (start, end) = (start as usize, end as usize);
+    let line_end = text[end..]
         .find('\n')
-        .map_or(text.len(), |index| end as usize + index);
-    let tail = text[end as usize..line_end].trim();
-    let mut after = if tail.is_empty() || tail.starts_with("//") {
-        (line_end + 1).min(text.len())
-    } else {
-        end as usize
-    };
-    // Leave at most one blank line where the item was.
-    let blank_before = text[..before].ends_with("\n\n") || text[..before].ends_with("\n\r\n");
-    if blank_before || before == 0 {
-        while let Some(next) = text[after..].find('\n') {
-            if !text[after..after + next].trim().is_empty() {
-                break;
-            }
-            after += next + 1;
+        .map_or(text.len(), |index| end + index);
+    let first = first_on_line(text, start as u32);
+    let last = last_on_line(text, end as u32);
+    // Spaces before the item, unless it starts its line.
+    let spaced = text[..start].trim_end_matches([' ', '\t']).len();
+    let (before, mut after) = match (first, last) {
+        // The item has its line (and its doc lines) to itself.
+        (true, true) => {
+            let from = doc_start(text, start as u32) as usize;
+            let line_start = text[..from].rfind('\n').map_or(0, |index| index + 1);
+            (line_start, (line_end + 1).min(text.len()))
         }
+        // Another item follows on the line: it moves to the line's start.
+        (true, false) => {
+            let from = doc_start(text, start as u32) as usize;
+            let rest = text[end..].len() - text[end..].trim_start_matches([' ', '\t']).len();
+            (from, end + rest)
+        }
+        // Another item precedes it: the line keeps its line break.
+        (false, true) => (spaced, text[..line_end].trim_end_matches('\r').len()),
+        (false, false) => (spaced, end),
+    };
+    if first && last {
+        // Leave at most one blank line where the item was, none at the end.
+        let blank_before =
+            before == 0 || text[..before].ends_with("\n\n") || text[..before].ends_with("\n\r\n");
+        if blank_before || text[after..].trim().is_empty() {
+            while let Some(next) = text[after..].find('\n') {
+                if !text[after..after + next].trim().is_empty() {
+                    break;
+                }
+                after += next + 1;
+            }
+            if text[after..].trim().is_empty() {
+                after = text.len();
+            }
+        }
+    }
+    // At the end of the file, keep one line break after what remains.
+    let mut before = before;
+    if after == text.len() && before > 0 {
+        let kept = text[..before].trim_end().len();
+        let rest = &text[kept..];
+        before = kept
+            + if rest.starts_with("\r\n") {
+                2
+            } else {
+                usize::from(rest.starts_with('\n'))
+            };
     }
     (before as u32, after as u32)
 }
 
-/// A comment after the item on its own line, which removal takes with it.
+/// Whether only whitespace precedes `offset` on its line.
+fn first_on_line(text: &str, offset: u32) -> bool {
+    let line_start = text[..offset as usize]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    text[line_start..offset as usize].trim().is_empty()
+}
+
+/// Whether only whitespace or a `//` comment follows `offset` on its line.
+fn last_on_line(text: &str, offset: u32) -> bool {
+    let line_end = text[offset as usize..]
+        .find('\n')
+        .map_or(text.len(), |index| offset as usize + index);
+    let tail = text[offset as usize..line_end].trim();
+    tail.is_empty() || tail.starts_with("//")
+}
+
+/// A comment after the item at the end of its line, which removal takes
+/// with it.
 fn trailing_comment(text: &str, end: u32) -> bool {
     let line_end = text[end as usize..]
         .find('\n')
@@ -653,10 +713,24 @@ fn trailing_comment(text: &str, end: u32) -> bool {
     text[end as usize..line_end].trim().starts_with("//")
 }
 
+/// `///` doc lines and attribute lines inside an item's own span.
+fn inner_docs(text: &str, (start, end): (u32, u32)) -> (usize, bool) {
+    let span = &text[start as usize..end as usize];
+    let docs = span
+        .lines()
+        .filter(|line| line.trim_start().starts_with("///"))
+        .count();
+    (docs, span.trim_start().starts_with('@'))
+}
+
 /// Where the `///` doc lines directly above an item start (the item's own
 /// start when there are none), so the item goes with its doc comment while
 /// plain `//` comments above it stay.
 fn doc_start(text: &str, start: u32) -> u32 {
+    // Doc lines above belong to the first item on a line only.
+    if !first_on_line(text, start) {
+        return start;
+    }
     let mut at = start as usize;
     loop {
         let line_start = text[..at].rfind('\n').map_or(0, |index| index + 1);
@@ -986,6 +1060,10 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let mut flow = Flow::new();
         // Every `==`/`!=`, with the sources of each side.
         let mut comparisons: Vec<(u32, u32, u32, Vec<Leaf>, Vec<Leaf>)> = Vec::new();
+        // Every equality (`==`, `!=`, `@assert_eq`, `@assert_ne`) and the
+        // ranges of its operands.
+        let mut equalities: Vec<(u32, std::ops::Range<u32>, Vec<std::ops::Range<u32>>)> =
+            Vec::new();
         let files = analysis
             .files
             .iter()
@@ -1098,6 +1176,29 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                         if let (Some(left), Some(right)) = (sides.next(), sides.next()) {
                             let range = node.text_range();
                             comparisons.push((file, range.start, range.end, left, right));
+                        }
+                        equalities.push((
+                            file,
+                            node.text_range(),
+                            child_nodes(node).map(|side| side.text_range()).collect(),
+                        ));
+                    }
+                    // The equality intrinsics compare their operands as `==` does.
+                    SyntaxKind::Intrinsic
+                        if direct_tokens(node)
+                            .any(|token| matches!(token.text(), "assert_eq" | "assert_ne")) =>
+                    {
+                        if let Some(args) =
+                            child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList)
+                        {
+                            equalities.push((
+                                file,
+                                node.text_range(),
+                                child_nodes(args)
+                                    .take(2)
+                                    .map(|arg| arg.text_range())
+                                    .collect(),
+                            ));
                         }
                     }
                     SyntaxKind::Function | SyntaxKind::Method => {
@@ -1242,16 +1343,9 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 extra_values.insert(value.clone());
             }
         }
-        if let Some(name) = &new_variant
-            && extra_values.is_empty()
-        {
-            return Err(Refusal::new(
-                "bad-arguments",
-                format!(
-                    "placeholder `{name}` is not one of the variants, and no literal outside the constants' values flows into the family to need a new one"
-                ),
-            ));
-        }
+        // Refused below, after any site that explains why no literal reached
+        // the family (an array or payload the flow cannot follow).
+        let unused_new_variant = new_variant.clone().filter(|_| extra_values.is_empty());
         let extra_value = match (&new_variant, extra_values.len()) {
             (Some(_), 1) => extra_values.iter().next().cloned(),
             _ => None,
@@ -1459,6 +1553,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         }
         // Mapping a non-constant value to an existing variant is sound only
         // if nothing compares two family values that could hold it.
+        let before_soundness = decisions.len();
         if !placeholder_sites.is_empty() {
             let constant_side = |leaves: &[Leaf]| match leaves {
                 [Leaf::Seed(_)] => true,
@@ -1487,12 +1582,49 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     });
                 }
             }
+            // A struct holding a family field compares field by field, so an
+            // equality of values whose type may contain such a struct (at
+            // any depth, or through a generic) could also tell them apart.
+            let fields = family_slots
+                .iter()
+                .filter(|slot| slot_holder_kind(analysis, **slot) == Some(SyntaxKind::Field))
+                .count();
+            if fields > 0 {
+                for (file, range, operands) in &equalities {
+                    let Some(tree) = analysis.file(*file).and_then(FileInfo::tree) else {
+                        continue;
+                    };
+                    let aggregate = operands.iter().any(|operand| {
+                        node_at(tree, operand.start, operand.end)
+                            .is_none_or(|node| may_be_aggregate(&walker, analysis, *file, node))
+                    });
+                    if aggregate {
+                        decisions.push(Decision {
+                            file: *file,
+                            start: range.start,
+                            end: range.end,
+                            reason: format!("compares values whose type may contain a struct with a family field ({fields} family fields), field by field; a placeholder literal mapped into {} would compare equal to it there; name a new variant instead (placeholder: \"Unset\")", placeholder_variant.clone().unwrap_or_default()),
+                        });
+                    }
+                }
+            }
+        }
+        let unsound = decisions.len() - before_soundness;
+        if decisions.is_empty()
+            && let Some(name) = &unused_new_variant
+        {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!(
+                    "placeholder `{name}` is not one of the variants, and no literal outside the constants' values flows into the family to need a new one"
+                ),
+            ));
         }
         if !decisions.is_empty() {
             decisions.sort_by_key(|decision| (decision.file, decision.start));
             decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
             let count = decisions.len();
-            let (sites, _, more) = grouped_decisions(analysis, &decisions, 50);
+            let (sites, _, more) = grouped_decisions(analysis, &decisions, 20);
             let variants = constants
                 .iter()
                 .map(|constant| constant.variant.as_str())
@@ -1501,6 +1633,10 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             let others = count - unmatched_literals;
             // Say exactly what the next call needs.
             let message = match (unmatched_literals, others) {
+                (_, others) if unsound == others && unsound > 0 => format!(
+                    "mapping the placeholder literals onto the existing variant {} would merge their value into it, and {unsound} comparisons could tell the two apart; nothing was changed. Name a new variant instead (placeholder: \"Unset\"), which keeps behaviour",
+                    placeholder_variant.clone().unwrap_or_default()
+                ),
                 (literals, 0) => format!(
                     "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<NewName>\" to add a variant for that value (keeps behaviour), or with one of {variants} to map them to it (refused if two family values are compared)"
                 ),
@@ -1597,6 +1733,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let keep_constants = !unanalysed.is_empty();
         let mut dropped_docs = 0usize;
         let mut dropped_trailing = 0usize;
+        let mut dropped_attributes = 0usize;
         let first = constants
             .iter()
             .map(|constant| constant.item)
@@ -1617,13 +1754,20 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 if doc_start(home_text, constant.item.0) != constant.item.0 {
                     dropped_docs += 1;
                 }
-                if trailing_comment(home_text, constant.item.1) {
+                let (docs, attribute) = inner_docs(home_text, constant.item);
+                dropped_docs += docs;
+                dropped_attributes += usize::from(attribute);
+                if last_on_line(home_text, constant.item.1)
+                    && trailing_comment(home_text, constant.item.1)
+                {
                     dropped_trailing += 1;
                 }
                 if constant.item == first {
                     list.push(TextEdit {
                         start: doc_start(home_text, first.0),
-                        end: if trailing_comment(home_text, first.1) {
+                        end: if last_on_line(home_text, first.1)
+                            && trailing_comment(home_text, first.1)
+                        {
                             home_text[first.1 as usize..]
                                 .find(['\r', '\n'])
                                 .map_or(home_text.len() as u32, |index| first.1 + index as u32)
@@ -1675,8 +1819,10 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 }
             }
         }
-        // Debug builds only: lets the protocol test reach the resolution
-        // check behind this one.
+        // Test-only, debug builds only: lets the protocol test reach the
+        // resolution check behind this one. That check does not see paths
+        // inside rebuilt matches, so for bindings around a converted chain
+        // this up-front check is the only defence.
         let skip_binding_check =
             cfg!(debug_assertions) && std::env::var_os("RUE_MCP_TEST_SKIP_BINDING_CHECK").is_some();
         if !shadowed.is_empty() && !skip_binding_check {
@@ -1770,7 +1916,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 named.push_str(&format!(" and {} more", placeholder_sites.len() - NAMED));
             }
             behaviour.push(format!(
-                "placeholder: {} stored or passed literals that equal no constant became {variant}: {named}. Where code later tests such a value, it now takes {variant}'s paths (its match arm; == {variant} is true) instead of matching none of the constants",
+                "placeholder: {} stored or passed literals that equal no constant became {variant}: {named}. This merges their old value into {variant}, a change of behaviour by request: anything that told the two apart now treats them as the same",
                 placeholder_sites.len()
             ));
         }
@@ -1792,6 +1938,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         if dropped_docs > 0 {
             behaviour.push(format!(
                 "{dropped_docs} doc comments of the removed constants were removed with them; the enum and its variants have none"
+            ));
+        }
+        if dropped_attributes > 0 {
+            behaviour.push(format!(
+                "{dropped_attributes} attribute lines on the removed constants (such as @allow) were removed with them"
             ));
         }
         if dropped_trailing > 0 {
@@ -1906,6 +2057,69 @@ fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
         labels.push(format!("and {more} more"));
     }
     json!(labels)
+}
+
+/// The kind of node a slot's name token sits in.
+fn slot_holder_kind(analysis: &Analysis, slot: Slot) -> Option<SyntaxKind> {
+    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+    let tree = analysis.file(file)?.tree()?;
+    Some(tree.token_at_offset(start)?.parent().kind())
+}
+
+const PRIMITIVES: &[&str] = &[
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "f32", "f64",
+    "str",
+];
+
+/// Whether an operand's value may be an aggregate (a struct, enum, array or
+/// a generic type). Unknown counts as may.
+fn may_be_aggregate(
+    walker: &Walker<'_>,
+    analysis: &Analysis,
+    file: u32,
+    node: SyntaxNode<'_>,
+) -> bool {
+    match node.kind() {
+        SyntaxKind::Literal | SyntaxKind::Binary | SyntaxKind::Unary => false,
+        SyntaxKind::Paren => child_nodes(node)
+            .next()
+            .is_none_or(|inner| may_be_aggregate(walker, analysis, file, inner)),
+        SyntaxKind::Path
+        | SyntaxKind::FieldAccess
+        | SyntaxKind::Call
+        | SyntaxKind::MethodCall
+        | SyntaxKind::If
+        | SyntaxKind::Match
+        | SyntaxKind::Block => {
+            let leaves = walker.leaves(file, node);
+            leaves.is_empty()
+                || leaves.iter().any(|leaf| match leaf {
+                    Leaf::Seed(_) | Leaf::Literal { .. } => false,
+                    Leaf::Slot(slot) => slot_may_hold_aggregate(analysis, *slot),
+                    Leaf::Unknown { .. } => true,
+                })
+        }
+        _ => true,
+    }
+}
+
+/// Whether a slot's type may be an aggregate: its written type is not a
+/// primitive, or, unwritten, the compiler resolved the local to a named type.
+fn slot_may_hold_aggregate(analysis: &Analysis, slot: Slot) -> bool {
+    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+    let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
+        return true;
+    };
+    match slot_type(tree, slot) {
+        Some(ty) => !PRIMITIVES.contains(&ty.to_text().trim()),
+        // A function without a written result returns unit.
+        None if matches!(slot, Slot::Ret(..)) => false,
+        None => analysis
+            .resolved
+            .local_types
+            .iter()
+            .any(|(local_file, from, to, _)| *local_file == file && *from <= start && start < *to),
+    }
 }
 
 /// The parameter slots a call fills, in order, excluding `self`.
