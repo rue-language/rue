@@ -121,9 +121,15 @@ The tools are:
   them. Naming an existing variant maps the literals onto it, which changes
   meaning where code later tests such a value, so it is refused unless it
   is sound: a literal the program compares with family values (`m == 0`),
-  and any `==`/`!=` between two family values neither of which is a
-  constant (variables, fields, parameters, results), are sites whose reason
-  says to name a new variant instead. When the mapping proceeds, the
+  any `==`/`!=` between two family values neither of which is a constant
+  (variables, fields, parameters, results), and, when the family includes
+  a struct field, any equality (`==`, `!=`, `@assert_eq`, `@assert_ne`)
+  whose operand may be an aggregate (a written type that is not a
+  primitive, a local the compiler resolved to a named type, a struct or
+  array literal, a generic, or anything it cannot type) are sites whose
+  reason says to name a new variant instead, since aggregates compare field
+  by field. The mapping merges the old value into the variant, a change of
+  behaviour by request, and the note says so. When the mapping proceeds, the
   `behaviour` list names every literal site it mapped (the first twenty,
   then a count) and says such a value now takes that variant's paths; the
   refusal's message recommends the new-variant form first. Each constant
@@ -139,9 +145,13 @@ The tools are:
   and `bad-name`. Also needs-decision: a value stored into an array element
   or a field the tool cannot follow, and a value returned from `main`. The
   result lists the retyped slots by name (`retypedSlots`, thirty, then a
-  count). Removed constants take their `///` doc comments and any comment
-  at the end of their line with them (counted in `behaviour`); plain `//`
-  comments above them stay, and removal leaves at most one blank line.
+  count). Removal takes exactly the constant's own span: its `///` doc
+  lines only when it is the first item on its line, a comment at the end of
+  the line only when it is the last, and attribute and doc lines inside its
+  span (all counted in `behaviour`); other items on the line and plain `//`
+  comments stay, and removal leaves at most one blank line, none at the end
+  of the file. The switch `RUE_MCP_TEST_SKIP_BINDING_CHECK` (debug builds)
+  exists only for the protocol test of the resolution check.
   Inserted lines use the line ending of the line they go into. When the
   constants are removed or slots are retyped in more than one file, a
   `behaviour` note says that unreachable callers and other programs
