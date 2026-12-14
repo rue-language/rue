@@ -769,7 +769,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. To find or change declarations use outline, show and edit by handle, not file reads. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references instead of scripting a search. help {tool} documents a tool.";
 
 fn discover_result() -> Value {
     json!({
@@ -825,6 +825,15 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "change-signature",
         "Reorder, add or drop parameters at every call; checked dry run unless commit.",
     ),
+    (
+        "outline",
+        "Program map: handle, kind, signature per declaration; read this, not files.",
+    ),
+    ("show", "Read declarations by handle."),
+    (
+        "edit",
+        "Replace, insert or delete declarations by handle; checked dry run unless commit. Leads with behaviour.",
+    ),
     ("find", "Structural search with $holes."),
     (
         "rewrite",
@@ -870,6 +879,7 @@ fn without_descriptions(schema: &Value) -> Value {
         "minimum",
         "maximum",
         "minLength",
+        "minItems",
         "pattern",
         "uniqueItems",
     ];
@@ -914,6 +924,8 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "variants",
     "query",
     "allowUnchecked",
+    "allowUnreached",
+    "includeStd",
     "verbose",
     "limit",
     "full",
@@ -1055,7 +1067,7 @@ fn detailed_tools() -> Value {
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
-                "handles": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Handles from outline: f, Type::method, Type.field, Enum::Variant or file.rue::f."},
+                "handles": {"type": "array", "items": {"type": "string", "description": NAME_FORMS}, "minItems": 1, "description": "Handles from outline."},
                 "form": {"enum": ["source", "dense"], "description": "Default source."},
                 "includeStd": {"type": "boolean", "description": "Allow standard-library declarations."}
             },
@@ -1068,7 +1080,7 @@ fn detailed_tools() -> Value {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "ops": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
                     "op": {"enum": ["replace", "replace-body", "insert", "delete"]},
-                    "handle": {"type": "string", "description": "replace, replace-body, delete: the declaration."},
+                    "handle": {"type": "string", "description": NAME_FORMS},
                     "source": {"type": "string", "description": "replace: one declaration of the same kind and name. insert: one or more declarations."},
                     "body": {"type": "string", "description": "replace-body: the block, braces included."},
                     "after": {"type": "string", "description": "insert: the handle of the declaration to follow (a method stays in its type)."},
@@ -2661,7 +2673,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 5_300,
+            listed.len() <= 6_800,
             "tools/list is {} bytes",
             listed.len()
         );

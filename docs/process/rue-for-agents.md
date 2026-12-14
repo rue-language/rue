@@ -107,6 +107,8 @@ test "larger picks the bigger value" {
 - **Renaming or changing a signature:** use `rename` or `change-signature`,
   not text edits. Targets are named `f`, `Type.method`, `Enum.Variant` or
   `file.rue::f`.
+- **Finding or changing a declaration:** `outline`, then `show` and `edit` by
+  handle (`Type.method`), not file reads.
 - **Many similar sites:** use `rewrite` with `$holes`; check them first with
   `find`.
 - **Integer kind constants to an enum:** use `introduce-enum`.

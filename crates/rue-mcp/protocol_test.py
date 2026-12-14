@@ -151,14 +151,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "rewrite"):
+        if entry["name"] in ("rename", "change-signature", "rewrite", "edit"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
-        elif entry["name"] in ("definition", "references", "find", "primer", "help"):
+        elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 5300
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 6800
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -600,10 +600,9 @@ def handle_call(process, name, arguments):
     response = receive_id(process, request_id, timeout=60)
     if "result" not in response:
         raise AssertionError("{} returned no result: {!r}".format(name, response))
-    result = response["result"]
-    structured = result["structuredContent"]
-    # The receipt leads the text: key order is part of the contract.
-    return structured, list(json.loads(result["content"][0]["text"]))
+    # The one text block is the result; its key order puts the receipt first.
+    structured = assert_tool_views(response)
+    return structured, list(structured)
 
 
 def handle_tools_tests():
@@ -621,7 +620,7 @@ def handle_tools_tests():
         rows = {row[0]: row for modules in outline["modules"].values() for row in modules}
         assert rows["Counter"][1] == "struct" and rows["Counter"][2] == "struct Counter"
         assert rows["Counter.n"][1] == "field"
-        assert rows["Counter::bump"][2] == "fn bump(borrow self, by: i32) -> i32"
+        assert rows["Counter.bump"][2] == "fn bump(borrow self, by: i32) -> i32"
         assert "main.rue::helper" in rows and "util.rue::helper" in rows and "helper" not in rows
         assert "caller" in rows and "main" in rows
         assert not any("//" in row[2] for row in rows.values())
@@ -631,14 +630,14 @@ def handle_tools_tests():
         assert only_util["columns"][-1] == "uses" and only_util["count"] == 1
         with_uses, _ = handle_call(process, "outline", {"root": root, "references": True})
         uses = {row[0]: row[3] for modules in with_uses["modules"].values() for row in modules}
-        assert uses["Counter::bump"] == 1 and uses["main.rue::helper"] == 1
+        assert uses["Counter.bump"] == 1 and uses["main.rue::helper"] == 1
 
         # Every handle round-trips into show.
         shown, _ = handle_call(process, "show", {"root": root, "handles": sorted(rows)})
         assert sorted(entry["handle"] for entry in shown["declarations"]) == sorted(rows)
 
         # ... and into rename.
-        renamed, _ = handle_call(process, "rename", {"root": root, "name": "Counter::get", "newName": "read"})
+        renamed, _ = handle_call(process, "rename", {"root": root, "name": "Counter.get", "newName": "read"})
         assert renamed["committed"] is False and renamed["newDiagnostics"] == [], renamed
         renamed, _ = handle_call(process, "rename", {"root": root, "name": "util.rue::helper", "newName": "two"})
         assert renamed["committed"] is False and renamed["newDiagnostics"] == [], renamed
@@ -646,33 +645,33 @@ def handle_tools_tests():
         assert ambiguous["refused"] == "ambiguous"
 
         # show: exact source keeps the comment; dense drops it and the layout.
-        source, _ = handle_call(process, "show", {"root": root, "handles": ["Counter::get", "main"]})
+        source, _ = handle_call(process, "show", {"root": root, "handles": ["Counter.get", "main"]})
         get, main_entry = source["declarations"]
         assert get["source"] == "// Reads the count.\n    fn get(borrow self) -> i32 { self.n }"
-        assert get["uses"] == 1 and main_entry["calls"] == ["Counter::bump", "Counter::get", "caller"]
-        dense, _ = handle_call(process, "show", {"root": root, "handles": ["Counter::get"], "form": "dense"})
+        assert get["uses"] == 1 and main_entry["calls"] == ["Counter.bump", "Counter.get", "caller"]
+        dense, _ = handle_call(process, "show", {"root": root, "handles": ["Counter.get"], "form": "dense"})
         assert dense["declarations"][0]["dense"] == "fn get(borrow self)->i32{\nself.n}"
         missing, _ = handle_call(process, "show", {"root": root, "handles": ["nothing"]})
         assert missing["refused"] == "not-found"
 
         # edit: replace-body is a dry run that reports a body change first.
-        body = {"op": "replace-body", "handle": "Counter::bump", "body": "{ self.n - by }"}
+        body = {"op": "replace-body", "handle": "Counter.bump", "body": "{ self.n - by }"}
         edited, keys = handle_call(process, "edit", {"root": root, "ops": [body], "diff": True})
         assert keys[:2] == ["behaviour", "changes"], keys
         assert edited["behaviour"] == "may-change"
-        assert edited["changes"] == [{"handle": "Counter::bump", "change": "body"}]
+        assert edited["changes"] == [{"handle": "Counter.bump", "change": "body"}]
         assert edited["committed"] is False and edited["newDiagnostics"] == []
         assert "self.n - by" in edited["diff"]
         assert main.read_text(encoding="utf-8") == MAIN_RUE, "a dry run writes nothing"
 
         # A replacement that changes only a comment changes no behaviour.
-        comment = {"op": "replace", "handle": "Counter::get", "source": "// The count.\nfn get(borrow self) -> i32 { self.n }"}
+        comment = {"op": "replace", "handle": "Counter.get", "source": "// The count.\nfn get(borrow self) -> i32 { self.n }"}
         edited, _ = handle_call(process, "edit", {"root": root, "ops": [comment]})
         assert edited["behaviour"] == "unchanged"
-        assert edited["changes"] == [{"handle": "Counter::get", "change": "layout-only"}]
-        signature = {"op": "replace", "handle": "Counter::get", "source": "fn get(borrow self) -> i64 { 0 }"}
+        assert edited["changes"] == [{"handle": "Counter.get", "change": "layout-only"}]
+        signature = {"op": "replace", "handle": "Counter.get", "source": "fn get(borrow self) -> i64 { 0 }"}
         edited, _ = handle_call(process, "edit", {"root": root, "ops": [signature]})
-        assert edited["changes"] == [{"handle": "Counter::get", "change": "signature"}]
+        assert edited["changes"] == [{"handle": "Counter.get", "change": "signature"}]
         assert edited["newDiagnostics"], "a changed return type must surface the diagnostics it causes"
 
         # A different name is a rename, not a replace.
@@ -687,20 +686,20 @@ def handle_tools_tests():
         assert refused["refused"] == "bad-rewrite"
 
         # Overlapping ops are refused.
-        refused, _ = handle_call(process, "edit", {"root": root, "ops": [body, comment | {"handle": "Counter::bump", "source": "fn bump(borrow self, by: i32) -> i32 { 0 }"}]})
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [body, comment | {"handle": "Counter.bump", "source": "fn bump(borrow self, by: i32) -> i32 { 0 }"}]})
         assert refused["refused"] == "overlap"
 
         # insert after a method lands inside the struct and compiles; commit writes.
         method = "fn reset(borrow self) -> i32 {\n    0\n}"
-        insert = {"op": "insert", "after": "Counter::bump", "source": method}
+        insert = {"op": "insert", "after": "Counter.bump", "source": method}
         edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert]})
-        assert edited["changes"] == [{"handle": "Counter::reset", "change": "added"}]
+        assert edited["changes"] == [{"handle": "Counter.reset", "change": "added"}]
         assert edited["behaviour"] == "may-change" and edited["newDiagnostics"] == []
         # Nothing calls reset, so the compiler never type-checked it: loud, and no commit.
-        assert edited["unchecked"] == ["Counter::reset"], edited
+        assert edited["unchecked"] == ["Counter.reset"], edited
         assert main.read_text(encoding="utf-8") == MAIN_RUE
         refused, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
-        assert refused["refused"] == "unreached" and refused["detail"]["unchecked"] == ["Counter::reset"]
+        assert refused["refused"] == "unreached" and refused["detail"]["unchecked"] == ["Counter.reset"]
         assert refused["detail"]["behaviour"] == "may-change"
         assert main.read_text(encoding="utf-8") == MAIN_RUE
         edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnreached": True})
@@ -708,7 +707,7 @@ def handle_tools_tests():
         text = main.read_text(encoding="utf-8")
         assert "        self.n + by\n    }\n\n    fn reset(borrow self) -> i32 {\n        0\n    }\n}" in text, text
         outline, _ = handle_call(process, "outline", {"root": root})
-        assert any(row[0] == "Counter::reset" for row in outline["modules"][next(iter(outline["modules"]))]) or "Counter::reset" in json.dumps(outline)
+        assert any(row[0] == "Counter.reset" for row in outline["modules"][next(iter(outline["modules"]))]) or "Counter.reset" in json.dumps(outline)
 
         # insert into a module appends with one blank line.
         extra = {"op": "insert", "module": "util.rue", "source": "pub fn extra() -> i32 { 3 }"}
@@ -1833,7 +1832,7 @@ def member_capture_tests(process, directory):
     assert "refused" not in result and "possibleCaptures" not in result, result
 
     # Method and variant renames proceed, counting the unchecked access.
-    _, result = rename("member-method", METHOD_SOURCE, "member-method", name="Counter::bump", newName="tick")
+    _, result = rename("member-method", METHOD_SOURCE, "member-method", name="Counter.bump", newName="tick")
     assert "refused" not in result and result["newDiagnostics"] == [], result
     assert possible_lines(result) == [12] and "receiver is `Counter`" in result["behaviour"][0], result
     _, result = rename("member-variant", VARIANT_SOURCE, "member-variant", name="Mode.On", newName="Dim")
@@ -1970,7 +1969,7 @@ def member_kind_tests(process, directory):
     assert result["refused"] == "capture", result
     # A self-less associated function is a member, reached as `Type.name`.
     root = write("kind-associated", ASSOCIATED_SOURCE)
-    result = program_call(process, "kind-associated", "rename", {"root": str(root), "name": "Counter::make", "newName": "fresh"})
+    result = program_call(process, "kind-associated", "rename", {"root": str(root), "name": "Counter.make", "newName": "fresh"})
     assert "refused" not in result and result["possibleCaptures"]["count"] == 1, result
     assert possible_lines(result) == [12], result
     # The count is exact; the sample of sites is capped at ten.
@@ -2495,7 +2494,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "variants", "query", "allowUnchecked", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "variants", "query", "allowUnchecked", "allowUnreached", "includeStd", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):
@@ -2675,7 +2674,7 @@ def edit_robustness_tests():
     # CRLF and tabs are kept for inserted text.
     crlf = "struct S {\r\n\tn: i32,\r\n\r\n\tfn a(borrow self) -> i32 {\r\n\t\t1\r\n\t}\r\n}\r\n\r\nfn main() -> i32 {\r\n\tlet s = S { n: 1 };\r\n\ts.a()\r\n}\r\n"
     result, text = edit_case(process, {"main.rue": crlf}, [
-        {"op": "insert", "after": "S::a", "source": "fn b(borrow self) -> i32 {\n    2\n}"}], **commit)
+        {"op": "insert", "after": "S.a", "source": "fn b(borrow self) -> i32 {\n    2\n}"}], **commit)
     assert "\t}\r\n\r\n\tfn b(borrow self) -> i32 {\r\n\t\t2\r\n\t}\r\n}" in text, repr(text)
     assert "\r\n" not in text.replace("\r\n", "") and "\n" not in text.replace("\r\n", "")
 
@@ -2719,12 +2718,12 @@ def edit_robustness_tests():
     typed = "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { self.n }\n}\n\nfn main() -> i32 {\n    let s = S { n: 0 };\n    s.n\n}\n"
     result, text = edit_case(process, {"main.rue": typed}, [
         {"op": "replace", "handle": "S", "source": "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
-    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["S::a"], result
-    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} == {("S::a", "body")}
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["S.a"], result
+    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} == {("S.a", "body")}
     assert text == typed
     result, text = edit_case(process, {"main.rue": "fn main() -> i32 {\n    0\n}\n"}, [
         {"op": "insert", "after": "main", "source": "struct T {\n    n: i32,\n\n    fn bad(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
-    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["T::bad"], result
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["T.bad"], result
 
     # A test named like a function does not make the function ambiguous.
     with_test = "fn main() -> i32 {\n    0\n}\n\nfn h() -> i32 { 1 }\n\ntest \"h\" {\n    @assert(h() == 1);\n}\n"
@@ -2747,7 +2746,7 @@ def edit_robustness_tests():
     assert text == "fn main() -> i32 {\n    0\n}\n\nfn c() -> i32 { 3 }\n", repr(text)
     members = "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { 1 }\n\n    fn b(borrow self) -> i32 { 2 }\n}\n\nfn main() -> i32 {\n    let s = S { n: 1 };\n    s.n\n}\n"
     result, text = edit_case(process, {"main.rue": members}, [
-        {"op": "delete", "handle": "S::a"}, {"op": "delete", "handle": "S::b"}], **commit)
+        {"op": "delete", "handle": "S.a"}, {"op": "delete", "handle": "S.b"}], **commit)
     assert result["committed"] is True and text.startswith("struct S {\n    n: i32,\n}\n"), repr(text)
 
     # Inserting after a final declaration without a trailing newline adds one.
@@ -2854,10 +2853,13 @@ def edit_robustness_tests():
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(near, encoding="utf-8")
-        for wrong, right in (("P::x", "P.x"), ("P.get", "P::get")):
+        for wrong, right in (("P::x", "P.x"),):
             shown, _ = handle_call(process, "show", {"root": str(root), "handles": [wrong]})
             assert shown["refused"] == "not-found", shown
             assert shown["detail"]["didYouMean"] == right, shown
+        # `T.method` is the documented form and resolves unless a field has the name.
+        shown, _ = handle_call(process, "show", {"root": str(root), "handles": ["P.get"]})
+        assert shown["declarations"][0]["kind"] == "method", shown
     # Programs with compile errors say their counts are incomplete.
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
@@ -2868,7 +2870,9 @@ def edit_robustness_tests():
     send(process, request("tools", "tools/list"))
     tools = receive_id(process, "tools")["result"]["tools"]
     annotations = next(tool for tool in tools if tool["name"] == "edit")["annotations"]
-    assert annotations["destructiveHint"] is True and annotations["idempotentHint"] is False
+    # The list omits hints that equal MCP's defaults (destructive, not idempotent).
+    assert annotations.get("destructiveHint", True) is True and annotations.get("idempotentHint", False) is False
+    assert annotations.get("readOnlyHint", False) is False
     close(process)
 
 
