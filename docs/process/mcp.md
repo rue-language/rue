@@ -162,7 +162,8 @@ test roots there, and reports only the diagnostics the change introduces, with
 a bounded summary: edit and file counts, the changed lines of the first five
 files (`moreFiles` counts the rest), new diagnostics, `behaviour` notes and
 `possibleCaptures`. `diff: true` adds every file's changed lines and the full
-diff. Paths in edit results are relative to the root's directory. `commit: true` writes the
+diff. Paths are spelled as everywhere else: as the server's working directory
+reaches them, which is also what `path` accepts. `commit: true` writes the
 files, each through a temporary file and a rename, only when no new
 diagnostic appears and no file changed since the analysis. When the edited
 program compiles, `rename` and `change-signature` also refuse as `capture` an

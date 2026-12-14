@@ -1648,8 +1648,6 @@ def bounded_edit_result_tests(process, directory):
     result = program_call(process, "bounded-default", "rename", arguments)
     assert result["files"] == 8 and len(result["lines"]) == 5 and result["moreFiles"] == 3, result
     assert "diff" not in result, result
-    # Paths are relative to the root's directory, wherever the server runs.
-    assert all("/" not in path for path in result["lines"]), result
     result = program_call(process, "bounded-diff", "rename", dict(arguments, diff=True))
     assert len(result["lines"]) == 8 and "moreFiles" not in result and "+pub fn common()" in result["diff"], result
 
@@ -1730,6 +1728,28 @@ def member_kind_tests(process, directory):
     assert result["refused"] == "baseline-errors" and result["detail"]["possibleCaptures"]["count"] == 13, result
 
 
+def path_round_trip_tests(directory):
+    """A path an edit result names is the path the tools accept, spelled as
+    references spells it, with the root in a subdirectory."""
+    project = pathlib.Path(directory) / "round-trip"
+    write_program(directory, "round-trip", {
+        "app/main.rue": 'const a = @import("lib/a.rue");\n\nfn main() -> i32 {\n    a.helper()\n}\n',
+        "app/lib/a.rue": "pub fn helper() -> i32 {\n    7\n}\n",
+    })
+    local = server(cwd=project)
+    result = program_call(local, "round-trip-rename", "rename", {"root": "app/main.rue", "name": "a.rue::helper", "newName": "assist"})
+    assert sorted(result["lines"]) == ["app/lib/a.rue", "app/main.rue"], result
+    # The edit result's spelling is accepted as `path` ...
+    result = program_call(local, "round-trip-definition", "definition", {
+        "root": "app/main.rue", "path": "app/lib/a.rue", "line": 1, "column": 8,
+    })
+    assert result["target"]["name"] == "helper", result
+    # ... and is the spelling references uses.
+    result = program_call(local, "round-trip-references", "references", {"root": "app/main.rue", "name": "a.rue::helper"})
+    assert list(result["sites"]) == ["app/main.rue"] and result["definition"]["path"] == "app/lib/a.rue", result
+    close(local)
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1752,6 +1772,7 @@ def program_tool_tests():
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
         bounded_edit_result_tests(process, directory)
+        path_round_trip_tests(directory)
         grouping_context_tests(process, directory)
         block_rewrite_tests(process, directory)
         rewrite_structure_tests(process, directory)
