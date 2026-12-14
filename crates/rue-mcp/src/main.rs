@@ -778,7 +778,7 @@ fn tools_result() -> Value {
             ("diff", json!({"type": "boolean", "description": "Return the diff, not just changed lines."})),
             ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For same-named tokens the compiler cannot resolve. Default refuse."})),
         ])),
-        tool("change-signature", "Change function parameters and update every call site in one call: reorder, drop, or add with a default argument. Several functions per call. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, changes: [{name: \"routing.rue::path_weight\", params: [\"scenario\", \"mode\", \"path\", \"now\"]}], commit: true}.", json!({
+        tool("change-signature", "Change function parameters and update every call site in one call: reorder, drop, or add with a default argument. Several functions per call. An added parameter's default is inserted as text at each call site and evaluated there, so its names resolve in each caller; `behaviour` notes that, and arguments with side effects that move or are dropped. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, changes: [{name: \"routing.rue::path_weight\", params: [\"scenario\", \"mode\", \"path\", \"now\"]}], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},

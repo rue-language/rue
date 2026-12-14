@@ -45,7 +45,7 @@ pub(crate) struct Program {
     /// The last edit set checked in an overlay and the new diagnostics it
     /// found, so a commit of the same edits to unchanged files need not
     /// check them again.
-    pub(crate) last_check: Option<(u64, Vec<String>)>,
+    pub(crate) last_check: Option<(u64, Vec<String>, Value)>,
 }
 
 /// Structured refusal: a stable reason code and a human message.
@@ -161,7 +161,7 @@ pub(crate) struct Site {
 }
 
 pub(crate) struct Analysis {
-    resolved: ResolvedUses,
+    pub(crate) resolved: ResolvedUses,
     /// Rejections of a root selection, with the selection's name. A rejected
     /// selection contributes no uses.
     pub(crate) rejected: Vec<(&'static str, Vec<String>)>,
@@ -2256,6 +2256,37 @@ fn list_elements(
     (elements, separators, trailing)
 }
 
+/// Whether `text` names something: it holds an identifier, not only
+/// literals and operators.
+fn names_something(text: &str) -> bool {
+    rue_lexer::Lexer::new(text)
+        .tokenize()
+        .is_ok_and(|(tokens, _)| {
+            tokens
+                .iter()
+                .any(|token| matches!(token.kind, rue_lexer::TokenKind::Ident(_)))
+        })
+}
+
+/// [`join_with`], also returning where each item starts in the result.
+fn join_with_offsets(items: &[String], separators: &[String]) -> (String, Vec<u32>) {
+    let mut out = String::new();
+    let mut offsets = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            let separator = separators
+                .get(index - 1)
+                .or(separators.last())
+                .map(String::as_str)
+                .unwrap_or(", ");
+            out.push_str(separator);
+        }
+        offsets.push(out.len() as u32);
+        out.push_str(item);
+    }
+    (out, offsets)
+}
+
 /// Join `items` reusing the original separators by position; a list that
 /// grows reuses the last separator (or `", "`).
 fn join_with(items: &[String], separators: &[String]) -> String {
@@ -2356,6 +2387,10 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
         let mut summary = Vec::new();
         let mut introduced = Vec::new();
         let mut reordered_effectful_sites = 0usize;
+        let mut dropped_effectful_sites = 0usize;
+        let mut probes = Vec::new();
+        // Added parameters whose default names something: (name, default).
+        let mut named_defaults = Vec::new();
         for change in &changes {
             let name = change
                 .get("name")
@@ -2431,6 +2466,13 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                     Refusal::new("not-found", format!("no declaration site for `{name}`"))
                 })?;
             let (file, start, end) = declaration;
+            for entry in &new_params {
+                if let NewParam::Add { name, default, .. } = entry
+                    && names_something(default)
+                {
+                    named_defaults.push((name.clone(), default.clone()));
+                }
+            }
             // An added parameter is a new binding in the function's body.
             for entry in &new_params {
                 if let NewParam::Add { name, .. } = entry {
@@ -2652,6 +2694,36 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 if moved_effectful {
                     reordered_effectful_sites += 1;
                 }
+                // Dropping an argument with side effects removes them.
+                let dropped_effectful = old_names.iter().zip(args.iter()).any(|(old, &(s, e))| {
+                    !new_params
+                        .iter()
+                        .any(|entry| matches!(entry, NewParam::Keep(kept) if kept == old))
+                        && !simple_argument(&info.text()[s as usize..e as usize])
+                });
+                if dropped_effectful {
+                    dropped_effectful_sites += 1;
+                }
+                // Where each added default lands inside this site's edit, so
+                // the check can report what its names resolve to here.
+                let probe_defaults = |edit_start: u32, prefix: usize, offsets: &[u32]| {
+                    new_params
+                        .iter()
+                        .zip(offsets)
+                        .filter_map(|(entry, &offset)| match entry {
+                            NewParam::Add { name, default, .. } if names_something(default) => {
+                                Some(crate::edits::Probe {
+                                    file: site.file,
+                                    edit_start,
+                                    offset: prefix as u32 + offset,
+                                    len: default.len() as u32,
+                                    label: name.clone(),
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
                 match (args.first(), args.last()) {
                     (Some((first, _)), Some((_, last))) => {
                         // Dropping every argument also drops the separators
@@ -2664,21 +2736,24 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                         } else {
                             (*first, *last)
                         };
-                        edits.entry(site.file).or_default().push(TextEdit {
-                            start,
-                            end,
-                            text: join_with(&new_args, &separators),
-                        })
+                        let (text, offsets) = join_with_offsets(&new_args, &separators);
+                        probes.extend(probe_defaults(start, 0, &offsets));
+                        edits
+                            .entry(site.file)
+                            .or_default()
+                            .push(TextEdit { start, end, text })
                     }
                     _ if !new_args.is_empty() => {
                         let (at, prefix) = match receiver_args.last() {
                             Some((_, end)) => (*end, ", "),
                             None => (open_end, ""),
                         };
+                        let (joined, offsets) = join_with_offsets(&new_args, &[]);
+                        probes.extend(probe_defaults(at, prefix.len(), &offsets));
                         edits.entry(site.file).or_default().push(TextEdit {
                             start: at,
                             end: at,
-                            text: format!("{prefix}{}", new_args.join(", ")),
+                            text: format!("{prefix}{joined}"),
                         })
                     }
                     _ => {}
@@ -2704,14 +2779,45 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
             .collect::<Vec<_>>();
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
         options.introduced = introduced;
+        options.probes = probes;
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({"changed": summary});
+        let mut behaviour = Vec::new();
         if reordered_effectful_sites > 0 {
-            result["behaviour"] = json!(format!(
+            behaviour.push(format!(
                 "{reordered_effectful_sites} call sites move an argument that is not a literal, name or field path; its evaluation order changes"
             ));
         }
-        for (key, value) in outcome {
+        if dropped_effectful_sites > 0 {
+            behaviour.push(format!(
+                "{dropped_effectful_sites} call sites drop an argument that is not a literal, name or field path; it is no longer evaluated"
+            ));
+        }
+        let probed = outcome
+            .iter()
+            .find(|(key, _)| *key == "probed")
+            .map(|(_, value)| value.clone())
+            .unwrap_or(Value::Null);
+        for (name, default) in &named_defaults {
+            let mut note = format!(
+                "the default `{default}` for `{name}` is inserted as text at each call site and evaluated there"
+            );
+            if let Some(counts) = probed.get(name.as_str()) {
+                let differ = counts["differ"].as_u64().unwrap_or(0);
+                let unrecorded = counts["unrecorded"].as_u64().unwrap_or(0);
+                if differ > 0 || unrecorded > 0 {
+                    note.push_str(&format!(
+                        "; of {} sites, {differ} resolve its names to a different declaration than the first and {unrecorded} to nothing recorded (a named constant or an unresolved name)",
+                        counts["sites"]
+                    ));
+                }
+            }
+            behaviour.push(note);
+        }
+        if !behaviour.is_empty() {
+            result["behaviour"] = json!(behaviour);
+        }
+        for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
             result[key] = value;
         }
         result["time"] = timing.value(analysis);

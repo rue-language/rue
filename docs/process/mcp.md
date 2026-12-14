@@ -44,7 +44,13 @@ The tools are:
   (inlined by analysis) and match-pattern bindings have no recorded uses or
   declaration site and are refused.
 - `change-signature`: reorder, add or remove function parameters and rewrite
-  every call site.
+  every call site. An added parameter's `default` is inserted as text at each
+  call site and evaluated there, so its names resolve in each caller's scope
+  (`default: "scenario"` passes each caller's own `scenario`). The result's
+  `behaviour` list notes this for a default that names anything, with how many
+  sites resolve those names differently from the first or to nothing
+  recorded, and counts call sites that move or drop an argument that is not a
+  literal, name or field path.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
