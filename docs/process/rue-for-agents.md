@@ -108,5 +108,6 @@ test "larger picks the bigger value" {
   `file.rue::f`.
 - **Many similar sites:** use `rewrite` with `$holes`; check them first with
   `find`.
+- **Integer kind constants to an enum:** use `introduce-enum`.
 - **Errors:** read the dry run's `newDiagnostics` instead of looping on
   compile and fix.

@@ -1,0 +1,1458 @@
+//! `introduce-enum`: turn a family of integer constant functions into an
+//! enum (ADR-0099 named refactorings).
+//!
+//! Which slots hold the constants' values is found by following value flow
+//! through the compiler's resolved uses, never by name: a constant's call,
+//! a local, parameter, field or function result whose resolved uses carry a
+//! constant (by `let`, assignment, argument, field initializer, return or an
+//! `==` comparison) joins the family. The syntax tree only says which
+//! expression sits in which position. A family value used as a number, or a
+//! value of unknown origin flowing into the family, is a `needsDecision`
+//! site: Rue has no conversion between an enum and an integer, so the tool
+//! refuses with the list rather than guess.
+
+use super::*;
+
+/// One constant of the family: a function whose body is an integer literal.
+struct Constant {
+    id: ResolvedDefinitionId,
+    file: u32,
+    /// The whole declaration's range.
+    item: (u32, u32),
+    value: String,
+    variant: String,
+}
+
+/// Where a value can live: a declaration's name token (parameter, local or
+/// field), or a function's result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Slot {
+    Decl(u32, u32),
+    Ret(u32, u32),
+}
+
+/// What an expression's value comes from.
+#[derive(Debug, Clone)]
+enum Leaf {
+    Slot(Slot),
+    /// A call of the family's constant `index`.
+    Seed(usize),
+    Literal {
+        value: String,
+        file: u32,
+        start: u32,
+        end: u32,
+    },
+    Unknown {
+        file: u32,
+        start: u32,
+        end: u32,
+    },
+}
+
+/// A site the caller must decide about.
+struct Decision {
+    file: u32,
+    start: u32,
+    end: u32,
+    reason: String,
+}
+
+#[derive(Default)]
+struct Flow {
+    parent: Vec<usize>,
+    index: HashMap<Slot, usize>,
+    /// Literals and untraced values that flow into a slot's group.
+    inflow: Vec<(usize, Leaf)>,
+}
+
+/// The node every constant's value starts from.
+const SEED_NODE: usize = 0;
+
+impl Flow {
+    fn new() -> Self {
+        Self {
+            parent: vec![SEED_NODE],
+            ..Self::default()
+        }
+    }
+    fn node(&mut self, slot: Slot) -> usize {
+        if let Some(index) = self.index.get(&slot) {
+            return *index;
+        }
+        let index = self.parent.len();
+        self.parent.push(index);
+        self.index.insert(slot, index);
+        index
+    }
+    fn find(&mut self, node: usize) -> usize {
+        let mut root = node;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        let mut current = node;
+        while self.parent[current] != root {
+            let next = self.parent[current];
+            self.parent[current] = root;
+            current = next;
+        }
+        root
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            // Keep the seed node a root so the family is easy to name.
+            if b == SEED_NODE {
+                self.parent[a] = b;
+            } else {
+                self.parent[b] = a;
+            }
+        }
+    }
+    /// Join every slot and seed among `leaves`, and record the literals and
+    /// untraced values among them against the group.
+    fn join(&mut self, leaves: &[Leaf]) {
+        let nodes = leaves
+            .iter()
+            .filter_map(|leaf| match leaf {
+                Leaf::Slot(slot) => Some(self.node(*slot)),
+                Leaf::Seed(_) => Some(SEED_NODE),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let Some(first) = nodes.first().copied() else {
+            return;
+        };
+        for node in &nodes[1..] {
+            self.union(first, *node);
+        }
+        for leaf in leaves {
+            if matches!(leaf, Leaf::Literal { .. } | Leaf::Unknown { .. }) {
+                self.inflow.push((first, leaf.clone()));
+            }
+        }
+    }
+    fn in_family(&mut self, slot: Slot) -> bool {
+        match self.index.get(&slot).copied() {
+            Some(node) => self.find(node) == self.find(SEED_NODE),
+            None => false,
+        }
+    }
+}
+
+struct Walker<'a> {
+    analysis: &'a Analysis,
+    /// Sites by name token: (file, start).
+    sites: HashMap<(u32, u32), &'a Site>,
+    /// Declaration name token of each declaration, field and parameter.
+    decls: HashMap<&'a ResolvedUseTarget, (u32, u32)>,
+    constants: &'a [Constant],
+}
+
+impl<'a> Walker<'a> {
+    fn site(&self, file: u32, token: (u32, u32)) -> Option<&'a Site> {
+        self.sites.get(&(file, token.0)).copied()
+    }
+
+    fn slot_of_target(&self, target: &ResolvedUseTarget) -> Option<Slot> {
+        match target {
+            ResolvedUseTarget::Local { .. }
+            | ResolvedUseTarget::Param { .. }
+            | ResolvedUseTarget::Field { .. } => self
+                .decls
+                .get(target)
+                .map(|(file, start)| Slot::Decl(*file, *start)),
+            ResolvedUseTarget::Definition(_) => self
+                .decls
+                .get(target)
+                .map(|(file, start)| Slot::Ret(*file, *start)),
+            ResolvedUseTarget::Variant { .. } => None,
+        }
+    }
+
+    /// The function a call node calls, when the compiler resolved it.
+    fn callee(&self, file: u32, node: SyntaxNode<'_>) -> Option<&'a ResolvedUseTarget> {
+        let name = name_before(node, is_arg_list)?;
+        let site = self.site(file, name)?;
+        matches!(&site.target, ResolvedUseTarget::Definition(id) if matches!(id.kind, "function" | "method" | "associated-function"))
+            .then_some(&site.target)
+    }
+
+    fn seed(&self, target: &ResolvedUseTarget) -> Option<usize> {
+        let ResolvedUseTarget::Definition(id) = target else {
+            return None;
+        };
+        self.constants
+            .iter()
+            .position(|constant| constant.id == *id)
+    }
+
+    /// Where `node`'s value comes from.
+    fn leaves(&self, file: u32, node: SyntaxNode<'_>) -> Vec<Leaf> {
+        let range = node.text_range();
+        let unknown = || {
+            vec![Leaf::Unknown {
+                file,
+                start: range.start,
+                end: range.end,
+            }]
+        };
+        match node.kind() {
+            SyntaxKind::Paren => child_nodes(node)
+                .next()
+                .map_or_else(unknown, |inner| self.leaves(file, inner)),
+            SyntaxKind::Path => {
+                let Some(token) = last_ident(node) else {
+                    return unknown();
+                };
+                match self.site(file, token).map(|site| &site.target) {
+                    Some(
+                        target
+                        @ (ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }),
+                    ) => self
+                        .slot_of_target(target)
+                        .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)]),
+                    _ => unknown(),
+                }
+            }
+            SyntaxKind::FieldAccess => {
+                let Some(token) = direct_tokens(node).filter(is_ident).last() else {
+                    return unknown();
+                };
+                let token = (token.text_range().start, token.text_range().end);
+                match self.site(file, token).map(|site| &site.target) {
+                    Some(target @ ResolvedUseTarget::Field { .. }) => self
+                        .slot_of_target(target)
+                        .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)]),
+                    _ => unknown(),
+                }
+            }
+            SyntaxKind::Call | SyntaxKind::MethodCall => match self.callee(file, node) {
+                Some(target) => match self.seed(target) {
+                    Some(index) => vec![Leaf::Seed(index)],
+                    None => self
+                        .slot_of_target(target)
+                        .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)]),
+                },
+                None => unknown(),
+            },
+            SyntaxKind::Literal => {
+                let text = node.to_text();
+                let text = text.trim();
+                if text.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    vec![Leaf::Literal {
+                        value: text.replace('_', ""),
+                        file,
+                        start: range.start,
+                        end: range.end,
+                    }]
+                } else {
+                    unknown()
+                }
+            }
+            SyntaxKind::Block => match block_tail(node) {
+                Some(tail) => self.leaves(file, tail),
+                None => Vec::new(),
+            },
+            SyntaxKind::If => child_nodes(node)
+                .skip(1)
+                .flat_map(|branch| self.leaves(file, branch))
+                .collect(),
+            SyntaxKind::Match => child_nodes(node)
+                .filter(|child| child.kind() == SyntaxKind::MatchArm)
+                .filter_map(|arm| child_nodes(arm).last())
+                .flat_map(|body| self.leaves(file, body))
+                .collect(),
+            // `return`, `break` and `continue` produce no value.
+            SyntaxKind::Jump => Vec::new(),
+            _ => unknown(),
+        }
+    }
+}
+
+/// A block's tail expression: its last child node when that is not a
+/// statement.
+fn block_tail(block: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    child_nodes(block).last().filter(|node| {
+        !matches!(
+            node.kind(),
+            SyntaxKind::Let | SyntaxKind::Assign | SyntaxKind::ExprStatement
+        )
+    })
+}
+
+/// `KIND_HEADLINE` with prefix `KIND_` becomes `Headline`.
+fn variant_name(constant: &str, prefix: &str) -> String {
+    constant
+        .strip_prefix(prefix)
+        .unwrap_or(constant)
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase());
+            first
+                .into_iter()
+                .chain(chars.flat_map(char::to_lowercase))
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn common_prefix(names: &[&str]) -> String {
+    let Some(first) = names.first() else {
+        return String::new();
+    };
+    let mut prefix = first.to_string();
+    for name in &names[1..] {
+        while !name.starts_with(&prefix) {
+            prefix.pop();
+        }
+    }
+    // Cut back to a word boundary so `MODE_COST`/`MODE_CLOCK` keep `C`.
+    match prefix.rfind('_') {
+        Some(index) => prefix[..=index].to_owned(),
+        None => String::new(),
+    }
+}
+
+fn integer_body(node: SyntaxNode<'_>) -> Option<String> {
+    let block = child_nodes(node).find(|child| child.kind() == SyntaxKind::Block)?;
+    if child_nodes(block).count() != 1 {
+        return None;
+    }
+    let tail = block_tail(block)?;
+    (tail.kind() == SyntaxKind::Literal)
+        .then(|| tail.to_text().trim().replace('_', ""))
+        .filter(|text| text.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The binding through which `file` names the module in `target`, read from
+/// its `const name = @import("path");` items.
+fn import_binding(analysis: &Analysis, file: u32, target: &Path) -> Option<String> {
+    let info = analysis.file(file)?;
+    let directory = info.physical.parent()?;
+    let wanted = std::fs::canonicalize(target).ok()?;
+    let tree = info.tree()?;
+    child_nodes(tree.root())
+        .filter(|item| item.kind() == SyntaxKind::Const)
+        .find_map(|item| {
+            let text = item.to_text();
+            let (_, rest) = text.split_once("@import(\"")?;
+            let (path, _) = rest.split_once('"')?;
+            let resolved = std::fs::canonicalize(directory.join(path)).ok()?;
+            (resolved == wanted)
+                .then(|| first_ident(item))
+                .flatten()
+                .map(|(start, end)| info.text()[start as usize..end as usize].to_owned())
+        })
+}
+
+/// The type node a slot's declaration writes, if it writes one.
+fn slot_type<'t>(tree: &'t SyntaxTree, slot: Slot) -> Option<SyntaxNode<'t>> {
+    let (Slot::Decl(_, start) | Slot::Ret(_, start)) = slot;
+    let owner = tree.token_at_offset(start)?.parent();
+    match slot {
+        Slot::Ret(..) => child_nodes(owner).find(|child| child.kind() == SyntaxKind::Type),
+        Slot::Decl(..) => {
+            let holder = if owner.kind() == SyntaxKind::LetPattern {
+                owner.parent()?
+            } else {
+                owner
+            };
+            child_nodes(holder).find(|child| child.kind() == SyntaxKind::Type)
+        }
+    }
+}
+
+/// Every node of a tree, parents before children.
+fn descendants(node: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+    let mut out = vec![node];
+    let mut index = 0;
+    while index < out.len() {
+        let current = out[index];
+        out.extend(child_nodes(current));
+        index += 1;
+    }
+    out
+}
+
+fn operator(node: SyntaxNode<'_>) -> Option<String> {
+    direct_tokens(node)
+        .find(|token| !is_ident(token))
+        .map(|token| token.text().to_owned())
+}
+
+/// The enclosing function or method of a node.
+fn enclosing_function(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let mut current = node.parent();
+    while let Some(candidate) = current {
+        if matches!(candidate.kind(), SyntaxKind::Function | SyntaxKind::Method) {
+            return Some(candidate);
+        }
+        current = candidate.parent();
+    }
+    None
+}
+
+/// The context that consumes `node`'s value: climbing through parentheses
+/// and the tails and branches of blocks, `if` and `match`.
+fn consumer(node: SyntaxNode<'_>) -> Option<(SyntaxNode<'_>, SyntaxNode<'_>)> {
+    let mut child = node;
+    loop {
+        let parent = child.parent()?;
+        let passes = match parent.kind() {
+            SyntaxKind::Paren => true,
+            SyntaxKind::Block => block_tail(parent) == Some(child),
+            SyntaxKind::If => child_nodes(parent).next() != Some(child),
+            SyntaxKind::MatchArm => child_nodes(parent).last() == Some(child),
+            SyntaxKind::Match => child_nodes(parent).next() != Some(child),
+            _ => false,
+        };
+        if !passes {
+            return Some((parent, child));
+        }
+        child = parent;
+    }
+}
+
+/// Why a family value in this position would need to be a number, or
+/// `None` when an enum value works there.
+fn numeric_use(parent: SyntaxNode<'_>, child: SyntaxNode<'_>) -> Option<String> {
+    match parent.kind() {
+        SyntaxKind::Let
+        | SyntaxKind::FieldInit
+        | SyntaxKind::ArgList
+        | SyntaxKind::ExprStatement
+        | SyntaxKind::Jump
+        | SyntaxKind::Function
+        | SyntaxKind::Method => None,
+        SyntaxKind::Assign => match operator(parent).as_deref() {
+            Some("=") => None,
+            other => Some(format!("updated with `{}`", other.unwrap_or("?"))),
+        },
+        SyntaxKind::Binary => match operator(parent).as_deref() {
+            Some("==" | "!=") => None,
+            Some(op @ ("<" | "<=" | ">" | ">=")) => Some(format!("ordered with `{op}`")),
+            Some(op) => Some(format!("arithmetic with `{op}`")),
+            None => Some("operand of an operator".to_owned()),
+        },
+        SyntaxKind::Match => Some("the scrutinee of a match over integers".to_owned()),
+        SyntaxKind::Index => Some("used as an index".to_owned()),
+        SyntaxKind::Unary => Some("operand of a unary operator".to_owned()),
+        SyntaxKind::Intrinsic => Some("passed to an intrinsic".to_owned()),
+        SyntaxKind::MethodCall if child_nodes(parent).next() == Some(child) => {
+            Some("receiver of a method call".to_owned())
+        }
+        SyntaxKind::FieldAccess => Some("base of a field access".to_owned()),
+        SyntaxKind::ArrayLit => Some("an array element".to_owned()),
+        other => Some(format!("used in a {other:?}")),
+    }
+}
+
+/// One `if`/`else if` chain that tests one side-effect-free place against
+/// the constants.
+struct Chain {
+    file: u32,
+    start: u32,
+    end: u32,
+    scrutinee: (u32, u32),
+    arms: Vec<(usize, (u32, u32))>,
+    otherwise: Option<(u32, u32)>,
+}
+
+fn chain_at(walker: &Walker<'_>, file: u32, node: SyntaxNode<'_>) -> Option<Chain> {
+    let text = walker.analysis.file(file)?.text();
+    let mut arms = Vec::new();
+    let mut scrutinee: Option<(u32, u32)> = None;
+    let mut current = node;
+    let otherwise = loop {
+        let mut children = child_nodes(current);
+        let condition = children.next()?;
+        let block = children.next()?;
+        if condition.kind() != SyntaxKind::Binary || operator(condition).as_deref() != Some("==") {
+            return None;
+        }
+        let mut sides = child_nodes(condition);
+        let (left, right) = (sides.next()?, sides.next()?);
+        let (place, constant) = match (
+            walker.leaves(file, left).as_slice(),
+            walker.leaves(file, right).as_slice(),
+        ) {
+            (_, [Leaf::Seed(index)]) => (left, *index),
+            ([Leaf::Seed(index)], _) => (right, *index),
+            _ => return None,
+        };
+        if !matches!(place.kind(), SyntaxKind::Path | SyntaxKind::FieldAccess)
+            || place
+                .tokens()
+                .any(|token| token.kind() == rue_lexer::TokenKind::LParen)
+        {
+            return None;
+        }
+        let range = place.text_range();
+        let spelled = &text[range.start as usize..range.end as usize];
+        match scrutinee {
+            Some((start, end)) if &text[start as usize..end as usize] != spelled => return None,
+            _ => scrutinee = Some((range.start, range.end)),
+        }
+        if arms.iter().any(|(index, _)| *index == constant) {
+            return None;
+        }
+        let block_range = block.text_range();
+        arms.push((constant, (block_range.start, block_range.end)));
+        match children.next() {
+            None => break None,
+            Some(next) if next.kind() == SyntaxKind::If => current = next,
+            Some(next) => {
+                let range = next.text_range();
+                break Some((range.start, range.end));
+            }
+        }
+    };
+    (arms.len() >= 2).then(|| {
+        let range = node.text_range();
+        Chain {
+            file,
+            start: range.start,
+            end: range.end,
+            scrutinee: scrutinee.expect("an arm"),
+            arms,
+            otherwise,
+        }
+    })
+}
+
+/// `text[start..end]` with the edits inside the range applied.
+fn rewritten(text: &str, start: u32, end: u32, edits: &[TextEdit]) -> String {
+    let mut inner = edits
+        .iter()
+        .filter(|edit| edit.start >= start && edit.end <= end)
+        .collect::<Vec<_>>();
+    inner.sort_by_key(|edit| edit.start);
+    let mut out = String::new();
+    let mut at = start;
+    for edit in inner {
+        if edit.start < at {
+            continue;
+        }
+        out.push_str(&text[at as usize..edit.start as usize]);
+        out.push_str(&edit.text);
+        at = edit.end;
+    }
+    out.push_str(&text[at as usize..end as usize]);
+    out
+}
+
+fn line_indent(text: &str, offset: u32) -> String {
+    let line_start = text[..offset as usize]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    text[line_start..]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+/// The range of an item to delete: its text and the line break after it,
+/// and the indentation before it.
+fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
+    let before = text[..start as usize].trim_end_matches([' ', '\t']).len() as u32;
+    let after = if text[end as usize..].starts_with('\n') {
+        end + 1
+    } else {
+        end
+    };
+    (before, after)
+}
+
+pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let enum_name = string_arg(arguments, "name")?.to_owned();
+    if !valid_identifier(&enum_name) {
+        return Err(Refusal::new(
+            "bad-name",
+            format!("`{enum_name}` is not an identifier"),
+        ));
+    }
+    let listed = arguments
+        .get("constants")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let prefix = arguments
+        .get("prefix")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if listed.is_some() == prefix.is_some() {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "give the constants as constants (a list of names) or prefix, not both",
+        ));
+    }
+    let given_variants = arguments
+        .get("variants")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+    let placeholder = arguments
+        .get("placeholder")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    with_program(root, |program, analysis, timing| {
+        // --- The constants -----------------------------------------------
+        let ids: Vec<ResolvedDefinitionId> = match (&listed, &prefix) {
+            (Some(names), _) => {
+                let mut ids = Vec::new();
+                for name in names {
+                    let mut selector = Map::new();
+                    selector.insert("name".to_owned(), json!(name));
+                    match select_target(&selector, analysis)? {
+                        ResolvedUseTarget::Definition(id) if id.kind == "function" => ids.push(id),
+                        _ => {
+                            return Err(Refusal::new(
+                                "not-a-constant",
+                                format!(
+                                    "`{name}` is not a function; constants are written as functions returning a literal (named constants are inlined by analysis and have no recorded uses)"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                ids
+            }
+            (None, Some(prefix)) => analysis
+                .resolved
+                .declarations
+                .iter()
+                .filter(|declaration| {
+                    declaration.id.kind == "function"
+                        && declaration.id.name.starts_with(prefix.as_str())
+                        && declaration
+                            .location
+                            .and_then(|(file, ..)| analysis.file(file))
+                            .is_some_and(|info| info.editable)
+                })
+                // In declaration order, which becomes the variants' order.
+                .map(|declaration| (declaration.location, declaration.id.clone()))
+                .collect::<BTreeMap<_, _>>()
+                .into_values()
+                .collect(),
+            _ => unreachable!("checked above"),
+        };
+        if ids.len() < 2 {
+            return Err(Refusal::new(
+                "not-a-family",
+                format!("an enum needs at least two constants; found {}", ids.len()),
+            ));
+        }
+        let names = ids.iter().map(|id| id.name.as_ref()).collect::<Vec<_>>();
+        let derived_prefix = prefix.clone().unwrap_or_else(|| common_prefix(&names));
+        let mut constants = Vec::new();
+        let mut return_type: Option<String> = None;
+        for (index, id) in ids.iter().enumerate() {
+            let target = ResolvedUseTarget::Definition(id.clone());
+            refuse_foreign_target(&target, analysis)?;
+            let declaration = analysis
+                .resolved
+                .declarations
+                .iter()
+                .find(|declaration| declaration.id == *id)
+                .and_then(|declaration| declaration.location);
+            let Some((file, start, end)) = declaration else {
+                return Err(Refusal::new(
+                    "not-found",
+                    format!("`{}` has no declaration site", id.name),
+                ));
+            };
+            let info = analysis.file(file).expect("file of a declaration");
+            let tree = info
+                .tree()
+                .ok_or_else(|| Refusal::new("parse", "the file has no syntax tree"))?;
+            let node = node_at(tree, start, end)
+                .or_else(|| tree.covering_node(start..end))
+                .and_then(|node| find_kind(node, &[SyntaxKind::Function]))
+                .ok_or_else(|| {
+                    Refusal::new("not-a-constant", format!("`{}` is not a function", id.name))
+                })?;
+            let has_params = child_nodes(node).any(|child| child.kind() == SyntaxKind::Param);
+            let value = integer_body(node).filter(|_| !has_params).ok_or_else(|| {
+                Refusal::new(
+                    "not-a-constant",
+                    format!(
+                        "`{}` takes parameters or its body is not one integer literal",
+                        id.name
+                    ),
+                )
+            })?;
+            let ty = slot_type(
+                tree,
+                Slot::Ret(
+                    file,
+                    analysis
+                        .declaration_names
+                        .get(&target)
+                        .map_or(0, |(_, s, _)| *s),
+                ),
+            )
+            .map(|ty| ty.to_text().trim().to_owned())
+            .unwrap_or_default();
+            match &return_type {
+                Some(existing) if *existing != ty => {
+                    return Err(Refusal::new(
+                        "not-a-family",
+                        format!("`{}` returns {ty}, the others {existing}", id.name),
+                    ));
+                }
+                _ => return_type = Some(ty),
+            }
+            if constants
+                .first()
+                .is_some_and(|first: &Constant| first.file != file)
+            {
+                return Err(Refusal::new(
+                    "not-a-family",
+                    "the constants are declared in more than one module",
+                ));
+            }
+            if constants
+                .iter()
+                .any(|other: &Constant| other.value == value)
+            {
+                return Err(Refusal::new(
+                    "not-a-family",
+                    format!(
+                        "`{}` has the same value, {value}, as another constant",
+                        id.name
+                    ),
+                ));
+            }
+            let variant = match &given_variants {
+                Some(given) => given.get(index).cloned().ok_or_else(|| {
+                    Refusal::new(
+                        "bad-arguments",
+                        "variants must name one variant per constant",
+                    )
+                })?,
+                None => variant_name(&id.name, &derived_prefix),
+            };
+            if !valid_identifier(&variant)
+                || constants
+                    .iter()
+                    .any(|other: &Constant| other.variant == variant)
+            {
+                return Err(Refusal::new(
+                    "bad-name",
+                    format!("variant name `{variant}` is not a distinct identifier; pass variants"),
+                ));
+            }
+            constants.push(Constant {
+                id: id.clone(),
+                file,
+                item: (start, end),
+                value,
+                variant,
+            });
+        }
+        if given_variants
+            .as_ref()
+            .is_some_and(|given| given.len() != constants.len())
+        {
+            return Err(Refusal::new(
+                "bad-arguments",
+                "variants must name one variant per constant",
+            ));
+        }
+        let placeholder_variant = match &placeholder {
+            Some(name) if !constants.iter().any(|constant| constant.variant == *name) => {
+                return Err(Refusal::new(
+                    "bad-arguments",
+                    format!("placeholder `{name}` is not one of the variants"),
+                ));
+            }
+            other => other.clone(),
+        };
+        let home = constants[0].file;
+        let home_info = analysis.file(home).expect("file of a constant");
+        let home_module = analysis
+            .resolved
+            .declarations
+            .iter()
+            .find(|declaration| declaration.id == constants[0].id)
+            .map(|declaration| declaration.id.module.clone())
+            .expect("declared");
+        if analysis.resolved.declarations.iter().any(|declaration| {
+            declaration.id.module == home_module
+                && declaration.id.owner.is_none()
+                && *declaration.id.name == *enum_name
+        }) {
+            return Err(Refusal::new(
+                "name-taken",
+                format!("`{enum_name}` is already declared in {}", home_info.path),
+            ));
+        }
+        // A constant used other than by a call, or in code the compiler did
+        // not analyse, keeps its function.
+        let mut unanalysed = Vec::new();
+        for constant in &constants {
+            let references =
+                collect_references(analysis, ResolvedUseTarget::Definition(constant.id.clone()));
+            if let Some(site) = references.sites.iter().find(|site| site.role != "call") {
+                let info = analysis.file(site.file).expect("file of a site");
+                let (line, column) = info.line_col(site.start);
+                return Err(Refusal::new(
+                    "not-a-call",
+                    format!(
+                        "`{}` is used other than by a call at {}:{line}:{column}",
+                        constant.id.name, info.path
+                    ),
+                ));
+            }
+            unanalysed.extend(
+                references
+                    .unverified
+                    .iter()
+                    .map(|(file, start, end, _)| (*file, *start, *end)),
+            );
+        }
+
+        // --- Value flow --------------------------------------------------
+        let walker = Walker {
+            analysis,
+            sites: analysis
+                .sites
+                .iter()
+                .filter(|site| site.exact)
+                .map(|site| ((site.file, site.start), site))
+                .collect(),
+            decls: analysis
+                .declaration_names
+                .iter()
+                .map(|(target, (file, start, _))| (target, (*file, *start)))
+                .collect(),
+            constants: &constants,
+        };
+        let mut flow = Flow::new();
+        let files = analysis
+            .files
+            .iter()
+            .filter(|info| info.editable)
+            .collect::<Vec<_>>();
+        for info in &files {
+            let Some(tree) = info.tree() else { continue };
+            let file = info.file;
+            for node in descendants(tree.root()) {
+                match node.kind() {
+                    SyntaxKind::Let => {
+                        let Some(pattern) =
+                            child_nodes(node).find(|child| child.kind() == SyntaxKind::LetPattern)
+                        else {
+                            continue;
+                        };
+                        let Some((start, _)) = first_ident(pattern) else {
+                            continue;
+                        };
+                        let Some(init) = child_nodes(node)
+                            .filter(|child| {
+                                !matches!(child.kind(), SyntaxKind::LetPattern | SyntaxKind::Type)
+                            })
+                            .last()
+                        else {
+                            continue;
+                        };
+                        let mut leaves = walker.leaves(file, init);
+                        leaves.push(Leaf::Slot(Slot::Decl(file, start)));
+                        flow.join(&leaves);
+                    }
+                    SyntaxKind::Assign if operator(node).as_deref() == Some("=") => {
+                        let mut children = child_nodes(node);
+                        let (Some(place), Some(value)) = (children.next(), children.next()) else {
+                            continue;
+                        };
+                        let place = walker.leaves(file, place);
+                        if let [Leaf::Slot(slot)] = place.as_slice() {
+                            let mut leaves = walker.leaves(file, value);
+                            leaves.push(Leaf::Slot(*slot));
+                            flow.join(&leaves);
+                        }
+                    }
+                    SyntaxKind::FieldInit => {
+                        let Some(name) = first_ident(node) else {
+                            continue;
+                        };
+                        let Some(site) = walker.site(file, name) else {
+                            continue;
+                        };
+                        let Some(slot) = walker.slot_of_target(&site.target) else {
+                            continue;
+                        };
+                        let Some(value) = child_nodes(node).last() else {
+                            continue;
+                        };
+                        let mut leaves = walker.leaves(file, value);
+                        leaves.push(Leaf::Slot(slot));
+                        flow.join(&leaves);
+                    }
+                    SyntaxKind::Call | SyntaxKind::MethodCall => {
+                        let Some(target) = walker.callee(file, node) else {
+                            continue;
+                        };
+                        if walker.seed(target).is_some() {
+                            continue;
+                        }
+                        let Some(params) = callee_params(analysis, target) else {
+                            continue;
+                        };
+                        let Some(args) =
+                            child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList)
+                        else {
+                            continue;
+                        };
+                        let args = child_nodes(args).collect::<Vec<_>>();
+                        if args.len() != params.len() {
+                            continue;
+                        }
+                        for (arg, param) in args.into_iter().zip(params) {
+                            let mut leaves = walker.leaves(file, arg);
+                            leaves.push(Leaf::Slot(param));
+                            flow.join(&leaves);
+                        }
+                    }
+                    SyntaxKind::Binary
+                        if matches!(operator(node).as_deref(), Some("==" | "!=")) =>
+                    {
+                        let leaves = child_nodes(node)
+                            .flat_map(|side| walker.leaves(file, side))
+                            .collect::<Vec<_>>();
+                        flow.join(&leaves);
+                    }
+                    SyntaxKind::Function | SyntaxKind::Method => {
+                        let Some((start, _)) = name_before(
+                            node,
+                            |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen),
+                        ) else {
+                            continue;
+                        };
+                        let Some(body) =
+                            child_nodes(node).find(|child| child.kind() == SyntaxKind::Block)
+                        else {
+                            continue;
+                        };
+                        let mut leaves = walker.leaves(file, body);
+                        leaves.push(Leaf::Slot(Slot::Ret(file, start)));
+                        flow.join(&leaves);
+                    }
+                    SyntaxKind::Jump => {
+                        let Some(value) = child_nodes(node).next() else {
+                            continue;
+                        };
+                        let Some(function) = enclosing_function(node) else {
+                            continue;
+                        };
+                        let Some((start, _)) = name_before(
+                            function,
+                            |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen),
+                        ) else {
+                            continue;
+                        };
+                        let mut leaves = walker.leaves(file, value);
+                        leaves.push(Leaf::Slot(Slot::Ret(file, start)));
+                        flow.join(&leaves);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // --- Decisions ---------------------------------------------------
+        let mut decisions: Vec<Decision> = Vec::new();
+        let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
+        let mut literal_matches = 0usize;
+        let mut placeholder_sites = Vec::new();
+        let family_slots = flow
+            .index
+            .keys()
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|slot| flow.in_family(*slot))
+            .collect::<BTreeSet<_>>();
+        // The spelling of the enum's type in each file that needs it.
+        let home_physical = home_info.physical.clone();
+        let mut spellings: HashMap<u32, Option<String>> = HashMap::new();
+        let mut spelling =
+            |file: u32, decisions: &mut Vec<Decision>, at: (u32, u32)| -> Option<String> {
+                let spelled = spellings
+                    .entry(file)
+                    .or_insert_with(|| {
+                        if file == home {
+                            Some(enum_name.clone())
+                        } else {
+                            import_binding(analysis, file, &home_physical)
+                                .map(|binding| format!("{binding}.{enum_name}"))
+                        }
+                    })
+                    .clone();
+                if spelled.is_none() {
+                    decisions.push(Decision {
+                        file,
+                        start: at.0,
+                        end: at.1,
+                        reason: format!(
+                            "this file does not import {}, where the enum is declared",
+                            home_info.path
+                        ),
+                    });
+                }
+                spelled
+            };
+        let primitive = return_type.clone().unwrap_or_default();
+        for slot in &family_slots {
+            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let Some(info) = analysis.file(file) else {
+                continue;
+            };
+            let end = start
+                + info.text()[start as usize..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .count() as u32;
+            if !info.editable {
+                decisions.push(Decision {
+                    file,
+                    start,
+                    end,
+                    reason: format!(
+                        "a family value flows into `{}` in {}, which cannot be edited",
+                        &info.text()[start as usize..end as usize],
+                        info.path
+                    ),
+                });
+                continue;
+            }
+            let Some(tree) = info.tree() else { continue };
+            match slot_type(tree, *slot) {
+                Some(ty) if ty.to_text().trim() == primitive => {
+                    if let Some(spelled) = spelling(file, &mut decisions, (start, end)) {
+                        let range = ty.text_range();
+                        edits.entry(file).or_default().push(TextEdit {
+                            start: range.start,
+                            end: range.end,
+                            text: spelled,
+                        });
+                    }
+                }
+                Some(ty) => decisions.push(Decision {
+                    file,
+                    start,
+                    end,
+                    reason: format!("declared as `{}`, not `{primitive}`", ty.to_text().trim()),
+                }),
+                // An unannotated local takes its type from its initializer.
+                None => {}
+            }
+        }
+        let family = flow.find(SEED_NODE);
+        let inflow = std::mem::take(&mut flow.inflow);
+        for (node, leaf) in inflow {
+            if flow.find(node) != family {
+                continue;
+            }
+            match leaf {
+                Leaf::Literal {
+                    value,
+                    file,
+                    start,
+                    end,
+                } => {
+                    let variant = match constants.iter().find(|constant| constant.value == value) {
+                        Some(constant) => {
+                            literal_matches += 1;
+                            Some(constant.variant.clone())
+                        }
+                        None => match &placeholder_variant {
+                            Some(variant) => {
+                                placeholder_sites.push((file, start, end, value.clone()));
+                                Some(variant.clone())
+                            }
+                            None => {
+                                decisions.push(Decision {
+                                    file,
+                                    start,
+                                    end,
+                                    reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder to choose a variant"),
+                                });
+                                None
+                            }
+                        },
+                    };
+                    if let Some(variant) = variant
+                        && let Some(spelled) = spelling(file, &mut decisions, (start, end))
+                    {
+                        edits.entry(file).or_default().push(TextEdit {
+                            start,
+                            end,
+                            text: format!("{spelled}.{variant}"),
+                        });
+                    }
+                }
+                Leaf::Unknown { file, start, end } => {
+                    let info = analysis.file(file).expect("file of a leaf");
+                    decisions.push(Decision {
+                        file,
+                        start,
+                        end,
+                        reason: format!(
+                            "`{}` flows into the family; the tool cannot trace where it comes from",
+                            &info.text()[start as usize..end as usize]
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Every family value must be used where an enum value works, and
+        // every constant call becomes its variant.
+        let mut chains = Vec::new();
+        for info in &files {
+            let Some(tree) = info.tree() else { continue };
+            let file = info.file;
+            for node in descendants(tree.root()) {
+                if !matches!(
+                    node.kind(),
+                    SyntaxKind::Path
+                        | SyntaxKind::FieldAccess
+                        | SyntaxKind::Call
+                        | SyntaxKind::MethodCall
+                ) {
+                    continue;
+                }
+                let leaves = walker.leaves(file, node);
+                let family_value = match leaves.as_slice() {
+                    [Leaf::Seed(_)] => true,
+                    [Leaf::Slot(slot)] => family_slots.contains(slot),
+                    _ => false,
+                };
+                if !family_value {
+                    continue;
+                }
+                // A place's base is not its value: `a.b` is checked as a whole.
+                if let Some(parent) = node.parent()
+                    && parent.kind() == SyntaxKind::FieldAccess
+                    && child_nodes(parent).next() == Some(node)
+                    && matches!(walker.leaves(file, parent).as_slice(), [Leaf::Slot(slot)] if family_slots.contains(slot))
+                {
+                    continue;
+                }
+                if let [Leaf::Seed(index)] = leaves.as_slice() {
+                    let range = node.text_range();
+                    let name = name_before(node, is_arg_list).expect("a callee");
+                    let qualifier = &info.text()[range.start as usize..name.0 as usize];
+                    let text = format!("{qualifier}{enum_name}.{}", constants[*index].variant);
+                    edits.entry(file).or_default().push(TextEdit {
+                        start: range.start,
+                        end: range.end,
+                        text,
+                    });
+                }
+                // An argument must fill a parameter the flow followed.
+                let followed = |parent: SyntaxNode<'_>, child: SyntaxNode<'_>| {
+                    let call = parent.parent()?;
+                    let params = callee_params(analysis, walker.callee(file, call)?)?;
+                    let position = child_nodes(parent).position(|arg| arg == child)?;
+                    params
+                        .get(position)
+                        .filter(|param| family_slots.contains(param))
+                        .map(|_| ())
+                };
+                let unfollowed = consumer(node).and_then(|(parent, child)| {
+                    (parent.kind() == SyntaxKind::ArgList && followed(parent, child).is_none())
+                        .then(|| "passed to a call the tool cannot follow".to_owned())
+                });
+                if let Some(reason) = unfollowed.or_else(|| {
+                    consumer(node).and_then(|(parent, child)| numeric_use(parent, child))
+                }) {
+                    let range = node.text_range();
+                    decisions.push(Decision {
+                        file,
+                        start: range.start,
+                        end: range.end,
+                        reason,
+                    });
+                }
+            }
+            for node in descendants(tree.root()) {
+                if node.kind() == SyntaxKind::If
+                    && node
+                        .parent()
+                        .is_none_or(|parent| parent.kind() != SyntaxKind::If)
+                    && let Some(chain) = chain_at(&walker, file, node)
+                {
+                    chains.push(chain);
+                }
+            }
+        }
+        if !decisions.is_empty() {
+            decisions.sort_by_key(|decision| (decision.file, decision.start));
+            decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
+            let count = decisions.len();
+            let (sites, _, more) = grouped_decisions(analysis, &decisions, 50);
+            return Err(Refusal::new(
+                "needs-decision",
+                format!("{count} sites use the constants' values as numbers or feed other values into them; Rue has no enum-integer conversion, so nothing was changed"),
+            )
+            .with(json!({"needsDecision": sites, "count": count, "more": more})));
+        }
+
+        // --- Matches -----------------------------------------------------
+        let all = (0..constants.len()).collect::<BTreeSet<_>>();
+        let mut fallbacks = 0usize;
+        let mut dropped_fallbacks = 0usize;
+        let mut open_chains = 0usize;
+        chains.sort_by_key(|chain| chain.end - chain.start);
+        for chain in &chains {
+            let info = analysis.file(chain.file).expect("file of a chain");
+            let text = info.text();
+            let list = edits.entry(chain.file).or_default();
+            let indent = line_indent(text, chain.start);
+            let inner = format!("{indent}    ");
+            let Some(spelled) = spelling(chain.file, &mut decisions, (chain.start, chain.end))
+            else {
+                continue;
+            };
+            let mut out = format!(
+                "match {} {{\n",
+                rewritten(text, chain.scrutinee.0, chain.scrutinee.1, list)
+            );
+            for (index, (start, end)) in &chain.arms {
+                out.push_str(&format!(
+                    "{inner}{spelled}.{} => {},\n",
+                    constants[*index].variant,
+                    rewritten(text, *start, *end, list)
+                ));
+            }
+            let covered = chain
+                .arms
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<BTreeSet<_>>();
+            match chain.otherwise {
+                Some((start, end)) if covered != all => {
+                    fallbacks += 1;
+                    out.push_str(&format!(
+                        "{inner}_ => {},\n",
+                        rewritten(text, start, end, list)
+                    ));
+                }
+                Some(_) => dropped_fallbacks += 1,
+                None if covered != all => {
+                    open_chains += 1;
+                    out.push_str(&format!("{inner}_ => {{}},\n"));
+                }
+                None => {}
+            }
+            out.push_str(&format!("{indent}}}"));
+            list.retain(|edit| edit.start < chain.start || edit.end > chain.end);
+            list.push(TextEdit {
+                start: chain.start,
+                end: chain.end,
+                text: out,
+            });
+        }
+
+        // --- The declaration ---------------------------------------------
+        let public = constants.iter().any(|constant| {
+            analysis
+                .resolved
+                .declarations
+                .iter()
+                .any(|declaration| declaration.id == constant.id && declaration.is_public)
+        });
+        let declaration = format!(
+            "{}enum {enum_name} {{ {} }}",
+            if public { "pub " } else { "" },
+            constants
+                .iter()
+                .map(|constant| constant.variant.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let home_text = home_info.text();
+        let list = edits.entry(home).or_default();
+        let keep_constants = !unanalysed.is_empty();
+        let first = constants
+            .iter()
+            .map(|constant| constant.item)
+            .min()
+            .expect("constants");
+        if keep_constants {
+            let indent = line_indent(home_text, first.0);
+            list.push(TextEdit {
+                start: first.0,
+                end: first.0,
+                text: format!("{declaration}\n\n{indent}"),
+            });
+        } else {
+            for constant in &constants {
+                if constant.item == first {
+                    list.push(TextEdit {
+                        start: first.0,
+                        end: first.1,
+                        text: declaration.clone(),
+                    });
+                } else {
+                    let (start, end) = item_removal(home_text, constant.item);
+                    list.push(TextEdit {
+                        start,
+                        end,
+                        text: String::new(),
+                    });
+                }
+            }
+        }
+
+        let changes = edits
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(file, list)| {
+                let info = analysis.file(file).expect("file of an edit");
+                (
+                    info.physical.clone(),
+                    info.path.clone(),
+                    info.text().to_owned(),
+                    list,
+                )
+            })
+            .collect::<Vec<_>>();
+        let options = crate::edits::ApplyOptions::from_arguments(arguments, false);
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
+
+        let mut behaviour = Vec::new();
+        if literal_matches > 0 {
+            behaviour.push(format!(
+                "{literal_matches} integer literals that equal a constant's value became that variant"
+            ));
+        }
+        if !placeholder_sites.is_empty() {
+            let (line, column, path) = placeholder_sites
+                .first()
+                .and_then(|(file, start, ..)| {
+                    analysis.file(*file).map(|info| {
+                        let (line, column) = info.line_col(*start);
+                        (line, column, info.path.clone())
+                    })
+                })
+                .unwrap_or_default();
+            behaviour.push(format!(
+                "{} literals that match no constant (first at {path}:{line}:{column}) became the placeholder {}; code that tested such a value against the constants now sees that variant instead",
+                placeholder_sites.len(),
+                placeholder_variant.clone().unwrap_or_default()
+            ));
+        }
+        if fallbacks > 0 {
+            behaviour.push(format!(
+                "{fallbacks} if-chains became matches whose `_` arm is the old final else, covering the variants the chain did not test"
+            ));
+        }
+        if dropped_fallbacks > 0 {
+            behaviour.push(format!(
+                "{dropped_fallbacks} if-chains tested every constant, so their final else, reachable only by a value that was none of them, was dropped"
+            ));
+        }
+        if open_chains > 0 {
+            behaviour.push(format!(
+                "{open_chains} if-chains without an else became matches with an empty `_` arm"
+            ));
+        }
+        if keep_constants {
+            behaviour.push(format!(
+                "the constant functions were kept: {} of their uses are in code the compiler did not analyse, listed under unanalysed",
+                unanalysed.len()
+            ));
+        }
+        let mut result = json!({
+            "enum": {
+                "name": enum_name,
+                "module": home_info.path,
+                "variants": constants.iter().map(|constant| json!({"name": constant.variant, "from": constant.id.name.as_ref(), "value": constant.value})).collect::<Vec<_>>(),
+            },
+            "retyped": family_slots.len(),
+            "matches": chains.len(),
+            "constantsRemoved": !keep_constants,
+        });
+        if !behaviour.is_empty() {
+            result["behaviour"] = json!(behaviour);
+        }
+        if !unanalysed.is_empty() {
+            let (sites, count, _) = grouped(
+                analysis,
+                unanalysed
+                    .iter()
+                    .map(|(file, start, end)| (*file, *start, *end, "unanalysed".to_owned())),
+                20,
+                false,
+            );
+            result["unanalysed"] = json!({"count": count, "sites": sites});
+        }
+        for (key, value) in outcome {
+            result[key] = value;
+        }
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}
+
+/// The parameter slots a call fills, in order, excluding `self`.
+fn callee_params(analysis: &Analysis, target: &ResolvedUseTarget) -> Option<Vec<Slot>> {
+    let ResolvedUseTarget::Definition(id) = target else {
+        return None;
+    };
+    let (file, start, end) = analysis
+        .resolved
+        .declarations
+        .iter()
+        .find(|declaration| declaration.id == *id)?
+        .location?;
+    let tree = analysis.file(file)?.tree()?;
+    let node = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))?;
+    let node = find_kind(node, &[SyntaxKind::Function, SyntaxKind::Method])?;
+    child_nodes(node)
+        .filter(|child| child.kind() == SyntaxKind::Param)
+        .map(|param| first_ident(param).map(|(start, _)| Slot::Decl(file, start)))
+        .collect()
+}
+
+fn grouped_decisions(
+    analysis: &Analysis,
+    decisions: &[Decision],
+    limit: usize,
+) -> (Value, usize, usize) {
+    let mut files: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for decision in decisions.iter().take(limit) {
+        let Some(info) = analysis.file(decision.file) else {
+            continue;
+        };
+        let (line, column) = info.line_col(decision.start);
+        files.entry(info.path.clone()).or_default().push(json!([
+            line,
+            column,
+            &info.text()[decision.start as usize..decision.end as usize],
+            decision.reason
+        ]));
+    }
+    (
+        json!(files),
+        decisions.len(),
+        decisions.len().saturating_sub(limit),
+    )
+}
