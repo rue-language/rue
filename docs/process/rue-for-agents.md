@@ -2,40 +2,40 @@
 
 Rue reads like Rust. These are the differences that cost turns. The rue-mcp
 server serves this text as its `primer` tool and as the resource
-`rue://primer`. Every code block below is compiled by
-`//crates/rue-mcp:primer-test`.
+`rue://primer`. `//crates/rue-mcp:primer-test` compiles every code block.
 
-- **`.` is the only separator.** Use it for paths and members alike:
-  `Color.Red`, `Point.origin()`, `util.helper()`. Rue source has no `::`;
-  `Type::method` appears only in rue-mcp tool arguments.
-- **Enums** have unit and tuple variants only, never struct variants.
-  - Construct with `Shape.Rect(3, 4)`.
-  - Match with `Shape.Rect(w, h) => ...`; a match must be exhaustive, or use `_`.
-- **No `impl` blocks.** A struct's fields and methods share one body.
-  - Methods take `self`, `borrow self` or `inout self`.
-  - An associated function has no `self` and is called as `Point.origin()`.
-- **Structs are move types.** A by-value use moves the value, and using it
-  again is an error.
-  - `@copy struct` copies instead; all its fields must be Copy.
-  - A `linear struct` must be consumed on every path.
-- **Parameter modes replace references.** There is no `&` or `&mut`.
-  - `borrow x: T` reads; `inout x: T` mutates.
-  - The call site repeats the mode: `f(borrow a, inout b)`.
-- **Generics are comptime parameters.** Write
-  `fn larger(comptime T: type, a: T, b: T) -> T` and call it as
+- **`.` is the only separator:** `Color.Red`, `Point.origin()`,
+  `util.helper()`. Rue source has no `::`.
+- **Enums** have unit and tuple variants only. Construct with
+  `Shape.Rect(3, 4)`; match with `Shape.Rect(w, h) => ...`. A match must be
+  exhaustive or end with `_`.
+- **No `impl` blocks.** A struct's body holds its fields, then its methods.
+  Methods take `self`, `borrow self` or `inout self`; one without `self` is
+  called as `Point.origin()`. No `;` follows an item.
+- **Structs move.** Using a moved value is an error. `@copy struct` copies
+  (all fields Copy); a `linear struct` must be consumed on every path.
+- **No `&` or `&mut`:** `borrow x: T` reads, `inout x: T` mutates, and the
+  call repeats the mode: `f(borrow a, inout b)`.
+- **Generics are comptime parameters, not `<T>`:**
+  `fn larger(comptime T: type, a: T, b: T) -> T`, called as
   `larger(i32, 1, 2)`. A function returning `type` builds a type.
-- **Modules.**
-  - Import with `const util = @import("util.rue");`, and the standard library
-    with `const std = @import("std");`.
-  - Items are private to their directory unless marked `pub`.
-- **`main`** returns `i32`, the exit code. Integers are `i8` to `i64` and
-  `u8` to `u64`; overflow panics.
-- **Builtins** start with `@`: `@dbg`, `@panic`, `@assert`, `@assert_eq`.
-- **Loops** are `while`, `loop` and `for x in array`.
-- **Reserved keywords** that bite as names: `checked`, `unchecked`, `drop`,
+- **Absent:** tuples, closures, `if let`, or-patterns (`A | B =>`), ranges
+  (`0..3`) and `as` casts. Convert integers with `@intCast(x)`, which takes
+  its type from context. Count with `while`, as below.
+- **Types:** `i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`,
+  `bool`; overflow panics. String literals are `str`; `std.strbuf.StrBuf`
+  grows.
+- **Modules:** `const util = @import("util.rue");` and
+  `const std = @import("std");`. Items are private to their directory unless
+  `pub`.
+- **`main`** returns `i32`, the exit code, or nothing: `fn main() {}`.
+- **Builtins:** `@dbg`, `@panic`, `@assert`, `@assert_eq`, `@intCast`;
+  `println("hi")` is a plain function.
+- **Loops:** `while`, `loop`, `for x in array`.
+- **Reserved words** that bite as names: `type`, `in`, `const`, `pub`,
+  `borrow`, `inout`, `linear`, `comptime`, `checked`, `unchecked`, `drop`,
   `ptr`, `yield`, `extern`, `interface`, `impl`.
-- **Tests** are `test "name" { ... }` items. Run them with
-  `rue test root.rue`.
+- **Tests** are `test "name" { ... }` items, run by `rue test root.rue`.
 
 ```rue
 enum Shape { Circle(i32), Rect(i32, i32), Empty }
@@ -65,7 +65,7 @@ struct Point {
 struct Counter { n: i32 }
 
 fn bump(inout c: Counter, by: i32) {
-    c.n = c.n + by;
+    c.n += by;
 }
 
 fn total(borrow c: Counter) -> i32 { c.n }
@@ -89,7 +89,11 @@ fn main() -> i32 {
     for x in [4, 9, 2] {
         best = larger(i32, best, x);
     }
-    best
+    let mut i: u8 = 0;
+    while i < 3 {
+        i += 1;
+    }
+    best + @intCast(i)
 }
 
 test "larger picks the bigger value" {
@@ -100,7 +104,8 @@ test "larger picks the bigger value" {
 ## Working with rue-mcp
 
 - **Renaming or changing a signature:** use `rename` or `change-signature`,
-  not text edits.
+  not text edits. Targets are named `f`, `Type.method`, `Enum.Variant` or
+  `file.rue::f`.
 - **Many similar sites:** use `rewrite` with `$holes`; check them first with
   `find`.
 - **Errors:** read the dry run's `newDiagnostics` instead of looping on
