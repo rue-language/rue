@@ -902,6 +902,18 @@ def argument_validation_tests(process, directory):
             "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], key: [entry],
         })
         assert result["refused"] == reason, result
+    # From the project directory paths display relative, and an absolute
+    # entry still names the same file.
+    local = server(cwd=root.parent)
+    result = program_call(local, "paths-absolute", "find", {
+        "root": "main.rue", "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "paths": [str(root.parent / "model.rue")],
+    })
+    assert result["count"] == 1 and list(result["matches"]) == ["model.rue"], result
+    result = program_call(local, "exclude-absolute", "find", {
+        "root": "main.rue", "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "exclude": [str(root.parent / "model.rue")],
+    })
+    assert result["count"] == 1 and list(result["matches"]) == ["bigmodel.rue"], result
+    close(local)
     result = program_call(process, "paths-empty-list", "find", {
         "root": str(root), "rules": [{"pattern": "pub fn one() -> i32 { 1 }"}], "paths": [],
     })
