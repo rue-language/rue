@@ -1777,6 +1777,39 @@ def panic_response_test():
     process.stderr.read()
 
 
+UNLISTED_OPTIONS = {"offset", "allowUnchecked", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+
+
+def schema_shape(schema, top=False):
+    """Property names and required keys at every depth of a schema."""
+    if not isinstance(schema, dict):
+        return None
+    properties = schema.get("properties", {})
+    if top:
+        properties = {name: value for name, value in properties.items() if name not in UNLISTED_OPTIONS}
+    shape = {
+        "properties": {name: schema_shape(value) for name, value in sorted(properties.items())},
+        "required": sorted(schema.get("required", [])),
+    }
+    if "items" in schema:
+        shape["items"] = schema_shape(schema["items"])
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            shape[key] = [schema_shape(branch) for branch in schema[key]]
+    return shape
+
+
+def listed_schema_tests(process):
+    """The listed schemas keep every property name and required key of the
+    full ones, minus exactly the documented unlisted options."""
+    send(process, request("listed-schemas", "tools/list"))
+    tools = receive_id(process, "listed-schemas")["result"]["tools"]
+    for entry in tools:
+        send(process, tool_call("help-" + entry["name"], "help", {"tool": entry["name"]}))
+        full = assert_tool_views(receive_id(process, "help-" + entry["name"]))["inputSchema"]
+        assert schema_shape(entry["inputSchema"]) == schema_shape(full, top=True), entry["name"]
+
+
 def agent_surface_tests():
     """The primer, the instructions, help, and the single-tool surface."""
     process = server()
@@ -1798,6 +1831,7 @@ def agent_surface_tests():
     send(process, tool_call("help", "help", {"tool": "rename"}))
     helped = assert_tool_views(receive_id(process, "help"))
     assert "unverified" in helped["inputSchema"]["properties"] and len(helped["description"]) > 100
+    listed_schema_tests(process)
     close(process)
 
     single = server(extra_args=["--surface", "single"])

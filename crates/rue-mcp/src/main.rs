@@ -853,7 +853,22 @@ fn without_descriptions(schema: &Value) -> Value {
             object
                 .iter()
                 .filter(|(key, _)| !DETAIL.contains(&key.as_str()))
-                .map(|(key, value)| (key.clone(), without_descriptions(value)))
+                .map(|(key, value)| {
+                    // The keys of a `properties` map are property names, not
+                    // keywords: keep every one, whatever it is called.
+                    let value = match (key.as_str(), value) {
+                        ("properties", Value::Object(properties)) => Value::Object(
+                            properties
+                                .iter()
+                                .map(|(name, property)| {
+                                    (name.clone(), without_descriptions(property))
+                                })
+                                .collect(),
+                        ),
+                        _ => without_descriptions(value),
+                    };
+                    (key.clone(), value)
+                })
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(without_descriptions).collect()),
