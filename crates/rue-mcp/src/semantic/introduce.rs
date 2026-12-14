@@ -381,6 +381,19 @@ fn slot_type<'t>(tree: &'t SyntaxTree, slot: Slot) -> Option<SyntaxNode<'t>> {
 /// around `offset`: its name token's start.
 fn shadowing_binding(tree: &SyntaxTree, offset: u32, name: &str) -> Option<(u32, String)> {
     let function = enclosing_function(tree.token_at_offset(offset)?.parent())?;
+    // The parameters of every enclosing function are in scope too, such as
+    // the comptime parameter of a type function around a method.
+    let mut outer = enclosing_function(function);
+    while let Some(candidate) = outer {
+        let found = child_nodes(candidate)
+            .filter(|child| child.kind() == SyntaxKind::Param)
+            .filter_map(|param| param.tokens().find(is_ident))
+            .find(|token| token.text() == name);
+        if let Some(token) = found {
+            return Some((token.text_range().start, name.to_owned()));
+        }
+        outer = enclosing_function(candidate);
+    }
     descendants(function)
         .into_iter()
         .filter(|node| {
@@ -608,20 +621,41 @@ fn line_indent(text: &str, offset: u32) -> String {
 /// and the indentation before it.
 fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
     let start = doc_start(text, start);
-    let before = text[..start as usize].trim_end_matches([' ', '\t']).len() as u32;
-    let rest = &text[end as usize..];
-    let after = if rest.starts_with("\r\n") {
-        end + 2
-    } else if rest.starts_with('\n') {
-        end + 1
+    let before = text[..start as usize].trim_end_matches([' ', '\t']).len();
+    // A comment after the item on its line goes with it.
+    let line_end = text[end as usize..]
+        .find('\n')
+        .map_or(text.len(), |index| end as usize + index);
+    let tail = text[end as usize..line_end].trim();
+    let mut after = if tail.is_empty() || tail.starts_with("//") {
+        (line_end + 1).min(text.len())
     } else {
-        end
+        end as usize
     };
-    (before, after)
+    // Leave at most one blank line where the item was.
+    let blank_before = text[..before].ends_with("\n\n") || text[..before].ends_with("\n\r\n");
+    if blank_before || before == 0 {
+        while let Some(next) = text[after..].find('\n') {
+            if !text[after..after + next].trim().is_empty() {
+                break;
+            }
+            after += next + 1;
+        }
+    }
+    (before as u32, after as u32)
 }
 
-/// Where the comment lines directly above an item start (the item's own
-/// start when there are none), so the item goes with its doc comment.
+/// A comment after the item on its own line, which removal takes with it.
+fn trailing_comment(text: &str, end: u32) -> bool {
+    let line_end = text[end as usize..]
+        .find('\n')
+        .map_or(text.len(), |index| end as usize + index);
+    text[end as usize..line_end].trim().starts_with("//")
+}
+
+/// Where the `///` doc lines directly above an item start (the item's own
+/// start when there are none), so the item goes with its doc comment while
+/// plain `//` comments above it stay.
 fn doc_start(text: &str, start: u32) -> u32 {
     let mut at = start as usize;
     loop {
@@ -634,16 +668,20 @@ fn doc_start(text: &str, start: u32) -> u32 {
             .map_or(0, |index| index + 1);
         let previous = &text[previous_start..line_start - 1];
         let trimmed = previous.trim_start();
-        if !trimmed.starts_with("//") {
+        if !trimmed.starts_with("///") || trimmed.starts_with("////") {
             return at as u32;
         }
         at = previous_start + (previous.len() - trimmed.len());
     }
 }
 
-/// The line ending a file already uses.
-fn line_ending(text: &str) -> &'static str {
-    if text.contains("\r\n") { "\r\n" } else { "\n" }
+/// The line ending of the line at `offset`, which inserted lines follow.
+fn line_ending(text: &str, offset: u32) -> &'static str {
+    let rest = &text[offset as usize..];
+    match rest.find('\n') {
+        Some(index) if rest[..index].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -871,15 +909,20 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "variants must name one variant per constant",
             ));
         }
-        let placeholder_variant = match &placeholder {
-            Some(name) if !constants.iter().any(|constant| constant.variant == *name) => {
-                return Err(Refusal::new(
-                    "bad-arguments",
-                    format!("placeholder `{name}` is not one of the variants"),
-                ));
-            }
-            other => other.clone(),
-        };
+        // A placeholder that names no variant adds one: the non-constant
+        // value becomes a variant of its own, so nothing changes meaning.
+        let new_variant = placeholder
+            .clone()
+            .filter(|name| !constants.iter().any(|constant| constant.variant == *name));
+        if let Some(name) = &new_variant
+            && (!valid_identifier(name) || matches!(name.as_str(), "Self" | "self"))
+        {
+            return Err(Refusal::new(
+                "bad-name",
+                format!("placeholder `{name}` is not an identifier"),
+            ));
+        }
+        let placeholder_variant = placeholder.clone().filter(|_| new_variant.is_none());
         let home = constants[0].file;
         let home_info = analysis.file(home).expect("file of a constant");
         let home_module = analysis
@@ -941,6 +984,8 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             constants: &constants,
         };
         let mut flow = Flow::new();
+        // Every `==`/`!=`, with the sources of each side.
+        let mut comparisons: Vec<(u32, u32, u32, Vec<Leaf>, Vec<Leaf>)> = Vec::new();
         let files = analysis
             .files
             .iter()
@@ -1049,6 +1094,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             })
                             .collect::<Vec<_>>();
                         flow.join(&leaves);
+                        let mut sides = child_nodes(node).map(|side| walker.leaves(file, side));
+                        if let (Some(left), Some(right)) = (sides.next(), sides.next()) {
+                            let range = node.text_range();
+                            comparisons.push((file, range.start, range.end, left, right));
+                        }
                     }
                     SyntaxKind::Function | SyntaxKind::Method => {
                         let Some((start, _)) = name_before(
@@ -1182,6 +1232,31 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         }
         let family = flow.find(SEED_NODE);
         let inflow = std::mem::take(&mut flow.inflow);
+        // The values of the family's literals that are none of the constants.
+        let mut extra_values = BTreeSet::new();
+        for (node, leaf) in &inflow {
+            if let Leaf::Literal { value, .. } = leaf
+                && flow.find(*node) == family
+                && !constants.iter().any(|constant| constant.value == *value)
+            {
+                extra_values.insert(value.clone());
+            }
+        }
+        if let Some(name) = &new_variant
+            && extra_values.is_empty()
+        {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!(
+                    "placeholder `{name}` is not one of the variants, and no literal outside the constants' values flows into the family to need a new one"
+                ),
+            ));
+        }
+        let extra_value = match (&new_variant, extra_values.len()) {
+            (Some(_), 1) => extra_values.iter().next().cloned(),
+            _ => None,
+        };
+        let mut new_variant_sites = 0usize;
         for (node, leaf) in inflow {
             if flow.find(node) != family {
                 continue;
@@ -1199,6 +1274,19 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             literal_matches += 1;
                             Some(constant.variant.clone())
                         }
+                        None if new_variant.is_some() && extra_value.is_some() => {
+                            new_variant_sites += 1;
+                            new_variant.clone()
+                        }
+                        None if new_variant.is_some() => {
+                            decisions.push(Decision {
+                                file,
+                                start,
+                                end,
+                                reason: format!("the family holds several values that are none of the constants ({}); one new variant cannot stand for them all, so add a constant function for each first", extra_values.iter().cloned().collect::<Vec<_>>().join(", ")),
+                            });
+                            None
+                        }
                         // A value the program tests for is one it tells
                         // apart from every constant: no variant stands for it.
                         None if tested => {
@@ -1206,7 +1294,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                                 file,
                                 start,
                                 end,
-                                reason: format!("the program compares family values with {value}, which is none of the constants' values, so it tells that value apart from every variant; add a constant function returning {value} to the family first (placeholder applies only to stored or passed literals)"),
+                                reason: format!("the program compares family values with {value}, which is none of the constants' values, so it tells that value apart from every variant; name a new variant for it (placeholder: \"Unset\") or add a constant function returning {value} first"),
                             });
                             None
                         }
@@ -1221,7 +1309,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                                     file,
                                     start,
                                     end,
-                                    reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder to choose a variant"),
+                                    reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name (safe) or an existing variant"),
                                 });
                                 None
                             }
@@ -1232,7 +1320,8 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     {
                         let index = constants
                             .iter()
-                            .position(|constant| constant.variant == variant);
+                            .position(|constant| constant.variant == variant)
+                            .or(new_variant.as_ref().map(|_| constants.len()));
                         inserted.insert((file, start, end), index);
                         edits.entry(file).or_default().push(TextEdit {
                             start,
@@ -1368,6 +1457,37 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 }
             }
         }
+        // Mapping a non-constant value to an existing variant is sound only
+        // if nothing compares two family values that could hold it.
+        if !placeholder_sites.is_empty() {
+            let constant_side = |leaves: &[Leaf]| match leaves {
+                [Leaf::Seed(_)] => true,
+                [Leaf::Literal { value, .. }] => {
+                    constants.iter().any(|constant| constant.value == *value)
+                }
+                _ => false,
+            };
+            let family_side = |leaves: &[Leaf]| {
+                leaves
+                    .iter()
+                    .any(|leaf| matches!(leaf, Leaf::Slot(slot) if family_slots.contains(slot)))
+            };
+            for (file, start, end, left, right) in &comparisons {
+                if (family_side(left) || family_side(right))
+                    && !constant_side(left)
+                    && !constant_side(right)
+                    && !matches!(left.as_slice(), [Leaf::Literal { .. }])
+                    && !matches!(right.as_slice(), [Leaf::Literal { .. }])
+                {
+                    decisions.push(Decision {
+                        file: *file,
+                        start: *start,
+                        end: *end,
+                        reason: format!("compares two family values neither of which is a constant; either may hold a placeholder literal, so mapping it to the existing variant {} could change which branch runs; name a new variant instead (placeholder: \"Unset\")", placeholder_variant.clone().unwrap_or_default()),
+                    });
+                }
+            }
+        }
         if !decisions.is_empty() {
             decisions.sort_by_key(|decision| (decision.file, decision.start));
             decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
@@ -1382,13 +1502,13 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             // Say exactly what the next call needs.
             let message = match (unmatched_literals, others) {
                 (literals, 0) => format!(
-                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<Variant>\", one of {variants}, to map them to that variant; the result's behaviour lists each site"
+                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Call again with placeholder: \"<NewName>\" to add a variant for that value (keeps behaviour), or with one of {variants} to map them to it (refused if two family values are compared)"
                 ),
                 (0, others) => format!(
                     "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; nothing was changed. Change those sites first"
                 ),
                 (literals, others) => format!(
-                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<Variant>\", one of {variants}, for them. Nothing was changed"
+                    "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<NewName>\" for a new variant, or one of {variants}. Nothing was changed"
                 ),
             };
             return Err(Refusal::new("needs-decision", message)
@@ -1396,7 +1516,9 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         }
 
         // --- Matches -----------------------------------------------------
-        let all = (0..constants.len()).collect::<BTreeSet<_>>();
+        // A new variant is never tested by a chain, so a final else stays.
+        let all =
+            (0..constants.len() + usize::from(new_variant.is_some())).collect::<BTreeSet<_>>();
         let mut fallbacks = 0usize;
         let mut dropped_fallbacks = 0usize;
         let mut open_chains = 0usize;
@@ -1406,7 +1528,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             let text = info.text();
             let list = edits.entry(chain.file).or_default();
             let indent = line_indent(text, chain.start);
-            let nl = line_ending(text);
+            let nl = line_ending(text, chain.start);
             let inner = format!("{indent}    ");
             let Some(spelled) = spelling(chain.file, &mut decisions, (chain.start, chain.end))
             else {
@@ -1466,6 +1588,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             constants
                 .iter()
                 .map(|constant| constant.variant.as_str())
+                .chain(new_variant.as_deref().filter(|_| extra_value.is_some()))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -1473,6 +1596,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let list = edits.entry(home).or_default();
         let keep_constants = !unanalysed.is_empty();
         let mut dropped_docs = 0usize;
+        let mut dropped_trailing = 0usize;
         let first = constants
             .iter()
             .map(|constant| constant.item)
@@ -1483,17 +1607,29 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             list.push(TextEdit {
                 start: first.0,
                 end: first.0,
-                text: format!("{declaration}{nl}{nl}{indent}", nl = line_ending(home_text)),
+                text: format!(
+                    "{declaration}{nl}{nl}{indent}",
+                    nl = line_ending(home_text, first.0)
+                ),
             });
         } else {
             for constant in &constants {
                 if doc_start(home_text, constant.item.0) != constant.item.0 {
                     dropped_docs += 1;
                 }
+                if trailing_comment(home_text, constant.item.1) {
+                    dropped_trailing += 1;
+                }
                 if constant.item == first {
                     list.push(TextEdit {
                         start: doc_start(home_text, first.0),
-                        end: first.1,
+                        end: if trailing_comment(home_text, first.1) {
+                            home_text[first.1 as usize..]
+                                .find(['\r', '\n'])
+                                .map_or(home_text.len() as u32, |index| first.1 + index as u32)
+                        } else {
+                            first.1
+                        },
                         text: declaration.clone(),
                     });
                 } else {
@@ -1539,7 +1675,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 }
             }
         }
-        if !shadowed.is_empty() {
+        // Debug builds only: lets the protocol test reach the resolution
+        // check behind this one.
+        let skip_binding_check =
+            cfg!(debug_assertions) && std::env::var_os("RUE_MCP_TEST_SKIP_BINDING_CHECK").is_some();
+        if !shadowed.is_empty() && !skip_binding_check {
             shadowed.sort_by_key(|site| site.to_string());
             shadowed.dedup();
             return Err(Refusal::new(
@@ -1605,6 +1745,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "{literal_matches} integer literals that equal a constant's value became that variant"
             ));
         }
+        if let (Some(name), Some(value)) = (&new_variant, &extra_value) {
+            behaviour.push(format!(
+                "added the variant {name} for the value {value}, which {new_variant_sites} literals held and no constant has; it stays distinct from every other variant, so comparisons and else branches behave as before"
+            ));
+        }
         // The one change of meaning the tool makes: name every site.
         if !placeholder_sites.is_empty() {
             const NAMED: usize = 20;
@@ -1649,11 +1794,21 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "{dropped_docs} doc comments of the removed constants were removed with them; the enum and its variants have none"
             ));
         }
-        behaviour.push(format!(
-            "only code reachable from this program's roots was followed and checked: callers in functions no root reaches, and other programs whose roots import {}, still pass or compare integers where the retyped signatures now take {enum_name}{}",
-            home_info.path,
-            if keep_constants { "" } else { ", and may call the removed constants" }
-        ));
+        if dropped_trailing > 0 {
+            behaviour.push(format!(
+                "{dropped_trailing} comments at the end of a removed constant's line were removed with it"
+            ));
+        }
+        let files_retyped = family_slots
+            .iter()
+            .map(|(Slot::Decl(file, _) | Slot::Ret(file, _))| *file)
+            .collect::<BTreeSet<_>>();
+        if !keep_constants || files_retyped.len() > 1 {
+            behaviour.push(format!(
+                "Only code reachable from this program's roots was checked; unreachable callers and other programs importing {} were not.",
+                home_info.path
+            ));
+        }
         if keep_constants {
             behaviour.push(format!(
                 "the constant functions were kept: {} of their uses are in code the compiler did not analyse, listed under unanalysed",
@@ -1664,7 +1819,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             "enum": {
                 "name": enum_name,
                 "module": home_info.path,
-                "variants": constants.iter().map(|constant| json!({"name": constant.variant, "from": constant.id.name.as_ref(), "value": constant.value})).collect::<Vec<_>>(),
+                "variants": constants
+                    .iter()
+                    .map(|constant| json!({"name": constant.variant, "from": constant.id.name.as_ref(), "value": constant.value}))
+                    .chain(new_variant.iter().zip(&extra_value).map(|(name, value)| json!({"name": name, "from": null, "value": value})))
+                    .collect::<Vec<_>>(),
             },
             "retyped": family_slots.len(),
             "retypedSlots": retyped_slots(analysis, &family_slots),
@@ -1733,8 +1892,13 @@ fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
                 _ => format!("let {name}"),
             };
             let (line, _) = info.line_col(start);
-            Some(format!("{}:{line} {label}", info.path))
+            Some((info.path.clone(), line, label))
         })
+        .collect::<Vec<_>>();
+    labels.sort();
+    let mut labels = labels
+        .into_iter()
+        .map(|(path, line, label)| format!("{path}:{line} {label}"))
         .collect::<Vec<_>>();
     let more = labels.len().saturating_sub(SHOWN);
     labels.truncate(SHOWN);

@@ -111,31 +111,41 @@ The tools are:
   receiver), passed to a call it cannot follow, or flows into a file it
   cannot edit, and when a value of unknown origin flows into the family. A
   literal that equals no constant (a placeholder default) is such a site
-  until `placeholder` names the variant to use. Literals compare by value
-  (`0x2` equals `2`). The placeholder applies only to a literal that is
-  stored or passed: one the program compares with family values (`m == 0`)
-  is something it tells apart from every constant, so it stays a site whose
-  reason says to add a constant function for that value first; the refusal's message says
-  to call again with `placeholder: "<Variant>"` and lists the variants. With
-  a placeholder, the `behaviour` list names every literal site it mapped
-  (the first twenty, then a count) and says that such a value, which used
-  to match none of the constants, now takes that variant's paths. This is
-  the one place the tool can change what the program does. Each constant
+  until `placeholder` names what it becomes. Literals compare by value
+  (`0x2` equals `2`). The safe form names a new variant (`placeholder:
+  "Unset"`): the non-constant value becomes a variant of its own, as if the
+  family had a constant for it, so comparisons still tell it apart, a
+  chain's final `else` stays as the `_` arm, and nothing changes meaning.
+  It needs every non-constant literal in the family to have one value;
+  with several, each is a site and the reason says to add constants for
+  them. Naming an existing variant maps the literals onto it, which changes
+  meaning where code later tests such a value, so it is refused unless it
+  is sound: a literal the program compares with family values (`m == 0`),
+  and any `==`/`!=` between two family values neither of which is a
+  constant (variables, fields, parameters, results), are sites whose reason
+  says to name a new variant instead. When the mapping proceeds, the
+  `behaviour` list names every literal site it mapped (the first twenty,
+  then a count) and says such a value now takes that variant's paths; the
+  refusal's message recommends the new-variant form first. Each constant
   must be a function without parameters whose body is a single integer
   literal: a named `const` is inlined by analysis, so its uses cannot be
   followed. Other refusals: `not-a-family` (fewer than two constants, mixed
   modules, types or duplicate values), `not-a-constant` (a body that is not
   one integer literal), `not-a-call`, `name-taken` (also when a parameter,
   `let` or pattern binding in the enclosing function is named like the head
-  of an inserted path, which would capture it), `capture` (the check found
+  of an inserted path, or an enclosing function's parameter is, such as a
+  type function's comptime parameter, which would capture it), `capture` (the check found
   an inserted variant path or type resolving to anything but the new enum)
   and `bad-name`. Also needs-decision: a value stored into an array element
   or a field the tool cannot follow, and a value returned from `main`. The
   result lists the retyped slots by name (`retypedSlots`, thirty, then a
-  count). Removed constants take their doc comments with them, inserted
-  lines use the file's line ending, and a standing `behaviour` note says
-  that callers in code no root reaches, and other programs importing the
-  module, were not followed.
+  count). Removed constants take their `///` doc comments and any comment
+  at the end of their line with them (counted in `behaviour`); plain `//`
+  comments above them stay, and removal leaves at most one blank line.
+  Inserted lines use the line ending of the line they go into. When the
+  constants are removed or slots are retyped in more than one file, a
+  `behaviour` note says that unreachable callers and other programs
+  importing the module were not checked.
 - `primer`: the Rue primer for agents (plain markdown).
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.

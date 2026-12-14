@@ -1945,12 +1945,13 @@ def introduce_enum_tests(process, directory):
     result = program_call(process, "enum-no-placeholder", "introduce-enum", dict(arguments, root=str(root)))
     rows = [row for rows in result["detail"]["needsDecision"].values() for row in rows]
     assert result["refused"] == "needs-decision" and rows[0][2] == "0" and "placeholder" in rows[0][3], result
-    assert 'Call again with placeholder: "<Variant>", one of News, Sport, Weather' in result["message"], result
-    result = program_call(process, "enum-placeholder", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather", commit=True))
-    note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
-    assert result["committed"] is True and "became Weather" in note and "main.rue:6:30 (was 0)" in note, note
-    assert "it now takes Weather's paths" in note, note
-    assert "Slot { kind: lib.Kind.Weather }" in root.read_text(encoding="utf-8")
+    assert 'Call again with placeholder: "<NewName>" to add a variant' in result["message"], result
+    # The program compares two stored kinds, so mapping 0 onto an existing
+    # variant is refused; a new variant for it keeps behaviour.
+    result = program_call(process, "enum-placeholder-existing", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather", commit=True))
+    assert result["refused"] == "needs-decision" and "name a new variant" in json.dumps(result["detail"]), result
+    result = program_call(process, "enum-placeholder", "introduce-enum", dict(arguments, root=str(root), placeholder="Empty", commit=True))
+    assert result["committed"] is True and "Slot { kind: lib.Kind.Empty }" in root.read_text(encoding="utf-8"), result
     assert compile_and_run(process, "enum-placeholder-run", root) == 2
 
     # A value that flows into the standard library cannot be retyped, and
@@ -2101,6 +2102,72 @@ def introduce_enum_review_tests(process, directory):
     assert result.get("refused") == "not-a-call", result
 
 
+PLACEHOLDER_SLOT_CASES = [
+    ("fn f(m: u64) -> i32 { let none = 0; if m == none { 1 } else if m == MODE_COST() { 2 } else { 3 } }\n", "f(MODE_COST())", 2),
+    ("fn f(m: u64) -> i32 { let unset = 0; if m != unset { 1 } else { 2 } }\n", "f(MODE_COST())", 1),
+    ("fn same(a: u64, b: u64) -> bool { a == b }\nfn f(m: u64) -> i32 { if same(m, 0) { 1 } else if m == MODE_COST() { 2 } else { 3 } }\n", "f(MODE_COST())", 2),
+    ("fn dflt() -> u64 { 0 }\nfn f(m: u64) -> i32 { if m == dflt() { 1 } else if m == MODE_COST() { 2 } else { 3 } }\n", "f(MODE_COST())", 2),
+    ("struct S { cur: u64, none: u64 }\nfn f(s: S) -> i32 { if s.cur == s.none { 1 } else { 2 } }\n", "f(S { cur: MODE_COST(), none: 0 })", 2),
+    ("fn lookup(k: i32) -> u64 { if k == 1 { MODE_TIME() } else { 0 } }\nfn f(a: u64, b: u64) -> i32 { if a == b { 1 } else { 2 } }\n", "f(MODE_COST(), lookup(9))", 2),
+    ("fn f(m: u64, cur: u64) -> i32 { if m == cur { 9 } else if m == MODE_COST() { 1 } else if m == MODE_TIME() { 2 } else { 3 } }\n", "f(MODE_COST(), 0)", 1),
+]
+
+
+def introduce_enum_round2_tests(process, directory):
+    """A placeholder mapped onto an existing variant must not change which
+    branch a constant takes; a new variant keeps behaviour. Removal keeps
+    plain comments. An inserted path a binding captures is refused."""
+    counter = [0]
+
+    def run(source, extra=None, env_process=None):
+        counter[0] += 1
+        name = "enum-round2-{}".format(counter[0])
+        root = write_program(directory, name, {"main.rue": source}) / "main.rue"
+        arguments = dict({"root": str(root), "prefix": "MODE_", "name": "Mode", "commit": True}, **(extra or {}))
+        return root, program_call(env_process or process, name, "introduce-enum", arguments)
+
+    for index, (functions, call, expected) in enumerate(PLACEHOLDER_SLOT_CASES):
+        source = K3 + functions + "fn main() -> i32 {{ {} }}\n".format(call)
+        root, result = run(source, {"placeholder": "Cost"})
+        assert result.get("refused") == "needs-decision", (index, result)
+        assert root.read_text(encoding="utf-8") == source
+        root, result = run(source, {"placeholder": "Unset"})
+        assert result.get("committed") is True, (index, result)
+        assert "Mode { Cost, Time, Distance, Unset }" in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
+        assert any("added the variant Unset for the value 0" in note for note in result["behaviour"]), result
+        assert compile_and_run(process, "enum-round2-run-{}".format(index), root) == expected, (index, root.read_text(encoding="utf-8"))
+    # A chain over every constant keeps its else when a new variant exists.
+    source = K3 + "fn f(m: u64) -> i32 { if m == MODE_COST() { 1 } else if m == MODE_TIME() { 2 } else if m == MODE_DISTANCE() { 3 } else { 4 } }\nfn main() -> i32 { let unset: u64 = 0; f(unset) * 10 + f(MODE_TIME()) }\n"
+    root, result = run(source, {"placeholder": "Unset"})
+    assert "_ => { 4 }," in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
+    assert compile_and_run(process, "enum-round2-keep-else", root) == 42
+    # Several distinct non-constant values cannot share one new variant.
+    _, result = run(K3 + "struct S { k: u64 }\nfn main() -> i32 { let a = S { k: 0 }; let b = S { k: 7 }; let c = S { k: MODE_TIME() }; if a.k == c.k { 1 } else { 0 } }\n", {"placeholder": "Unset"})
+    assert result.get("refused") == "needs-decision" and "0, 7" in json.dumps(result), result
+
+    # Plain comments stay; doc comments and trailing comments go with their
+    # constant; removal leaves at most one blank line.
+    source = ("// Licence header.\n\n// Routing modes.\n/// The cost mode.\nfn MODE_COST() -> u64 { 1 } // tail a\n\n"
+              "/// The time mode.\nfn MODE_TIME() -> u64 { 2 } // tail b\n\n/// Distance.\nfn MODE_DISTANCE() -> u64 { 3 }\n\n"
+              "fn main() -> i32 { if MODE_TIME() == MODE_COST() { 1 } else { 0 } }\n")
+    root, result = run(source)
+    text = root.read_text(encoding="utf-8")
+    assert text.startswith("// Licence header.\n\n// Routing modes.\nenum Mode { Cost, Time, Distance }\n\nfn main()"), repr(text)
+    assert any("3 doc comments" in note for note in result["behaviour"]) and any("2 comments at the end" in note for note in result["behaviour"]), result
+
+    # A type function's comptime parameter named like the enum would capture
+    # `Mode.A` in its method: refused up front, and, with that check off, by
+    # the resolution check in the edited program.
+    source = K2 + "enum Other { B, A }\nfn Make(comptime Mode: type) -> type { struct { x: i32, fn g(self) -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } } } }\nfn main() -> i32 { let T = Make(Other); let s = T { x: 0 }; s.g() }\n"
+    root, result = run(source)
+    assert result.get("refused") == "name-taken", result
+    unchecked = server({"RUE_MCP_TEST_SKIP_BINDING_CHECK": "1"})
+    root, result = run(source, env_process=unchecked)
+    close(unchecked)
+    assert result.get("refused") == "capture" and result["detail"]["sites"][0]["inserted"] == "Mode.A", result
+    assert root.read_text(encoding="utf-8") == source
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -2135,6 +2202,7 @@ def program_tool_tests():
         change_signature_behaviour_tests(process, directory)
         introduce_enum_tests(process, directory)
         introduce_enum_review_tests(process, directory)
+        introduce_enum_round2_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)
