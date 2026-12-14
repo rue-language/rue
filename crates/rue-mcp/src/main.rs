@@ -827,7 +827,8 @@ fn tools_result() -> Value {
                 "section": {"type": "string", "minLength": 1, "description": "e.g. \"4.2\"."},
                 "specId": {"type": "string", "minLength": 1, "description": "e.g. \"4.2:1\"."},
                 "errorCode": {"type": "string", "pattern": "^E[0-9]{4}$"},
-                "full": {"type": "boolean", "description": "The complete index (large)."}
+                "full": {"type": "boolean", "description": "The complete index, in pages."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Continue a paged answer."}
             },
             "additionalProperties": false
         })),
@@ -1233,7 +1234,10 @@ fn spec_index_tool(
     control: &Arc<RequestControl>,
     shutting_down: &AtomicBool,
 ) -> Value {
-    if let Err(error) = reject_unknown(&arguments, &["specId", "errorCode", "section", "full"]) {
+    if let Err(error) = reject_unknown(
+        &arguments,
+        &["specId", "errorCode", "section", "full", "offset"],
+    ) {
         return rpc_error(id.clone(), INVALID_PARAMS, error);
     }
     let spec_id = match optional_string(&arguments, "specId") {
@@ -1252,6 +1256,19 @@ fn spec_index_tool(
         None => false,
         Some(Value::Bool(full)) => *full,
         Some(_) => return rpc_error(id.clone(), INVALID_PARAMS, "full must be a boolean"),
+    };
+    let offset = match arguments.get("offset") {
+        None => 0,
+        Some(value) => match value.as_u64() {
+            Some(offset) => offset as usize,
+            None => {
+                return rpc_error(
+                    id.clone(),
+                    INVALID_PARAMS,
+                    "offset must be a non-negative integer",
+                );
+            }
+        },
     };
     if let Some(code) = error_code {
         if !valid_error_code_spelling(code) {
@@ -1297,13 +1314,37 @@ fn spec_index_tool(
     if spec_id.is_none() && error_code.is_none() && section.is_none() && !full {
         return tool_success(spec_short_index(index_object));
     }
-    let section_prefix = section.map(|section| format!("{section}:"));
+    // A section names its own rules (`4.2:`) and its subsections' (`4.2.`),
+    // so `4` selects all of chapter 4.
+    let in_section = |rule: &str| {
+        section.is_none_or(|section| {
+            rule.strip_prefix(section)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('.'))
+        })
+    };
+    // An error code alone selects the rules it is related to.
+    let code_rules = error_code
+        .filter(|_| spec_id.is_none() && section.is_none() && !full)
+        .map(|code| {
+            filtered_array(index_object, "error_spec_relationships", |entry| {
+                entry.get("error_code").and_then(Value::as_str) == Some(code)
+            })
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("spec_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect::<HashSet<_>>()
+        });
     let rules = filtered_array(index_object, "spec_rules", |entry| {
         let rule = entry.get("id").and_then(Value::as_str);
         spec_id.is_none_or(|id| rule == Some(id))
-            && section_prefix
-                .as_deref()
-                .is_none_or(|prefix| rule.is_some_and(|rule| rule.starts_with(prefix)))
+            && rule.is_some_and(in_section)
+            && code_rules
+                .as_ref()
+                .is_none_or(|related| rule.is_some_and(|rule| related.contains(rule)))
     });
     // A rule filter narrows the relationships to those rules, and the
     // errors to the codes those relationships name.
@@ -1329,9 +1370,52 @@ fn spec_index_tool(
         error_code.is_none_or(|wanted| code == Some(wanted))
             && (!rule_filter || code.is_some_and(|code| related_codes.contains(code)))
     });
-    tool_success(
-        json!({"schema_version": 1, "errors": errors, "spec_rules": rules, "error_spec_relationships": relationships}),
-    )
+    tool_success(spec_page(errors, rules, relationships, offset))
+}
+
+/// Largest `spec` result, in bytes of JSON: about 2,000 tokens.
+const SPEC_PAGE_BYTES: usize = 7_000;
+
+/// One page of a `spec` answer: the entries from `offset` on (errors, then
+/// rules, then relationships) that fit in [`SPEC_PAGE_BYTES`], with where
+/// to continue, so a broad query can never return tens of kilobytes at once.
+fn spec_page(
+    errors: Vec<Value>,
+    rules: Vec<Value>,
+    relationships: Vec<Value>,
+    offset: usize,
+) -> Value {
+    let total = errors.len() + rules.len() + relationships.len();
+    let entries = errors
+        .into_iter()
+        .map(|entry| ("errors", entry))
+        .chain(rules.into_iter().map(|entry| ("spec_rules", entry)))
+        .chain(
+            relationships
+                .into_iter()
+                .map(|entry| ("error_spec_relationships", entry)),
+        )
+        .skip(offset);
+    let mut page = json!({"schema_version": 1, "errors": [], "spec_rules": [], "error_spec_relationships": []});
+    let mut used = 0;
+    let mut taken = 0;
+    for (key, entry) in entries {
+        let size = serde_json::to_string(&entry).map_or(0, |text| text.len());
+        if taken > 0 && used + size > SPEC_PAGE_BYTES {
+            break;
+        }
+        used += size;
+        taken += 1;
+        page[key].as_array_mut().expect("page arrays").push(entry);
+    }
+    if offset + taken < total {
+        page["next"] = json!({
+            "offset": offset + taken,
+            "remaining": total - offset - taken,
+            "hint": "narrow with section, specId or errorCode, or pass this offset for the next page",
+        });
+    }
+    page
 }
 
 /// Sections (`X.Y`, with the first rule's title and a rule count) and error
@@ -1365,16 +1449,11 @@ fn spec_short_index(index: &Map<String, Value>) -> Value {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|error| {
-            Some(format!(
-                "{} {}",
-                error.get("code")?.as_str()?,
-                error.get("title")?.as_str()?
-            ))
-        })
-        .collect::<Vec<_>>();
+        .filter_map(|error| error.get("code")?.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     json!({
-        "usage": "Pass section (\"4.2\"), specId (\"4.2:1\") or errorCode (\"E0206\") for rules, URLs and relationships; full: true for everything.",
+        "usage": "Pass section (\"4\" or \"4.2\"), specId (\"4.2:1\") or errorCode (\"E0206\": its title and related rules); full: true for everything. Answers are paged: pass next.offset to continue.",
         "sections": sections
             .into_iter()
             .map(|(section, title, count)| format!("{section} {title} ({count})"))

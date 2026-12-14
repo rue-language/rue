@@ -34,10 +34,12 @@ The tools are:
 - `explain-error`: query a compiler-owned structured E-code explanation.
 - `error-metadata`: query the complete compiler-owned error inventory.
 - `spec`: query the canonical schema-v1 specification index. With no
-  argument it returns a short index (sections with titles and rule counts,
-  error codes with titles); `section`, `specId` and `errorCode` filter it (a
-  rule filter also narrows the errors to those related to the matched rules),
-  and `full: true` returns the complete index.
+  argument it returns a short index (sections with titles and rule counts, and
+  the error codes); `section` (a chapter `4` or a section `4.2`), `specId` and
+  `errorCode` filter it (a rule filter also narrows the errors to those related
+  to the matched rules, and an error code alone selects its related rules), and
+  `full: true` returns the complete index. Every answer is one page of at most
+  about 7 KB; `next.offset` continues it.
 - `definition`, `references`: where a name is declared and every use of it.
 - `rename`: rename a function, method, field, variant, local, parameter,
   struct, enum or module binding everywhere it is used. Named constants
