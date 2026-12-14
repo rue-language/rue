@@ -115,15 +115,16 @@ Every fact comes from the compiler:
 - The lossless syntax tree only narrows a use to its name token and checks
   that a written name is the declaration's own.
 
-Uses the compiler does not record are never reported as references. Same-named
-identifier tokens in positions where a use of the target could be written, but
+Uses the compiler does not record are never reported as references. Tokens
+spelled like the target's name, in positions where a use of it could be written, but
 that the compiler did not resolve (bodies no root reaches, named constants,
 casts, and inside analysed bodies, branches a comptime condition pruned,
 `comptime` blocks, array lengths and type positions), are listed separately
 as `unverified`. Strings and comments are never
-matched. `rename` and `change-signature` refuse when any unverified site
-exists; `rename` alone accepts `unverified: "include"` (rename them too) or
-`"skip"` (leave them). A token that reaches the declaration under another
+matched. `rename` and `change-signature` refuse as `unverified-sites` when any
+unverified site exists; `rename` alone accepts `unverified: "include"` (rename
+them too) or `"skip"` (leave them). `unverified` concerns only these tokens of
+the old name, never tokens of the new one. A token that reaches the declaration under another
 name, such as a call through an alias, a named constant inlined at its use, or
 a variant qualified through an alias (`const Shape = geo.Shape;` then
 `Shape.Box`), is reported as `throughOtherNames` and is never renamed. Only a
@@ -140,16 +141,24 @@ diagnostic appears and no file changed since the analysis. When the edited
 program compiles, `rename` and `change-signature` also refuse as `capture` an
 edit after which a resolved use resolves to a different declaration, or whose
 new name could capture a same-named token with no recorded meaning (a named
-constant's use, a pattern binding, a body no root reaches); an edit that
-breaks compilation is reported by its diagnostics instead. A new field,
-method or variant name is reached only through a receiver or a path, so it
-can never capture a bare identifier; a same-named member access or field
-label with no recorded meaning (in a body no root reaches, say) has a
-receiver type the tools cannot see, and would be captured only if that
-receiver is the renamed member's own type. `rename` refuses such tokens by
-default as `unverified-sites`, with their count under `possibleCaptures`,
-and proceeds with `unverified: "include"` or `"skip"`, still reporting the
-count. When a root
+constant's use, a pattern binding, a body no root reaches). An edit that
+breaks compilation skips that check and is reported by its new diagnostics:
+a dry run lists them, and a commit is refused as `new-diagnostics`.
+
+A new field, method or variant name is reached only through a receiver
+(`x.name`) or a field label, so it can never capture a bare identifier, and
+`rename` of a member ignores bare tokens spelled like the new name. A member
+access or field label spelled like it that the compiler records no meaning
+for (in a body no root reaches, say, or a member of a struct built by a type
+function) has a receiver type the tools cannot see. It would read the renamed
+member only if that receiver is the member's own type, in which case the code
+was already an error before the rename, so no reachable program changes
+meaning. Such tokens never refuse: the rename runs the normal check, and the
+result reports them under `possibleCaptures` (`count` is exact, `sites` lists
+at most 10 in the usual grouped shape) with a `behaviour` note; the
+`new-diagnostics` and `baseline-errors` refusals carry them too. A pattern
+binder after a label (`Metric { value: digest }`) is a local, not a member
+name. When a root
 already fails to analyse, its errors can hide what the edit breaks: the result
 reports `checked: "partial"` (otherwise `"full"`), and a commit is refused as
 `baseline-errors` unless the caller passes `allowUnchecked: true`. A commit of

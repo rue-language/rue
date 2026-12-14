@@ -667,29 +667,35 @@ pub(crate) struct Introduced {
     pub(crate) member: bool,
 }
 
-/// Whether `token` is written where a member name goes: after `.` or `::`,
-/// or as a field label in a struct literal or pattern.
+/// Whether `token` is written where a member name goes: after `.`, or as a
+/// field label in a struct literal or pattern (`Metric { digest: 1 }`, a
+/// shorthand `Metric { digest }`). The binder after a label in a pattern
+/// (`Metric { value: digest }`) is a local, not a member name.
 fn member_position(
     tree: &rue_parser::syntax::SyntaxTree,
     token: &rue_parser::syntax::SyntaxToken<'_>,
 ) -> bool {
     use rue_parser::syntax::SyntaxKind;
-    let after_qualifier = token
+    let after_dot = token
         .full_range()
         .start
         .checked_sub(1)
         .and_then(|offset| tree.token_at_offset(offset))
-        .is_some_and(|previous| {
-            matches!(
-                previous.kind(),
-                rue_lexer::TokenKind::Dot | rue_lexer::TokenKind::ColonColon
-            )
-        });
-    after_qualifier
-        || matches!(
-            token.parent().kind(),
-            SyntaxKind::FieldInit | SyntaxKind::StructPatternField
-        )
+        .is_some_and(|previous| previous.kind() == rue_lexer::TokenKind::Dot);
+    let parent = token.parent();
+    if !matches!(
+        parent.kind(),
+        SyntaxKind::FieldInit | SyntaxKind::StructPatternField
+    ) {
+        return after_dot;
+    }
+    let labelled = tree
+        .token_at_offset(token.text_range().end)
+        .is_some_and(|next| next.kind() == rue_lexer::TokenKind::Colon);
+    let shorthand = !parent
+        .tokens()
+        .any(|other| other.kind() == rue_lexer::TokenKind::Colon);
+    after_dot || labelled || shorthand
 }
 
 /// Same-named tokens a new binding could capture: for a local, parameter
@@ -700,8 +706,9 @@ struct Unknowable {
     captures: Vec<Value>,
     /// Member-position tokens with no recorded meaning, so whose receiver
     /// type is not known: a member of a different type cannot capture
-    /// them, but one of the renamed member's own type would.
-    possible: Vec<Value>,
+    /// them, and one of the renamed member's own type captures only code
+    /// that was already a latent error. Reported, never refused.
+    possible: Vec<(u32, u32, u32)>,
 }
 
 /// Pre-existing tokens spelled like a name the edit binds, inside that
@@ -774,12 +781,11 @@ fn unknowable_tokens(
                 if introduced.member && !member_token {
                     continue;
                 }
-                let (line, column) = info.line_col(range.start);
-                let row = json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line).trim()});
                 if introduced.member {
-                    possible.push(row);
+                    possible.push((file, range.start, range.end));
                 } else {
-                    captures.push(row);
+                    let (line, column) = info.line_col(range.start);
+                    captures.push(json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line).trim()}));
                 }
             }
         }
@@ -795,6 +801,14 @@ fn capture_detail(rows: &[Value]) -> Value {
     })
 }
 
+/// `detail` with the unchecked member accesses added, when there are any.
+fn with_possible(mut detail: Value, possible: &Option<Value>) -> Value {
+    if let Some(possible) = possible {
+        detail["possibleCaptures"] = possible.clone();
+    }
+    detail
+}
+
 /// How a writing tool's edits are checked and applied.
 pub(crate) struct ApplyOptions {
     pub(crate) commit: bool,
@@ -808,9 +822,6 @@ pub(crate) struct ApplyOptions {
     pub(crate) introduced: Vec<Introduced>,
     /// Inserted text whose resolution across sites is reported.
     pub(crate) probes: Vec<Probe>,
-    /// The caller accepts tokens whose meaning cannot be checked (rename's
-    /// `unverified: include` or `skip`).
-    pub(crate) accept_unverified: bool,
 }
 
 impl ApplyOptions {
@@ -831,7 +842,6 @@ impl ApplyOptions {
             preserve_resolution,
             introduced: Vec::new(),
             probes: Vec::new(),
-            accept_unverified: false,
         }
     }
 }
@@ -851,7 +861,6 @@ pub(crate) fn check_and_apply(
         preserve_resolution,
         introduced,
         probes,
-        accept_unverified,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -912,7 +921,6 @@ pub(crate) fn check_and_apply(
         for introduced in &introduced {
             (&introduced.name, &introduced.scope, introduced.member).hash(&mut hasher);
         }
-        accept_unverified.hash(&mut hasher);
         for probe in &probes {
             (
                 probe.file,
@@ -932,9 +940,8 @@ pub(crate) fn check_and_apply(
         }
         hasher.finish()
     };
-    // Tokens a new binding could capture. Member-position tokens of
-    // unknown receiver type are refused by default, like other tokens whose
-    // meaning cannot be checked, and accepted with unverified include/skip.
+    // Tokens a new binding could capture. A member rename's unchecked
+    // member accesses are reported with the result, never refused.
     let unknowable = if preserve_resolution {
         unknowable_tokens(analysis, &introduced, &changes)
     } else {
@@ -943,20 +950,18 @@ pub(crate) fn check_and_apply(
             possible: Vec::new(),
         }
     };
-    if unknowable.captures.is_empty() && !unknowable.possible.is_empty() && !accept_unverified {
-        let count = unknowable.possible.len();
-        return Err(Refusal::new(
-            "unverified-sites",
-            format!(
-                "{count} tokens spelled like the new name are member accesses or field labels whose receiver type is not known (code the compiler does not resolve, such as a body no root reaches); pass unverified: \"include\" or \"skip\" to rename anyway"
-            ),
-        )
-        .with(json!({
-            "possibleCaptures": count,
-            "problem": "a member of the renamed member's own type would capture these if their receiver is that type",
-            "tokens": unknowable.possible.iter().take(10).collect::<Vec<_>>(),
-        })));
-    }
+    let possible = (!unknowable.possible.is_empty()).then(|| {
+        let (sites, count, _) = crate::semantic::grouped(
+            analysis,
+            unknowable
+                .possible
+                .iter()
+                .map(|&(file, start, end)| (file, start, end, "unchecked".to_owned())),
+            10,
+            false,
+        );
+        json!({"count": count, "sites": sites})
+    });
     let reused = commit
         && program
             .last_check
@@ -996,17 +1001,20 @@ pub(crate) fn check_and_apply(
                 "baseline-errors",
                 "the program already has errors, so the check could not cover all of it; fix them or pass allowUnchecked: true; nothing was written",
             )
-            .with(json!({
+            .with(with_possible(json!({
                 "rejected": analysis.rejected.iter().map(|(roots, errors)| json!({"roots": roots, "errors": errors})).collect::<Vec<_>>(),
                 "newDiagnostics": new_diagnostics,
-            })));
+            }), &possible)));
         }
         if !new_diagnostics.is_empty() {
             return Err(Refusal::new(
                 "new-diagnostics",
                 "the change introduces diagnostics; nothing was written",
             )
-            .with(json!({"newDiagnostics": new_diagnostics, "diff": diffs})));
+            .with(with_possible(
+                json!({"newDiagnostics": new_diagnostics, "diff": diffs}),
+                &possible,
+            )));
         }
         for (physical, original, _) in &edited {
             let current = std::fs::read_to_string(physical)
@@ -1063,8 +1071,8 @@ pub(crate) fn check_and_apply(
     if !probed.is_null() {
         outcome.push(("probed", probed));
     }
-    if !unknowable.possible.is_empty() {
-        outcome.push(("possibleCaptures", json!(unknowable.possible.len())));
+    if let Some(possible) = possible {
+        outcome.push(("possibleCaptures", possible));
     }
     Ok(outcome)
 }

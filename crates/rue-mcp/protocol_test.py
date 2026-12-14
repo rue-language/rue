@@ -1457,12 +1457,18 @@ def change_signature_behaviour_tests(process, directory):
     assert result["behaviour"] == ["1 call sites drop an argument that is not a literal, name or field path; it is no longer evaluated"], result
 
 
-MEMBER_CAPTURE_SOURCE = """struct Snapshot { checksum: i32 }
+B1_SOURCE = """struct Snapshot { checksum: i32 }
 
 struct Metric { digest: i32 }
 
-fn report(m: Metric) -> i32 {
-    m.digest
+struct Other { checksum: i32 }
+
+fn old(o: Other) -> i32 {
+    o.checksum
+}
+
+fn stale(s: Snapshot) -> i32 {
+    s.digest
 }
 
 fn main() -> i32 {
@@ -1471,35 +1477,139 @@ fn main() -> i32 {
 }
 """
 
+BARE_SOURCE = """struct Snapshot { checksum: i32 }
+
+fn spare(digest: i32) -> i32 {
+    let total = digest;
+    total
+}
+
+fn main() -> i32 {
+    let s = Snapshot { checksum: 4 };
+    s.checksum
+}
+"""
+
+METHOD_SOURCE = """struct Counter {
+    n: i32,
+    fn bump(borrow self) -> i32 { self.n + 1 }
+}
+
+struct Gauge {
+    v: i32,
+    fn tick(borrow self) -> i32 { self.v }
+}
+
+fn dead(g: Gauge) -> i32 {
+    g.tick()
+}
+
+fn main() -> i32 {
+    let c = Counter { n: 1 };
+    c.bump()
+}
+"""
+
+VARIANT_SOURCE = """enum Mode { On, Off }
+
+enum Light { Red, Dim }
+
+fn dead() -> Light {
+    Light.Dim
+}
+
+fn main() -> i32 {
+    match Mode.On {
+        Mode.On => 1,
+        Mode.Off => 0,
+    }
+}
+"""
+
+LABEL_SOURCE = """struct Snapshot { checksum: i32 }
+
+struct Metric { value: i32, digest: i32 }
+
+fn forms(m: Metric) -> i32 {
+    let made = Metric { value: 1, digest: 2 };
+    let Metric { value: digest, digest: other } = m;
+    let Metric { digest, value: kept } = made;
+    digest + other + kept
+}
+
+fn main() -> i32 {
+    let s = Snapshot { checksum: 4 };
+    s.checksum
+}
+"""
+
+DUPLICATE_VARIANT_SOURCE = """enum Color { Red, Green, Blue }
+
+fn other() -> Color {
+    Color.Blue
+}
+
+fn main() -> i32 {
+    match Color.Red {
+        Color.Red => 1,
+        Color.Green => 2,
+        Color.Blue => 3,
+    }
+}
+"""
+
+
+def possible_lines(result):
+    return [row[0] for rows in result["possibleCaptures"]["sites"].values() for row in rows]
+
 
 def member_capture_tests(process, directory):
-    """A new field name cannot capture bare identifiers, and member accesses
-    whose receiver type is unknown go through the unverified policy."""
-    root = write_program(directory, "member-capture", {"main.rue": MEMBER_CAPTURE_SOURCE}) / "main.rue"
-    arguments = {"root": str(root), "name": "Snapshot.checksum", "newName": "digest"}
-    # `m.digest` sits in a body no root reaches, so its receiver type is not
-    # known: refused by default, like other tokens that cannot be checked.
-    result = program_call(process, "member-unknown-receiver", "rename", arguments)
-    assert result["refused"] == "unverified-sites", result
-    assert result["detail"]["possibleCaptures"] == 1, result
-    assert [token["line"] for token in result["detail"]["tokens"]] == [6], result
-    result = program_call(process, "member-skip", "rename", dict(arguments, unverified="skip", commit=True))
-    assert result["committed"] is True and result["possibleCaptures"] == 1, result
-    text = root.read_text(encoding="utf-8")
-    assert "struct Snapshot { digest: i32 }" in text and "    m.digest" in text and "    s.digest" in text, text
+    """A member rename never refuses over unchecked member accesses spelled
+    like the new name; it reports them. Non-member renames still refuse."""
+    def rename(fixture, source, request_id, **arguments):
+        root = write_program(directory, fixture, {"main.rue": source}) / "main.rue"
+        return root, program_call(process, request_id, "rename", dict(arguments, root=str(root)))
 
-    # An unresolved access whose receiver may be the renamed field's own
-    # type is also refused by default.
-    same_type = write_program(directory, "member-same-type", {"main.rue": MEMBER_CAPTURE_SOURCE.replace(
-        "fn report(m: Metric) -> i32 {\n    m.digest\n}",
-        "fn report(m: Metric) -> i32 {\n    m.digest\n}\n\nfn stale(s: Snapshot) -> i32 {\n    s.digest\n}",
-    )}) / "main.rue"
-    before = same_type.read_text(encoding="utf-8")
-    result = program_call(process, "member-same-type", "rename", {
-        "root": str(same_type), "name": "Snapshot.checksum", "newName": "digest", "commit": True,
+    # The reviewer's repro: `o.checksum` is an old-name token the compiler
+    # cannot resolve (unverified, refused by default as on trunk); `s.digest`
+    # is an unchecked access of the new name, reported with the commit.
+    root, result = rename("member-b1", B1_SOURCE, "member-b1-default", name="Snapshot.checksum", newName="digest")
+    assert result["refused"] == "unverified-sites" and "possibleCaptures" not in result["detail"], result
+    result = program_call(process, "member-b1-commit", "rename", {
+        "root": str(root), "name": "Snapshot.checksum", "newName": "digest", "unverified": "skip", "commit": True,
     })
-    assert result["refused"] == "unverified-sites" and result["detail"]["possibleCaptures"] == 2, result
-    assert same_type.read_text(encoding="utf-8") == before
+    assert result["committed"] is True and result["possibleCaptures"]["count"] == 1, result
+    assert possible_lines(result) == [12], result
+    assert "receiver is `Snapshot`" in result["behaviour"][0], result
+
+    # A bare local or parameter can never be captured by a field name.
+    _, result = rename("member-bare", BARE_SOURCE, "member-bare", name="Snapshot.checksum", newName="digest")
+    assert "refused" not in result and "possibleCaptures" not in result, result
+
+    # Method and variant renames proceed, counting the unchecked access.
+    _, result = rename("member-method", METHOD_SOURCE, "member-method", name="Counter::bump", newName="tick")
+    assert "refused" not in result and result["newDiagnostics"] == [], result
+    assert possible_lines(result) == [12] and "receiver is `Counter`" in result["behaviour"][0], result
+    _, result = rename("member-variant", VARIANT_SOURCE, "member-variant", name="Mode.On", newName="Dim")
+    assert "refused" not in result and result["newDiagnostics"] == [], result
+    assert possible_lines(result) == [6], result
+
+    # Field labels in literals and patterns, and shorthand fields, count; a
+    # pattern binder after a label is a local and does not.
+    _, result = rename("member-labels", LABEL_SOURCE, "member-labels", name="Snapshot.checksum", newName="digest")
+    assert "refused" not in result, result
+    assert possible_lines(result) == [6, 7, 8], result
+
+    # The rename runs the normal check: a duplicate variant is a diagnostic.
+    _, result = rename("member-duplicate", DUPLICATE_VARIANT_SOURCE, "member-duplicate", name="Color.Red", newName="Blue")
+    assert any("E0419" in line for line in result["newDiagnostics"]) and result["possibleCaptures"]["count"] == 1, result
+
+    # A non-member rename still refuses capture, whatever `unverified` says.
+    local = write_program(directory, "member-local-skip", {"main.rue": CONSTANT_CAPTURE_SOURCE}) / "main.rue"
+    result = program_call(process, "member-local-skip", "rename", {
+        "root": str(local), "path": str(local), "line": 6, "column": 9, "newName": "LIMIT", "unverified": "skip",
+    })
+    assert result["refused"] == "capture", result
 
 
 def program_tool_tests():
