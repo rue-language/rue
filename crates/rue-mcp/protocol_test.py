@@ -1284,6 +1284,46 @@ def parameter_scope_capture_tests(process, directory):
     assert root.read_text(encoding="utf-8") == SIGNATURE_SCOPE_SOURCE
 
 
+BLOCK_SOURCE = """fn id(x: i32) -> i32 { x }
+
+fn two(a: i32, b: i32) -> i32 { a - b }
+
+fn f() -> i32 {
+    let q = 1;
+    id({ 5 }) - q
+}
+
+fn g() -> i32 {
+    two({ 5 }, 1)
+}
+
+fn main() -> i32 {
+    f() + g() + id(two(4, 1))
+}
+"""
+
+
+def block_rewrite_tests(process, directory):
+    """A rewrite never changes how the code around a replacement parses."""
+    root = write_program(directory, "block-rewrite", {"main.rue": BLOCK_SOURCE}) / "main.rue"
+    # A block that would start a statement is parenthesised, whether it is
+    # the whole replacement or a template's leading hole.
+    result = program_call(process, "block-replacement", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "id($x)", "template": "$x"}], "diff": True,
+    })
+    assert "    ({ 5 }) - q" in result["diff"], result
+    result = program_call(process, "block-leading-hole", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "two($p, $q)", "template": "$p - $q"}], "diff": True,
+    })
+    assert "    ({ 5 }) - 1" in result["diff"], result
+    # A replacement that would parse as two arguments instead of one is refused.
+    result = program_call(process, "split-replacement", "rewrite", {
+        "root": str(root), "rules": [{"pattern": "two(4, $q)", "template": "4, $q"}],
+    })
+    assert result["refused"] == "bad-rewrite", result
+    assert root.read_text(encoding="utf-8") == BLOCK_SOURCE
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1302,6 +1342,7 @@ def program_tool_tests():
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
         grouping_context_tests(process, directory)
+        block_rewrite_tests(process, directory)
         edit_fault_tests(process, directory)
         argument_validation_tests(process, directory)
         alias_name_tests(process, directory)
