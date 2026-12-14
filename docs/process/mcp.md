@@ -41,13 +41,17 @@ For agents:
   (`offset`, `allowUnchecked`, `verbose`, `limit`, `full`, `sourceManifest`,
   `preview`, `target`, `optimization`) are accepted but not listed.
 - **Full docs.** `help {tool}` returns a tool's full description and
-  documented schema, which the server validates every call against. `help`
+  documented schema, which the server validates every call against,
+  including each alternative form (`anyOf`) and unknown keys in closed objects. `help`
   with no tool lists every tool with its required arguments and one line. An
   argument error (-32602) ends with `see help {tool}`.
 - **Single-tool surface.** `--surface single` exposes one `rue` tool taking
   `{op, ...arguments}`, for comparing the two surfaces in evals. It carries the
-  editing tools' annotations (not read-only, destructive, not idempotent),
-  and an unknown `op` is refused as `unknown op`.
+  editing tools' annotations (not read-only, destructive, not idempotent).
+  Only `rue` is callable there: calling another tool by name is refused with
+  the `{op: ...}` form to use. A missing, non-string or unknown `op` is
+  refused (`unknown op` for an unknown one), and argument errors end with
+  `see {op: "help", tool: ...}` instead of `see help {tool}`.
 
 The tools are:
 
