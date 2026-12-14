@@ -380,6 +380,29 @@ def protocol_and_real_producer_tests():
     code_rules = assert_tool_views(receive_id(process, "spec-code-rules"))
     related = {item["spec_id"] for item in code_rules["error_spec_relationships"]}
     assert {rule["id"] for rule in code_rules["spec_rules"]} <= related
+    # An error code and a section intersect: the code's rules in that section.
+    chapters = {rule.split(".")[0] for rule in related}
+    chapter = sorted(chapters)[0]
+    send(process, tool_call("spec-code-section", "spec", {"errorCode": "E0201", "section": chapter}))
+    both = assert_tool_views(receive_id(process, "spec-code-section"))
+    ids = {rule["id"] for rule in both["spec_rules"]}
+    assert ids and ids <= related and all(rule.startswith(chapter + ".") for rule in ids), both
+    elsewhere = next(str(n) for n in range(1, 30) if str(n) not in chapters)
+    send(process, tool_call("spec-code-elsewhere", "spec", {"errorCode": "E0201", "section": elsewhere}))
+    none = assert_tool_views(receive_id(process, "spec-code-elsewhere"))
+    assert not none["spec_rules"] and not none["errors"] and "drop one" in none["note"], none
+    # An unknown code says so instead of answering with an empty page.
+    send(process, tool_call("spec-unknown-code", "spec", {"errorCode": "E9999"}))
+    unknown = receive_id(process, "spec-unknown-code")["result"]
+    assert unknown["isError"] is True and "no error code E9999" in unknown["content"][0]["text"], unknown
+    # Errors are findable by title words.
+    send(process, tool_call("spec-query", "spec", {"query": "Unexpected CHARACTER"}))
+    found = assert_tool_views(receive_id(process, "spec-query"))
+    assert [error["code"] for error in found["errors"]] == ["E0001"], found
+    # An offset alone pages the full index rather than being ignored.
+    send(process, tool_call("spec-offset", "spec", {"offset": 1}))
+    paged = assert_tool_views(receive_id(process, "spec-offset"))
+    assert paged["errors"][0]["code"] == "E0002" and "sections" not in paged, paged
     # Every answer is one bounded page with a continuation.
     send(process, tool_call("spec-full", "spec", {"full": True}))
     first = receive_id(process, "spec-full")
@@ -1808,7 +1831,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "allowUnchecked", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "query", "allowUnchecked", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):
