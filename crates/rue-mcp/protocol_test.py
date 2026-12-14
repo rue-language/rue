@@ -1986,6 +1986,94 @@ def introduce_enum_tests(process, directory):
     assert root.read_text(encoding="utf-8") == ENUM_MAIN
 
 
+K3 = "fn MODE_COST() -> u64 { 1 }\nfn MODE_TIME() -> u64 { 2 }\nfn MODE_DISTANCE() -> u64 { 3 }\n"
+K2 = "fn MODE_A() -> u64 { 1 }\nfn MODE_B() -> u64 { 2 }\n"
+CHAIN3 = "fn f(m: u64) -> i32 { if m == MODE_COST() { 1 } else if m == MODE_TIME() { 2 } else { 3 } }\n"
+
+
+def decision_rows(result):
+    return [row for rows in result["detail"]["needsDecision"].values() for row in rows]
+
+
+def introduce_enum_review_tests(process, directory):
+    """The review's cases: capture, literal values, tested literals, each
+    needs-decision reason, else handling, the placeholder note's bound."""
+    counter = [0]
+
+    def run(source, extra=None, files=None, commit=True):
+        counter[0] += 1
+        name = "enum-review-{}".format(counter[0])
+        root = write_program(directory, name, dict(files or {}, **{"main.rue": source})) / "main.rue"
+        arguments = dict({"root": str(root), "prefix": "MODE_", "name": "Mode", "commit": commit}, **(extra or {}))
+        return root, program_call(process, name, "introduce-enum", arguments)
+
+    def refused_for(source, reason, extra=None, files=None):
+        root, result = run(source, extra, files)
+        assert result.get("refused") == "needs-decision", result
+        rows = decision_rows(result)
+        assert any(reason in row[3] for row in rows), rows
+        assert root.read_text(encoding="utf-8") == source
+        return rows
+
+    # B1: a parameter named like the enum would capture `Mode.A`.
+    source = K2 + "struct Cfg { A: u64 }\nfn g(Mode: Cfg, m: u64) -> i32 { if m == MODE_A() { 1 } else { 0 } }\nfn main() -> i32 { g(Cfg { A: MODE_B() }, MODE_A()) }\n"
+    root, result = run(source)
+    assert result.get("refused") == "name-taken", result
+    assert result["detail"]["sites"][0]["binding"] == "Mode" and result["detail"]["sites"][0]["line"] == 4, result
+    assert root.read_text(encoding="utf-8") == source
+
+    # B2a: literals compare by value, whatever their spelling.
+    source = K3 + CHAIN3 + "fn main() -> i32 { f(0x2) * 100 + f(0b11) * 10 + f(02) }\n"
+    root, result = run(source)
+    assert result["committed"] is True and "placeholder" not in json.dumps(result.get("behaviour")), result
+    text = root.read_text(encoding="utf-8")
+    assert "f(Mode.Time) * 100 + f(Mode.Distance) * 10 + f(Mode.Time)" in text, text
+    assert compile_and_run(process, "enum-review-values", root) == (232 % 256)
+
+    # B2b: `01` is the same value as `1`.
+    root, result = run(K2.replace("{ 2 }", "{ 01 }") + "fn main() -> i32 { if MODE_A() == MODE_B() { 1 } else { 0 } }\n")
+    assert result.get("refused") == "not-a-family" and "same value" in result["message"], result
+
+    # B3: a literal the program tests for is not a placeholder candidate.
+    for test in ["m == 0", "m != 0"]:
+        source = K3 + "fn f(m: u64) -> i32 {{ if {} {{ 1 }} else if m == MODE_COST() {{ 2 }} else {{ 3 }} }}\nfn main() -> i32 {{ f(MODE_COST()) }}\n".format(test)
+        root, result = run(source, {"placeholder": "Cost"})
+        assert result.get("refused") == "needs-decision" and "placeholder:" not in result["message"], result
+        assert any("tells that value apart" in row[3] for row in decision_rows(result)), result
+
+    # Each needs-decision reason, as its own site.
+    refused_for(K3 + "fn main() -> i32 { let m = MODE_TIME(); if m < MODE_DISTANCE() { 1 } else { 0 } }\n", "ordered with `<`")
+    refused_for(K3 + "fn main() -> i32 { let m: i32 = @intCast(MODE_TIME()); m }\n", "passed to an intrinsic")
+    refused_for(K3 + CHAIN3 + "fn main() -> i32 { let x: u64 = 1; f(x + 1) }\n", "cannot trace where it comes from")
+    rows = refused_for('const lib = @import("lib.rue");\nconst a = @import("a.rue");\n\nfn main() -> i32 { a.show(lib.MODE_A()) }\n',
+                       "does not import", files={"lib.rue": "pub " + K2.replace("\nfn", "\npub fn"), "a.rue": "pub fn show(k: u64) -> i32 { 1 }\n"})
+
+    # A chain testing every constant drops its final else; one with no else
+    # gets an empty `_` arm.
+    source = K2 + "fn f(m: u64) -> i32 { if m == MODE_A() { 1 } else if m == MODE_B() { 2 } else { 3 } }\nfn main() -> i32 { f(MODE_B()) }\n"
+    root, result = run(source)
+    text = root.read_text(encoding="utf-8")
+    assert "Mode.B => { 2 }," in text and "_ =>" not in text and "{ 3 }" not in text, text
+    assert any("final else" in note and "dropped" in note for note in result["behaviour"]), result
+    assert compile_and_run(process, "enum-review-drop", root) == 2
+    source = K3 + "fn f(m: u64) -> i32 {\n    let mut x = 0;\n    if m == MODE_COST() { x = 1; } else if m == MODE_TIME() { x = 2; }\n    x\n}\nfn main() -> i32 { f(MODE_TIME()) + f(MODE_DISTANCE()) }\n"
+    root, result = run(source)
+    text = root.read_text(encoding="utf-8")
+    assert "        _ => {}," in text and any("without an else" in note for note in result["behaviour"]), text
+    assert compile_and_run(process, "enum-review-open", root) == 2
+
+    # The placeholder note names twenty sites, then a count.
+    source = K3 + "struct S { kind: u64 }\nfn main() -> i32 {\n" + "".join("    let s{0} = S {{ kind: 0 }};\n".format(i) for i in range(22)) + "    let t = S { kind: MODE_TIME() };\n    if t.kind == MODE_TIME() { 1 } else { 0 }\n}\n"
+    root, result = run(source, {"placeholder": "Distance"})
+    note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
+    assert note.count("(was 0)") == 20 and "and 2 more" in note, note
+
+    # A constant used other than by a call.
+    source = K2 + "fn call(f: fn() -> u64) -> u64 { f() }\nfn main() -> i32 { let v = call(MODE_A); if v == MODE_B() { 1 } else { 0 } }\n"
+    root, result = run(source)
+    assert result.get("refused") == "not-a-call", result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -2019,6 +2107,7 @@ def program_tool_tests():
         change_signature_tests(process, directory)
         change_signature_behaviour_tests(process, directory)
         introduce_enum_tests(process, directory)
+        introduce_enum_review_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)

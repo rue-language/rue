@@ -42,6 +42,9 @@ enum Leaf {
         file: u32,
         start: u32,
         end: u32,
+        /// Compared with family values rather than stored in a slot: the
+        /// program tells this value apart from the constants.
+        tested: bool,
     },
     Unknown {
         file: u32,
@@ -237,11 +240,10 @@ impl<'a> Walker<'a> {
                 None => unknown(),
             },
             SyntaxKind::Literal => {
-                let text = node.to_text();
-                let text = text.trim();
-                if text.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if let Some(value) = integer_value(node) {
                     vec![Leaf::Literal {
-                        value: text.replace('_', ""),
+                        tested: false,
+                        value: value.to_string(),
                         file,
                         start: range.start,
                         end: range.end,
@@ -316,15 +318,25 @@ fn common_prefix(names: &[&str]) -> String {
     }
 }
 
+/// The value of an integer literal, as the lexer parsed it: any base,
+/// underscores and leading zeros give the same number for the same value.
+fn integer_value(node: SyntaxNode<'_>) -> Option<u64> {
+    if node.kind() != SyntaxKind::Literal {
+        return None;
+    }
+    let mut tokens = node.tokens();
+    match (tokens.next().map(|token| token.kind()), tokens.next()) {
+        (Some(rue_lexer::TokenKind::Int(value)), None) => Some(value),
+        _ => None,
+    }
+}
+
 fn integer_body(node: SyntaxNode<'_>) -> Option<String> {
     let block = child_nodes(node).find(|child| child.kind() == SyntaxKind::Block)?;
     if child_nodes(block).count() != 1 {
         return None;
     }
-    let tail = block_tail(block)?;
-    (tail.kind() == SyntaxKind::Literal)
-        .then(|| tail.to_text().trim().replace('_', ""))
-        .filter(|text| text.chars().all(|c| c.is_ascii_digit()))
+    integer_value(block_tail(block)?).map(|value| value.to_string())
 }
 
 /// The binding through which `file` names the module in `target`, read from
@@ -363,6 +375,44 @@ fn slot_type<'t>(tree: &'t SyntaxTree, slot: Slot) -> Option<SyntaxNode<'t>> {
             child_nodes(holder).find(|child| child.kind() == SyntaxKind::Type)
         }
     }
+}
+
+/// A parameter, `let` or pattern binding named `name` in the function
+/// around `offset`: its name token's start.
+fn shadowing_binding(tree: &SyntaxTree, offset: u32, name: &str) -> Option<(u32, String)> {
+    let function = enclosing_function(tree.token_at_offset(offset)?.parent())?;
+    descendants(function)
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::Param | SyntaxKind::LetPattern | SyntaxKind::Pattern
+            )
+        })
+        .flat_map(|node| {
+            let tokens = node.tokens().collect::<Vec<_>>();
+            if node.kind() == SyntaxKind::Param {
+                return tokens
+                    .into_iter()
+                    .filter(is_ident)
+                    .take(1)
+                    .collect::<Vec<_>>();
+            }
+            // In a pattern, a path segment (`Shape.Rect`) names a variant;
+            // only a name with no `.` beside it binds.
+            let dot = |index: Option<usize>| {
+                index
+                    .and_then(|index| tokens.get(index))
+                    .is_some_and(|token| token.kind() == rue_lexer::TokenKind::Dot)
+            };
+            (0..tokens.len())
+                .filter(|index| is_ident(&tokens[*index]))
+                .filter(|index| !dot(index.checked_sub(1)) && !dot(Some(index + 1)))
+                .map(|index| tokens[index])
+                .collect()
+        })
+        .find(|token| token.text() == name)
+        .map(|token| (token.text_range().start, name.to_owned()))
 }
 
 /// Every node of a tree, parents before children.
@@ -933,6 +983,22 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     {
                         let leaves = child_nodes(node)
                             .flat_map(|side| walker.leaves(file, side))
+                            .map(|leaf| match leaf {
+                                Leaf::Literal {
+                                    value,
+                                    file,
+                                    start,
+                                    end,
+                                    ..
+                                } => Leaf::Literal {
+                                    value,
+                                    file,
+                                    start,
+                                    end,
+                                    tested: true,
+                                },
+                                other => other,
+                            })
                             .collect::<Vec<_>>();
                         flow.join(&leaves);
                     }
@@ -979,6 +1045,8 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut literal_matches = 0usize;
         let mut placeholder_sites = Vec::new();
+        // Inserted references: a variant path (its index) or a type.
+        let mut inserted: HashMap<(u32, u32, u32), Option<usize>> = HashMap::new();
         let mut unmatched_literals = 0usize;
         let family_slots = flow
             .index
@@ -1046,6 +1114,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 Some(ty) if ty.to_text().trim() == primitive => {
                     if let Some(spelled) = spelling(file, &mut decisions, (start, end)) {
                         let range = ty.text_range();
+                        inserted.insert((file, range.start, range.end), None);
                         edits.entry(file).or_default().push(TextEdit {
                             start: range.start,
                             end: range.end,
@@ -1075,11 +1144,23 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     file,
                     start,
                     end,
+                    tested,
                 } => {
                     let variant = match constants.iter().find(|constant| constant.value == value) {
                         Some(constant) => {
                             literal_matches += 1;
                             Some(constant.variant.clone())
+                        }
+                        // A value the program tests for is one it tells
+                        // apart from every constant: no variant stands for it.
+                        None if tested => {
+                            decisions.push(Decision {
+                                file,
+                                start,
+                                end,
+                                reason: format!("the program compares family values with {value}, which is none of the constants' values, so it tells that value apart from every variant; add a constant function returning {value} to the family first (placeholder applies only to stored or passed literals)"),
+                            });
+                            None
                         }
                         None => match &placeholder_variant {
                             Some(variant) => {
@@ -1101,6 +1182,10 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     if let Some(variant) = variant
                         && let Some(spelled) = spelling(file, &mut decisions, (start, end))
                     {
+                        let index = constants
+                            .iter()
+                            .position(|constant| constant.variant == variant);
+                        inserted.insert((file, start, end), index);
                         edits.entry(file).or_default().push(TextEdit {
                             start,
                             end,
@@ -1161,6 +1246,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     let name = name_before(node, is_arg_list).expect("a callee");
                     let qualifier = &info.text()[range.start as usize..name.0 as usize];
                     let text = format!("{qualifier}{enum_name}.{}", constants[*index].variant);
+                    inserted.insert((file, range.start, range.end), Some(*index));
                     edits.entry(file).or_default().push(TextEdit {
                         start: range.start,
                         end: range.end,
@@ -1338,6 +1424,81 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             }
         }
 
+        // Every inserted reference must name the new enum. A same-named
+        // binding in the enclosing function would capture it: refuse such a
+        // site up front, and have the check confirm each inserted reference
+        // resolves to the enum in the edited program.
+        let mut shadowed = Vec::new();
+        for (file, list) in &edits {
+            let Some(info) = analysis.file(*file) else {
+                continue;
+            };
+            let Some(tree) = info.tree() else { continue };
+            for edit in list {
+                if edit.text.is_empty() || !edit.text.contains(enum_name.as_str()) {
+                    continue;
+                }
+                // The name the inserted path starts with: the enum's own in
+                // its module, else the module binding.
+                let head = if *file == home {
+                    enum_name.clone()
+                } else {
+                    match import_binding(analysis, *file, &home_info.physical) {
+                        Some(binding) => binding,
+                        None => continue,
+                    }
+                };
+                if let Some((start, name)) = shadowing_binding(tree, edit.start, &head) {
+                    let (line, column) = info.line_col(start);
+                    shadowed.push(
+                        json!({"path": info.path, "line": line, "column": column, "binding": name}),
+                    );
+                }
+            }
+        }
+        if !shadowed.is_empty() {
+            shadowed.sort_by_key(|site| site.to_string());
+            shadowed.dedup();
+            return Err(Refusal::new(
+                "name-taken",
+                format!("a local, parameter or binding named like the inserted `{enum_name}` path is in scope where the tool would write it, and would capture it; rename it first or choose another name"),
+            )
+            .with(json!({"count": shadowed.len(), "sites": shadowed.into_iter().take(20).collect::<Vec<_>>()})));
+        }
+        let enum_id = ResolvedDefinitionId {
+            module: home_module.clone(),
+            kind: "enum",
+            owner: None,
+            name: Arc::from(enum_name.as_str()),
+        };
+        let mut probes = Vec::new();
+        for (file, list) in &edits {
+            for edit in list {
+                let Some(expected) = inserted.get(&(*file, edit.start, edit.end)) else {
+                    continue;
+                };
+                let (target, required) = match expected {
+                    Some(index) => (
+                        ResolvedUseTarget::Variant {
+                            owner: enum_id.clone(),
+                            index: *index as u32,
+                        },
+                        true,
+                    ),
+                    // A written type's resolution is recorded only for
+                    // analysed declarations.
+                    None => (ResolvedUseTarget::Definition(enum_id.clone()), false),
+                };
+                probes.push(crate::edits::Probe {
+                    file: *file,
+                    edit_start: edit.start,
+                    offset: 0,
+                    len: edit.text.len() as u32,
+                    label: edit.text.clone(),
+                    expect: Some(crate::edits::Expectation { target, required }),
+                });
+            }
+        }
         let changes = edits
             .into_iter()
             .filter(|(_, list)| !list.is_empty())
@@ -1351,7 +1512,8 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 )
             })
             .collect::<Vec<_>>();
-        let options = crate::edits::ApplyOptions::from_arguments(arguments, false);
+        let mut options = crate::edits::ApplyOptions::from_arguments(arguments, false);
+        options.probes = probes;
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
 
         let mut behaviour = Vec::new();
@@ -1367,10 +1529,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             let mut named = placeholder_sites
                 .iter()
                 .take(NAMED)
-                .filter_map(|(file, start, _, value)| {
+                .filter_map(|(file, start, end, _)| {
                     analysis.file(*file).map(|info| {
                         let (line, column) = info.line_col(*start);
-                        format!("{}:{line}:{column} (was {value})", info.path)
+                        let written = &info.text()[*start as usize..*end as usize];
+                        format!("{}:{line}:{column} (was {written})", info.path)
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1379,7 +1542,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 named.push_str(&format!(" and {} more", placeholder_sites.len() - NAMED));
             }
             behaviour.push(format!(
-                "placeholder: {} literals that equal no constant became {variant}: {named}. Such a value used to match none of the constants; it now takes {variant}'s paths (its match arm, and == tests against {variant} are true)",
+                "placeholder: {} stored or passed literals that equal no constant became {variant}: {named}. Where code later tests such a value, it now takes {variant}'s paths (its match arm; == {variant} is true) instead of matching none of the constants",
                 placeholder_sites.len()
             ));
         }
@@ -1428,7 +1591,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             );
             result["unanalysed"] = json!({"count": count, "sites": sites});
         }
-        for (key, value) in outcome {
+        for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
             result[key] = value;
         }
         result["time"] = timing.value(analysis);

@@ -2749,6 +2749,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                                     offset: prefix as u32 + offset,
                                     len: default.len() as u32,
                                     label: name.clone(),
+                                    expect: None,
                                 })
                             }
                             _ => None,

@@ -579,7 +579,16 @@ fn check_in_overlay(
     let Ok(after) = &check else {
         return Ok((new_diagnostics, Value::Null));
     };
-    let probed = probe_resolutions(analysis, after, &base, &overlay_dir, changes, probes);
+    let (probed, unexpected) =
+        probe_resolutions(analysis, after, &base, &overlay_dir, changes, probes);
+    if !unexpected.is_empty() {
+        let count = unexpected.len();
+        return Err(Refusal::new(
+            "capture",
+            format!("{count} inserted references resolve to something other than the declaration the tool added (a same-named local, parameter or binding is in scope); nothing was written"),
+        )
+        .with(json!({"count": count, "sites": unexpected.into_iter().take(20).collect::<Vec<_>>()})));
+    }
     if !preserve_resolution {
         return Ok((new_diagnostics, probed));
     }
@@ -623,6 +632,15 @@ pub(crate) struct Probe {
     pub(crate) offset: u32,
     pub(crate) len: u32,
     pub(crate) label: String,
+    /// What the inserted text must resolve to, when the tool knows: the
+    /// check refuses as `capture` when it resolves to something else.
+    pub(crate) expect: Option<Expectation>,
+}
+
+pub(crate) struct Expectation {
+    pub(crate) target: ResolvedUseTarget,
+    /// Refuse when the compiler records no resolution in the text at all.
+    pub(crate) required: bool,
 }
 
 /// For each probe label: at how many sites it was inserted, at how many its
@@ -635,10 +653,11 @@ fn probe_resolutions(
     overlay_dir: &Path,
     changes: &[FileChange],
     probes: &[Probe],
-) -> Value {
+) -> (Value, Vec<Value>) {
     if probes.is_empty() {
-        return Value::Null;
+        return (Value::Null, Vec::new());
     }
+    let mut unexpected = Vec::new();
     let relative = |physical: &Path, root: &Path| {
         let canonical = std::fs::canonicalize(physical).unwrap_or_else(|_| physical.to_path_buf());
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -671,17 +690,37 @@ fn probe_resolutions(
             .sum();
         let low = (probe.edit_start as i64 + delta) as u32 + probe.offset;
         let high = low + probe.len;
-        let targets = after
+        let found = after
             .sites
             .iter()
             .filter(|site| {
                 site.exact && site.file == *after_file && low <= site.start && site.end <= high
             })
-            .map(|site| format!("{:?}", site.target))
+            .map(|site| &site.target)
+            .collect::<Vec<_>>();
+        if let Some(expect) = &probe.expect
+            && (if found.is_empty() {
+                expect.required
+            } else {
+                !found.contains(&&expect.target)
+            })
+        {
+            let (line, column) = info.line_col(probe.edit_start);
+            unexpected.push(json!({
+                "path": info.path,
+                "line": line,
+                "column": column,
+                "inserted": probe.label,
+                "resolvesTo": found.iter().map(|target| format!("{target:?}")).collect::<Vec<_>>(),
+            }));
+        }
+        let targets = found
+            .iter()
+            .map(|target| format!("{target:?}"))
             .collect::<BTreeSet<_>>();
         grouped.entry(&probe.label).or_default().push(targets);
     }
-    Value::Object(
+    let summary = Value::Object(
         grouped
             .into_iter()
             .map(|(label, sites)| {
@@ -694,7 +733,8 @@ fn probe_resolutions(
                 )
             })
             .collect(),
-    )
+    );
+    (summary, unexpected)
 }
 
 /// `path:line:column: E0000: message` for each syntax error in `text`.
