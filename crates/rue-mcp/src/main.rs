@@ -323,14 +323,14 @@ fn dispatch(
             "tools/list" => rpc_result(id, tools_result()),
             "resources/list" => rpc_result(
                 id,
-                json!({"resources": [{"uri": PRIMER_URI, "name": "rue-for-agents", "description": "Rue for agents who know Rust, and which tool fits which job.", "mimeType": "text/markdown"}]}),
+                json!({"ttlMs": CACHE_TTL_MS, "cacheScope": "public", "resources": [{"uri": PRIMER_URI, "name": "rue-for-agents", "description": "Rue for agents who know Rust, and which tool fits which job.", "mimeType": "text/markdown"}]}),
             ),
             "resources/read" => {
                 let uri = request.pointer("/params/uri").and_then(Value::as_str);
                 if uri == Some(PRIMER_URI) {
                     rpc_result(
                         id,
-                        json!({"contents": [{"uri": PRIMER_URI, "mimeType": "text/markdown", "text": PRIMER}]}),
+                        json!({"ttlMs": CACHE_TTL_MS, "cacheScope": "public", "contents": [{"uri": PRIMER_URI, "mimeType": "text/markdown", "text": PRIMER}]}),
                     )
                 } else {
                     rpc_error(id, INVALID_PARAMS, "unknown resource uri")
