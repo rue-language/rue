@@ -2891,7 +2891,19 @@ def edit_robustness_tests():
     close(process)
 
 
+def id_reuse_test():
+    # A client may reuse an id as soon as it has read the response; the
+    # server must not still count it as in flight (RUE-2700).
+    process = server()
+    for _ in range(200):
+        send(process, request("again", "server/discover"))
+        response = receive_id(process, "again")
+        assert "result" in response, response
+    close(process)
+
+
 def main():
+    id_reuse_test()
     protocol_and_real_producer_tests()
     program_tool_tests()
     agent_surface_tests()

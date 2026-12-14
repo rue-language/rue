@@ -238,11 +238,7 @@ fn main() {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             CURRENT_REQUEST.with(|current| *current.borrow_mut() = Some(id));
             CURRENT_CONTROL.with(|current| *current.borrow_mut() = Some(Arc::clone(&control)));
-            dispatch(message, output, control, shutting_down);
-            requests
-                .lock()
-                .expect("request registry poisoned")
-                .remove(&key);
+            dispatch(message, output, &requests, &key, control, shutting_down);
         }));
     }
 
@@ -312,6 +308,8 @@ fn reap_finished(workers: &mut Vec<thread::JoinHandle<()>>) {
 fn dispatch(
     request: Value,
     output: Output,
+    requests: &Requests,
+    key: &str,
     control: Arc<RequestControl>,
     shutting_down: Arc<AtomicBool>,
 ) {
@@ -349,6 +347,7 @@ fn dispatch(
                 // A cancelled request is no longer awaited by its sender. MCP
                 // 2026-07-28 forbids any later response for that request.
                 if result.is_null() {
+                    release_request(requests, key, &control);
                     return;
                 }
                 if result.get("jsonrpc").is_some() {
@@ -360,8 +359,25 @@ fn dispatch(
             _ => rpc_error(id, METHOD_NOT_FOUND, "method not found"),
         },
     };
-    if claim_response_for_dispatch(&control) {
+    // The id is released before the response is written: a client may reuse
+    // an id as soon as it reads the response, and must not find it still in
+    // flight. Once claimed, the response can no longer be cancelled.
+    let claimed = claim_response_for_dispatch(&control);
+    release_request(requests, key, &control);
+    if claimed {
         write_response(&output, response);
+    }
+}
+
+/// Remove a request from the in-flight registry if the entry is still this
+/// request's: after the release, a new request may already reuse the id.
+fn release_request(requests: &Requests, key: &str, control: &Arc<RequestControl>) {
+    let mut active = requests.lock().expect("request registry poisoned");
+    if active
+        .get(key)
+        .is_some_and(|entry| Arc::ptr_eq(entry, control))
+    {
+        active.remove(key);
     }
 }
 
@@ -2967,5 +2983,60 @@ mod tests {
         assert!(source.contains("command.arg(\"--source-manifest\")"));
         assert!(source.contains("command.arg(\"--machine-index\")"));
         assert!(!source.contains(concat!("FilesystemCompilerHost", "::open")));
+    }
+
+    /// The id must be out of the in-flight registry before the response's
+    /// first byte reaches the client, which may reuse the id at once
+    /// (RUE-2700).
+    #[test]
+    fn a_request_id_is_released_before_its_response_is_written() {
+        struct Probe {
+            requests: Requests,
+            in_flight_at_write: Arc<Mutex<Option<bool>>>,
+        }
+        impl Write for Probe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let mut seen = self.in_flight_at_write.lock().unwrap();
+                if seen.is_none() {
+                    let active = self.requests.lock().unwrap();
+                    *seen = Some(active.contains_key("7"));
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let requests: Requests = Arc::new(Mutex::new(HashMap::new()));
+        let in_flight_at_write = Arc::new(Mutex::new(None));
+        let output: Output = Arc::new(Mutex::new(Box::new(Probe {
+            requests: Arc::clone(&requests),
+            in_flight_at_write: Arc::clone(&in_flight_at_write),
+        })));
+        let request_control = Arc::new(control());
+        let key = id_key(&json!(7));
+        requests
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::clone(&request_control));
+        dispatch(
+            request("server/discover", json!({})),
+            output,
+            &requests,
+            &key,
+            request_control,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(*in_flight_at_write.lock().unwrap(), Some(false));
+        assert!(requests.lock().unwrap().is_empty());
+
+        // A reuse that arrived after the release keeps its own entry.
+        let reused = Arc::new(control());
+        requests
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::clone(&reused));
+        release_request(&requests, &key, &Arc::new(control()));
+        assert!(requests.lock().unwrap().contains_key(&key));
     }
 }
