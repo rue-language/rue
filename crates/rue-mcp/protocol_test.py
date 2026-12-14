@@ -2782,8 +2782,10 @@ def edit_robustness_tests():
         for tool, arguments in [("outline", {"root": str(root), "nope": 1}), ("show", {"root": str(root), "handles": ["main"], "nope": 1}),
                                 ("edit", {"root": str(root), "ops": fix, "nope": 1}),
                                 ("edit", {"root": str(root), "ops": [{"op": "delete", "handle": "main", "nope": 1}]})]:
-            send(process, tool_call("strict", tool, arguments))
-            assert_rpc_error(receive_id(process, "strict"), -32602)
+            # A fresh id per call: see handle_call for the id-reuse race.
+            request_id = "strict-{}".format(next(HANDLE_CALLS))
+            send(process, tool_call(request_id, tool, arguments))
+            assert_rpc_error(receive_id(process, request_id), -32602)
         # A module filter must name a file of the program, whole components only.
         for module in ["a.rue", "ain.rue"]:
             result, _ = handle_call(process, "outline", {"root": str(root), "module": module})
