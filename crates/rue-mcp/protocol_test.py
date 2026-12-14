@@ -2630,6 +2630,19 @@ def edit_robustness_tests():
     process = server()
     commit = {"commit": True, "allowUnreached": True}
 
+    # A rewrite dry run's cached check must not let an edit of the same text
+    # past the unreached gate.
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        original = "fn main() -> i32 { 0 }\n\nfn spare() -> i32 { 1 }\n"
+        root.write_text(original, encoding="utf-8")
+        handle_call(process, "rewrite", {"root": str(root), "rules": [
+            {"pattern": "{ 1 }", "template": "{ nothing(true) }"}]})
+        result, _ = handle_call(process, "edit", {"root": str(root), "commit": True, "ops": [
+            {"op": "replace-body", "handle": "spare", "body": "{ nothing(true) }"}]})
+        assert result.get("refused") == "unreached", result
+        assert root.read_text(encoding="utf-8") == original
+
     # A snippet ending in a line comment must not swallow code after it.
     two = "const A: i32 = 1; const B: i32 = 2;\n\nfn main() -> i32 {\n    A\n}\n"
     result, text = edit_case(process, {"main.rue": two}, [
