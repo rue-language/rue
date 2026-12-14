@@ -178,6 +178,74 @@ fn map_offset(edits: &[TextEdit], offset: u32) -> Mapped {
     Mapped::At((offset as i64 + delta) as u32)
 }
 
+/// The top-level comma-separated elements of a list's text, as trimmed
+/// byte ranges. Brackets nest; string literals and line comments are opaque.
+fn list_segments(text: &str) -> Vec<(u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut segments = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let push = |from: usize, to: usize, segments: &mut Vec<(u32, u32)>| {
+        let piece = &text[from..to];
+        let leading = piece.len() - piece.trim_start().len();
+        let trimmed = piece.trim();
+        if !trimmed.is_empty() {
+            let begin = from + leading;
+            segments.push((begin as u32, (begin + trimmed.len()) as u32));
+        }
+    };
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b',' if depth == 0 => {
+                push(start, index, &mut segments);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    push(start, text.len(), &mut segments);
+    segments
+}
+
+/// Where a list rewrite moved the token at `relative` (an offset into the
+/// original text): the same offset inside the new list's element with the
+/// identical text, matching repeated elements in order. `None` when the
+/// element was dropped or altered.
+fn moved_offset(original: &str, new: &str, relative: u32) -> Option<u32> {
+    let old_segments = list_segments(original);
+    let new_segments = list_segments(new);
+    let text =
+        |source: &str, (start, end): (u32, u32)| source[start as usize..end as usize].to_owned();
+    let position = old_segments
+        .iter()
+        .position(|&(start, end)| start <= relative && relative < end)?;
+    let element = text(original, old_segments[position]);
+    let rank = old_segments[..position]
+        .iter()
+        .filter(|&&segment| text(original, segment) == element)
+        .count();
+    let &(new_start, _) = new_segments
+        .iter()
+        .filter(|&&segment| text(new, segment) == element)
+        .nth(rank)?;
+    Some(new_start + (relative - old_segments[position].0))
+}
+
 fn is_identifier(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -236,8 +304,14 @@ fn resolution_change(
             Mapped::Inside(start, index) => {
                 let edit = &edits[index];
                 let original = info.text().get(edit.start as usize..edit.end as usize)?;
-                (edit.start == offset && is_identifier(original) && is_identifier(&edit.text))
-                    .then_some((after_file, start))
+                if is_identifier(original) && is_identifier(&edit.text) {
+                    // A renamed token: one name replaced by one name.
+                    return (edit.start == offset).then_some((after_file, start));
+                }
+                // A rewritten list keeps each element's text: follow the
+                // token's element to where the edit moved it.
+                moved_offset(original, &edit.text, offset - edit.start)
+                    .map(|relative| (after_file, start + relative))
             }
         }
     };
@@ -521,10 +595,18 @@ fn unknowable_tokens(
                     || range.start < low
                     || range.end > high
                     || known.contains(&(file, range.start))
+                    // A renamed token is replaced; a token inside a rewritten
+                    // list (a moved argument) is preserved and still checked.
                     || edited.get(&file).is_some_and(|edits| {
-                        edits
-                            .iter()
-                            .any(|edit| edit.start <= range.start && range.end <= edit.end)
+                        edits.iter().any(|edit| {
+                            edit.start <= range.start
+                                && range.end <= edit.end
+                                && is_identifier(&edit.text)
+                                && info
+                                    .text()
+                                    .get(edit.start as usize..edit.end as usize)
+                                    .is_some_and(is_identifier)
+                        })
                     })
                 {
                     continue;
