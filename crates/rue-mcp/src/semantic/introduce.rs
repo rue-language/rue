@@ -13,6 +13,9 @@
 
 use super::*;
 
+mod newtype;
+pub(crate) use newtype::introduce_newtype_tool;
+
 /// One constant of the family: a function whose body is an integer literal.
 struct Constant {
     id: ResolvedDefinitionId,
@@ -67,6 +70,9 @@ struct Flow {
     index: HashMap<Slot, usize>,
     /// Literals and untraced values that flow into a slot's group.
     inflow: Vec<(usize, Leaf)>,
+    /// Each joined flow: the value expression's file and range, and the
+    /// slot it flows into, for a caller that follows direction.
+    flows: Vec<(u32, std::ops::Range<u32>, Slot)>,
 }
 
 /// The node every constant's value starts from.
@@ -146,12 +152,55 @@ impl Flow {
 struct Walker<'a> {
     analysis: &'a Analysis,
     /// Sites by name token: (file, start).
-    sites: HashMap<(u32, u32), &'a Site>,
+    /// Several sites can share a token: a field read on a call result is
+    /// narrowed to the call's name.
+    sites: HashMap<(u32, u32), Vec<&'a Site>>,
     /// Declaration name token of each declaration, field and parameter.
     decls: HashMap<&'a ResolvedUseTarget, (u32, u32)>,
     constants: &'a [Constant],
     /// Slots the flow must not join: a value in one is a boundary.
     blocked: Option<&'a dyn Fn(Slot) -> bool>,
+    /// Field reads whose name the narrowing could not isolate (on a call
+    /// result, `mk().a.id`), by the whole expression's range.
+    wide_fields: HashMap<(u32, u32, u32), &'a Site>,
+}
+
+/// Sites narrowed to their name token, by token.
+fn exact_sites(analysis: &Analysis) -> HashMap<(u32, u32), Vec<&Site>> {
+    let mut sites: HashMap<(u32, u32), Vec<&Site>> = HashMap::new();
+    for site in analysis.sites.iter().filter(|site| site.exact) {
+        sites.entry((site.file, site.start)).or_default().push(site);
+    }
+    sites
+}
+
+/// Sites of field reads and calls that were not narrowed to their name
+/// token.
+/// A range two such reads share (`a` and `id` of `mk().a.id`) is left out:
+/// which field it reads is ambiguous.
+fn wide_field_sites(analysis: &Analysis) -> HashMap<(u32, u32, u32), &Site> {
+    let mut sites: HashMap<(u32, u32, u32), Option<&Site>> = HashMap::new();
+    for site in analysis.sites.iter().filter(|site| {
+        !site.exact
+            && match &site.target {
+                ResolvedUseTarget::Field { .. } => true,
+                ResolvedUseTarget::Definition(_) => site.role == "call",
+                _ => false,
+            }
+    }) {
+        sites
+            .entry((site.file, site.start, site.end))
+            .and_modify(|known| {
+                if known.is_some_and(|known| known.target != site.target) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(site));
+    }
+    sites
+        .into_iter()
+        .filter_map(|(key, site)| Some((key, site?)))
+        .collect()
 }
 
 impl<'a> Walker<'a> {
@@ -159,8 +208,83 @@ impl<'a> Walker<'a> {
         self.blocked.is_none_or(|blocked| !blocked(slot))
     }
 
-    fn site(&self, file: u32, token: (u32, u32)) -> Option<&'a Site> {
-        self.sites.get(&(file, token.0)).copied()
+    fn site_where(
+        &self,
+        file: u32,
+        start: u32,
+        wanted: impl Fn(&Site) -> bool,
+    ) -> Option<&'a Site> {
+        self.sites
+            .get(&(file, start))?
+            .iter()
+            .copied()
+            .find(|site| wanted(site))
+    }
+
+    /// The slot whose written type gives `node`'s type, blocked or not:
+    /// a local or parameter, a field, or a call's result.
+    fn written_slot(&self, file: u32, node: SyntaxNode<'_>) -> Option<Slot> {
+        let target = self.written_target(file, node)?;
+        let (decl_file, start) = *self.decls.get(&target)?;
+        Some(match target {
+            ResolvedUseTarget::Definition(_) => Slot::Ret(decl_file, start),
+            _ => Slot::Decl(decl_file, start),
+        })
+    }
+
+    /// The struct a field's or a function result's written type names, as
+    /// the compiler resolved it.
+    fn resolved_struct(&self, target: &ResolvedUseTarget) -> Option<ResolvedDefinitionId> {
+        use rue_compiler::unstable::{ResolvedTypeShape, ResolvedTypeSlot};
+        let (owner, wanted) = match target {
+            ResolvedUseTarget::Field { owner, index } => (owner, ResolvedTypeSlot::Field(*index)),
+            ResolvedUseTarget::Definition(id) => (id, ResolvedTypeSlot::Result),
+            _ => return None,
+        };
+        let declaration = self
+            .analysis
+            .resolved
+            .declarations
+            .iter()
+            .find(|declaration| declaration.id == *owner)?;
+        declaration
+            .types
+            .iter()
+            .find_map(|(slot, shape)| match shape {
+                ResolvedTypeShape::Named(id) if *slot == wanted && id.kind == "struct" => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+    }
+
+    fn written_target(&self, file: u32, node: SyntaxNode<'_>) -> Option<ResolvedUseTarget> {
+        Some(match node.kind() {
+            SyntaxKind::Paren => return self.written_target(file, child_nodes(node).next()?),
+            SyntaxKind::Path => self
+                .site_where(file, last_ident(node)?.0, |site| {
+                    matches!(
+                        site.target,
+                        ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }
+                    )
+                })?
+                .target
+                .clone(),
+            SyntaxKind::FieldAccess => {
+                let token = direct_tokens(node).filter(is_ident).last()?;
+                self.field_site(file, token.text_range().start)?
+                    .target
+                    .clone()
+            }
+            SyntaxKind::Call | SyntaxKind::MethodCall => self.callee(file, node)?.clone(),
+            _ => return None,
+        })
+    }
+
+    fn field_site(&self, file: u32, start: u32) -> Option<&'a Site> {
+        self.site_where(file, start, |site| {
+            matches!(site.target, ResolvedUseTarget::Field { .. })
+        })
     }
 
     fn slot_of_target(&self, target: &ResolvedUseTarget) -> Option<Slot> {
@@ -183,7 +307,15 @@ impl<'a> Walker<'a> {
     /// The function a call node calls, when the compiler resolved it.
     fn callee(&self, file: u32, node: SyntaxNode<'_>) -> Option<&'a ResolvedUseTarget> {
         let name = name_before(node, is_arg_list)?;
-        let site = self.site(file, name)?;
+        let range = node.text_range();
+        let site = self
+            .site_where(file, name.0, |site| site.role == "call")
+            .or_else(|| {
+                self.wide_fields
+                    .get(&(file, range.start, range.end))
+                    .copied()
+                    .filter(|site| site.role == "call")
+            })?;
         matches!(&site.target, ResolvedUseTarget::Definition(id) if matches!(id.kind, "function" | "method" | "associated-function"))
             .then_some(&site.target)
     }
@@ -215,7 +347,13 @@ impl<'a> Walker<'a> {
                 let Some(token) = last_ident(node) else {
                     return unknown();
                 };
-                match self.site(file, token).map(|site| &site.target) {
+                let local = self.site_where(file, token.0, |site| {
+                    matches!(
+                        site.target,
+                        ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }
+                    )
+                });
+                match local.map(|site| &site.target) {
                     Some(
                         target
                         @ (ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }),
@@ -230,12 +368,73 @@ impl<'a> Walker<'a> {
                     return unknown();
                 };
                 let token = (token.text_range().start, token.text_range().end);
-                match self.site(file, token).map(|site| &site.target) {
-                    Some(target @ ResolvedUseTarget::Field { .. }) => self
+                // A read whose name the narrowing missed sits at the start
+                // of its expression (`mk().a` at `mk`), or keeps its range.
+                let site = self
+                    .field_site(file, token.0)
+                    .or_else(|| {
+                        let name =
+                            &self.analysis.file(file)?.text()[token.0 as usize..token.1 as usize];
+                        self.site_where(file, range.start, |site| {
+                            site.role == "read"
+                                && matches!(site.target, ResolvedUseTarget::Field { .. })
+                                && member_name(&site.target, self.analysis).as_deref() == Some(name)
+                        })
+                    })
+                    .or_else(|| {
+                        self.wide_fields
+                            .get(&(file, range.start, range.end))
+                            .copied()
+                    });
+                if let Some(target @ ResolvedUseTarget::Field { .. }) =
+                    site.map(|site| &site.target)
+                {
+                    return self
                         .slot_of_target(target)
-                        .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)]),
-                    _ => unknown(),
+                        .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)]);
                 }
+                // A read the compiler records no use for (on a temporary,
+                // `mk().a.id`): the field of that name of the struct the
+                // base's slot is written as, as the compiler resolved that
+                // type; by its written name only when one struct has it.
+                let name = self
+                    .analysis
+                    .file(file)
+                    .map(|info| info.text()[token.0 as usize..token.1 as usize].to_owned())
+                    .unwrap_or_default();
+                let base = child_nodes(node).next();
+                let resolved = base
+                    .and_then(|base| self.written_target(file, base))
+                    .and_then(|target| self.resolved_struct(&target))
+                    .and_then(|owner| {
+                        self.decls.keys().copied().find(|target| {
+                            matches!(target, ResolvedUseTarget::Field { owner: id, .. } if *id == owner)
+                                && member_name(target, self.analysis).as_deref() == Some(name.as_str())
+                        })
+                    });
+                if let Some(target) = resolved {
+                    return self
+                        .slot_of_target(target)
+                        .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)]);
+                }
+                base.and_then(|base| self.written_slot(file, base))
+                    .and_then(|slot| {
+                        let (Slot::Decl(base_file, _) | Slot::Ret(base_file, _)) = slot;
+                        let tree = self.analysis.file(base_file)?.tree()?;
+                        let written = slot_type(tree, slot)?.to_text();
+                        let owner = written.trim().rsplit('.').next()?.to_owned();
+                        let name = &self.analysis.file(file)?.text()
+                            [token.0 as usize..token.1 as usize];
+                        let mut fields = self.decls.keys().filter(|target| {
+                            matches!(target, ResolvedUseTarget::Field { owner: id, .. } if *id.name == *owner)
+                                && member_name(target, self.analysis).as_deref() == Some(name)
+                        });
+                        let target = fields.next()?;
+                        // Two structs of that name: not this tool's guess.
+                        fields.next().is_none().then_some(*target)
+                    })
+                    .and_then(|target| self.slot_of_target(target))
+                    .map_or_else(unknown, |slot| vec![Leaf::Slot(slot)])
             }
             SyntaxKind::Call | SyntaxKind::MethodCall => match self.callee(file, node) {
                 Some(target) => match self.seed(target) {
@@ -358,7 +557,12 @@ fn import_binding(analysis: &Analysis, file: u32, target: &Path) -> Option<Strin
         .find_map(|item| {
             let text = item.to_text();
             let (_, rest) = text.split_once("@import(\"")?;
-            let (path, _) = rest.split_once('"')?;
+            let (path, after) = rest.split_once('"')?;
+            // Only a binding of the whole module, not of an item in it
+            // (`const U = @import("m.rue").U;`).
+            if after.trim_start_matches(')').trim() != ";" {
+                return None;
+            }
             let resolved = std::fs::canonicalize(directory.join(path)).ok()?;
             (resolved == wanted)
                 .then(|| first_ident(item))
@@ -1056,12 +1260,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         // --- Value flow --------------------------------------------------
         let walker = Walker {
             analysis,
-            sites: analysis
-                .sites
-                .iter()
-                .filter(|site| site.exact)
-                .map(|site| ((site.file, site.start), site))
-                .collect(),
+            sites: exact_sites(analysis),
             decls: analysis
                 .declaration_names
                 .iter()
@@ -1069,6 +1268,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 .collect(),
             constants: &constants,
             blocked: None,
+            wide_fields: wide_field_sites(analysis),
         };
         let mut flow = Flow::new();
         let files = analysis
@@ -1085,6 +1285,9 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         // Inserted references: a variant path (its index) or a type.
         let mut inserted: HashMap<(u32, u32, u32), Option<usize>> = HashMap::new();
         let mut unmatched_literals = 0usize;
+        // The family slot each numeric-use site reads, to find the slots
+        // that explain a flood of sites.
+        let mut decision_slots: Vec<((u32, u32), Slot)> = Vec::new();
         let mut merged_sites: Vec<(u32, u32, u32, String)> = Vec::new();
         let family_slots = flow
             .index
@@ -1190,10 +1393,19 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             _ => None,
         };
         let mut new_variant_sites = 0usize;
+        let node_slots = flow
+            .index
+            .iter()
+            .map(|(slot, node)| (*node, *slot))
+            .collect::<HashMap<_, _>>();
         for (node, leaf) in inflow {
             if flow.find(node) != family {
                 continue;
             }
+            // A site a literal or untraced value causes goes with the slot
+            // it flows into.
+            let before = decisions.len();
+            let into = node_slots.get(&node).copied();
             match leaf {
                 Leaf::Literal {
                     value,
@@ -1241,7 +1453,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                                 file,
                                 start,
                                 end,
-                                reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name, or an existing variant to merge it into"),
+                                reason: format!("the literal {value} flows into the family but is none of the constants' values; pass placeholder: a new variant name (keeps behaviour), or an existing variant to merge it into (a behaviour change the tool does not check)"),
                             });
                             None
                         }
@@ -1274,6 +1486,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     });
                 }
                 _ => {}
+            }
+            if decisions.len() > before
+                && let (Some(slot), Some(last)) = (into, decisions.last())
+            {
+                decision_slots.push(((last.file, last.start), slot));
             }
         }
         // Every family value must be used where an enum value works, and
@@ -1351,7 +1568,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     }
                     SyntaxKind::FieldInit => {
                         let field = first_ident(parent)
-                            .and_then(|name| walker.site(file, name))
+                            .and_then(|name| walker.field_site(file, name.0))
                             .and_then(|site| walker.slot_of_target(&site.target));
                         (!field.is_some_and(|slot| family_slots.contains(&slot))).then(|| {
                             "initializes a field the tool cannot follow (for example of a struct built by a type function)".to_owned()
@@ -1369,6 +1586,9 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     consumer(node).and_then(|(parent, child)| numeric_use(parent, child))
                 }) {
                     let range = node.text_range();
+                    if let [Leaf::Slot(slot)] = leaves.as_slice() {
+                        decision_slots.push(((file, range.start), *slot));
+                    }
                     decisions.push(Decision {
                         file,
                         start: range.start,
@@ -1412,7 +1632,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             // Say exactly what the next call needs.
             let message = match (unmatched_literals, others) {
                 (literals, 0) => format!(
-                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Choose: (1) placeholder: \"<NewName>\" (none of {variants}) adds a variant and keeps behaviour; (2) placeholder: \"<ExistingVariant>\" merges the value into that variant, a behaviour change; (3) or edit those literals to the intended constant and call again"
+                    "{literals} integer literals flow into the family but equal no constant (placeholder defaults); nothing was changed. Choose: (1) placeholder: \"<NewName>\" (none of {variants}) adds a variant and keeps behaviour; (2) placeholder: \"<ExistingVariant>\" merges the value into that variant, a behaviour change the tool does not check; (3) edit those literals to the intended constant and call again"
                 ),
                 (0, others) => format!(
                     "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; nothing was changed. Change those sites first"
@@ -1421,6 +1641,85 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                     "{others} sites use the constants' values as numbers or feed other values into them, and Rue has no enum-integer conversion; change those first. {literals} integer literals equal no constant: pass placeholder: \"<NewName>\", a name that is none of {variants}, for a new variant (or an existing variant to merge into, a behaviour change). Nothing was changed"
                 ),
             };
+            // When one shared slot explains most sites, name it instead of
+            // listing the flood.
+            let mixed = if count > MIXED_THRESHOLD {
+                mixed_slots(
+                    &walker,
+                    &files,
+                    &family_slots,
+                    &decision_slots,
+                    &flow.flows,
+                    &constants,
+                )
+            } else {
+                Vec::new()
+            };
+            let mixed = mixed
+                .into_iter()
+                .filter(|(_, explained)| explained.len() * 10 >= count)
+                .take(3)
+                .collect::<Vec<_>>();
+            // A site can pass through several slots, so the counts need
+            // not add up.
+            let labels = mixed
+                    .iter()
+                    .map(|(slot, explained)| {
+                        let examples = explained
+                            .iter()
+                            .take(3)
+                            .filter_map(|(file, start)| {
+                                let info = analysis.file(*file)?;
+                                let (line, column) = info.line_col(*start);
+                                Some(format!("{}:{line}:{column}", info.path))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "{}: holds the constants' values and also other values; {} of the sites go through it, some perhaps also through another slot (examples: {examples})",
+                            slot_name(analysis, *slot),
+                            explained.len()
+                        )
+                    })
+                    .collect::<Vec<_>>();
+            if mixed
+                .first()
+                .is_some_and(|(_, explained)| explained.len() * 2 >= count)
+            {
+                let first = slot_name(analysis, mixed[0].0);
+                let first = first.split(" (").next().unwrap_or_default().to_owned();
+                let (sample, _, _) = grouped_decisions(analysis, &decisions, 5);
+                return Err(Refusal::new(
+                    "needs-decision",
+                    format!("`{first}` mixes these constants with other values; give the constants their own field or split the slot first. {count} sites need a decision; a sample follows; nothing was changed"),
+                )
+                .with(json!({"mixedSlots": labels, "needsDecision": sample, "count": count, "more": count.saturating_sub(5)})));
+            }
+            // A flood of numeric uses of a slot that holds only the
+            // constants is about the uses, not the slot: say which slot.
+            if count > MIXED_THRESHOLD {
+                let mut readers: BTreeMap<Slot, usize> = BTreeMap::new();
+                for (_, slot) in &decision_slots {
+                    *readers.entry(*slot).or_default() += 1;
+                }
+                if let Some((slot, reads)) = readers.into_iter().max_by_key(|(_, reads)| *reads)
+                    && reads * 2 >= count
+                {
+                    let name = slot_name(analysis, slot);
+                    let (sample, _, _) = grouped_decisions(analysis, &decisions, 5);
+                    let mut detail = json!({"needsDecision": sample, "count": count, "more": count.saturating_sub(5)});
+                    // A mixed slot that explains a smaller share is still
+                    // worth naming.
+                    if !labels.is_empty() {
+                        detail["mixedSlots"] = json!(labels);
+                    }
+                    return Err(Refusal::new(
+                        "needs-decision",
+                        format!("{count} sites use the constants' values as numbers or feed other values into them, mostly through {name} ({reads} sites), and Rue has no enum-integer conversion; change those uses first. A sample follows; nothing was changed"),
+                    )
+                    .with(detail));
+                }
+            }
             return Err(Refusal::new("needs-decision", message)
                 .with(json!({"needsDecision": sites, "count": count, "more": more})));
         }
@@ -1675,13 +1974,29 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         // First, so it cannot be missed.
         if let Some(variant) = merged_variant.as_ref().filter(|_| !merged_sites.is_empty()) {
             const NAMED: usize = 20;
+            // In source order: by path, then position.
+            merged_sites.sort_by_key(|(file, start, ..)| {
+                (analysis.file(*file).map(|info| info.path.clone()), *start)
+            });
             let values = merged_sites
                 .iter()
-                .map(|(.., value)| value.as_str())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(", ");
+                .filter_map(|(.., value)| value.parse::<u64>().ok())
+                .collect::<BTreeSet<_>>();
+            let merged = match values.len() {
+                1 => format!("the value {} is", values.first().expect("one value")),
+                _ => format!(
+                    "the values {} are",
+                    values
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            let sites = match merged_sites.len() {
+                1 => "1 site".to_owned(),
+                count => format!("{count} sites"),
+            };
             let mut named = merged_sites
                 .iter()
                 .take(NAMED)
@@ -1698,8 +2013,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 named.push_str(&format!(" and {} more", merged_sites.len() - NAMED));
             }
             behaviour.push(format!(
-                "BEHAVIOUR CHANGE (requested): the value {values} is merged into {enum_name}.{variant} at {} sites: {named}. Code can no longer tell them apart, including comparisons and equality of values that contain it; this is the same as rewriting those literals to the constant before converting. The tool does not check that the merge is harmless",
-                merged_sites.len()
+                "BEHAVIOUR CHANGE (requested): {merged} merged into {enum_name}.{variant} at {sites}: {named}. Code can no longer tell them apart, including comparisons and equality of values that contain it; this is the same as rewriting those literals to the constant before converting. The tool does not check that the merge is harmless"
             ));
         }
         if literal_matches > 0 {
@@ -1742,11 +2056,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 "{dropped_trailing} comments at the end of a removed constant's line were removed with it"
             ));
         }
-        let files_retyped = family_slots
-            .iter()
-            .map(|(Slot::Decl(file, _) | Slot::Ret(file, _))| *file)
-            .collect::<BTreeSet<_>>();
-        if !keep_constants || files_retyped.len() > 1 {
+        if !keep_constants || visible_beyond_reachable(analysis, &family_slots) {
             behaviour.push(format!(
                 "Only code reachable from this program's roots was checked; unreachable callers and other programs importing {} were not.",
                 home_info.path
@@ -1881,6 +2191,8 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                     let mut leaves = walker.leaves(file, init);
                     if walker.joins(Slot::Decl(file, start)) {
                         leaves.push(Leaf::Slot(Slot::Decl(file, start)));
+                        flow.flows
+                            .push((file, init.text_range(), Slot::Decl(file, start)));
                         flow.join(&leaves);
                     }
                 }
@@ -1894,6 +2206,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                         if walker.joins(*slot) {
                             let mut leaves = walker.leaves(file, value);
                             leaves.push(Leaf::Slot(*slot));
+                            flow.flows.push((file, value.text_range(), *slot));
                             flow.join(&leaves);
                         }
                     }
@@ -1902,7 +2215,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                     let Some(name) = first_ident(node) else {
                         continue;
                     };
-                    let Some(site) = walker.site(file, name) else {
+                    let Some(site) = walker.field_site(file, name.0) else {
                         continue;
                     };
                     let Some(slot) = walker.slot_of_target(&site.target) else {
@@ -1914,6 +2227,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                     if walker.joins(slot) {
                         let mut leaves = walker.leaves(file, value);
                         leaves.push(Leaf::Slot(slot));
+                        flow.flows.push((file, value.text_range(), slot));
                         flow.join(&leaves);
                     }
                 }
@@ -1940,6 +2254,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                         if walker.joins(param) {
                             let mut leaves = walker.leaves(file, arg);
                             leaves.push(Leaf::Slot(param));
+                            flow.flows.push((file, arg.text_range(), param));
                             flow.join(&leaves);
                         }
                     }
@@ -1983,6 +2298,8 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                     if walker.joins(Slot::Ret(file, start)) {
                         let mut leaves = walker.leaves(file, body);
                         leaves.push(Leaf::Slot(Slot::Ret(file, start)));
+                        flow.flows
+                            .push((file, body.text_range(), Slot::Ret(file, start)));
                         flow.join(&leaves);
                     }
                 }
@@ -2002,12 +2319,268 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                     if walker.joins(Slot::Ret(file, start)) {
                         let mut leaves = walker.leaves(file, value);
                         leaves.push(Leaf::Slot(Slot::Ret(file, start)));
+                        flow.flows
+                            .push((file, value.text_range(), Slot::Ret(file, start)));
                         flow.join(&leaves);
                     }
                 }
                 _ => {}
             }
         }
+    }
+}
+
+/// Whether a retyped slot can be used by code the analysis did not follow:
+/// a field, a parameter or a function result, unlike a local.
+fn visible_beyond_reachable(analysis: &Analysis, slots: &BTreeSet<Slot>) -> bool {
+    slots.iter().any(|slot| {
+        let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+        matches!(slot, Slot::Ret(..))
+            || analysis
+                .file(file)
+                .and_then(FileInfo::tree)
+                .and_then(|tree| tree.token_at_offset(start))
+                .is_none_or(|token| token.parent().kind() != SyntaxKind::LetPattern)
+    })
+}
+
+/// Functions the analysis did not reach, in editable files, that may use a
+/// retyped slot: they build a struct with a retyped field, read that field
+/// through a parameter or local written as the struct, or call a retyped
+/// function by name. Unreached code has no recorded resolution, so this is
+/// a guess by names and written types: `path:line name`, sorted, the first
+/// ten, then a count.
+fn unreachable_users(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Option<Value> {
+    let mut fields: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut functions = BTreeSet::new();
+    let fn_name = |function: SyntaxNode<'_>, text: &str| {
+        name_before(function, |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen))
+            .map(|(start, end)| text[start as usize..end as usize].to_owned())
+    };
+    for slot in slots {
+        let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+        let Some(info) = analysis.file(file) else {
+            continue;
+        };
+        let Some(token) = info.tree().and_then(|tree| tree.token_at_offset(start)) else {
+            continue;
+        };
+        match (slot, token.parent().kind()) {
+            (Slot::Ret(..), _) => {
+                functions.insert(token.text().to_owned());
+            }
+            (_, SyntaxKind::Field) => {
+                let owner = token.parent().parent().and_then(|owner| {
+                    name_before(owner, |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LBrace))
+                        .map(|(start, end)| info.text()[start as usize..end as usize].to_owned())
+                });
+                if let Some(owner) = owner {
+                    fields.insert((owner, token.text().to_owned()));
+                }
+            }
+            (_, SyntaxKind::Param) => {
+                if let Some(name) = token
+                    .parent()
+                    .parent()
+                    .and_then(|function| fn_name(function, info.text()))
+                {
+                    functions.insert(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    // `name` appears in `text` as a whole word followed by `after`.
+    let uses = |text: &str, name: &str, after: &str| {
+        let wanted = format!("{name}{after}");
+        text.match_indices(&wanted).any(|(index, _)| {
+            !text[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && !text[..index].trim_end().ends_with("fn")
+        })
+    };
+    let mut users = analysis
+        .resolved
+        .declarations
+        .iter()
+        .filter(|declaration| {
+            !declaration.analysed
+                && matches!(
+                    declaration.id.kind,
+                    "function" | "method" | "associated-function"
+                )
+        })
+        .filter_map(|declaration| {
+            let (file, start, end) = declaration.location?;
+            let info = analysis.file(file).filter(|info| info.editable)?;
+            let text = &info.text()[start as usize..end as usize];
+            let tree = info.tree()?;
+            let function = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))?;
+            // Parameters and locals written as each struct.
+            let typed = |owner: &str| {
+                descendants(function)
+                    .into_iter()
+                    .filter(|node| matches!(node.kind(), SyntaxKind::Param | SyntaxKind::Let))
+                    .filter(|node| {
+                        child_nodes(*node)
+                            .find(|child| child.kind() == SyntaxKind::Type)
+                            .is_some_and(|ty| ty.to_text().trim().rsplit('.').next() == Some(owner))
+                    })
+                    .filter_map(|node| {
+                        node.tokens()
+                            .find(is_ident)
+                            .map(|token| token.text().to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let builds_or_reads = fields.iter().any(|(owner, field)| {
+                uses(text, owner, " {")
+                    || typed(owner)
+                        .iter()
+                        .any(|name| uses(text, name, &format!(".{field}")))
+            });
+            let calls = functions
+                .iter()
+                .filter(|function| **function != *declaration.id.name)
+                .any(|function| uses(text, function, "("));
+            (builds_or_reads || calls).then(|| {
+                let (line, _) = info.line_col(start);
+                (info.path.clone(), line, declaration.id.name.to_string())
+            })
+        })
+        .collect::<Vec<_>>();
+    if users.is_empty() {
+        return None;
+    }
+    users.sort();
+    users.dedup();
+    let count = users.len();
+    let users = users
+        .into_iter()
+        .take(10)
+        .map(|(path, line, name)| format!("{path}:{line} {name}"))
+        .collect::<Vec<_>>();
+    Some(
+        json!({"count": count, "functions": users, "note": "a guess by names and written types, since code no root reaches has no recorded resolution; these were not updated and may no longer compile if they become reachable"}),
+    )
+}
+
+/// Above this many needs-decision sites, look for a shared slot that
+/// explains them.
+const MIXED_THRESHOLD: usize = 30;
+
+/// Struct fields of the family ranked by how many numeric-use sites leave
+/// the family when the field is cut out of the value flow: a field that
+/// mixes the constants with unrelated numbers explains most of a flood.
+fn mixed_slots(
+    walker: &Walker<'_>,
+    files: &[&FileInfo],
+    family: &BTreeSet<Slot>,
+    decision_slots: &[((u32, u32), Slot)],
+    flows: &[(u32, std::ops::Range<u32>, Slot)],
+    constants: &[Constant],
+) -> Vec<(Slot, Vec<(u32, u32)>)> {
+    const CANDIDATES: usize = 40;
+    let analysis = walker.analysis;
+    // Only a slot that something other than the constants flows into
+    // mixes them with other values: a literal that is none of them, or a
+    // value the flow cannot trace, directly or through other slots.
+    let edges = flows
+        .iter()
+        .filter(|(.., target)| family.contains(target))
+        .filter_map(|(file, range, target)| {
+            let node = analysis
+                .file(*file)
+                .and_then(FileInfo::tree)
+                .and_then(|tree| node_at(tree, range.start, range.end))?;
+            Some((walker.leaves(*file, node), *target))
+        })
+        .collect::<Vec<_>>();
+    let mut foreign = edges
+        .iter()
+        .filter(|(leaves, _)| {
+            leaves.iter().any(|leaf| match leaf {
+                Leaf::Literal { value, .. } => {
+                    !constants.iter().any(|constant| constant.value == *value)
+                }
+                Leaf::Unknown { .. } => true,
+                _ => false,
+            })
+        })
+        .map(|(_, target)| *target)
+        .collect::<BTreeSet<_>>();
+    loop {
+        let before = foreign.len();
+        for (leaves, target) in &edges {
+            if leaves
+                .iter()
+                .any(|leaf| matches!(leaf, Leaf::Slot(slot) if foreign.contains(slot)))
+            {
+                foreign.insert(*target);
+            }
+        }
+        if foreign.len() == before {
+            break;
+        }
+    }
+    // Hubs first: the fields and parameters most values are written into.
+    let mut writes: HashMap<Slot, usize> = HashMap::new();
+    for (.., target) in flows {
+        *writes.entry(*target).or_default() += 1;
+    }
+    let mut candidates = family
+        .iter()
+        .copied()
+        .filter(|slot| foreign.contains(slot))
+        .filter(|slot| {
+            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            analysis
+                .file(file)
+                .and_then(FileInfo::tree)
+                .and_then(|tree| tree.token_at_offset(start))
+                .is_some_and(|token| {
+                    matches!(token.parent().kind(), SyntaxKind::Field | SyntaxKind::Param)
+                })
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|slot| std::cmp::Reverse(writes.get(slot).copied().unwrap_or(0)));
+    let mut ranked = candidates
+        .into_iter()
+        .take(CANDIDATES)
+        .map(|candidate| {
+            let blocked = |slot: Slot| slot == candidate || !walker.joins(slot);
+            let cut = Walker {
+                analysis,
+                sites: walker.sites.clone(),
+                decls: walker.decls.clone(),
+                constants: walker.constants,
+                blocked: Some(&blocked),
+                wide_fields: walker.wide_fields.clone(),
+            };
+            let mut flow = Flow::new();
+            build_flow(&cut, files, &mut flow, true);
+            let explained = decision_slots
+                .iter()
+                .filter(|(_, slot)| !flow.in_family(*slot))
+                .map(|(at, _)| *at)
+                .collect::<Vec<_>>();
+            (candidate, explained)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by_key(|(_, explained)| std::cmp::Reverse(explained.len()));
+    ranked
+}
+
+/// A slot's name and place: `Expr.a (path:line)`.
+fn slot_name(analysis: &Analysis, slot: Slot) -> String {
+    let label = retyped_slots(analysis, &BTreeSet::from([slot]));
+    let label = label[0].as_str().unwrap_or_default();
+    // `path:line Name.field` becomes `Name.field (path:line)`.
+    match label.split_once(' ') {
+        Some((place, name)) => format!("{name} ({place})"),
+        None => label.to_owned(),
     }
 }
 

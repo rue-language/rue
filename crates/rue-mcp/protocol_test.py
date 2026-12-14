@@ -158,7 +158,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 6700
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 7300
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -2256,6 +2256,19 @@ def introduce_enum_review_tests(process, directory):
     assert "        _ => {}," in text and any("without an else" in note for note in result["behaviour"]), text
     assert compile_and_run(process, "enum-review-open", root) == 2
 
+    # Several distinct non-constant values all merge into an existing
+    # variant, named in source order; one site reads in the singular; the
+    # merge note stays first among other notes.
+    source = K3 + "struct S { k: u64 }\nfn f(m: u64) -> i32 { if m == MODE_COST() { 1 } else if m == MODE_TIME() { 2 } else { 3 } }\nfn main() -> i32 {\n    let b = S { k: 7 };\n    let a = S { k: 0 };\n    f(a.k) + f(b.k) + f(MODE_TIME())\n}\n"
+    root, result = run(source, {"placeholder": "Cost"})
+    note = result["behaviour"][0]
+    assert note.startswith("BEHAVIOUR CHANGE (requested): the values 0, 7 are merged into Mode.Cost at 2 sites: "), note
+    assert note.index(":7:") < note.index(":8:") and len(result["behaviour"]) > 1, result
+    assert compile_and_run(process, "enum-review-merge-many", root) == 4
+    source = K3 + "struct S { k: u64 }\nfn main() -> i32 { let a = S { k: 0 }; let c = S { k: MODE_TIME() }; if c.k == MODE_TIME() { 1 } else { 0 } }\n"
+    root, result = run(source, {"placeholder": "Cost"})
+    assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): the value 0 is merged into Mode.Cost at 1 site: "), result
+
     # The behaviour-change note names twenty sites, then a count.
     source = K3 + "struct S { kind: u64 }\nfn main() -> i32 {\n" + "".join("    let s{0} = S {{ kind: 0 }};\n".format(i) for i in range(22)) + "    let t = S { kind: MODE_TIME() };\n    if t.kind == MODE_TIME() { 1 } else { 0 }\n}\n"
     root, result = run(source, {"placeholder": "Distance"})
@@ -2287,6 +2300,37 @@ def introduce_enum_review_tests(process, directory):
     assert result.get("refused") == "bad-arguments" and "name the constants" in result["message"], result
     root, result = run(K2 + "fn main() -> i32 { 0 }\n", {"variants": ["Self", "B"]})
     assert result.get("refused") == "bad-name", result
+
+    # A struct field shared by the constants and unrelated numbers is named
+    # as the blocker, and the reply stays small.
+    source = (K3 + "struct Cell { a: u64 }\nfn op_cell() -> Cell { Cell { a: MODE_COST() } }\nfn num_cell(n: u64) -> Cell { Cell { a: n } }\n"
+              "fn main() -> i32 {\n    let c = op_cell();\n    let mut total: u64 = 0;\n"
+              + "".join("    total = total + num_cell({0}).a;\n".format(i) for i in range(40))
+              + "    if c.a == MODE_COST() { @intCast(total % 7) } else { 0 }\n}\n")
+    root, result = run(source)
+    assert result.get("refused") == "needs-decision" and result["detail"]["mixedSlots"][0].startswith("Cell.a ("), result
+    assert result["message"].startswith("`Cell.a` mixes these constants with other values"), result
+    assert len(json.dumps(result)) < 3000 and result["detail"]["count"] >= 40, result["detail"]["count"]
+
+    # A slot that holds only the constants is not blamed for a flood of
+    # numeric uses; the uses are named instead.
+    source = (K3 + "struct Cell { a: u64 }\nfn main() -> i32 {\n    let c = Cell { a: MODE_COST() };\n    let mut total: u64 = 0;\n"
+              + "".join("    total = total + c.a;\n" for i in range(40)) + "    @intCast(total % 7)\n}\n")
+    root, result = run(source)
+    assert result.get("refused") == "needs-decision" and "mixedSlots" not in result["detail"], result
+    assert "mostly through Cell.a" in result["message"] and "split" not in result["message"], result
+    # With a mixed field and a constants-only one, only the mixed one is named.
+    source = (K3 + "struct Cell { a: u64, b: u64 }\nfn num_cell(n: u64) -> Cell { Cell { a: n, b: MODE_TIME() } }\n"
+              "fn main() -> i32 {\n    let c = Cell { a: MODE_COST(), b: MODE_TIME() };\n    let mut total: u64 = 0;\n"
+              + "".join("    total = total + num_cell({0}).a;\n".format(i + 10) for i in range(40))
+              + "".join("    total = total + c.b;\n" for i in range(90))
+              + "    if c.a == MODE_COST() { @intCast(total % 7) } else { 0 }\n}\n")
+    root, result = run(source)
+    mixed = result["detail"].get("mixedSlots", [])
+    assert mixed and mixed[0].startswith("Cell.a (") and not any(slot.startswith("Cell.b") for slot in mixed), result
+    # Both facts: the numeric uses lead, through the constants-only Cell.b,
+    # and the mixed Cell.a is still named.
+    assert "mostly through Cell.b" in result["message"] and "some perhaps also through another slot" in mixed[0], result
 
     # A constant used other than by a call.
     source = K2 + "fn call(f: fn() -> u64) -> u64 { f() }\nfn main() -> i32 { let v = call(MODE_A); if v == MODE_B() { 1 } else { 0 } }\n"
@@ -2441,6 +2485,253 @@ def introduce_enum_round3_tests(process, directory):
         assert root.read_text(encoding="utf-8") == source, request
 
 
+NEWTYPE_MAIN = """@copy
+struct Item { id: u64, count: u64 }
+
+fn make(id: u64) -> Item { Item { id: id, count: 1 } }
+
+fn same(a: Item, b: Item) -> bool { a.id == b.id }
+
+fn main() -> i32 {
+    let a = make(7);
+    let b = make(3 + 4);
+    let other: u64 = 7;
+    let total = a.id + a.count;
+    if same(a, b) && a.id > 5 && a.id == other { @intCast(total) } else { 0 }
+}
+"""
+
+
+def introduce_newtype_tests(process, directory):
+    """introduce-newtype retypes the seeds' flow, wraps plain values flowing
+    in and unwraps wrapped values used as plain ones, without changing what
+    the program does; each refusal names its sites."""
+    counter = [0]
+
+    def run(files, extra=None, env_process=None, commit=True):
+        counter[0] += 1
+        name = "newtype-{}".format(counter[0])
+        files = files if isinstance(files, dict) else {"main.rue": files}
+        root = write_program(directory, name, files) / "main.rue"
+        arguments = dict({"root": str(root), "name": "Id", "seeds": ["Item.id"], "commit": commit}, **(extra or {}))
+        return root, program_call(env_process or process, name, "introduce-newtype", arguments)
+
+    def before_and_after(files, extra=None):
+        counter[0] += 1
+        files = files if isinstance(files, dict) else {"main.rue": files}
+        original = write_program(directory, "newtype-orig-{}".format(counter[0]), files) / "main.rue"
+        expected = compile_and_run(process, "newtype-orig-run-{}".format(counter[0]), original)
+        root, result = run(files, extra)
+        assert result.get("committed") is True and result["newDiagnostics"] == [], result
+        assert compile_and_run(process, "newtype-run-{}".format(counter[0]), root) == expected, root.read_text(encoding="utf-8")
+        return root, result
+
+    # Happy path: literals and plain values are wrapped where they enter,
+    # arithmetic, ordering and a comparison with a plain value unwrap, and
+    # equality of two wrapped values stays as it is.
+    root, result = before_and_after(NEWTYPE_MAIN)
+    text = root.read_text(encoding="utf-8")
+    assert text.startswith("@copy\nstruct Id {\n    value: u64,\n}\n\n@copy\nstruct Item { id: Id, count: u64 }"), text
+    assert "Item { id: Id { value: id }, count: 1 }" in text and "a.id == b.id" in text, text
+    assert "let total = a.id.value + a.count;" in text and "a.id.value > 5 && a.id.value == other" in text, text
+    # The comparison with a plain local unwraps; it does not retype `other`.
+    assert result["retypedSlots"] == [str(root) + ":2 Item.id"] or result["retyped"] == 1, result
+    assert "let other: u64 = 7;" in text, text
+    reasons = " ".join(result["unwrapped"]["sites"])
+    assert "arithmetic with `+`" in reasons and "ordered with `>`" in reasons and "compared with a plain value" in reasons, result
+
+    # Forward propagation: a wrapped value flowing into a local, a parameter
+    # and a result retypes them, a std call and main's exit code unwrap.
+    source = ('const std = @import("std");\n\n@copy\nstruct Item { id: i32, count: i32 }\n\n'
+              "fn pass(x: i32) -> i32 { x }\n\nfn main() -> i32 {\n    let item = Item { id: 41, count: 1 };\n"
+              "    let copy = pass(item.id);\n    let text = std.fmt.to_hex(@intCast(copy));\n    copy + item.count - @intCast(text.len()) + 2\n}\n")
+    root, result = before_and_after(source)
+    text = root.read_text(encoding="utf-8")
+    assert "fn pass(x: Id) -> Id { x }" in text and "@intCast(copy.value)" in text and "copy.value + item.count" in text, text
+    assert any("pass(x)" in slot for slot in result["retypedSlots"]) and any("let copy" in slot for slot in result["retypedSlots"]), result
+    assert (pathlib.Path(os.environ["RUE_STD_PATH"]) / "fmt.rue").read_text(encoding="utf-8").count("Id {") == 0
+
+    # A wrapped value passed straight to std is unwrapped; std is not edited.
+    source = 'const std = @import("std");\n\n@copy\nstruct Item { id: u64 }\n\nfn main() -> i32 {\n    let item = Item { id: 255 };\n    let text = std.fmt.to_hex(item.id);\n    @intCast(text.len())\n}\n'
+    root, result = before_and_after(source)
+    assert "std.fmt.to_hex(item.id.value)" in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
+    assert any("passed where a plain value is expected" in site for site in result["unwrapped"]["sites"]), result
+    assert "Id" not in (pathlib.Path(os.environ["RUE_STD_PATH"]) / "fmt.rue").read_text(encoding="utf-8")
+
+    # A file that needs the type but does not import its module gets the
+    # import; another file's binding spells it.
+    files = {"main.rue": 'const lib = @import("lib.rue");\nconst show = @import("show.rue");\n\nfn main() -> i32 { let item = lib.make(5); show.twice(item.id) }\n',
+             "lib.rue": "pub struct Item { id: i32 }\n\npub fn make(id: i32) -> Item { Item { id: id } }\n",
+             "show.rue": "pub fn twice(id: i32) -> i32 { id + id }\n"}
+    root, result = before_and_after(files)
+    show = (root.parent / "show.rue").read_text(encoding="utf-8")
+    assert show.startswith('const lib = @import("lib.rue");\n\npub fn twice(id: lib.Id) -> i32 { id.value + id.value }'), show
+    assert "pub struct Id" in (root.parent / "lib.rue").read_text(encoding="utf-8")
+    assert any("added an import" in note for note in result["behaviour"]), result
+
+    # Refusals, each with its code, and nothing written.
+    for request, files, extra, reason in [
+        ("no-seeds", NEWTYPE_MAIN, {"seeds": []}, "bad-arguments"),
+        ("bad-seed", NEWTYPE_MAIN, {"seeds": ["make"]}, None),
+        ("not-primitive", "struct P { x: i32 }\nstruct Item { id: P }\nfn main() -> i32 { let i = Item { id: P { x: 1 } }; i.id.x }\n", None, "bad-seed"),
+        ("taken", "struct Id { x: i32 }\n" + NEWTYPE_MAIN, None, "name-taken"),
+        ("binding", NEWTYPE_MAIN.replace("fn make(id: u64) -> Item { Item { id: id, count: 1 } }", "fn make(Id: u64) -> Item { Item { id: Id, count: 1 } }"), None, "name-taken"),
+        ("shorthand", NEWTYPE_MAIN.replace("Item { id: id, count: 1 }", "Item { id, count: 1 }"), None, "needs-decision"),
+    ]:
+        root, result = run(files, extra)
+        if reason is None:
+            # `make` is a function whose result is an Item, not a primitive.
+            assert result.get("refused") == "bad-seed" and "same primitive type" in result["message"], (request, result)
+        else:
+            assert result.get("refused") == reason, (request, result)
+        if reason == "needs-decision":
+            rows = decision_rows(result)
+            assert rows[0][0] == 4 and "shorthand initializer" in rows[0][3], rows
+        assert root.read_text(encoding="utf-8") == (files if isinstance(files, str) else files["main.rue"]), request
+    # A file whose name for the module is taken cannot get the import.
+    files = {"main.rue": 'const lib = @import("lib.rue");\nconst show = @import("show.rue");\n\nfn main() -> i32 { let item = lib.make(5); show.twice(item.id) }\n',
+             "lib.rue": "pub struct Item { id: i32 }\n\npub fn make(id: i32) -> Item { Item { id: id } }\n",
+             "show.rue": "fn lib() -> i32 { 1 }\n\npub fn twice(id: i32) -> i32 { id + id + lib() - 1 }\n"}
+    root, result = run(files)
+    assert result.get("refused") == "needs-decision" and "does not import" in json.dumps(result["detail"]), result
+
+    # A local named like the module binding would capture `lib.Id`: refused
+    # up front, and with that check off (test-only) by the check of the
+    # edited program, which finds the construction resolving elsewhere.
+    files = {"main.rue": 'const lib = @import("lib.rue");\nconst show = @import("show.rue");\n\nfn main() -> i32 { let item = lib.make(5); show.pick(item.id, 1) }\n',
+             "lib.rue": "pub struct Item { id: i32 }\n\npub fn make(id: i32) -> Item { Item { id: id } }\n",
+             "show.rue": 'const lib = @import("lib.rue");\n\npub fn pick(id: i32, flag: i32) -> i32 {\n    let lib = flag;\n    let local = if lib > 0 { id } else { 5 };\n    local.value\n}\n'.replace("local.value", "local")}
+    root, result = run(files)
+    assert result.get("refused") == "name-taken" and result["detail"]["sites"][0]["binding"] == "lib", result
+    assert "named `lib`, which an inserted reference to Id starts with" in result["message"], result
+    unchecked = server({"RUE_MCP_TEST_SKIP_BINDING_CHECK": "1"})
+    root, result = run(files, env_process=unchecked)
+    close(unchecked)
+    assert result.get("refused") in ("capture", "new-diagnostics"), result
+    assert (root.parent / "show.rue").read_text(encoding="utf-8") == files["show.rue"]
+
+
+
+def introduce_newtype_review_tests(process, directory):
+    """PR 3485 review round 1: the unreachable-code note, the generic
+    boundary, and edits that used to fail the check."""
+    counter = [0]
+
+    def run(files, extra=None, commit=True):
+        counter[0] += 1
+        name = "newtype-review-{}".format(counter[0])
+        files = files if isinstance(files, dict) else {"main.rue": files}
+        root = write_program(directory, name, files) / "main.rue"
+        arguments = dict({"root": str(root), "name": "Id", "seeds": ["U.id"], "commit": commit}, **(extra or {}))
+        return root, program_call(process, name, "introduce-newtype", arguments)
+
+    def runs_the_same(files, extra=None):
+        counter[0] += 1
+        files = files if isinstance(files, dict) else {"main.rue": files}
+        original = write_program(directory, "newtype-review-orig-{}".format(counter[0]), files) / "main.rue"
+        expected = compile_and_run(process, "newtype-review-orig-run-{}".format(counter[0]), original)
+        root, result = run(files, extra)
+        assert result.get("committed") is True and result["newDiagnostics"] == [], result
+        assert compile_and_run(process, "newtype-review-run-{}".format(counter[0]), root) == expected, root.read_text(encoding="utf-8")
+        return root, result
+
+    note = "Only code reachable from this program's roots was checked"
+    # B2: a retyped field is visible to other programs and to unreachable
+    # code, whatever the number of files.
+    files = {"main.rue": 'const model = @import("model.rue");\n\nfn main() -> i32 { let u = model.U { id: 3 }; @intCast(u.id) }\n',
+             "model.rue": "pub struct U { id: u64 }\n",
+             "tool.rue": 'const model = @import("model.rue");\n\nfn main() -> i32 { let u = model.U { id: 4 }; @intCast(u.id + 1) }\n'}
+    root, result = runs_the_same(files)
+    assert any(line.startswith(note) for line in result["behaviour"]), result
+    source = ("struct U { id: u64 }\nstruct V { id: u64 }\n\nfn dead(u: U) -> u64 { u.id + 1 }\n\nfn dead_builds() -> U { U { id: 9 } }\n\n"
+              "fn other(v: V) -> u64 { v.id }\n\nfn twice_v(v: V) -> u64 { other(v) + 1 }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(u.id) }\n")
+    root, result = runs_the_same(source)
+    assert any(line.startswith(note) for line in result["behaviour"]), result
+    # A guess by names and written types: the reader and the builder of U,
+    # not the reader of V's same-named field or its caller.
+    names = [entry.split(" ")[-1] for entry in result["possiblyAffected"]["functions"]]
+    assert names == ["dead", "dead_builds"], result["possiblyAffected"]
+
+    # B3: a generic parameter never joins; the value is unwrapped into it.
+    source = "@copy\nstruct U { id: u64 }\n\nfn idt(comptime T: type, x: T) -> T { x }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(idt(u64, u.id)) }\n"
+    root, result = runs_the_same(source)
+    text = root.read_text(encoding="utf-8")
+    assert "fn idt(comptime T: type, x: T) -> T { x }" in text and "idt(u64, u.id.value)" in text, text
+
+    # A call-based field chain and an `if` of two wrapped values.
+    source = ("@copy\nstruct U { id: u64 }\n@copy\nstruct O { a: U }\n\nfn mk() -> O { O { a: U { id: 2 } } }\n\n"
+              "fn main() -> i32 {\n    let a = U { id: 3 };\n    let b = U { id: 4 };\n    let c = true;\n"
+              "    let same = (if c { a.id } else { b.id }) == a.id;\n    @intCast(mk().a.id + 1) + if same { 10 } else { 0 }\n}\n")
+    root, result = runs_the_same(source)
+    text = root.read_text(encoding="utf-8")
+    assert "mk().a.id.value + 1" in text and "(if c { a.id } else { b.id }) == a.id;" in text, text
+
+    # A plain variable passed inout to a retyped parameter cannot be wrapped.
+    source = ("@copy\nstruct U { id: u64 }\n\nfn fill(inout x: u64) { x = 5; }\n\n"
+              "fn main() -> i32 {\n    let mut u = U { id: 3 };\n    fill(inout u.id);\n    let mut z: u64 = 1;\n    fill(inout z);\n    @intCast(u.id + z)\n}\n")
+    root, result = run(source)
+    assert result.get("refused") == "needs-decision", result
+    rows = decision_rows(result)
+    assert rows[0][0] == 10 and "passed inout to a retyped parameter" in rows[0][3], rows
+
+    # The type is public when another directory only wraps.
+    files = {"main.rue": 'const model = @import("model.rue");\nconst make = @import("lib/make.rue");\n\nfn main() -> i32 { let u = make.one(); @intCast(u.id) }\n',
+             "model.rue": "pub struct U { id: u64 }\n",
+             "lib/make.rue": 'const model = @import("../model.rue");\n\npub fn one() -> model.U { model.U { id: 1 } }\n'}
+    root, result = runs_the_same(files)
+    assert "pub struct Id" in (root.parent / "model.rue").read_text(encoding="utf-8")
+
+    # An item import is not a module binding: the module is imported.
+    files = {"main.rue": 'const U = @import("model.rue").U;\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(u.id) }\n',
+             "model.rue": "pub struct U { id: u64 }\n"}
+    root, result = runs_the_same(files)
+    assert 'const model = @import("model.rue");' in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
+
+    # main's result is the exit code.
+    root, result = run("fn main() -> i32 { 0 }\n", {"seeds": ["main"]})
+    assert result.get("refused") == "bad-seed" and "exit code" in result["message"], result
+
+    # A type declared in the root would make a library import the root.
+    files = {"main.rue": 'const lib = @import("lib.rue");\n\npub struct U { id: u64 }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(lib.twice(u.id)) }\n',
+             "lib.rue": "pub fn twice(x: u64) -> u64 { x + x }\n"}
+    root, result = run(files)
+    assert result.get("refused") == "needs-decision" and "program root" in json.dumps(result["detail"]), result
+
+    # A value inside a generic function's body is a decision.
+    source = ("@copy\nstruct U { id: u64 }\n@copy\nstruct V { id: u64 }\n\nfn first(comptime T: type, x: T) -> u64 { let y: u64 = 1; y }\n\n"
+              "fn put(comptime T: type, inout u: U) { u.id = 4; }\n\n"
+              "fn main() -> i32 { let mut u = U { id: 3 }; put(V, inout u); @intCast(u.id + first(V, V { id: 1 })) }\n")
+    root, result = run(source)
+    assert result.get("refused") == "needs-decision" and "generic function" in json.dumps(result["detail"]), result
+
+    # A plain variable passed `borrow` is wrapped (the callee only reads it);
+    # `inout` stays a decision (tested above).
+    source = ("@copy\nstruct U { id: u64 }\n\nfn rd(borrow x: u64) -> u64 { x }\n\n"
+              "fn main() -> i32 {\n    let u = U { id: 3 };\n    let y: u64 = 4;\n    @intCast(rd(borrow u.id) + rd(borrow y))\n}\n")
+    root, result = runs_the_same(source)
+    assert "rd(borrow Id { value: y })" in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
+
+    # A licence header that opens the file stays at the top.
+    source = "// Licence: MIT.\n// Copyright the authors.\n\n@copy\nstruct U { id: u64 }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(u.id) }\n"
+    root, result = runs_the_same(source)
+    assert root.read_text(encoding="utf-8").startswith("// Licence: MIT.\n// Copyright the authors.\n\n@copy\nstruct Id {"), root.read_text(encoding="utf-8")
+
+    # Two structs named U: the field of a read on a temporary is found through
+    # the type the compiler resolved, never guessed by name.
+    files = {"main.rue": ('const a = @import("a.rue");\nconst b = @import("b.rue");\n\n'
+                          "fn main() -> i32 { @intCast(a.mk().inner.id * 10 + b.mk().inner.id) }\n"),
+             "a.rue": "pub struct U { id: u64 }\npub struct O { inner: U }\n\npub fn mk() -> O { O { inner: U { id: 2 } } }\n",
+             "b.rue": "pub struct U { id: u64 }\npub struct O { inner: U }\n\npub fn mk() -> O { O { inner: U { id: 3 } } }\n"}
+    root, result = runs_the_same(files, {"seeds": ["a.rue::U.id"]})
+    text = root.read_text(encoding="utf-8")
+    assert "a.mk().inner.id.value * 10 + b.mk().inner.id)" in text, text
+
+    # Plain comments stay with the item below them; the new type goes above.
+    source = "fn one() -> i32 { 1 }\n\n// Users.\n@copy\nstruct U { id: u64 }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(u.id) + one() }\n"
+    root, result = runs_the_same(source)
+    assert "fn one() -> i32 { 1 }\n\n@copy\nstruct Id {\n    value: u64,\n}\n\n// Users.\n@copy\nstruct U" in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -2477,6 +2768,8 @@ def program_tool_tests():
         introduce_enum_review_tests(process, directory)
         introduce_enum_round2_tests(process, directory)
         introduce_enum_round3_tests(process, directory)
+        introduce_newtype_tests(process, directory)
+        introduce_newtype_review_tests(process, directory)
         std_copy_tests(directory)
         write_lifecycle_tests(directory)
     close(process)
@@ -2494,7 +2787,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "variants", "query", "allowUnchecked", "allowUnreached", "includeStd", "unverified", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "includeStd", "unverified", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):

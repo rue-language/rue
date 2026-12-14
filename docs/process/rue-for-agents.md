@@ -112,5 +112,6 @@ test "larger picks the bigger value" {
 - **Many similar sites:** use `rewrite` with `$holes`; check them first with
   `find`.
 - **Integer kind constants to an enum:** use `introduce-enum`.
+- **A primitive that should be its own type:** use `introduce-newtype`.
 - **Errors:** read the dry run's `newDiagnostics` instead of looping on
   compile and fix.
