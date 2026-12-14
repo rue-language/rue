@@ -117,10 +117,18 @@ The tools are:
   comparisons still tell it apart, a chain's final `else` stays as the `_`
   arm, and nothing changes meaning. It needs every non-constant literal in
   the family to have one value; with several, each is a site and the
-  reason says to add constants for them. Naming an existing variant is
-  refused as `bad-arguments`: merging a value into an existing variant
-  changes behaviour and is not supported. The refusal's message says what
-  to pass. Each constant
+  reason says to add constants for them. Naming an existing variant
+  (`placeholder: "Distance"`) merges the value into that variant: an openly
+  requested behaviour change, the same as rewriting those literals to the
+  constant before converting. The tool does not try to prove the merge
+  harmless; code can no longer tell the value from the variant, including
+  in comparisons and equality of values that contain it. The result then
+  carries `behaviourChanged: true` and, as its first `behaviour` entry, a
+  note starting `BEHAVIOUR CHANGE (requested):` that lists every merged
+  site (twenty, then a count). A literal the program compares directly with
+  a family value (`m == 0`) is never merged; it stays a site. The refusal's
+  message offers the choices in order: a new variant, an existing variant
+  (a behaviour change), or editing the literals first. Each constant
   must be a function without parameters whose body is a single integer
   literal: a named `const` is inlined by analysis, so its uses cannot be
   followed. Other refusals: `not-a-family` (fewer than two constants, mixed

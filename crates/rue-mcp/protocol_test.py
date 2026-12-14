@@ -1945,13 +1945,16 @@ def introduce_enum_tests(process, directory):
     result = program_call(process, "enum-no-placeholder", "introduce-enum", dict(arguments, root=str(root)))
     rows = [row for rows in result["detail"]["needsDecision"].values() for row in rows]
     assert result["refused"] == "needs-decision" and rows[0][2] == "0" and "placeholder" in rows[0][3], result
-    assert 'Call again with placeholder: "<NewName>", a name that is none of News, Sport, Weather, to add a variant' in result["message"], result
-    # Merging 0 into an existing variant is not supported; a new variant
-    # for it keeps behaviour.
-    result = program_call(process, "enum-placeholder-existing", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather", commit=True))
-    assert result["refused"] == "bad-arguments" and "must be a new variant name" in result["message"], result
+    assert '(1) placeholder: "<NewName>" (none of News, Sport, Weather) adds a variant' in result["message"], result
+    assert '(2) placeholder: "<ExistingVariant>" merges the value' in result["message"], result
+    # A new variant for 0 keeps behaviour; merging it into an existing
+    # variant is a flagged, requested behaviour change (dry run here).
+    result = program_call(process, "enum-placeholder-existing", "introduce-enum", dict(arguments, root=str(root), placeholder="Weather"))
+    assert result["behaviourChanged"] is True and result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested):"), result
+    assert "merged into Kind.Weather" in result["behaviour"][0] and "main.rue:6:30 (`0`)" in result["behaviour"][0], result
     result = program_call(process, "enum-placeholder", "introduce-enum", dict(arguments, root=str(root), placeholder="Empty", commit=True))
     assert result["committed"] is True and "Slot { kind: lib.Kind.Empty }" in root.read_text(encoding="utf-8"), result
+    assert result["behaviourChanged"] is False, result
     assert compile_and_run(process, "enum-placeholder-run", root) == 2
 
     # A value that flows into the standard library cannot be retyped, and
@@ -2042,6 +2045,10 @@ def introduce_enum_review_tests(process, directory):
         root, result = run(source)
         assert result.get("refused") == "needs-decision", result
         assert any("tells that value apart" in row[3] for row in decision_rows(result)), result
+        # Merging a directly compared literal would compare the variant
+        # with itself: it stays a decision for an existing variant too.
+        root, result = run(source, {"placeholder": "Cost"})
+        assert result.get("refused") == "needs-decision" and any("tells that value apart" in row[3] for row in decision_rows(result)), result
 
     # Each needs-decision reason, as its own site.
     refused_for(K3 + "fn main() -> i32 { let m = MODE_TIME(); if m < MODE_DISTANCE() { 1 } else { 0 } }\n", "ordered with `<`")
@@ -2063,6 +2070,12 @@ def introduce_enum_review_tests(process, directory):
     text = root.read_text(encoding="utf-8")
     assert "        _ => {}," in text and any("without an else" in note for note in result["behaviour"]), text
     assert compile_and_run(process, "enum-review-open", root) == 2
+
+    # The behaviour-change note names twenty sites, then a count.
+    source = K3 + "struct S { kind: u64 }\nfn main() -> i32 {\n" + "".join("    let s{0} = S {{ kind: 0 }};\n".format(i) for i in range(22)) + "    let t = S { kind: MODE_TIME() };\n    if t.kind == MODE_TIME() { 1 } else { 0 }\n}\n"
+    root, result = run(source, {"placeholder": "Distance"})
+    note = result["behaviour"][0]
+    assert note.startswith("BEHAVIOUR CHANGE (requested):") and note.count("(`0`)") == 20 and "and 2 more" in note, note
 
     # Values that land where the tool cannot retype them are decisions, not
     # failed checks.
@@ -2122,8 +2135,8 @@ def introduce_enum_round2_tests(process, directory):
     for index, (functions, call, expected) in enumerate(PLACEHOLDER_SLOT_CASES):
         source = K3 + functions + "fn main() -> i32 {{ {} }}\n".format(call)
         root, result = run(source, {"placeholder": "Cost"})
-        assert result.get("refused") == "bad-arguments" and "must be a new variant name" in result["message"], (index, result)
-        assert root.read_text(encoding="utf-8") == source
+        assert result.get("committed") is True and result["behaviourChanged"] is True, (index, result)
+        assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): the value 0 is merged into Mode.Cost") and "(`0`)" in result["behaviour"][0], (index, result)
         root, result = run(source, {"placeholder": "Unset"})
         assert result.get("committed") is True, (index, result)
         assert "Mode { Cost, Time, Distance, Unset }" in root.read_text(encoding="utf-8"), root.read_text(encoding="utf-8")
@@ -2197,7 +2210,8 @@ def introduce_enum_round3_tests(process, directory):
     for index, (items, body, expected) in enumerate(AGGREGATE_CASES):
         source = K3 + items + "fn main() -> i32 {{ {} }}\n".format(body)
         root, result = run(source, {"placeholder": "Cost"})
-        assert result.get("refused") == "bad-arguments" and "must be a new variant name" in result["message"], (index, result)
+        assert result.get("committed") is True and result["behaviourChanged"] is True, (index, result)
+        assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): the value 0 is merged into Mode.Cost") and "(`0`)" in result["behaviour"][0], (index, result)
         root, result = run(source, {"placeholder": "Unset"})
         assert result.get("committed") is True, (index, result)
         assert compile_and_run(process, "enum-round3-run-{}".format(index), root) == expected, (index, root.read_text(encoding="utf-8"))
