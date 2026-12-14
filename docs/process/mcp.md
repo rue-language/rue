@@ -100,7 +100,9 @@ The tools are:
   literal that equals a constant's value becomes its variant, and an
   `if`/`else if` chain of two or more tests of one place against the
   constants becomes a `match` (the final `else`, if any, becomes the `_`
-  arm; an else after tests of every constant is dropped). The constants are
+  arm; an else after tests of every constant is dropped). A chain that also
+  tests something else, or tests a literal, is left as `if`, since enum
+  values compare with `==`. The constants are
   removed unless code the compiler did not analyse still names them; those
   uses are listed under `unanalysed` and the functions are kept. Rue has no
   conversion between an enum and an integer, so the tool refuses as
@@ -109,7 +111,11 @@ The tools are:
   receiver), passed to a call it cannot follow, or flows into a file it
   cannot edit, and when a value of unknown origin flows into the family. A
   literal that equals no constant (a placeholder default) is such a site
-  until `placeholder` names the variant to use; the refusal's message says
+  until `placeholder` names the variant to use. Literals compare by value
+  (`0x2` equals `2`). The placeholder applies only to a literal that is
+  stored or passed: one the program compares with family values (`m == 0`)
+  is something it tells apart from every constant, so it stays a site whose
+  reason says to add a constant function for that value first; the refusal's message says
   to call again with `placeholder: "<Variant>"` and lists the variants. With
   a placeholder, the `behaviour` list names every literal site it mapped
   (the first twenty, then a count) and says that such a value, which used
@@ -119,7 +125,17 @@ The tools are:
   literal: a named `const` is inlined by analysis, so its uses cannot be
   followed. Other refusals: `not-a-family` (fewer than two constants, mixed
   modules, types or duplicate values), `not-a-constant` (a body that is not
-  one integer literal), `not-a-call`, `name-taken` and `bad-name`.
+  one integer literal), `not-a-call`, `name-taken` (also when a parameter,
+  `let` or pattern binding in the enclosing function is named like the head
+  of an inserted path, which would capture it), `capture` (the check found
+  an inserted variant path or type resolving to anything but the new enum)
+  and `bad-name`. Also needs-decision: a value stored into an array element
+  or a field the tool cannot follow, and a value returned from `main`. The
+  result lists the retyped slots by name (`retypedSlots`, thirty, then a
+  count). Removed constants take their doc comments with them, inserted
+  lines use the file's line ending, and a standing `behaviour` note says
+  that callers in code no root reaches, and other programs importing the
+  module, were not followed.
 - `primer`: the Rue primer for agents (plain markdown).
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.
@@ -210,10 +226,14 @@ them to a private copy of the program's own files, analyses the executable and
 test roots there, and reports only the diagnostics the change introduces, with
 a bounded summary: edit and file counts, the changed lines of the first five
 files (`moreFiles` gives the count of the rest and names up to fifty of
-them; files with a new diagnostic are listed first), new diagnostics (the
-first twenty, each `path:line:column: code: message`, with `moreDiagnostics`
-counting the rest), `behaviour` notes and `possibleCaptures`. `diff: true`
-returns the full diff in place of the changed lines. A commit refused as
+them; files with a new diagnostic are listed first; at most fifty lines per
+file, with `moreLines` counting the rest), new diagnostics (the first twenty,
+each `path:line:column: code: message`, with `moreDiagnostics` counting the
+rest; a position in an edited file is in the edited text, which is not on
+disk, so the entry quotes that line of it), `behaviour` notes and
+`possibleCaptures`. `diff: true`
+returns the full diff in place of the changed lines, cut at about 24 KB with
+`diffTruncated` saying how much is left. A commit refused as
 `new-diagnostics` shows its change the same way. Paths are spelled as everywhere else: as the server's working directory
 reaches them, which is also what `path` accepts. `commit: true` writes the
 files, each through a temporary file and a rename, only when no new

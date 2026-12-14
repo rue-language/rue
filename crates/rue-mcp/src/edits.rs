@@ -535,11 +535,19 @@ fn check_in_overlay(
                         None => return error.clone(),
                     };
                     // Spelled as the program's own results spell the file.
+                    let canonical = std::fs::canonicalize(&real).unwrap_or_else(|_| real.clone());
                     let spelled = spelling
-                        .get(&std::fs::canonicalize(&real).unwrap_or_else(|_| real.clone()))
+                        .get(&canonical)
                         .cloned()
                         .unwrap_or_else(|| display_path(&real));
-                    format!("{spelled}:{tail}")
+                    // In an edited file the position is in the edited text,
+                    // which is not on disk: quote the line it names there.
+                    let quoted = edited_by_path.get(&canonical).and_then(|text| {
+                        let line = tail.split(':').next()?.parse::<usize>().ok()?;
+                        let source = text.lines().nth(line.checked_sub(1)?)?.trim();
+                        Some(format!("{EDITED_TEXT_NOTE}{line} reads `{source}`)"))
+                    });
+                    format!("{spelled}:{tail}{}", quoted.unwrap_or_default())
                 })
                 .collect::<Vec<_>>()
         }
@@ -554,7 +562,8 @@ fn check_in_overlay(
             let mut matching = located
                 .iter()
                 .filter(|error| {
-                    let located = diagnostic_key(error);
+                    let core = error.split(EDITED_TEXT_NOTE).next().unwrap_or(error);
+                    let located = diagnostic_key(core);
                     located == relative || located.ends_with(&format!("/{relative}"))
                 })
                 .cloned()
@@ -915,6 +924,9 @@ fn with_possible(mut detail: Value, possible: &Option<Value>) -> Value {
 /// Files whose changed lines an edit result lists unless `diff: true`.
 const SHOWN_FILES: usize = 5;
 
+/// Introduces the quoted edited line after a diagnostic in an edited file.
+const EDITED_TEXT_NOTE: &str = " (in the edited text, line ";
+
 /// New diagnostics a result lists; `moreDiagnostics` counts the rest.
 const SHOWN_DIAGNOSTICS: usize = 20;
 
@@ -937,6 +949,12 @@ fn diagnostic_fields(diagnostics: &[String]) -> Vec<(&'static str, Value)> {
     fields
 }
 
+/// Changed lines listed per file; `moreLines` counts the rest.
+const LINES_PER_FILE: usize = 50;
+
+/// Largest `diff: true` diff, in bytes, before it is cut.
+const DIFF_BYTES: usize = 24_000;
+
 /// Further files an edit result names, without their lines.
 const NAMED_FILES: usize = 50;
 
@@ -951,7 +969,21 @@ fn change_summary(
     diagnostics: &[String],
 ) -> Vec<(&'static str, Value)> {
     if full_diff {
-        return vec![("diff", json!(diffs.concat()))];
+        let diff = diffs.concat();
+        if diff.len() <= DIFF_BYTES {
+            return vec![("diff", json!(diff))];
+        }
+        // Cut at a line boundary and say how much is left.
+        let cut = diff[..DIFF_BYTES]
+            .rfind('\n')
+            .map_or(DIFF_BYTES, |index| index + 1);
+        return vec![
+            ("diff", json!(&diff[..cut])),
+            (
+                "diffTruncated",
+                json!({"shownBytes": cut, "totalBytes": diff.len(), "hint": "narrow the edit (paths, exclude) to see the rest"}),
+            ),
+        ];
     }
     let more = changed_lines.len().saturating_sub(SHOWN_FILES);
     // Files with a new diagnostic come first, so their lines are shown.
@@ -964,8 +996,20 @@ fn change_summary(
         .partition(|(path, _)| diagnosed.contains(path.as_str()));
     ordered.extend(rest);
     let mut files = ordered.into_iter();
-    let first = files.by_ref().take(SHOWN_FILES).collect::<BTreeMap<_, _>>();
+    let mut more_lines = 0usize;
+    let first = files
+        .by_ref()
+        .take(SHOWN_FILES)
+        .map(|(path, mut lines)| {
+            more_lines += lines.len().saturating_sub(LINES_PER_FILE);
+            lines.truncate(LINES_PER_FILE);
+            (path, lines)
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut summary = vec![("lines", json!(first))];
+    if more_lines > 0 {
+        summary.push(("moreLines", json!(more_lines)));
+    }
     if more > 0 {
         let names = files
             .take(NAMED_FILES)
@@ -1288,5 +1332,26 @@ mod tests {
         assert_eq!(names[0], "m05.rue");
         let diffed = change_summary(true, changed, &["a".to_owned(), "b".to_owned()], &[]);
         assert_eq!(diffed, vec![("diff", json!("ab"))]);
+    }
+
+    #[test]
+    fn change_summary_bounds_one_large_file_and_a_large_diff() {
+        let changed = BTreeMap::from([("big.rue".to_owned(), (1..=120).collect::<Vec<_>>())]);
+        let summary = change_summary(false, changed.clone(), &[], &[])
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            summary["lines"]["big.rue"].as_array().unwrap().len(),
+            LINES_PER_FILE
+        );
+        assert_eq!(summary["moreLines"], 120 - LINES_PER_FILE);
+        let line = format!("{}\n", "x".repeat(99));
+        let diff = vec![line.repeat(DIFF_BYTES / 100 + 50)];
+        let summary = change_summary(true, changed, &diff, &[])
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let shown = summary["diff"].as_str().unwrap();
+        assert!(shown.len() <= DIFF_BYTES && shown.ends_with('\n'));
+        assert_eq!(summary["diffTruncated"]["totalBytes"], diff[0].len());
     }
 }

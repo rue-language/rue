@@ -2005,6 +2005,7 @@ def introduce_enum_review_tests(process, directory):
         name = "enum-review-{}".format(counter[0])
         root = write_program(directory, name, dict(files or {}, **{"main.rue": source})) / "main.rue"
         arguments = dict({"root": str(root), "prefix": "MODE_", "name": "Mode", "commit": commit}, **(extra or {}))
+        arguments = {key: value for key, value in arguments.items() if value is not None}
         return root, program_call(process, name, "introduce-enum", arguments)
 
     def refused_for(source, reason, extra=None, files=None):
@@ -2067,6 +2068,32 @@ def introduce_enum_review_tests(process, directory):
     root, result = run(source, {"placeholder": "Distance"})
     note = next(note for note in result["behaviour"] if note.startswith("placeholder:"))
     assert note.count("(was 0)") == 20 and "and 2 more" in note, note
+
+    # Values that land where the tool cannot retype them are decisions, not
+    # failed checks.
+    refused_for(K3 + "fn main() -> i32 { let mut a: [u64; 2] = [0, 0]; a[0] = MODE_TIME(); 0 }\n", "stored into a place")
+    refused_for("fn MODE_A() -> i32 { 1 }\nfn MODE_B() -> i32 { 2 }\nfn main() -> i32 { MODE_A() }\n", "returned from main")
+    refused_for(K3 + "fn Box(comptime T: type) -> type { struct { v: T } }\nfn main() -> i32 { let b = Box(u64) { v: MODE_TIME() }; if b.v == MODE_TIME() { 1 } else { 0 } }\n", "field the tool cannot follow")
+
+    # Removed constants take their doc comments; a CRLF file keeps CRLF;
+    # retyped slots are listed by name; positions in edited text are quoted.
+    source = "/// Cost.\r\nfn MODE_COST() -> u64 { 1 }\r\n/// Time.\r\nfn MODE_TIME() -> u64 { 2 }\r\n/// Distance.\r\nfn MODE_DISTANCE() -> u64 { 3 }\r\n" + CHAIN3.replace("\n", "\r\n") + "fn main() -> i32 { f(MODE_TIME()) }\r\n"
+    root, result = run(source)
+    text = root.read_bytes().decode("utf-8")
+    assert "///" not in text and "\n" not in text.replace("\r\n", ""), repr(text)
+    assert any("doc comments" in note for note in result["behaviour"]), result
+    assert "main.rue:7 f(m)" in " ".join(result["retypedSlots"]), result
+    assert compile_and_run(process, "enum-review-crlf", root) == 2
+    files = {"main.rue": "fn f() -> i32 { 1 }\n\n\nfn main() -> i32 { f() }\n"}
+    broken = write_program(directory, "enum-review-quote", files) / "main.rue"
+    result = program_call(process, "enum-review-quote", "rewrite", {"root": str(broken), "rules": [{"pattern": "f()", "template": "f(1)"}]})
+    assert any("(in the edited text, line 4 reads `fn main() -> i32 { f(1) }`)" in line for line in result["newDiagnostics"]), result
+
+    # Clearer argument refusals.
+    root, result = run(K2 + "fn main() -> i32 { 0 }\n", {"prefix": None})
+    assert result.get("refused") == "bad-arguments" and "name the constants" in result["message"], result
+    root, result = run(K2 + "fn main() -> i32 { 0 }\n", {"variants": ["Self", "B"]})
+    assert result.get("refused") == "bad-name", result
 
     # A constant used other than by a call.
     source = K2 + "fn call(f: fn() -> u64) -> u64 { f() }\nfn main() -> i32 { let v = call(MODE_A); if v == MODE_B() { 1 } else { 0 } }\n"
@@ -2199,7 +2226,7 @@ def agent_surface_tests():
     }))
     response = receive_id(process, "any-of")
     assert_rpc_error(response, -32602)
-    assert "unknown argument: kind" in response["error"]["message"] and response["error"]["message"].endswith("; see help change-signature"), response
+    assert "unknown argument: arguments.changes[0].params[1].kind" in response["error"]["message"] and response["error"]["message"].endswith("; see help change-signature"), response
     send(process, tool_call("any-of-type", "change-signature", {
         "root": "main.rue", "changes": [{"name": "f", "params": [3]}],
     }))

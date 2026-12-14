@@ -2393,7 +2393,11 @@ fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String>
                 match properties.and_then(|properties| properties.get(key)) {
                     Some(property) => validate_value(element, property, &format!("{at}.{key}"))?,
                     None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
-                        return Err(format!("unknown argument: {key}"));
+                        return Err(if at == "arguments" {
+                            format!("unknown argument: {key}")
+                        } else {
+                            format!("unknown argument: {at}.{key}")
+                        });
                     }
                     None => {}
                 }
