@@ -2179,6 +2179,11 @@ AGGREGATE_CASES = [
     (P_STRUCT + "enum W { Some(P), None }\nfn f(a: W, b: W) -> i32 { if a == b { 1 } else { 2 } }\n", "f(W.Some(P { mode: MODE_COST(), n: 1 }), W.Some(P { mode: 0, n: 1 }))", 2),
     (P_STRUCT, "if [P { mode: MODE_COST(), n: 1 }] == [P { mode: 0, n: 1 }] { 1 } else { 2 }", 2),
     (P_STRUCT + "fn eq(comptime T: type, a: T, b: T) -> bool { a == b }\nfn f(a: P, b: P) -> i32 { if eq(P, a, b) { 1 } else { 2 } }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 2),
+    # The equality intrinsics compare aggregates too.
+    (P_STRUCT + "fn f(a: P, b: P) -> i32 { @assert_ne(a, b); 0 }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 0),
+    (P_STRUCT, "let a = P { mode: MODE_COST(), n: 1 }; let b = P { mode: 0, n: 1 }; @assert_ne(a, b); 0", 0),
+    (P_STRUCT, "@assert_ne(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 }); 0", 0),
+    (P_STRUCT + "fn f(a: P, b: P) -> i32 { @assert_eq(a, b); 0 }\n", "f(P { mode: MODE_COST(), n: 1 }, P { mode: 0, n: 1 })", 101),
 ]
 
 
@@ -2213,7 +2218,7 @@ def introduce_enum_round3_tests(process, directory):
         ("fn MODE_A() -> u64 { 1 }\n/// exported for other programs\npub fn api() -> i32 { 3 } fn MODE_B() -> u64 { 2 }\n" + "fn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
          "enum Mode { A, B }\n/// exported for other programs\npub fn api() -> i32 { 3 }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
         ("pub fn api() -> i32 { 3 } fn MODE_A() -> u64 { 1 }\nfn MODE_B() -> u64 { 2 }\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
-         "pub fn api() -> i32 { 3 } enum Mode { A, B }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
+         "pub fn api() -> i32 { 3 }\nenum Mode { A, B }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
         ("fn MODE_A() -> u64 { 1 }\n/// A point.\nstruct S { x: i32 } fn MODE_B() -> u64 { 2 }\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",
          "enum Mode { A, B }\n/// A point.\nstruct S { x: i32 }\nfn main() -> i32 { let m = Mode.A; if m == Mode.B { 1 } else { 0 } }\n"),
         ("fn MODE_A() -> u64 { 1 } fn MODE_B() -> u64 { 2 }\n/// The entry point.\nfn main() -> i32 { let m = MODE_A(); if m == MODE_B() { 1 } else { 0 } }\n",

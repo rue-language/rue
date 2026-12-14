@@ -1183,21 +1183,21 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             child_nodes(node).map(|side| side.text_range()).collect(),
                         ));
                     }
-                    // The equality intrinsics compare their operands as `==` does.
-                    SyntaxKind::Intrinsic
-                        if direct_tokens(node)
-                            .any(|token| matches!(token.text(), "assert_eq" | "assert_ne")) =>
-                    {
-                        if let Some(args) =
-                            child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList)
+                    // Any intrinsic may compare its operands as `==` does
+                    // (`@assert_eq`, `@assert_ne`, and any added later), so
+                    // each one counts as an equality of its arguments.
+                    SyntaxKind::Intrinsic => {
+                        let args = match child_nodes(node)
+                            .find(|child| child.kind() == SyntaxKind::ArgList)
                         {
+                            Some(list) => child_nodes(list).collect::<Vec<_>>(),
+                            None => child_nodes(node).collect(),
+                        };
+                        if !args.is_empty() {
                             equalities.push((
                                 file,
                                 node.text_range(),
-                                child_nodes(args)
-                                    .take(2)
-                                    .map(|arg| arg.text_range())
-                                    .collect(),
+                                args.iter().map(|arg| arg.text_range()).collect(),
                             ));
                         }
                     }
@@ -1764,7 +1764,14 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 }
                 if constant.item == first {
                     list.push(TextEdit {
-                        start: doc_start(home_text, first.0),
+                        // Spaces after an item before it on the line go too.
+                        start: if first_on_line(home_text, first.0) {
+                            doc_start(home_text, first.0)
+                        } else {
+                            home_text[..first.0 as usize]
+                                .trim_end_matches([' ', '\t'])
+                                .len() as u32
+                        },
                         end: if last_on_line(home_text, first.1)
                             && trailing_comment(home_text, first.1)
                         {
@@ -1774,7 +1781,12 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                         } else {
                             first.1
                         },
-                        text: declaration.clone(),
+                        // After another item on the line, the enum starts its own.
+                        text: if first_on_line(home_text, first.0) {
+                            declaration.clone()
+                        } else {
+                            format!("{}{declaration}", line_ending(home_text, first.0))
+                        },
                     });
                 } else {
                     let (start, end) = item_removal(home_text, constant.item);

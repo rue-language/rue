@@ -123,8 +123,8 @@ The tools are:
   is sound: a literal the program compares with family values (`m == 0`),
   any `==`/`!=` between two family values neither of which is a constant
   (variables, fields, parameters, results), and, when the family includes
-  a struct field, any equality (`==`, `!=`, `@assert_eq`, `@assert_ne`)
-  whose operand may be an aggregate (a written type that is not a
+  a struct field, any `==`, `!=` or intrinsic call (`@assert_eq`,
+  `@assert_ne`, and any other) whose operand may be an aggregate (a written type that is not a
   primitive, a local the compiler resolved to a named type, a struct or
   array literal, a generic, or anything it cannot type) are sites whose
   reason says to name a new variant instead, since aggregates compare field
