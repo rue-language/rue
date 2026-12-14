@@ -1457,12 +1457,58 @@ def change_signature_behaviour_tests(process, directory):
     assert result["behaviour"] == ["1 call sites drop an argument that is not a literal, name or field path; it is no longer evaluated"], result
 
 
+MEMBER_CAPTURE_SOURCE = """struct Snapshot { checksum: i32 }
+
+struct Metric { digest: i32 }
+
+fn report(m: Metric) -> i32 {
+    m.digest
+}
+
+fn main() -> i32 {
+    let s = Snapshot { checksum: 4 };
+    s.checksum
+}
+"""
+
+
+def member_capture_tests(process, directory):
+    """A new field name cannot capture bare identifiers, and member accesses
+    whose receiver type is unknown go through the unverified policy."""
+    root = write_program(directory, "member-capture", {"main.rue": MEMBER_CAPTURE_SOURCE}) / "main.rue"
+    arguments = {"root": str(root), "name": "Snapshot.checksum", "newName": "digest"}
+    # `m.digest` sits in a body no root reaches, so its receiver type is not
+    # known: refused by default, like other tokens that cannot be checked.
+    result = program_call(process, "member-unknown-receiver", "rename", arguments)
+    assert result["refused"] == "unverified-sites", result
+    assert result["detail"]["possibleCaptures"] == 1, result
+    assert [token["line"] for token in result["detail"]["tokens"]] == [6], result
+    result = program_call(process, "member-skip", "rename", dict(arguments, unverified="skip", commit=True))
+    assert result["committed"] is True and result["possibleCaptures"] == 1, result
+    text = root.read_text(encoding="utf-8")
+    assert "struct Snapshot { digest: i32 }" in text and "    m.digest" in text and "    s.digest" in text, text
+
+    # An unresolved access whose receiver may be the renamed field's own
+    # type is also refused by default.
+    same_type = write_program(directory, "member-same-type", {"main.rue": MEMBER_CAPTURE_SOURCE.replace(
+        "fn report(m: Metric) -> i32 {\n    m.digest\n}",
+        "fn report(m: Metric) -> i32 {\n    m.digest\n}\n\nfn stale(s: Snapshot) -> i32 {\n    s.digest\n}",
+    )}) / "main.rue"
+    before = same_type.read_text(encoding="utf-8")
+    result = program_call(process, "member-same-type", "rename", {
+        "root": str(same_type), "name": "Snapshot.checksum", "newName": "digest", "commit": True,
+    })
+    assert result["refused"] == "unverified-sites" and result["detail"]["possibleCaptures"] == 2, result
+    assert same_type.read_text(encoding="utf-8") == before
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
         definition_tests(process, directory)
         rename_capture_tests(process, directory)
         unknowable_capture_tests(process, directory)
+        member_capture_tests(process, directory)
         moved_argument_capture_tests(process, directory)
         parameter_scope_capture_tests(process, directory)
         binding_identity_tests(process, directory)

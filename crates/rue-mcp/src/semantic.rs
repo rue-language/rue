@@ -2178,7 +2178,15 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
         options.introduced = vec![crate::edits::Introduced {
             name: new_name.to_owned(),
             scope,
+            member: match &target {
+                ResolvedUseTarget::Field { .. } | ResolvedUseTarget::Variant { .. } => true,
+                ResolvedUseTarget::Definition(id) => {
+                    matches!(id.kind, "method" | "associated-function")
+                }
+                _ => false,
+            },
         }];
+        options.accept_unverified = unverified_policy != "refuse";
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({
             "target": target_label(&target, analysis),
@@ -2479,6 +2487,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                     introduced.push(crate::edits::Introduced {
                         name: name.clone(),
                         scope: vec![(file, start, end)],
+                        member: false,
                     });
                 }
             }
