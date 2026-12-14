@@ -1923,9 +1923,13 @@ fn tool_error(message: impl Into<String>) -> Value {
     tool_result(json!({"error": message.into()}), true)
 }
 
+/// A tool result as one compact JSON text block. The tools declare no
+/// output schema, so `structuredContent` is optional, and sending it too would
+/// pay for the result twice: clients differ on which of the two copies they
+/// hand the model, but every client shows text content.
 fn tool_result(structured: Value, is_error: bool) -> Value {
     let text = serde_json::to_string(&structured).expect("JSON value always serializes");
-    json!({"content": [{"type": "text", "text": text}], "structuredContent": structured, "isError": is_error})
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
@@ -2272,15 +2276,15 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_have_structured_and_text_compatibility_views() {
+    fn tool_results_are_one_compact_json_text_block() {
         let result = explain_tool(
             &json!(7),
             Map::from_iter([("code".to_string(), json!("E0201"))]),
         );
         assert_eq!(result["isError"], false);
+        assert!(result.get("structuredContent").is_none());
         let text: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(text, result["structuredContent"]);
         assert_eq!(text["code"], "E0201");
     }
 

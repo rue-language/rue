@@ -64,9 +64,9 @@ def close(process):
 
 def assert_tool_views(response):
     result = response["result"]
-    structured = result["structuredContent"]
-    assert json.loads(result["content"][0]["text"]) == structured
-    return structured
+    # One compact JSON text block: no second, structured copy.
+    assert "structuredContent" not in result and len(result["content"]) == 1, result
+    return json.loads(result["content"][0]["text"])
 
 
 def assert_rpc_error(response, code):
@@ -341,7 +341,7 @@ def protocol_and_real_producer_tests():
         send(process, tool_call("no-clobber", "compile", {"root": str(root), "output": str(executable)}))
         no_clobber = receive_id(process, "no-clobber")["result"]
         assert no_clobber["isError"] is True
-        assert "refusing to replace" in no_clobber["structuredContent"]["error"]
+        assert "refusing to replace" in json.loads(no_clobber["content"][0]["text"])["error"]
         assert not list(pathlib.Path(directory).glob(".rue-mcp-publish-*"))
 
     send(process, tool_call("spec", "spec", {"errorCode": "E0201"}))
@@ -487,7 +487,7 @@ def output_limit_test():
         send(process, tool_call("noisy", "check", {"root": "unused.rue"}))
         result = receive_id(process, "noisy", timeout=20)["result"]
         assert result["isError"] is True
-        assert "stream limit" in result["structuredContent"]["error"]
+        assert "stream limit" in json.loads(result["content"][0]["text"])["error"]
         close(process)
 
         empty = pathlib.Path(directory) / "empty-rue"
@@ -498,7 +498,7 @@ def output_limit_test():
         send(process, tool_call("missing-artifact", "compile", {"root": "main.rue", "output": str(destination)}))
         result = receive_id(process, "missing-artifact")["result"]
         assert result["isError"] is True
-        assert "without creating" in result["structuredContent"]["error"]
+        assert "without creating" in json.loads(result["content"][0]["text"])["error"]
         assert not destination.exists()
         close(process)
 
