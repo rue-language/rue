@@ -1107,13 +1107,15 @@ fn program_tool(
 }
 
 fn tool(name: &str, description: &str, input_schema: Value) -> Value {
-    let edits_source = matches!(name, "rename" | "change-signature" | "rewrite");
+    // The single-surface `rue` tool routes every operation, the editing ones
+    // included, so it carries the editing tools' hints.
+    let edits_source = matches!(name, "rename" | "change-signature" | "rewrite" | "rue");
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "rue"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,

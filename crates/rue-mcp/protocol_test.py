@@ -1859,6 +1859,12 @@ def agent_surface_tests():
     send(single, request("single-tools", "tools/list"))
     tools = receive_id(single, "single-tools")["result"]["tools"]
     assert [tool["name"] for tool in tools] == ["rue"] and "rename" in tools[0]["inputSchema"]["properties"]["op"]["enum"]
+    # The one tool routes compile and committing edits, so it must not claim
+    # to be read-only, non-destructive or idempotent.
+    annotations = tools[0]["annotations"]
+    assert annotations["readOnlyHint"] is False, annotations
+    assert annotations["destructiveHint"] is True, annotations
+    assert annotations["idempotentHint"] is False, annotations
     send(single, tool_call("single-primer", "rue", {"op": "primer"}))
     assert receive_id(single, "single-primer")["result"]["content"][0]["text"] == primer
     send(single, tool_call("single-help", "rue", {"op": "help", "tool": "find"}))
