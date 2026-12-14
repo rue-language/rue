@@ -705,6 +705,16 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
         .get("limit")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_LIMIT, |limit| limit as usize);
+    if arguments
+        .get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "paths is empty, which would select no file; omit it to search every file",
+        ));
+    }
     for key in ["paths", "exclude"] {
         let entries = arguments
             .get(key)
