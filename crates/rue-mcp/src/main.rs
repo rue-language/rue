@@ -799,6 +799,10 @@ const PRIMER_URI: &str = "rue://primer";
 /// of one tool per operation (`--surface single`), for comparing the two.
 fn single_surface() -> bool {
     static SINGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `--surface` configures the server; a command-line mode has none.
+    if cli::active() {
+        return false;
+    }
     *SINGLE.get_or_init(|| {
         // `args_os`: a non-UTF-8 argument must not panic.
         let arguments = env::args_os().collect::<Vec<_>>();
