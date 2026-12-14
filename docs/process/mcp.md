@@ -137,7 +137,10 @@ rename that would rewrite it is refused.
 Edits are checked before anything is written. A dry run (the default) applies
 them to a private copy of the program's own files, analyses the executable and
 test roots there, and reports only the diagnostics the change introduces, with
-the changed lines (or the full diff on request). `commit: true` writes the
+a bounded summary: edit and file counts, the changed lines of the first five
+files (`moreFiles` counts the rest), new diagnostics, `behaviour` notes and
+`possibleCaptures`. `diff: true` adds every file's changed lines and the full
+diff. Paths in edit results are relative to the root's directory. `commit: true` writes the
 files, each through a temporary file and a rename, only when no new
 diagnostic appears and no file changed since the analysis. When the edited
 program compiles, `rename` and `change-signature` also refuse as `capture` an

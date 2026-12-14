@@ -1612,6 +1612,24 @@ def member_capture_tests(process, directory):
     assert result["refused"] == "capture", result
 
 
+def bounded_edit_result_tests(process, directory):
+    """Edit results list a few files' changed lines unless the diff is asked for."""
+    files = {"main.rue": "".join('const m{0} = @import("m{0}.rue");\n'.format(i) for i in range(7))
+             + "\nfn main() -> i32 {\n    " + " + ".join("m{0}.use_it()".format(i) for i in range(7)) + "\n}\n",
+             "lib.rue": "pub fn shared() -> i32 { 1 }\n"}
+    for i in range(7):
+        files["m{0}.rue".format(i)] = 'const lib = @import("lib.rue");\n\npub fn use_it() -> i32 { lib.shared() }\n'
+    root = write_program(directory, "bounded-result", files) / "main.rue"
+    arguments = {"root": str(root), "name": "lib.rue::shared", "newName": "common"}
+    result = program_call(process, "bounded-default", "rename", arguments)
+    assert result["files"] == 8 and len(result["lines"]) == 5 and result["moreFiles"] == 3, result
+    assert "diff" not in result, result
+    # Paths are relative to the root's directory, wherever the server runs.
+    assert all("/" not in path for path in result["lines"]), result
+    result = program_call(process, "bounded-diff", "rename", dict(arguments, diff=True))
+    assert len(result["lines"]) == 8 and "moreFiles" not in result and "+pub fn common()" in result["diff"], result
+
+
 def program_tool_tests():
     process = server()
     with tempfile.TemporaryDirectory(prefix="rue-mcp-program-") as directory:
@@ -1632,6 +1650,7 @@ def program_tool_tests():
         pattern_tests(process, directory)
         repeated_hole_tests(process, directory)
         precedence_tests(process, directory)
+        bounded_edit_result_tests(process, directory)
         grouping_context_tests(process, directory)
         block_rewrite_tests(process, directory)
         rewrite_structure_tests(process, directory)
