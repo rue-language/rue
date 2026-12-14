@@ -690,10 +690,10 @@ def handle_tools_tests():
         assert edited["unchecked"] == ["Counter::reset"], edited
         assert main.read_text(encoding="utf-8") == MAIN_RUE
         refused, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
-        assert refused["refused"] == "unchecked" and refused["detail"]["unchecked"] == ["Counter::reset"]
+        assert refused["refused"] == "unreached" and refused["detail"]["unchecked"] == ["Counter::reset"]
         assert refused["detail"]["behaviour"] == "may-change"
         assert main.read_text(encoding="utf-8") == MAIN_RUE
-        edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnchecked": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnreached": True})
         assert edited["committed"] is True
         text = main.read_text(encoding="utf-8")
         assert "        self.n + by\n    }\n\n    fn reset(borrow self) -> i32 {\n        0\n    }\n}" in text, text
@@ -702,7 +702,7 @@ def handle_tools_tests():
 
         # insert into a module appends with one blank line.
         extra = {"op": "insert", "module": "util.rue", "source": "pub fn extra() -> i32 { 3 }"}
-        edited, _ = handle_call(process, "edit", {"root": root, "ops": [extra], "commit": True, "allowUnchecked": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [extra], "commit": True, "allowUnreached": True})
         assert edited["changes"] == [{"handle": "extra", "change": "added"}] and edited["committed"] is True
         assert util.read_text(encoding="utf-8") == UTIL_RUE + "\npub fn extra() -> i32 { 3 }\n"
 
@@ -2628,7 +2628,7 @@ def edit_case(process, files, ops, **extra):
 
 def edit_robustness_tests():
     process = server()
-    commit = {"commit": True, "allowUnchecked": True}
+    commit = {"commit": True, "allowUnreached": True}
 
     # A snippet ending in a line comment must not swallow code after it.
     two = "const A: i32 = 1; const B: i32 = 2;\n\nfn main() -> i32 {\n    A\n}\n"
@@ -2689,19 +2689,19 @@ def edit_robustness_tests():
     spare = "fn main() -> i32 {\n    0\n}\n\nfn spare() -> i32 { 1 }\n"
     result, text = edit_case(process, {"main.rue": spare}, [
         {"op": "replace-body", "handle": "spare", "body": "{ undefined_fn(true) }"}], commit=True)
-    assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["spare"], result
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["spare"], result
     assert text == spare
 
     # Methods inside a replaced or inserted type are checked like any function.
     typed = "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { self.n }\n}\n\nfn main() -> i32 {\n    let s = S { n: 0 };\n    s.n\n}\n"
     result, text = edit_case(process, {"main.rue": typed}, [
         {"op": "replace", "handle": "S", "source": "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
-    assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["S::a"], result
-    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} == {("S", "body"), ("S::a", "body")}
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["S::a"], result
+    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} == {("S::a", "body")}
     assert text == typed
     result, text = edit_case(process, {"main.rue": "fn main() -> i32 {\n    0\n}\n"}, [
         {"op": "insert", "after": "main", "source": "struct T {\n    n: i32,\n\n    fn bad(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
-    assert result["refused"] == "unchecked" and result["detail"]["unchecked"] == ["T::bad"], result
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["T::bad"], result
 
     # A test named like a function does not make the function ambiguous.
     with_test = "fn main() -> i32 {\n    0\n}\n\nfn h() -> i32 { 1 }\n\ntest \"h\" {\n    @assert(h() == 1);\n}\n"
@@ -2732,7 +2732,7 @@ def edit_robustness_tests():
         {"op": "insert", "after": "main", "source": "fn z() -> i32 { 1 }"}], **commit)
     assert text == "fn main() -> i32 { 0 } // tail\n\nfn z() -> i32 { 1 }\n", repr(text)
 
-    # The base contract: one allowUnchecked, `checked`, `reusedCheck`, strict schemas.
+    # The base contract: allowUnchecked, `checked`, `reusedCheck`, strict schemas.
     spare = "fn main() -> i32 {\n    0\n}\n\nfn spare() -> i32 { 1 }\n"
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
@@ -2740,10 +2740,11 @@ def edit_robustness_tests():
         ops = [{"op": "replace-body", "handle": "spare", "body": "{ 2 }"}]
         dry, _ = handle_call(process, "edit", {"root": str(root), "ops": ops})
         assert dry["checked"] == "partial" and dry["unchecked"] == ["spare"] and dry["reusedCheck"] is False, dry
+        assert dry["partialBecause"] == ["unreached"], dry
         refused, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True})
-        assert refused["refused"] == "unchecked", refused
+        assert refused["refused"] == "unreached", refused
         handle_call(process, "edit", {"root": str(root), "ops": ops})
-        done, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnchecked": True})
+        done, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnreached": True})
         assert done["committed"] is True and done["reusedCheck"] is True and done["checked"] == "partial", done
         reached = [{"op": "replace-body", "handle": "main", "body": "{ 3 }"}]
         dry, _ = handle_call(process, "edit", {"root": str(root), "ops": reached})
@@ -2767,6 +2768,43 @@ def edit_robustness_tests():
             assert result["refused"] == "no-such-path", result
         result, _ = handle_call(process, "outline", {"root": str(root), "module": ""})
         assert result["refused"] == "bad-arguments", result
+
+    # Baseline errors plus an unreached insert: each flag lifts only its own refusal.
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text(broken, encoding="utf-8")
+        ops = [{"op": "insert", "after": "main", "source": "fn extra() -> i32 { 1 }"}]
+        dry, _ = handle_call(process, "edit", {"root": str(root), "ops": ops})
+        assert dry["checked"] == "partial" and dry["partialBecause"] == ["baseline-errors", "unreached"], dry
+        refused, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnreached": True})
+        assert refused["refused"] == "baseline-errors" and refused["detail"]["unchecked"] == ["extra"], refused
+        assert "allowUnreached" in refused["message"] and "extra" in refused["message"], refused
+        refused, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnchecked": True})
+        assert refused["refused"] == "unreached" and refused["detail"]["unchecked"] == ["extra"], refused
+        assert "fn extra" not in root.read_text(encoding="utf-8")
+        done, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnchecked": True, "allowUnreached": True})
+        assert done["committed"] is True and "fn extra" in root.read_text(encoding="utf-8"), done
+
+    # A library file outside the root's directory (a symlink) is not std: handles still
+    # round-trip, and editing it is outside-project, not "standard library".
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        (base / "app").mkdir()
+        (base / "shared").mkdir()
+        (base / "app" / "main.rue").write_text(
+            'const x = @import("lib.rue");\n\nfn f() -> i32 { 1 }\n\nfn main() -> i32 {\n    f() + x.f() - 3\n}\n', encoding="utf-8")
+        (base / "shared" / "lib.rue").write_text("pub fn f() -> i32 { 2 }\n\npub fn g() -> i32 { 3 }\n", encoding="utf-8")
+        (base / "app" / "lib.rue").symlink_to(base / "shared" / "lib.rue")
+        root = str(base / "app" / "main.rue")
+        outline, _ = handle_call(process, "outline", {"root": root, "includeStd": True})
+        handles = [row[0] for modules in outline["modules"].values() for row in modules]
+        shown, _ = handle_call(process, "show", {"root": root, "handles": handles, "includeStd": True})
+        assert [entry["handle"] for entry in shown["declarations"]] == handles, shown
+        shown, _ = handle_call(process, "show", {"root": root, "handles": ["f"]})
+        assert shown["declarations"][0]["at"].endswith("main.rue:3"), shown
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [{"op": "replace-body", "handle": "lib.rue::g", "body": "{ 4 }"}]})
+        assert refused["refused"] == "outside-project" and "standard" not in refused["message"], refused
+        assert (base / "shared" / "lib.rue").read_text(encoding="utf-8").count("{ 3 }") == 1
 
     # A use through an alias is not edited by rename, but it is still a use: delete counts it.
     with tempfile.TemporaryDirectory() as directory:
