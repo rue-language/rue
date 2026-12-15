@@ -41,6 +41,7 @@ impl RevisionedQueryDatabaseConstructionToken {
 // Source-level partitions of this one owner. `CompilerSession` remains the
 // sole session/query-graph owner, while its implementation is grouped into
 // owner-controlled capabilities with the stable façade declared here.
+mod body_facts;
 mod discovery_continuation;
 mod frontend_queries;
 mod import_discovery_owner;
@@ -52,6 +53,7 @@ mod revision_lifecycle;
 mod rooted_artifacts;
 mod rooted_projections;
 
+pub use body_facts::{BodyFacts, BodyType, PlaceAccess, PlaceUse, ResolvedType};
 pub use discovery_continuation::*;
 pub(crate) use frontend_queries::*;
 use import_discovery_owner::ImportDiscoveryOwner;
@@ -84,6 +86,7 @@ pub(crate) const SESSION_PRODUCTION_SOURCE: &str = concat!(
     include_str!("session/program_artifacts.rs"),
     include_str!("session/rooted_projections.rs"),
     include_str!("session/resolved_uses.rs"),
+    include_str!("session/body_facts.rs"),
     include_str!("session.rs"),
 );
 
@@ -101,6 +104,7 @@ pub(crate) const SESSION_SOURCE: &str = concat!(
     include_str!("session/program_artifacts.rs"),
     include_str!("session/rooted_projections.rs"),
     include_str!("session/resolved_uses.rs"),
+    include_str!("session/body_facts.rs"),
     include_str!("session.rs"),
     include_str!("session/import_discovery_owner/tests.rs"),
     include_str!("session/program_artifacts/tests.rs"),

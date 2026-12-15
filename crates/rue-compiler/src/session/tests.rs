@@ -7532,6 +7532,107 @@ fn use_text<'a>(resolved: &ResolvedUse) -> &'a str {
     &source[resolved.start as usize..resolved.end as usize]
 }
 
+const BODY_FACTS: &str = r#"struct Noisy { id: i32 }
+drop fn Noisy(self) { @dbg(self.id); }
+struct Holder { name: Noisy, count: i32 }
+@copy struct Point { x: i32 }
+fn Box(comptime T: type) -> type { struct { value: T, } }
+fn take(v: Noisy) -> i32 { v.id }
+fn look(borrow v: Holder) -> i32 { v.count }
+fn bump(inout v: i32) { v = v + 1; }
+fn same(comptime T: type, v: T) -> T { v }
+fn main() -> i32 {
+    let mut n = 1;
+    let noisy = Noisy { id: 2 };
+    let holder = Holder { name: Noisy { id: 3 }, count: 4 };
+    let boxed: Box(Noisy) = Box(Noisy) { value: Noisy { id: 5 } };
+    let p = Point { x: 6 };
+    let q = [p, p];
+    bump(inout n);
+    n = n + 1;
+    take(noisy) + look(borrow holder) + same(i32, p.x) + q[0].x + boxed.value.id + n
+}
+"#;
+
+#[test]
+fn body_facts_report_types_and_what_is_done_to_each_place() {
+    let mut session = CompilerSession::new();
+    let source = snapshot(&[(1, "/p/main.rue", "main.rue", BODY_FACTS)], 1);
+    publish_with_test_imports(&mut session, &source);
+    let mut at = |text: &str| {
+        let at = BODY_FACTS.find(text).unwrap() as u32;
+        session
+            .body_facts(
+                &CompileOptions::default(),
+                &[crate::RootSelection::Executable],
+                &[(1, at)],
+            )
+            .unwrap()
+    };
+    let bodies = at("let mut n");
+    let [main] = bodies.as_slice() else {
+        panic!("one body for main, not {}", bodies.len())
+    };
+    let text = |start: u32, end: u32| &BODY_FACTS[start as usize..end as usize];
+    let locals = main
+        .locals
+        .iter()
+        .map(|&(start, end, ty)| {
+            let ty = &main.types[ty as usize];
+            let dropped = ty.destructor.as_ref().map(|id| &*id.name);
+            (
+                text(start, end).split(['=', ':']).next().unwrap().trim(),
+                ty.is_copy,
+                dropped,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        locals,
+        [
+            ("let mut n", true, None),
+            ("let noisy", false, Some("Noisy")),
+            ("let holder", false, Some("Noisy")),
+            ("let boxed", false, Some("Noisy")),
+            ("let p", true, None),
+            ("let q", true, None),
+        ]
+    );
+    let uses = main
+        .places
+        .iter()
+        .map(|used| (text(used.start, used.end), used.access, used.is_part))
+        .collect::<BTreeSet<_>>();
+    for expected in [
+        ("p", PlaceAccess::Read, false),
+        ("n", PlaceAccess::Inout, false),
+        ("n", PlaceAccess::Read, false),
+        ("noisy", PlaceAccess::Move, false),
+        ("holder", PlaceAccess::Borrow, false),
+        ("p.x", PlaceAccess::Read, true),
+        ("boxed.value.id", PlaceAccess::Read, true),
+    ] {
+        assert!(uses.contains(&expected), "{expected:?} is not in {uses:?}");
+    }
+    assert!(
+        uses.iter()
+            .any(|(_, access, _)| *access == PlaceAccess::Write)
+    );
+    let boxed = &main.types[main.locals[3].2 as usize].ty;
+    let ResolvedType::Built { by, types, .. } = boxed else {
+        panic!("a type that a function builds, not {boxed:?}")
+    };
+    assert_eq!((&*by.name, types.len()), ("Box", 1));
+
+    // A generic function has a body for each type it is used with.
+    let same = at("v }\nfn main");
+    assert_eq!(same.len(), 1);
+    assert_eq!(
+        same[0].type_arguments,
+        [ResolvedType::Builtin("i32".into())]
+    );
+}
+
 fn executable_uses() -> ResolvedUses {
     let mut session = CompilerSession::new();
     publish_with_test_imports(&mut session, &resolved_uses_snapshot());

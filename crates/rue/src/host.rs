@@ -531,6 +531,19 @@ impl FilesystemCompilerHost {
         rue_compiler::unstable::resolved_uses(&mut self.state.session, options, selections)
     }
 
+    /// The types and places in the analysed bodies around `places`, for tools
+    /// that move code (ADR-0099). Unstable.
+    #[doc(hidden)]
+    pub fn unstable_body_facts(
+        &mut self,
+        options: &CompileOptions,
+        selections: &[rue_compiler::RootSelection],
+        places: &[(u32, u32)],
+    ) -> MultiErrorResult<Vec<rue_compiler::unstable::BodyFacts>> {
+        self.closed_discovery()?;
+        rue_compiler::unstable::body_facts(&mut self.state.session, options, selections, places)
+    }
+
     /// How many caller-authored modules the published closure holds (RUE-1959).
     pub fn published_user_module_count(&self) -> usize {
         rue_compiler::unstable::published_user_module_count(&self.state.session)

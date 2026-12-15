@@ -21,8 +21,9 @@ pub use crate::import_discovery::{
     ImportObservationStatus, requested_path_for_module,
 };
 pub use crate::session::{
-    ResolvedBody, ResolvedDeclaration, ResolvedDefinitionId, ResolvedModule, ResolvedTypeShape,
-    ResolvedTypeSlot, ResolvedUse, ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+    BodyFacts, BodyType, PlaceAccess, PlaceUse, ResolvedBody, ResolvedDeclaration,
+    ResolvedDefinitionId, ResolvedModule, ResolvedType, ResolvedTypeShape, ResolvedTypeSlot,
+    ResolvedUse, ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
 };
 pub use crate::test_candidates::{
     TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
@@ -1510,6 +1511,18 @@ pub fn resolved_uses(
     selections: &[crate::RootSelection],
 ) -> Result<ResolvedUses, crate::CompileErrors> {
     session.resolved_uses(options, selections)
+}
+
+/// The types and places in the analysed bodies that contain one of `places`,
+/// each a file and an offset. An analysis of the same `selections` that is at
+/// hand is used again. Unstable, like [`resolved_uses`].
+pub fn body_facts(
+    session: &mut crate::CompilerSession,
+    options: &crate::CompileOptions,
+    selections: &[crate::RootSelection],
+    places: &[(u32, u32)],
+) -> Result<Vec<BodyFacts>, crate::CompileErrors> {
+    session.body_facts(options, selections, places)
 }
 
 /// The lossless syntax tree of one published module, when its parse built

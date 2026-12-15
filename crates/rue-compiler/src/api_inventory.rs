@@ -4507,7 +4507,7 @@ pub(super) use register_parse_import_parse;"#;
     ));
     let nested_module_owners = module_owner_inventory(&compiler_module_sources);
     let nested_module_fingerprint = source_inventory_fingerprint(&nested_module_owners);
-    let expected_nested_module_identity = (169, 15_911_164_509_286_228_599);
+    let expected_nested_module_identity = (170, 14_579_964_788_519_953_239);
     assert_eq!(
         (nested_module_owners.len(), nested_module_fingerprint),
         expected_nested_module_identity,
@@ -7638,7 +7638,7 @@ fn unstable_views_do_not_alias_query_engine_records() {
         [
             "pubusecrate::diagnostic::{ColorChoice,DiagnosticFormatter,JsonDiagnostic,JsonDiagnosticFormatter,JsonSpan,JsonSuggestion,MultiFileFormatter,MultiFileJsonFormatter,SourceInfo,};",
             "pubusecrate::import_discovery::{AcceptedImportSource,DiscoverySourceAssembler,ExplicitImportBinding,ImportDemandFrontier,ImportDemandMode,ImportDemandRoots,ImportDiscoveryPlan,ImportDiscoveryRequest,ImportDiscoveryWave,ImportInputRevision,ImportObservation,ImportObservationLedger,ImportObservationStatus,requested_path_for_module,};",
-            "pubusecrate::session::{ResolvedBody,ResolvedDeclaration,ResolvedDefinitionId,ResolvedModule,ResolvedTypeShape,ResolvedTypeSlot,ResolvedUse,ResolvedUseRole,ResolvedUseTarget,ResolvedUses,};",
+            "pubusecrate::session::{BodyFacts,BodyType,PlaceAccess,PlaceUse,ResolvedBody,ResolvedDeclaration,ResolvedDefinitionId,ResolvedModule,ResolvedType,ResolvedTypeShape,ResolvedTypeSlot,ResolvedUse,ResolvedUseRole,ResolvedUseTarget,ResolvedUses,};",
             "pubusecrate::test_candidates::{TestCandidate,TestCandidateInventory,TestCandidateOutcome,UnimportedTestFile,};",
             "pubusecrate::warm_fresh_parity::ParityObservation;",
             "pubuserue_air::{is_builtin_type_name,normalize_module_path};",

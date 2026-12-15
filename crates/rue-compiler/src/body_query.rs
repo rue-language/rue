@@ -670,6 +670,27 @@ impl CanonicalBody {
             Self::Anonymous { body_anchor, .. } => locator.body_start + body_anchor.start,
         }
     }
+
+    /// The source range, in `locator`'s file, that the body's instructions
+    /// are written in.
+    pub(crate) fn source_range(&self, locator: &BodySourceLocator) -> (u32, u32) {
+        let end = match self {
+            Self::Anonymous { body_anchor, .. } => locator.body_start + body_anchor.end,
+            _ => locator.body_end,
+        };
+        (self.anchor_base(locator), end)
+    }
+
+    /// The body itself, whatever instance it is of.
+    pub(crate) fn semantic(
+        &self,
+    ) -> &rue_air::SemanticBody<crate::StableDefinitionKey, crate::ModuleId> {
+        match self {
+            Self::Ordinary { body, .. }
+            | Self::Anonymous { body, .. }
+            | Self::Specialization { body, .. } => body,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
