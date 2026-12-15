@@ -162,14 +162,18 @@ The tools are:
     `pub` when a literal in another directory needs it, as private is per
     directory (spec 10.3:2).
   - **Copies carry the field.** A literal that copies another value field by
-    field (`S { a: s.a, c: s.c }`: two thirds of the fields or all but one, and
-    two or more unless that is all of them) gets `b: s.b`, not the default, when
-    the field's type can be copied: a number, a `bool`, a pointer, a `@copy`
+    field (`S { a: s.a, c: s.c }`) gets `b: s.b`, not the default, when it is
+    clearly a copy: it copies every field, two or more, or, of six or more, all
+    but a quarter, and takes nothing from a second value. The field's type must
+    be one that can be copied: a number, a `bool`, a pointer, a `@copy`
     struct, or an enum that holds only those.
-    `behaviour` says so first and `sites.carriedAt` lists them.
-    `copies: "carry"` does so for those that copy half of the fields and for any
-    type; `copies: "default"` gives every literal the default and lists the
-    copies under `review`. `remove-field` takes such copies out again.
+    `behaviour` says so first, `behaviourMayChange` is true and
+    `sites.carriedAt` lists them. Those that copy half of the fields, such as
+    a reset or a mix of two values, and copies for a type that moves, get the
+    default and are listed in `sites.maybeCopies`. `copies: "carry"` carries
+    the field at all of these; `copies: "default"` gives every literal the
+    default and lists the copies under `review`. `remove-field` takes such
+    copies out again.
   - **`review`** also lists functions that read all or nearly all of the
     fields one by one (an equality, a hash, a printer): they compile, but may
     need the new field.

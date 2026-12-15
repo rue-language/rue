@@ -4012,16 +4012,19 @@ fn main() -> i32 { let s = S { a: 0, c: 0 }; let t = same(borrow s); next(borrow
 """
     for arguments in ({}, {"copies": "carry"}):
         result, after = add(copying, **arguments)
-        assert "S { a: s.a, c: s.c, b: s.b }" in after and after.count("b: 0") == 2, (result, after)
+        assert "S { a: s.a, c: s.c, b: s.b }" in after and after.count("b: 0") == 2 and "maybeCopies" not in result["sites"], (result, after)
         sites = result["sites"]
         assert (sites["carried"], sites["default"]) == (1, 2) and remove(after)[1] == copying and [at.endswith("main.rue:3 same: s.b") for at in sites["carriedAt"]] == [True], result
         assert "carried over by 1 literal" in result["behaviour"][0] and "the other 2 get `0`" in result["behaviour"][0], result
+        # Nobody asked for it in the first case.
+        assert result["behaviourMayChange"] is (arguments == {}), result
     result, after = add(copying, copies="default")
     assert after.count("b: 0") == 3 and "carried" not in result["sites"] and result["review"]["count"] == 2, (result, after)
-    assert "same: copies 2 fields of `s`" in result["review"]["sites"][0], result
+    assert "same: copies 2 of 2 fields of `s`" in result["review"]["sites"][0], result
     assert any("copies: \"carry\"" in line for line in result["behaviour"]), result
-    # All other fields but one: still a copy. Half, or of two values: only
-    # when asked. A value that moves is never carried without being asked.
+    # All other fields but one, in a short literal, may be a reset, and half of
+    # them or of two values may be anything: listed, and carried when asked. A
+    # value that moves is never carried without being asked.
     partly = """struct S { a: i32, c: i32, d: i32, e: i32 }
 fn step(borrow s: S) -> S { S { a: s.a, c: s.c, d: s.d, e: 9 } }
 fn half(borrow s: S) -> S { S { a: s.a, c: s.c, d: 8, e: 9 } }
@@ -4029,19 +4032,25 @@ fn mixed(borrow s: S, borrow t: S) -> S { S { a: s.a, c: s.c, d: t.d, e: t.e } }
 fn main() -> i32 { let s = S { a: 0, c: 0, d: 0, e: 0 }; let t = half(borrow s); step(borrow t).a + mixed(borrow s, borrow t).a }
 """
     result, after = add(partly)
-    assert "e: 9, b: s.b" in after and after.count("b: 0") == 3 and result["sites"]["carried"] == 1, (result, after)
-    # A longer struct: two thirds of the fields.
-    names = list("cdefgh")
-    for copied, carried in [(4, 1), (3, None)]:
-        literal = ", ".join(f"{n}: s.{n}" if i < copied else f"{n}: {i}" for i, n in enumerate(names))
-        source = "struct S { " + ", ".join(f"{n}: i32" for n in names) + " }\nfn step(borrow s: S) -> S { S { " + literal + " } }\nfn main() -> i32 { let s = S { " + ", ".join(f"{n}: 0" for n in names) + " }; step(borrow s).c }\n"
+    maybe = result["sites"]["maybeCopies"]
+    assert after.count("b: 0") == 4 and "carried" not in result["sites"] and result["behaviourMayChange"] is False, (result, after)
+    assert maybe["count"] == 3 and "step: copies 3 of 4 fields of `s`, and takes `b` from `0`" in maybe["sites"][0] and "carry" in maybe["hint"], maybe
+    assert any("3 literals may be copies" in line for line in result["behaviour"]) and "review" not in result, result
+    # One field is no pattern.
+    result, after = add("struct S { a: i32 }\nfn same(borrow s: S) -> S { S { a: s.a } }\nfn main() -> i32 { let s = S { a: 0 }; same(borrow s).a }\n")
+    assert after.count("b: 0") == 2 and result["sites"]["maybeCopies"]["count"] == 1, (result, after)
+    # A longer struct: a quarter may differ, but not be another value's.
+    for count, kept, other, carried in [(6, 5, "9", 1), (6, 4, "9", None), (5, 4, "9", None), (19, 14, "9", 1), (19, 13, "9", None), (8, 7, "t.NAME", None), (8, 7, "t.NAME + 1", None), (8, 7, "s.NAME + 1", 1)]:
+        names = [f"f{n}" for n in range(count)]
+        literal = ", ".join(f"{n}: s.{n}" if i < kept else f"{n}: {other}".replace("NAME", n) for i, n in enumerate(names))
+        source = "struct S { " + ", ".join(f"{n}: i32" for n in names) + " }\nfn step(borrow s: S, borrow t: S) -> S { S { " + literal + " } }\nfn main() -> i32 { let s = S { " + ", ".join(f"{n}: 0" for n in names) + " }; step(borrow s, borrow s).f0 }\n"
         result, after = add(source)
-        assert result["sites"].get("carried") == carried, (result, after)
+        assert result["sites"].get("carried") == carried and ("maybeCopies" in result["sites"]) is (carried is None), (count, kept, other, result)
     result, after = add(partly, copies="carry")
     assert after.count("e: 9, b: s.b") == 2, (result, after)
     moves = "struct Name { n: i32 }\n" + copying.replace("borrow s: S) -> S { S { a: s.a, c: s.c }", "s: S) -> S { S { a: s.a, c: s.c }").replace("same(borrow s)", "same(s)")
     result, after = add(moves, field_type="Name", default="Name { n: 1 }")
-    assert after.count("b: Name { n: 1 }") == 3 and result["review"]["count"] == 2, (result, after)
+    assert after.count("b: Name { n: 1 }") == 3 and result["sites"]["maybeCopies"]["count"] == 1, (result, after)
     result, after = add(moves, field_type="Name", default="Name { n: 1 }", copies="carry")
     assert "c: s.c, b: s.b }" in after, (result, after)
     for declared, carried in [("enum E { A, B(i32) }", 1), ("enum E { A, B(Name) }", None)]:
@@ -4107,7 +4116,7 @@ const ORIGIN: S = S { a: 1 };
 const UNUSED: S = S { a: 2 };
 fn main() -> i32 { let p = Pair { one: ORIGIN, two: S { a: ORIGIN.a } }; p.one.a - p.two.a }
 """
-    result, after = add(constant)
+    result, after = add(constant, copies="carry")
     assert result["sites"]["literals"] == 3 and "S { a: 2, b: 0 };" in after, (result, after)
     assert "Pair { one: ORIGIN, two: S { a: ORIGIN.a, b: ORIGIN.b } }" in after, after
     assert remove(after)[1] == constant

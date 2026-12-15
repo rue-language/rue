@@ -225,8 +225,9 @@ impl<'a> Program<'a> {
                 let literal = place.node.kind() == SyntaxKind::StructLit;
                 let copied = structure.copied(&self.by_place, place).filter(|_| literal);
                 let note = copied
-                    .map(|(base, reads, _)| {
-                        format!("copies {} of {base}", counted(reads.len(), "field"))
+                    .map(|copied| {
+                        let fields = counted(copied.reads.len(), "field");
+                        format!("copies {fields} of {}", copied.base)
                     })
                     .or_else(|| (!place.analysed).then(|| UNCHECKED.to_owned()));
                 let role = if literal { "literals" } else { "patterns" };
