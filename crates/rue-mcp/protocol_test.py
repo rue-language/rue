@@ -7917,6 +7917,14 @@ fn main() -> i32 { one() + two() }
     lib = {"main.rue": "const m = @import(\"m.rue\");\nconst g = m.f;\nfn main() -> i32 { g(2) }\n", "m.rue": "pub fn f(a: i32) -> i32 { a * 2 }\n"}
     refused(lib, "m.rue::f", "function-reference", keep=False)
     assert "fn main() -> i32 { 2 * 2 }" in inline(lib, "m.rue::f")[1]["main.rue"]
+    # Another name for that name, in parentheses and by its module too.
+    chain = {**lib, "m.rue": lib["m.rue"] + "pub const k = (f);\n", "main.rue": "const m = @import(\"m.rue\");\nconst g = m.k;\nconst h = g;\nfn main() -> i32 { h(2) + g(3) }\n"}
+    result, after = inline(chain, "m.rue::f")
+    assert "fn main() -> i32 { 2 * 2 + 3 * 2 }" in after["main.rue"] and result["removed"] is False, (result, after)
+    # A place out of bounds that the body never gets to no longer traps.
+    beyond = "fn emit(borrow v: i32, on: bool) { if on { @dbg(v); } }\nfn main() -> i32 { let a = [1, 2]; let i: u64 = 1; emit(borrow a[i], false); 0 }\n"
+    result, _ = inline(beyond, "emit")
+    assert result["behaviourMayChange"] is True and any("a[i]" in line and "not at all when the body does not get there" in line for line in result["behaviour"]), result
 
     refused(BUILT, "Box.get", "not-supported")
     # A value that starts with a block, where a statement would end at it.

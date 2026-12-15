@@ -552,11 +552,13 @@ impl<'a> Paths<'a> {
         if declaration.id.kind != "const" || node.kind() != SyntaxKind::Const {
             return None;
         }
-        path_of(
-            child_nodes(node)
-                .filter(|child| child.kind() != SyntaxKind::Type)
-                .last()?,
-        )
+        let mut value = child_nodes(node)
+            .filter(|child| child.kind() != SyntaxKind::Type)
+            .last()?;
+        while value.kind() == SyntaxKind::Paren {
+            value = child_nodes(value).next()?;
+        }
+        path_of(value)
     }
 
     /// Every name a target goes by in some module.
