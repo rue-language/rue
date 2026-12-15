@@ -38,7 +38,7 @@ For agents:
   client re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
-  (`offset`, `allowUnchecked`, `verbose`, `limit`, `full`, `sourceManifest`,
+  (`offset`, `allowUnchecked`, `unverified`, `verbose`, `limit`, `full`, `sourceManifest`,
   `preview`, `target`, `optimization`) are accepted but not listed.
 - **Full docs.** `help {tool}` returns a tool's full description and
   documented schema, which the server validates every call against,
@@ -79,14 +79,46 @@ The tools are:
   struct, enum or module binding everywhere it is used. Named constants
   (inlined by analysis) and match-pattern bindings have no recorded uses or
   declaration site and are refused.
-- `change-signature`: reorder, add or remove function parameters and rewrite
-  every call site. An added parameter's `default` is inserted as text at each
-  call site and evaluated there, so its names resolve in each caller's scope
-  (`default: "scenario"` passes each caller's own `scenario`). The result's
-  `behaviour` list notes this for a default that names anything, with how many
-  sites resolve those names differently from the first or to nothing
-  recorded, and counts call sites that move or drop an argument that is not a
-  literal, name or field path.
+- `change-signature {root, changes: [{name, params, remove}]}`: reorder, add
+  or remove function parameters and rewrite every call. All the changes are
+  made together and checked once. [A large change](#a-large-change-as-one-script)
+  shows it on 384 functions.
+  - **`name`** is one function, a glob over handles (`system_*.rue::evaluate`)
+    or a list of either. Every function it names gets the same `params`.
+    `matched` says how many functions each glob found; one that finds none is
+    refused as `no-such-function`, and a function named by two changes as
+    `duplicate-change`.
+  - **An added parameter** is `{name, type, default}`, with the type and the
+    default written as in the function's own module; the tool writes
+    `model.defaults()` where another module needs it. `mode: "borrow"` or
+    `"inout"` sets how it is passed, and the calls say `borrow` or `inout` to
+    match. An `inout` default must be a place.
+  - **The default** is evaluated at each call, which `behaviour` says when it
+    is more than a literal or a constant. A name the function's module does
+    not declare means what each caller means by it (`default: "scenario"`
+    passes each caller's own `scenario`). A name that does not reach a call,
+    or means something else there, is refused as `needs-decision`, listing
+    those calls.
+  - **`sites: [{in, value}]`** on an added parameter gives some calls another
+    argument, written as at that call. It works as `add-field`'s does.
+  - **`behaviour`** also counts the calls that move or drop an argument that
+    is not a literal, name or field path.
+  - **Destructors.** A function drops what is passed to it by value, its last
+    parameter first. Adding a by-value parameter whose type has or holds a
+    destructor, or reordering two of them, therefore starts `behaviour` with
+    a `BEHAVIOUR CHANGE (requested):` line. Removing one is refused as
+    `needs-decision` unless `allowDropChange: true`, as for `remove-field`.
+  - **`unverified`** is about calls in code the compiler did not resolve, such
+    as functions no root reaches: `refuse` them (the default), `include` those
+    whose written name leads to the function, or `skip` them, where they no
+    longer compile. What is left alone is listed under `possiblyAffected`.
+  - A function used as a value (`apply(f)`, `const g = f;`) is refused as
+    `function-reference`, since its type would change. A call in a generic's
+    body that reaches two changed functions with different results is refused
+    as `conflicting-calls`.
+  - The result gives the number of `functions` and `calls`, and the first ten
+    functions with their own counts under `changed` (`moreChanged` counts the
+    rest).
 - `add-field {root, type, field, fieldType, default}`: add a field to a struct
   (last, or `after` / `before` another) and give every literal of it a value.
   - **Literals** are the ones the compiler resolves to the struct: by its
@@ -136,6 +168,10 @@ The tools are:
     values that are, or hold, the struct. Two values that differ only in the
     removed field become equal. `add-field` lists them when its values differ.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
+  `paths` and `exclude` choose files; `in` limits the matches to code inside
+  some declarations, named as in `sites` above
+  (`in: "system_*.rue::inspect_regions"`). An `in` that names nothing is
+  refused as `no-such-scope`.
 - `introduce-enum`: turn a family of integer constant functions
   (`pub fn MODE_COST() -> u64 { 1 }`, named by `constants` or `prefix`) into
   an enum declared where the first constant is, with variant names derived
@@ -429,6 +465,43 @@ analysis, one process; three renames on examples/caldera take 21 s as a
 script against 28 s as three calls) and the only one that writes nothing
 when a later edit fails.
 
+### A large change as one script
+
+examples/caldera has 192 system modules with the same two functions, and
+every one of them hard-codes the number of regions. This script gives them a
+settings struct: it declares the struct, makes one value in
+`system_suite.rue::run`, passes it to all 384 functions, and uses it in their
+loops.
+
+```text
+# settings.jsonl
+{"tool": "edit", "ops": [{"op": "insert", "after": "model.rue::new_world", "source": "// Settings shared by the simulation systems.\npub struct SystemSettings { region_count: u64 }\n\npub fn default_system_settings() -> SystemSettings { SystemSettings { region_count: 16 } }"}, {"op": "patch", "handle": "system_suite.rue::run", "before": "let mut out", "new": "let settings = model.default_system_settings();\n    "}]}
+{"tool": "change-signature", "unverified": "include", "changes": [{"name": "system_*.rue::evaluate", "params": ["world", {"name": "settings", "mode": "borrow", "type": "model.SystemSettings", "default": "model.default_system_settings()", "sites": [{"in": "system_suite.rue::run", "value": "settings"}]}]}, {"name": "system_*.rue::inspect_regions", "params": ["out", "world", {"name": "settings", "mode": "borrow", "type": "model.SystemSettings", "default": "settings"}]}]}
+{"tool": "rewrite", "in": "system_*.rue::inspect_regions", "rules": [{"pattern": "region < 16", "template": "region < settings.region_count"}]}
+```
+
+```sh
+rue-tool script settings.jsonl --root examples/caldera/main.rue --commit
+```
+
+Three things in the second step carry the change:
+
+- The two globs name every function, so no list of modules is needed.
+- `sites` says that the calls in `system_suite.rue::run` pass the value made
+  there. Every other call builds the default.
+- `inspect_regions` takes `settings` by a name that only its callers know, the
+  parameter that `evaluate` gains in the same step.
+
+`unverified: "include"` is needed because no root reaches the modules'
+`render` functions, which call `evaluate` too. Without it the step is refused
+and says so.
+
+The script is 1,037 bytes and its result 2.7 KB. It makes 1,346 edits in 194
+files and takes 22 s in a release build on an Apple silicon Mac: 8 s for the
+first step, which analyses the program, then 6.5 s and 5.4 s. The dry run
+takes 21 s. The changed program's `demo`, `selftest`, `stress1` and
+`benchmark` output is the same as before.
+
 ### Commits
 
 Scripts, single calls with `commit` and the MCP server write the real tree
@@ -500,9 +573,10 @@ casts, and inside analysed bodies, branches a comptime condition pruned,
 `comptime` blocks, array lengths and type positions), are listed separately
 as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse as `unverified-sites` when any
-unverified site exists; `rename` alone accepts `unverified: "include"` (rename
-them too) or `"skip"` (leave them). `add-field` and `remove-field` accept both
-as well, for literals in code the compiler did not check: they are found by
+unverified site exists. `rename` accepts `unverified: "include"` (rename
+them too) or `"skip"` (leave them). `change-signature`, `add-field` and
+`remove-field` accept both as well, for calls or literals in code the compiler
+did not check: they are found by
 following the written path through the modules' declarations, and what is left
 alone is listed under `possiblyAffected`. There, `ambiguous` counts the ones
 left whatever the choice, because a local or parameter hides the first name of

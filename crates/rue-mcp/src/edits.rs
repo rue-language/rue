@@ -272,7 +272,17 @@ fn resolution_change(
     base: &Path,
     overlay_dir: &Path,
     edits_by_path: &BTreeMap<PathBuf, Vec<TextEdit>>,
+    kept: &[Kept],
 ) -> Option<Value> {
+    // Where each edit that says so put the source text it kept.
+    let mut moved: std::collections::HashMap<(u32, u32), BTreeMap<u32, &Kept>> =
+        std::collections::HashMap::new();
+    for kept in kept {
+        moved
+            .entry((kept.file, kept.edit_start))
+            .or_default()
+            .insert(kept.from, kept);
+    }
     let relative = |physical: &Path, root: &Path| {
         let canonical = std::fs::canonicalize(physical).unwrap_or_else(|_| physical.to_path_buf());
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -307,6 +317,12 @@ fn resolution_change(
             // A renamed token: one name replaced by one name.
             Mapped::Inside(start, index) => {
                 let edit = &edits[index];
+                if let Some(pieces) = moved.get(&(file, edit.start)) {
+                    let (_, piece) = pieces.range(..=offset).next_back()?;
+                    let within = offset - piece.from;
+                    return (within < piece.len)
+                        .then_some((after_file, start + piece.offset + within));
+                }
                 let original = info.text().get(edit.start as usize..edit.end as usize)?;
                 if is_identifier(original) && is_identifier(&edit.text) {
                     // A renamed token: one name replaced by one name.
@@ -439,6 +455,7 @@ fn check_in_overlay(
     preserve_resolution: bool,
     captures: &[Value],
     probes: &[Probe],
+    kept: &[Kept],
     touched: &[Touched],
 ) -> Result<Checked, Refusal> {
     let user_files = analysis
@@ -672,7 +689,9 @@ fn check_in_overlay(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    if let Some(problem) = resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path) {
+    if let Some(problem) =
+        resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path, kept)
+    {
         return Err(Refusal::new(
             "capture",
             "the edit changes what an existing name refers to; nothing was written",
@@ -680,6 +699,17 @@ fn check_in_overlay(
         .with(problem));
     }
     Ok((new_diagnostics, probed, unreached))
+}
+
+/// Source text an edit keeps: `len` bytes at `from` in the unedited `file`
+/// are at `offset` of the text of the edit that starts at `edit_start`. A
+/// name in the edit's range that no such text holds is gone.
+pub(crate) struct Kept {
+    pub(crate) file: u32,
+    pub(crate) from: u32,
+    pub(crate) len: u32,
+    pub(crate) edit_start: u32,
+    pub(crate) offset: u32,
 }
 
 /// Text a tool inserted at a call site whose resolution it wants reported:
@@ -727,34 +757,56 @@ fn probe_resolutions(
         .iter()
         .filter_map(|info| Some((relative(&info.physical, overlay_dir)?, info.file)))
         .collect::<BTreeMap<_, _>>();
+    // Each probed file's counterpart and how far its edits move what follows
+    // them, and the edited program's sites, looked up once.
+    let mut probed_files = std::collections::HashMap::new();
+    for probe in probes {
+        probed_files.entry(probe.file).or_insert_with(|| {
+            let info = before.file(probe.file)?;
+            let after_file = *after_files.get(&relative(&info.physical, base)?)?;
+            let canonical =
+                std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+            let mut shifts = changes
+                .iter()
+                .filter(|(physical, path, ..)| {
+                    *path == info.path
+                        || std::fs::canonicalize(physical).is_ok_and(|path| path == canonical)
+                })
+                .flat_map(|(.., edits)| edits)
+                .map(|edit| {
+                    let delta = edit.text.len() as i64 - (edit.end - edit.start) as i64;
+                    (edit.start, delta)
+                })
+                .collect::<Vec<_>>();
+            shifts.sort_by_key(|(start, _)| *start);
+            let mut total = 0;
+            for (_, delta) in &mut shifts {
+                total += *delta;
+                *delta = total;
+            }
+            Some((info, after_file, shifts))
+        });
+    }
+    let mut sites = after
+        .sites
+        .iter()
+        .filter(|site| site.exact)
+        .collect::<Vec<_>>();
+    sites.sort_by_key(|site| (site.file, site.start));
     let mut grouped: BTreeMap<&str, Vec<BTreeSet<String>>> = BTreeMap::new();
     for probe in probes {
-        let Some(info) = before.file(probe.file) else {
+        let Some((info, after_file, shifts)) = &probed_files[&probe.file] else {
             continue;
         };
-        let Some(after_file) = relative(&info.physical, base).and_then(|rel| after_files.get(&rel))
-        else {
-            continue;
-        };
-        let canonical =
-            std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
-        let delta: i64 = changes
-            .iter()
-            .filter(|(physical, ..)| {
-                std::fs::canonicalize(physical).is_ok_and(|path| path == canonical)
-            })
-            .flat_map(|(.., edits)| edits)
-            .filter(|edit| edit.start < probe.edit_start)
-            .map(|edit| edit.text.len() as i64 - (edit.end - edit.start) as i64)
-            .sum();
+        let earlier = shifts.partition_point(|(start, _)| *start < probe.edit_start);
+        let delta = earlier.checked_sub(1).map_or(0, |index| shifts[index].1);
         let low = (probe.edit_start as i64 + delta) as u32 + probe.offset;
         let high = low + probe.len;
-        let found = after
-            .sites
+        let from = sites.partition_point(|site| (site.file, site.start) < (*after_file, low));
+        let found = sites[from..]
             .iter()
-            .filter(|site| {
-                site.exact && site.file == *after_file && low <= site.start && site.end <= high
-            })
+            .take_while(|site| site.file == *after_file && site.start < high)
+            .filter(|site| site.end <= high)
             .map(|site| &site.target)
             // The compiler's own local for a temporary (`T.new().a`) has no
             // declaration, and is not what a name means.
@@ -779,9 +831,15 @@ fn probe_resolutions(
                 "resolvesTo": found.iter().map(|target| format!("{target:?}")).collect::<Vec<_>>(),
             }));
         }
+        // Each caller's own locals and parameters count as one meaning.
         let targets = found
             .iter()
-            .map(|target| format!("{target:?}"))
+            .map(|target| match target {
+                ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. } => {
+                    "a local".to_owned()
+                }
+                _ => format!("{target:?}"),
+            })
             .collect::<BTreeSet<_>>();
         grouped.entry(&probe.label).or_default().push(targets);
     }
@@ -1092,6 +1150,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) introduced: Vec<Introduced>,
     /// Inserted text whose resolution across sites is reported.
     pub(crate) probes: Vec<Probe>,
+    /// Where edits that rewrite a list put the source text they keep.
+    pub(crate) kept: Vec<Kept>,
     /// Functions the edit writes. After the check, those the edited program's
     /// roots do not reach are reported as `unchecked`, and block a commit
     /// unless `allow_unreached`.
@@ -1117,6 +1177,7 @@ impl ApplyOptions {
             preserve_resolution,
             introduced: Vec::new(),
             probes: Vec::new(),
+            kept: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -1139,6 +1200,7 @@ pub(crate) fn check_and_apply(
         preserve_resolution,
         introduced,
         probes,
+        kept,
         touched,
     } = options;
     let started = Instant::now();
@@ -1211,6 +1273,11 @@ pub(crate) fn check_and_apply(
                 probe.offset,
                 probe.len,
                 &probe.label,
+                // What it must mean decides whether the check passes.
+                probe
+                    .expect
+                    .as_ref()
+                    .map(|expect| (&expect.target, expect.required)),
             )
                 .hash(&mut hasher);
         }
@@ -1271,6 +1338,7 @@ pub(crate) fn check_and_apply(
             preserve_resolution,
             &unknowable.captures,
             &probes,
+            &kept,
             &touched,
         )?
     };

@@ -903,16 +903,16 @@ const NAME_FORMS: &str = "f, T.method, T.field, E.Variant or file.rue::f";
 
 /// How change-signature names the function it changes, which the listed
 /// schema keeps.
-const FUNCTION_FORMS: &str = "f, T.method or file.rue::f";
+const FUNCTION_FORMS: &str = "f, T.method, file.rue::f, a glob *_x.rue::f, or a list";
 
 /// How change-signature's new parameter list is written, which the listed
 /// schema keeps.
 const PARAMS_FORMS: &str = "New order: existing names, or {name, type, default} to add";
 
 /// The listed form of a schema: types, required keys, enums and the two
-/// argument-form hints only. The other prose and the range and length bounds
-/// stay in the detailed schema, which `help` returns and the server validates
-/// every call against.
+/// argument-form hints only. The other prose, the range and length bounds and
+/// the closed-object markers stay in the detailed schema, which `help` returns
+/// and the server validates every call against.
 fn without_descriptions(schema: &Value) -> Value {
     const DETAIL: &[&str] = &[
         "description",
@@ -922,6 +922,7 @@ fn without_descriptions(schema: &Value) -> Value {
         "minItems",
         "pattern",
         "uniqueItems",
+        "additionalProperties",
     ];
     match schema {
         Value::Object(object) => Value::Object(
@@ -956,8 +957,7 @@ fn without_descriptions(schema: &Value) -> Value {
     }
 }
 
-/// Options most calls never need. The listed schema leaves them (and the
-/// closed-object marker) out, so the list stays small; the server still
+/// Options most calls never need. The listed schema leaves them out, so the list stays small; the server still
 /// accepts and validates them, and `help` documents them.
 const UNLISTED_OPTIONS: &[&str] = &[
     "offset",
@@ -980,16 +980,13 @@ const UNLISTED_OPTIONS: &[&str] = &[
 
 fn listed_schema(schema: &Value) -> Value {
     let mut listed = without_descriptions(schema);
-    if let Some(object) = listed.as_object_mut() {
-        object.remove("additionalProperties");
-        if let Some(Value::Object(properties)) = object.get_mut("properties") {
-            // An optional argument here may be a required one there.
-            let required = schema["required"].as_array();
-            properties.retain(|name, _| {
-                !UNLISTED_OPTIONS.contains(&name.as_str())
-                    || required.is_some_and(|required| required.iter().any(|key| key == name))
-            });
-        }
+    if let Some(Value::Object(properties)) = listed.get_mut("properties") {
+        // An optional argument here may be a required one there.
+        let required = schema["required"].as_array();
+        properties.retain(|name, _| {
+            !UNLISTED_OPTIONS.contains(&name.as_str())
+                || required.is_some_and(|required| required.iter().any(|key| key == name))
+        });
     }
     listed
 }
@@ -1078,21 +1075,27 @@ fn detailed_tools() -> Value {
             ("diff", json!({"type": "boolean", "description": "Return the diff, not just changed lines."})),
             ("unverified", json!({"enum": ["refuse", "include", "skip"], "description": "For tokens spelled like the old name that the compiler cannot resolve: refuse (default), rename them too, or leave them."})),
         ])),
-        tool("change-signature", "Change function parameters and update every call site in one call: reorder, drop, or add with a default argument. Several functions per call. An added parameter's default is inserted as text at each call site and evaluated there, so its names resolve in each caller; `behaviour` notes that, and arguments with side effects that move or are dropped. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, changes: [{name: \"routing.rue::path_weight\", params: [\"scenario\", \"mode\", \"path\", \"now\"]}], commit: true}.", json!({
+        tool("change-signature", "Change function parameters and update every call site in one call: reorder, drop, or add with a default argument. name takes several functions, as a list or a glob over handles such as *_rules.rue::evaluate, changed together with one check. An added parameter's default is one Rue expression written as in the function's module and evaluated at each call; other modules reach its names through their import of that module, and a name that module does not declare means what each caller means by it. mode passes it as borrow or inout. sites gives some calls another value by where they are written: {in: \"suite.rue::run\", value: \"settings\"}. behaviour notes values evaluated at each call, and arguments with side effects that move or are dropped, and starts with a BEHAVIOUR CHANGE where destructors run differently. Refused: needs-decision (a name that does not reach a call, or means something else there; a removed by-value parameter with a destructor, which allowDropChange: true accepts), function-reference, unverified-sites, capture. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, changes: [{name: \"routing.rue::path_weight\", params: [\"scenario\", \"mode\", \"path\", \"now\"]}], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "changes": {"type": "array", "items": {"type": "object", "properties": {
-                    "name": {"type": "string", "description": FUNCTION_FORMS},
+                    "name": one_or_more(FUNCTION_FORMS),
                     "params": {"type": "array", "description": PARAMS_FORMS, "items": {"anyOf": [
                         {"type": "string"},
                         {"type": "object", "properties": {
-                            "name": {"type": "string"}, "type": {"type": "string"}, "default": {"type": "string"}
+                            "name": {"type": "string"},
+                            "type": {"type": "string", "description": "Written as in the function's module."},
+                            "mode": {"enum": ["borrow", "inout"], "description": "How it is passed; the calls are written to match. By value without it."},
+                            "default": {"type": "string", "description": "What each call passes: a Rue expression written as in the function's module, without borrow or inout."},
+                            "sites": sites("calls")
                         }, "required": ["name", "type", "default"], "additionalProperties": false}
                     ]}},
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "Parameters to drop (omitting one without this is refused)."}
-                }, "required": ["name", "params"]}},
+                }, "required": ["name", "params"], "additionalProperties": false}},
                 "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in code the compiler did not resolve, such as functions no root reaches. Default refuse; include changes those whose written name leads to the function and lists the rest; skip leaves all of them, where they no longer compile."},
+                "allowDropChange": {"type": "boolean", "description": "Remove a by-value parameter whose type has or holds a destructor (drop fn), although that changes whether or when it runs."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1109,10 +1112,7 @@ fn detailed_tools() -> Value {
                 "default": {"type": "string", "description": "The value every literal gets: a Rue expression written as in the struct's module."},
                 "after": {"type": "string", "description": "The field to put it after. Default last."},
                 "before": {"type": "string", "description": "Or the field to put it before."},
-                "sites": {"type": "array", "items": {"type": "object", "properties": {
-                    "in": {"type": "string", "description": "What the literals are written in: f, T, T.method, test NAME, file.rue, or a glob such as *_tests.rue::*."},
-                    "value": {"type": "string", "description": "Their value, written as at that site."}
-                }, "required": ["in", "value"], "additionalProperties": false}, "description": "Other values for some literals; a later entry wins."},
+                "sites": sites("literals"),
                 "copies": {"enum": ["default", "carry"], "description": "For a literal that copies another value field by field: carry copies the new field from it too. Default default."},
                 "commit": {"type": "boolean"},
                 "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
@@ -1192,9 +1192,10 @@ fn detailed_tools() -> Value {
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
-                "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+                "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"], "additionalProperties": false}},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these, compared by whole path components."},
                 "exclude": {"type": "array", "items": {"type": "string"}, "description": "Skip files whose path ends with one of these, compared by whole path components."},
+                "in": one_or_more("Only code inside these: f, T, T.method, test NAME, file.rue, or a glob such as system_*.rue::evaluate."),
                 "limit": {"type": "integer", "description": "Default 50."}
             },
             "required": ["root", "rules"],
@@ -1204,9 +1205,10 @@ fn detailed_tools() -> Value {
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
-                "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}, "template": {"type": "string"}}, "required": ["pattern", "template"]}},
+                "rules": {"type": "array", "items": {"type": "object", "properties": {"pattern": {"type": "string"}, "template": {"type": "string"}}, "required": ["pattern", "template"], "additionalProperties": false}},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Only files whose path ends with one of these, compared by whole path components."},
                 "exclude": {"type": "array", "items": {"type": "string"}, "description": "Skip files whose path ends with one of these, compared by whole path components."},
+                "in": one_or_more("Only code inside these: f, T, T.method, test NAME, file.rue, or a glob such as system_*.rue::evaluate."),
                 "commit": {"type": "boolean"},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
@@ -1276,6 +1278,26 @@ fn detailed_tools() -> Value {
             "additionalProperties": false
         })),
     ]})
+}
+
+/// A string or a list of them.
+fn one_or_more(description: &str) -> Value {
+    json!({
+        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1}],
+        "description": description
+    })
+}
+
+/// Values for some of the places a tool writes one, by where they are.
+fn sites(what: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": {"type": "object", "properties": {
+            "in": {"type": "string", "description": format!("What the {what} are written in: f, T, T.method, test NAME, file.rue, or a glob such as *_tests.rue::*.")},
+            "value": {"type": "string", "description": "Their value, written as at that site."}
+        }, "required": ["in", "value"], "additionalProperties": false},
+        "description": format!("Other values for some {what}; a later entry wins.")
+    })
 }
 
 /// Input schema of the program-aware tools: a root, a selection by position
@@ -2812,7 +2834,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 8_760,
+            listed.len() <= 9_100,
             "tools/list is {} bytes",
             listed.len()
         );
