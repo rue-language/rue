@@ -74,6 +74,23 @@ rue_sh_test(
     },
 )
 
+# Codemod (`rue-tool run`) and splice tests: split from protocol-test for time.
+rue_sh_test(
+    name = "protocol-codemod-test",
+    labels = ["rue_not_quick"],
+    test = ":protocol-test-runner",
+    env = {
+        "RUE_PROTOCOL_GROUP": "codemod",
+        "RUE_BINARY": "$(exe_target //crates/rue:rue)",
+        "RUE_STD_PATH": "$(location //std:std)",
+        "RUE_MCP_BINARY": "$(exe_target :rue-mcp)",
+        "RUE_EXAMPLES": "$(location //examples:examples)",
+        "RUE_SPEC_BINARY": "$(exe_target //crates/rue-spec:rue-spec)",
+        "RUE_SPEC_CASES": "$(location //crates/rue-spec:cases)/cases",
+        "RUE_SPEC_DIR": "$(location //docs:spec-src)",
+    },
+)
+
 python_bootstrap_binary(
     name = "primer-test-runner",
     main = "primer_test.py",

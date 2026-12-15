@@ -7442,6 +7442,12 @@ def codemod_tests():
 
 
 def main():
+    # The codemod tests compile Rue programs with the (debug) compiler, so
+    # they run as their own test target to keep each under the 600 s limit.
+    if os.environ.get("RUE_PROTOCOL_GROUP") == "codemod":
+        splice_tests()
+        codemod_tests()
+        return
     protocol_and_real_producer_tests()
     program_tool_tests()
     agent_surface_tests()
@@ -7471,8 +7477,6 @@ def main():
     cli_tests()
     script_tests()
     commit_tests()
-    splice_tests()
-    codemod_tests()
 
 
 if __name__ == "__main__":
