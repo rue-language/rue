@@ -131,6 +131,8 @@ PUBLIC_TYPE_DECLARATION_ALLOWLIST = {
     ("rue-compiler", "session.rs", "StableDeclarationTypeDependency"): "stable dependency metadata",
     ("rue-compiler", "session.rs", "StableDeclarationTypeCallHeadDependency"): "stable dependency metadata",
     ("rue-compiler", "session.rs", "StableBuiltinTypeCallHeadInput"): "stable dependency metadata",
+    ("rue-compiler", "session/body_facts.rs", "ResolvedType"): "tool-facing name of an analysed type, projected from DurableType, not a live type identity",
+    ("rue-compiler", "session/body_facts.rs", "BodyType"): "tool-facing copy and destructor facts about a ResolvedType, not a type identity",
     ("rue-compiler", "session/resolved_uses.rs", "ResolvedTypeShape"): "tool-facing projection of a resolved type onto written syntax, not a live type identity",
     ("rue-compiler", "session/resolved_uses.rs", "ResolvedTypeSlot"): "position of a written type within a declaration, not a type identity",
 }
