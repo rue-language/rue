@@ -875,8 +875,12 @@ impl RevisionedQueryDatabase {
         let terminal_root_for_reachability_publication = body_reachability_root.clone();
         let terminal_root_for_declaration_publication = declaration_semantics_root.clone();
         let runtime_for_closure_publication = runtime.clone();
+        let declarations_for_publication = declaration_semantics_projection.clone();
+        let toolchain_for_publication = body_toolchain_demands.clone();
+        let transactions_for_publication = body_transactions.clone();
         let body_closure_publications = register_body_body_closure_publications!(
             closures_for_publication,
+            declarations_for_publication,
             imports_for_closure_publication,
             lease_for_closure_publication,
             names_for_closure_publication,
@@ -885,7 +889,9 @@ impl RevisionedQueryDatabase {
             runtime_for_closure_publication,
             terminal_root_for_closure_publication,
             terminal_root_for_declaration_publication,
-            terminal_root_for_reachability_publication
+            terminal_root_for_reachability_publication,
+            toolchain_for_publication,
+            transactions_for_publication
         );
         assert!(
             body_transaction_evaluator

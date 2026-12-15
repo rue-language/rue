@@ -119,6 +119,12 @@ $runtime
                         Arc<crate::FunctionInstanceKey>,
                         crate::BodyToolchainDemand,
                     > = AHashMap::new();
+                    // What many bodies refer to is asked for once: the answers
+                    // are the same for each of them at this revision, and the
+                    // first observation registers the dependency edge.
+                    let mut callables_with_body =
+                        AHashMap::<crate::FunctionInstanceKey, bool>::new();
+                    let mut observed_types = AHashSet::<crate::TypeInstanceKey>::new();
                     let concurrency = context.max_concurrency();
                     let body_query_prefetch_window = if concurrency == 1 {
                         1
@@ -736,62 +742,73 @@ $runtime
                                     {
                                         demanded_error_printers.insert(owner.as_ref().clone());
                                     }
-                                    let abi = context.query_registered(
-                                        &$call_abis_for_body_reachability,
-                                        crate::type_queries::CallAbiQueryKey {
-                                            callable: callable.clone(),
-                                            configuration: key.configuration.clone(),
-                                        },
-                                    )?;
-                                    let rue_query::QueryOutcome::Success(abi) = abi.outcome()
-                                    else {
-                                        unreachable!("CallAbi publishes typed values")
-                                    };
-                                    // A typed unavailable ABI result is an
-                                    // honest query terminal. The legacy CFG
-                                    // consumer still owns materialization until
-                                    // RUE-1030 switches it to these facts, so it
-                                    // must not become a new source diagnostic.
-                                    let _ = abi;
-                                    match closure_callable_has_body(
-                                        context,
-                                        &$input_for_body_closure,
-                                        &projection.declarations,
-                                        &projection.declaration_index,
-                                        callable,
-                                        &key.configuration,
-                                    )? {
-                                        Ok(true) => {
-                                            let depth = current_depth
-                                                + usize::from(matches!(
-                                                    callable,
-                                                    crate::FunctionInstanceKey::Specialization { .. }
-                                            ));
-                                            if let Some((callable, true)) = schedule_body_instance(
-                                                &mut pending,
-                                                &mut ready_frontier,
-                                                &mut prefetched_transactions,
-                                                &visited,
+                                    let has_body = match callables_with_body.get(callable) {
+                                        Some(has_body) => *has_body,
+                                        None => {
+                                            let abi = context.query_registered(
+                                                &$call_abis_for_body_reachability,
+                                                crate::type_queries::CallAbiQueryKey {
+                                                    callable: callable.clone(),
+                                                    configuration: key.configuration.clone(),
+                                                },
+                                            )?;
+                                            let rue_query::QueryOutcome::Success(abi) = abi.outcome()
+                                            else {
+                                                unreachable!("CallAbi publishes typed values")
+                                            };
+                                            // A typed unavailable ABI result is an
+                                            // honest query terminal. The legacy CFG
+                                            // consumer still owns materialization until
+                                            // RUE-1030 switches it to these facts, so it
+                                            // must not become a new source diagnostic.
+                                            let _ = abi;
+                                            match closure_callable_has_body(
+                                                context,
+                                                &$input_for_body_closure,
+                                                &projection.declarations,
+                                                &projection.declaration_index,
                                                 callable,
-                                                depth,
-                                            ) {
-                                                anonymous_dependency_pending
-                                                    .push((callable.clone(), depth));
+                                                &key.configuration,
+                                            )? {
+                                                Ok(has_body) => {
+                                                    callables_with_body.insert(callable.clone(), has_body);
+                                                    has_body
+                                                }
+                                                Err(detail) => {
+                                                    fatal = Some(
+                                                        crate::body_query::BodyClosureFatal::BodyAvailability {
+                                                            instance: instance.as_ref().clone(),
+                                                            detail,
+                                                        },
+                                                    );
+                                                    break;
+                                                }
                                             }
                                         }
-                                        Ok(false) => {}
-                                        Err(detail) => {
-                                            fatal = Some(
-                                                crate::body_query::BodyClosureFatal::BodyAvailability {
-                                                    instance: instance.as_ref().clone(),
-                                                    detail,
-                                                },
-                                            );
-                                            break;
+                                    };
+                                    if has_body {
+                                        let depth = current_depth
+                                            + usize::from(matches!(
+                                                callable,
+                                                crate::FunctionInstanceKey::Specialization { .. }
+                                        ));
+                                        if let Some((callable, true)) = schedule_body_instance(
+                                            &mut pending,
+                                            &mut ready_frontier,
+                                            &mut prefetched_transactions,
+                                            &visited,
+                                            callable,
+                                            depth,
+                                        ) {
+                                            anonymous_dependency_pending
+                                                .push((callable.clone(), depth));
                                         }
                                     }
                                 }
                                 crate::body_query::BodyReference::Type(ty) => {
+                                    if !observed_types.insert(ty.clone()) {
+                                        continue;
+                                    }
                                     let facts = context.query_registered(
                                         &$type_facts_for_body_reachability,
                                         crate::type_queries::TypeQueryKey {

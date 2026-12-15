@@ -1995,9 +1995,9 @@ const REGISTRATION_LEAF_ONE_SHOT_IDENTITIES: [(usize, u64); 45] = [
     (3_611, 15_282_171_189_445_768_455),
     (4_802, 13_585_732_442_571_114_436),
     (6_857, 16_800_899_144_116_129_036),
-    (54_243, 9_895_854_429_218_904_884),
+    (55_583, 16_678_197_636_795_376_811),
     (8_851, 7_734_652_166_175_953_446),
-    (14_038, 8_977_560_222_769_304_814),
+    (15_094, 644_057_092_911_274_364),
     (380, 6_623_933_847_739_557_204),
     (1_405, 15_935_800_678_319_035_612),
     (421, 8_838_427_880_540_066_171),
@@ -2024,13 +2024,13 @@ const FRONTEND_DATABASE_CONSTRUCTION_IDENTITY: (usize, u64) = (337, 8_000_487_40
 const DATABASE_INHERENT_CONSTRUCTOR_IDENTITY: (usize, u64) = (214, 15_710_556_809_665_731_176);
 const DATABASE_CANONICAL_CONSTRUCTOR_IDENTITY: (usize, u64) = (254, 7_623_037_796_286_753_949);
 const TEST_DEFAULT_DATABASE_ADAPTER_IDENTITY: (usize, u64) = (159, 833_377_014_346_120_505);
-const REGISTRATION_DATABASE_IMPL_IDENTITY: (usize, u64) = (36_983, 12_657_903_054_231_355_211);
+const REGISTRATION_DATABASE_IMPL_IDENTITY: (usize, u64) = (37_333, 8_469_084_458_799_572_151);
 const SHARED_FAMILY_FORWARDING_IDENTITY: (usize, u64) = (2_609, 9_595_658_320_490_175_466);
-const ORDERED_REGISTRATION_COMPOSER_IDENTITY: (usize, u64) = (35_245, 504_020_763_754_301_894);
+const ORDERED_REGISTRATION_COMPOSER_IDENTITY: (usize, u64) = (35_595, 9_152_038_234_387_760_810);
 // Macro imports, definitions, re-exports, and lexical ordering participate in
 // macro resolution. Seal the complete registrations authority and each wrapper
 // aggregate in addition to the executable identities inside them.
-const REGISTRATION_AUTHORITY_MODULE_IDENTITY: (usize, u64) = (46_992, 5_511_630_509_204_421_113);
+const REGISTRATION_AUTHORITY_MODULE_IDENTITY: (usize, u64) = (47_342, 6_028_527_360_804_944_097);
 const REGISTRATION_WRAPPER_MODULE_IDENTITIES: [(usize, u64); 5] = [
     (842, 17_134_465_730_999_135_202),
     (1_146, 9_973_452_843_887_101_603),
@@ -5204,7 +5204,7 @@ fn revisioned_body_and_program_assembly_have_exact_source_owners() {
             });
     assert_eq!(
         (shared_declarations.len(), shared_fingerprint),
-        (63, 10_405_205_696_869_225_612),
+        (64, 4_603_496_885_992_484_664),
         "database-tree shared body/program API changed"
     );
 }

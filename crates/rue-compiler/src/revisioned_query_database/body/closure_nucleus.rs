@@ -506,6 +506,73 @@ pub(in crate::revisioned_query_database) fn comptime_specialization_depth(
     scheduler_depth.saturating_sub(1)
 }
 
+/// Bring the bodies of the last published closure up to date, many at a time,
+/// before that closure is validated.
+///
+/// This decides nothing: each body is asked for again by the closure, and one
+/// that is not reached any more is only looked at for nothing. A body is left
+/// out when it may not be there to ask for (its declaration is gone, or it is
+/// an instance of something) or when the standard-library modules it needs are
+/// not all loaded; the closure deals with those as it always did.
+pub(in crate::revisioned_query_database) fn refresh_reached_bodies(
+    context: &rue_query::QueryContext,
+    closure: &crate::body_query::BodyClosureQueryKey,
+    reached: BTreeSet<crate::FunctionInstanceKey>,
+    declarations: &QueryFamily<SemanticNucleusProjectionKey, SemanticNucleusProjectionValue>,
+    demands: &QueryFamily<crate::body_query::BodyQueryKey, crate::BodyToolchainDemand>,
+    transactions: &QueryFamily<crate::body_query::BodyQueryKey, crate::body_query::BodyTransaction>,
+) -> Result<(), QueryAbort> {
+    if reached.len() < 2 || context.max_concurrency() == 1 {
+        return Ok(());
+    }
+    let projected = context.query_registered(
+        declarations,
+        SemanticNucleusProjectionKey {
+            modules: closure.modules.clone(),
+            configuration: closure.configuration.clone(),
+        },
+    )?;
+    let rue_query::QueryOutcome::Success(SemanticNucleusProjectionValue::Available {
+        projection,
+        ..
+    }) = projected.outcome()
+    else {
+        return Ok(());
+    };
+    let declared = projection
+        .declarations
+        .iter()
+        .map(|declaration| &declaration.key)
+        .collect::<BTreeSet<_>>();
+    let keys = reached
+        .into_iter()
+        .filter(|instance| {
+            matches!(instance, crate::FunctionInstanceKey::Definition(key) if declared.contains(key))
+        })
+        .map(|instance| {
+            crate::body_query::BodyQueryKey::new(instance, closure.configuration.clone())
+        })
+        .collect::<Vec<_>>();
+    // What a batch that fails leaves undone the closure does, and reports: a
+    // body may have to wait for another that makes a type it uses.
+    let Ok(found) = context.query_registered_batch(demands, keys.clone()) else {
+        return context.check_canceled();
+    };
+    let loaded = closure
+        .modules
+        .iter()
+        .filter(|module| module.is_trusted_standard_library())
+        .map(|module| module.as_str())
+        .collect::<BTreeSet<_>>();
+    let ready = keys.into_iter().zip(found).filter(|(_, demand)| {
+        matches!(demand.outcome(), rue_query::QueryOutcome::Success(demand)
+            if demand.modules().iter().all(|module| loaded.contains(module.logical_path())))
+    });
+    let ready = ready.map(|(key, _)| key).collect::<Vec<_>>();
+    let _ = context.query_registered_batch(transactions, ready);
+    context.check_canceled()
+}
+
 impl RevisionedQueryDatabase {
     #[allow(clippy::mutable_key_type)]
     pub(crate) fn body_closure(
@@ -560,9 +627,13 @@ impl RevisionedQueryDatabase {
                         // transaction first through closure validation and
                         // later through the closure evaluator. Charge it as
                         // computed if any nested attempt owned the evaluator;
-                        // a later retained read must not erase that fact.
-                        if attempt.execution() == rue_query::RequestExecution::Computed {
-                            *execution = rue_query::RequestExecution::Computed;
+                        // a later retained read must not erase that fact. One
+                        // that was given up and asked for again counts as it
+                        // came out.
+                        if attempt.execution() == rue_query::RequestExecution::Computed
+                            || *execution == rue_query::RequestExecution::Aborted
+                        {
+                            *execution = attempt.execution();
                         }
                     })
                     .or_insert_with(|| attempt.execution());
