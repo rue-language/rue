@@ -28,6 +28,7 @@ use rue_compiler::{CompileErrors, CompileOptions, CompilerSessionConfig, RootSel
 use rue_driver::{FilesystemCompilerHost, HostOpenRequest, HostPathContext};
 use rue_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTree};
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1400,6 +1401,21 @@ fn member_name(target: &ResolvedUseTarget, analysis: &Analysis) -> Option<String
     Some(info.text()[site.start as usize..site.end as usize].to_owned())
 }
 
+/// Refuse position or name arguments that can select nothing.
+fn check_target(arguments: &Map<String, Value>) -> Result<(), Refusal> {
+    let given = |key: &str| arguments.contains_key(key);
+    let missing = match (
+        given("path"),
+        given("offset") || given("line"),
+        given("name"),
+    ) {
+        (true, false, _) => "give offset, or line (and column)",
+        (false, _, false) => "give path with offset or line/column, or name",
+        _ => return Ok(()),
+    };
+    Err(Refusal::new("bad-arguments", missing))
+}
+
 /// Resolve the tool's position or name arguments to one target.
 fn select_target(
     arguments: &Map<String, Value>,
@@ -1982,12 +1998,39 @@ fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
 
 // --- Program access ----------------------------------------------------------
 
+/// What [`with_program`] refuses with while only arguments are checked.
+const ARGUMENTS_CHECKED: &str = "arguments-checked";
+
+thread_local! {
+    static CHECKING_ARGUMENTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Why `tool` refuses `arguments` whatever the program: every tool checks
+/// what it can of them before it asks for the program.
+pub(crate) fn bad_arguments(
+    tool: fn(&Map<String, Value>) -> ToolResult,
+    arguments: &Map<String, Value>,
+) -> Option<Refusal> {
+    CHECKING_ARGUMENTS.set(true);
+    let outcome = tool(arguments);
+    CHECKING_ARGUMENTS.set(false);
+    outcome
+        .err()
+        .filter(|refusal| refusal.reason != ARGUMENTS_CHECKED)
+}
+
 /// Run `work` against the retained program for `root`, re-observing its files
 /// first and re-analysing only when they changed.
 pub(crate) fn with_program<T>(
     root: &str,
     work: impl FnOnce(&mut Program, &Arc<Analysis>, Timing) -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
+    if CHECKING_ARGUMENTS.get() {
+        return Err(Refusal::new(
+            ARGUMENTS_CHECKED,
+            "the arguments are well formed",
+        ));
+    }
     let started = Instant::now();
     let key = std::fs::canonicalize(root)
         .map_err(|error| Refusal::new("io", format!("{root}: {error}")))?;
@@ -2138,6 +2181,7 @@ pub(crate) fn string_arg<'a>(
 
 pub(crate) fn definition_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
+    check_target(arguments)?;
     with_program(root, |_, analysis, timing| {
         let target = select_target(arguments, analysis)?;
         let definition = analysis.declaration_names.get(&target).copied();
@@ -2159,6 +2203,7 @@ pub(crate) fn references_tool(arguments: &Map<String, Value>) -> ToolResult {
         .get("verbose")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    check_target(arguments)?;
     with_program(root, |_, analysis, timing| {
         let target = select_target(arguments, analysis)?;
         let references = collect_references(analysis, target);
@@ -2263,6 +2308,7 @@ pub(crate) fn rename_tool(arguments: &Map<String, Value>) -> ToolResult {
             format!("`{new_name}` is not an identifier"),
         ));
     }
+    check_target(arguments)?;
     with_program(root, |program, analysis, timing| {
         let target = select_target(arguments, analysis)?;
         refuse_foreign_target(&target, analysis)?;

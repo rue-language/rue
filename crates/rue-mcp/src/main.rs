@@ -1422,12 +1422,7 @@ fn program_schema(extra: &[(&str, Value)]) -> Value {
     json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
 }
 
-fn program_tool(
-    id: &Value,
-    name: &str,
-    arguments: Map<String, Value>,
-    run: fn(&Map<String, Value>) -> semantic::ToolResult,
-) -> Value {
+fn program_tool(id: &Value, name: &str, arguments: Map<String, Value>, run: ProgramRun) -> Value {
     if let Err(message) = validate_arguments(name, &arguments) {
         return rpc_error(id.clone(), INVALID_PARAMS, message);
     }
@@ -1609,28 +1604,45 @@ fn dispatch_tool(
         "compile" => compile_tool(&id, arguments, true, control, shutting_down),
         "check" => compile_tool(&id, arguments, false, control, shutting_down),
         "explain-error" => explain_tool(&id, arguments),
-        "definition" => program_tool(&id, name, arguments, semantic::definition_tool),
-        "references" => program_tool(&id, name, arguments, semantic::references_tool),
-        "rename" => program_tool(&id, name, arguments, semantic::rename_tool),
-        "change-signature" => program_tool(&id, name, arguments, semantic::change_signature_tool),
-        "add-field" => program_tool(&id, name, arguments, semantic::add_field_tool),
-        "remove-field" => program_tool(&id, name, arguments, semantic::remove_field_tool),
-        "add-variant" => program_tool(&id, name, arguments, semantic::add_variant_tool),
-        "remove-variant" => program_tool(&id, name, arguments, semantic::remove_variant_tool),
-        "set-visibility" => program_tool(&id, name, arguments, semantic::set_visibility_tool),
-        "move" => program_tool(&id, name, arguments, semantic::move_tool),
-        "find" => program_tool(&id, name, arguments, pattern::find_tool),
-        "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
-        "introduce-enum" => program_tool(&id, name, arguments, semantic::introduce_enum_tool),
-        "introduce-newtype" => program_tool(&id, name, arguments, semantic::introduce_newtype_tool),
-        "outline" => program_tool(&id, name, arguments, semantic::outline_tool),
-        "show" => program_tool(&id, name, arguments, semantic::show_tool),
-        "edit" => program_tool(&id, name, arguments, semantic::edit_tool),
         "script" => batch::script_tool(&id, &arguments, control, shutting_down),
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
-        _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
+        _ => match program_run(name) {
+            Some(run) => program_tool(&id, name, arguments, run),
+            None => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
+        },
     }
+}
+
+type ProgramRun = fn(&Map<String, Value>) -> semantic::ToolResult;
+
+/// The tools that work on an analysed program.
+fn program_run(name: &str) -> Option<ProgramRun> {
+    Some(match name {
+        "definition" => semantic::definition_tool,
+        "references" => semantic::references_tool,
+        "rename" => semantic::rename_tool,
+        "change-signature" => semantic::change_signature_tool,
+        "add-field" => semantic::add_field_tool,
+        "remove-field" => semantic::remove_field_tool,
+        "add-variant" => semantic::add_variant_tool,
+        "remove-variant" => semantic::remove_variant_tool,
+        "set-visibility" => semantic::set_visibility_tool,
+        "move" => semantic::move_tool,
+        "find" => pattern::find_tool,
+        "rewrite" => pattern::rewrite_tool,
+        "introduce-enum" => semantic::introduce_enum_tool,
+        "introduce-newtype" => semantic::introduce_newtype_tool,
+        "outline" => semantic::outline_tool,
+        "show" => semantic::show_tool,
+        "edit" => semantic::edit_tool,
+        _ => return None,
+    })
+}
+
+/// Why `name` refuses `arguments` whatever the program.
+pub(crate) fn bad_arguments(name: &str, arguments: &Map<String, Value>) -> Option<Value> {
+    semantic::bad_arguments(program_run(name)?, arguments).map(semantic::Refusal::into_value)
 }
 
 fn compile_tool(

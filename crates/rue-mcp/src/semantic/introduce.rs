@@ -1044,6 +1044,32 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         .get("placeholder")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let usable = |name: &str| valid_identifier(name) && !matches!(name, "Self" | "self");
+    if let Some(given) = &given_variants {
+        for (index, name) in given.iter().enumerate() {
+            if !usable(name) || given[..index].contains(name) {
+                return Err(Refusal::new(
+                    "bad-name",
+                    format!("variant name `{name}` is not a distinct identifier; pass variants"),
+                ));
+            }
+        }
+        if listed
+            .as_ref()
+            .is_some_and(|listed| listed.len() != given.len())
+        {
+            return Err(Refusal::new(
+                "bad-arguments",
+                "variants must name one variant per constant",
+            ));
+        }
+    }
+    if let Some(name) = placeholder.as_deref().filter(|name| !usable(name)) {
+        return Err(Refusal::new(
+            "bad-name",
+            format!("placeholder `{name}` is not an identifier"),
+        ));
+    }
     with_program(root, |program, analysis, timing| {
         // --- The constants -----------------------------------------------
         let ids: Vec<ResolvedDefinitionId> = match (&listed, &prefix) {
@@ -1189,8 +1215,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 })?,
                 None => variant_name(&id.name, &derived_prefix),
             };
-            if !valid_identifier(&variant)
-                || matches!(variant.as_str(), "Self" | "self")
+            if !usable(&variant)
                 || constants
                     .iter()
                     .any(|other: &Constant| other.variant == variant)
@@ -1222,14 +1247,6 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         let new_variant = placeholder
             .clone()
             .filter(|name| !constants.iter().any(|constant| constant.variant == *name));
-        if let Some(name) = &new_variant
-            && (!valid_identifier(name) || matches!(name.as_str(), "Self" | "self"))
-        {
-            return Err(Refusal::new(
-                "bad-name",
-                format!("placeholder `{name}` is not an identifier"),
-            ));
-        }
         // Merging a non-constant value into an existing variant changes what
         // the program does wherever it told the two apart.
         // A placeholder naming an existing variant is an openly requested

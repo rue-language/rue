@@ -6,7 +6,7 @@
 //! in that directory, and putting it changes nothing that compiles.
 
 use super::fields::{counted, label, listed, policy_argument};
-use super::paths::{Paths, Use, directory, handle, selected};
+use super::paths::{Paths, Use, directory, handle, names_given, selected};
 use super::*;
 use rue_lexer::TokenKind;
 
@@ -17,6 +17,7 @@ pub(crate) fn set_visibility_tool(arguments: &Map<String, Value>) -> ToolResult 
         .and_then(Value::as_bool)
         .ok_or_else(|| Refusal::new("bad-arguments", "pub must be true or false"))?;
     let policy = policy_argument(arguments)?;
+    names_given(arguments, "name")?;
 
     with_program(root, |program, analysis, timing| {
         let paths = Paths::new(analysis);

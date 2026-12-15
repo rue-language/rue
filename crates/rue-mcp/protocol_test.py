@@ -6144,6 +6144,88 @@ fn helper() -> i32 { 1 }
 }
 
 
+def argument_order_tests():
+    """What is wrong with the arguments alone is said before the program is
+    loaded: here it cannot be, which is what is said of good arguments."""
+    process = server()
+    broken = {"main.rue": "fn main( -> i32 { 0 }\n"}
+    value = [{"in": "f", "value": "x as u64"}]
+    field = {"type": "T", "field": "f", "fieldType": "i32", "default": "0"}
+    added = {"name": "a", "type": "i32", "default": "0"}
+    good = {
+        "add-field": [field, {**field, "after": "g"}],
+        "add-variant": [{"type": "T", "variant": "V(i32)"}],
+        "change-signature": [{"changes": [{"name": "m.rue::f*", "params": [added]}]}],
+        "edit": [{"ops": [{"op": "replace", "handle": "f", "source": "fn f() {}"}, {"op": "insert", "after": "T.f", "source": "fn g(borrow self) {}"}, {"op": "insert", "module": "main.rue", "source": "fn g() {}"}, {"op": "replace-body", "handle": "f", "body": "{ }"}]}],
+        "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
+        "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
+        "rename": [{"name": "f", "newName": "g"}, {"path": "main.rue", "line": 1, "newName": "g"}],
+        "set-visibility": [{"name": ["f", "T*"], "pub": True}],
+        "definition": [{"path": "main.rue", "offset": 3}],
+        "outline": [{}],
+    }
+    bad = {
+        "add-field": [{**field, "sites": value}, {**field, "default": "x as u64"}, {**field, "after": "g", "before": "h"}],
+        "add-variant": [{"type": "T", "variant": "V(i32)", "after": "A", "before": "B"}, {"type": "T", "variant": "V(i32)", "sites": value}],
+        "change-signature": [{"changes": [{"name": "m*.rue", "params": []}]}, {"changes": [{"name": "f", "params": [{**added, "sites": value}]}]}],
+        "edit": [
+            {"ops": [{"op": "delete", "handle": "f"}, op]}
+            for op in [
+                {"op": "replace", "handle": "f", "source": "fn f() { x as u64 }"},
+                {"op": "replace", "handle": "f", "source": "fn f() {} fn g() {}"},
+                {"op": "replace", "handle": "f", "source": ""},
+                {"op": "replace-body", "handle": "f", "body": "{ } fn g() { }"},
+                {"op": "insert", "after": "f", "source": "fn g( {}"},
+                {"op": "insert", "after": "f", "source": "// nothing"},
+                {"op": "insert", "after": "f", "module": "main.rue", "source": "fn g() {}"},
+                {"op": "patch", "handle": "f", "old": "a", "new": "a"},
+                {"op": "patch", "handle": "f", "new": "a"},
+            ]
+        ],
+        "introduce-enum": [
+            {"name": "Mode", "prefix": "MODE_", "variants": ["A", "A"]},
+            {"name": "Mode", "prefix": "MODE_", "placeholder": "not one"},
+            {"name": "Mode", "constants": ["A", "B"], "variants": ["A"]},
+        ],
+        "move": [
+            {"name": "f", "to": "b.txt"},
+            {"name": "m*.rue", "to": "b.rue"},
+            {"name": "f", "with": ["m*.rue"], "to": "b.rue"},
+            {"name": "f", "to": "b.rue", "after": "g", "before": "h"},
+        ],
+        "rename": [{"newName": "g"}, {"name": "f", "newName": "not one"}, {"path": "main.rue", "newName": "g"}],
+        "references": [{"path": "main.rue"}],
+        "set-visibility": [{"name": "m*.rue", "pub": True}],
+        "definition": [{}],
+    }
+    for tools, early in [(good, False), (bad, True)]:
+        for tool, calls in tools.items():
+            for arguments in calls:
+                if tool in ("definition", "references", "outline"):
+                    with tempfile.TemporaryDirectory() as directory:
+                        (pathlib.Path(directory) / "main.rue").write_text(broken["main.rue"])
+                        result, _ = handle_call(process, tool, {"root": f"{directory}/main.rue", **arguments})
+                else:
+                    result, _ = run_on_tree(process, tool, broken, arguments)
+                reason = result["refused"]
+                assert (reason in ("bad-arguments", "bad-name", "bad-snippet", "bad-rewrite")) == early, (tool, arguments, result)
+                assert early or reason == "does-not-parse", (tool, arguments, result)
+    # What the text is judged as is what it replaces or follows.
+    for handle in ["f", "T.f"]:
+        result, _ = run_on_tree(process, "edit", broken, {"ops": [{"op": "replace", "handle": handle, "source": "fn f( {}"}]})
+        assert result["message"] == "ops[0]: the snippet does not parse" and result["detail"], result
+    close(process)
+    # Nor does a script run a step when a later one cannot run.
+    with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+        (pathlib.Path(directory) / "main.rue").write_text("fn f() -> i32 { 1 }\nfn main() -> i32 { f() }\n")
+        steps = [{"tool": "rename", "name": "f", "newName": "g"}, {"tool": "edit", "ops": [{"op": "replace", "handle": "g", "source": "fn g() { x as u64 }"}]}]
+        script = "".join(json.dumps(step) + "\n" for step in steps)
+        status, output, error = cli(["script", "-", "--root", "main.rue"], cwd=directory, stdin=script)
+        assert status == 1 and [step["step"] for step in output["steps"]] == [1], (output, error)
+        assert output["failed"] == {"count": 1, "steps": [1]} and "no step ran" in output["message"], output
+        assert output["steps"][0]["refusal"]["refused"] == "bad-rewrite", output
+
+
 def visibility_tests():
     """set-visibility: pub and private, which is per directory."""
     process = server()
@@ -6654,6 +6736,7 @@ def main():
     field_effect_tests()
     layout_tests()
     variant_tests()
+    argument_order_tests()
     visibility_tests()
     move_tests()
     signature_tests()
