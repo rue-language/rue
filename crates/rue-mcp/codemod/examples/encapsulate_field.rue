@@ -1,0 +1,141 @@
+// Encapsulate Field: reads of TYPE.FIELD from outside TYPE's module go
+// through a new getter method instead of the field.
+//
+//     rue-tool run encapsulate_field.rue --root main.rue -- Snapshot.checksum checksum_value
+//
+// The classic refactoring from Fowler's catalog, written as a codemod:
+//   1. Read the field's declaration to learn its type.
+//   2. Add `fn GETTER(borrow self) -> T { self.FIELD }` to the type.
+//   3. Ask the compiler for every use of the field. `references` tells a
+//      read from a write or an initialiser, and never confuses the field
+//      with a same-named field of another type, a local, or a string.
+//   4. Rewrite the reads outside the declaring module (inside it, the type's
+//      own code keeps the field) and leave writes and literals alone.
+//   5. One checked edit for all the reads.
+//
+// The getter returns the field by value, so it suits Copy fields (numbers,
+// bools, @copy structs). On a field that owns resources the check refuses
+// the edit (a borrowed value cannot be moved out), the codemod fails, and
+// nothing is written: the codemod cannot leave the program broken.
+
+const std = @import("std");
+const codemod = @import("codemod");
+const StrBuf = std.strbuf.StrBuf;
+const OptStr = std.option.Option(StrBuf);
+
+fn argument(i: u64, borrow what: str) -> StrBuf {
+    match std.env.arg(i) {
+        OptStr.Some(value) => value,
+        OptStr.None => codemod.fail(borrow codemod.cat(borrow "usage: encapsulate_field TYPE.FIELD GETTER; missing ", borrow what)),
+    }
+}
+
+// `checksum: u64,` -> `u64`: what follows the colon, without the comma.
+fn field_type(borrow declaration: str) -> StrBuf {
+    let mut start: u64 = 0;
+    while start < declaration.len() && declaration[start] != 58 {
+        start += 1;
+    }
+    start += 1;
+    while start < declaration.len() && declaration[start] == 32 {
+        start += 1;
+    }
+    // The type ends at the comma, or at a comment.
+    let mut end = start;
+    while end < declaration.len() && declaration[end] != 44 && declaration[end] != 47 && declaration[end] != 10 {
+        end += 1;
+    }
+    while end > start && (declaration[end - 1] == 44 || declaration[end - 1] == 32 || declaration[end - 1] == 10) {
+        end -= 1;
+    }
+    codemod.slice(borrow declaration, start, end - start)
+}
+
+// The module part of a declaration's location, `model.rue:42` -> `model.rue`.
+fn module_of(borrow at: str) -> StrBuf {
+    let mut end: u64 = 0;
+    while end < at.len() && at[end] != 58 {
+        end += 1;
+    }
+    codemod.slice(borrow at, 0, end)
+}
+
+fn main() -> i32 {
+    let target = argument(1, borrow "TYPE.FIELD");
+    let getter = argument(2, borrow "GETTER");
+    let field = codemod.last_name(borrow target);
+    let owner = codemod.slice(borrow target, 0, target.len() - field.len() - 1);
+    let mut tool = codemod.Tool.open();
+
+    // 1. The field's type, from its declaration.
+    let declaration = tool.show(borrow target);
+    if declaration.len() == 0 {
+        codemod.fail(borrow codemod.cat(borrow "no field ", borrow target));
+    }
+    let kind = field_type(borrow declaration);
+
+    // 2. The getter: after the type's last method, or as its first.
+    let mut method = codemod.cat3(borrow "fn ", borrow getter, borrow "(borrow self) -> ");
+    method.append_str(borrow kind);
+    method.append_str(borrow " { self.");
+    method.append_str(borrow field);
+    method.append_str(borrow " }");
+    let existing = tool.outline(borrow codemod.cat3(borrow owner, borrow ".", borrow getter), borrow "");
+    if existing.len() > 0 {
+        codemod.fail(borrow codemod.cat3(borrow "`", borrow getter, borrow "` is already declared on the type"));
+    }
+
+    // 3. Every use of the field, resolved by the compiler.
+    let sites = tool.references(borrow target);
+    let definition_module = module_of(borrow sites.get_ref(0).path);
+
+    // 4. Reads outside the declaring module become getter calls, in the
+    //    same edit that adds the getter: the check type-checks the getter
+    //    through its new callers.
+    let mut edits = codemod.Edits.new();
+    add_method(inout tool, borrow owner, borrow method, inout edits);
+    let call = codemod.cat(borrow getter, borrow "()");
+    let mut kept: u64 = 0;
+    let mut i: u64 = 0;
+    while i < sites.len() {
+        if outside_read(borrow sites.get_ref(i), borrow definition_module) {
+            edits.replace(borrow sites.get_ref(i), borrow call);
+        } else {
+            kept += 1;
+        }
+        i += 1;
+    }
+    if edits.len() == 1 {
+        codemod.note(borrow "nothing outside the type's module reads the field; nothing to do");
+        return 0;
+    }
+    codemod.report(borrow "reads that now call the getter", edits.len() - 1);
+    codemod.report(borrow "uses kept (declaration, writes, literals, the type's own module)", kept);
+
+    // 5. One checked edit: the getter and every read, or nothing.
+    tool.apply(edits).expect();
+    0
+}
+
+// A read of the field from outside the module that declares it.
+fn outside_read(borrow site: codemod.Site, borrow module: str) -> bool {
+    codemod.same(borrow site.extra, borrow "read") && !codemod.same(borrow site.path, borrow module)
+}
+
+// Add `method` to the type `owner`: after its last method, or, if it has
+// none, before the brace that closes it.
+fn add_method(inout tool: codemod.Tool, borrow owner: str, borrow method: str, inout edits: codemod.Edits) {
+    let methods = tool.outline(borrow codemod.cat(borrow owner, borrow ".*"), borrow "fn");
+    let mut op = codemod.Args.new();
+    if methods.len() > 0 {
+        op.string(borrow "op", borrow "insert");
+        op.string(borrow "after", borrow methods.get_ref(methods.len() - 1).handle);
+        op.string(borrow "source", borrow method);
+    } else {
+        op.string(borrow "op", borrow "patch");
+        op.string(borrow "handle", borrow owner);
+        op.string(borrow "before", borrow "}");
+        op.string(borrow "new", borrow codemod.cat3(borrow "    ", borrow method, borrow "\n"));
+    }
+    edits.op(borrow op.finish());
+}

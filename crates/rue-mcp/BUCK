@@ -6,6 +6,12 @@ rue_binary(
     # The primer the server serves (`primer` tool, rue://primer resource).
     mapped_srcs = {
         "//docs:rue-for-agents": "src/rue_for_agents.md",
+        # The toolchain module Rue codemods import, and its annotated
+        # refactorings (`rue-tool run`, `rue-tool codemod-lib`).
+        "codemod/_codemod.rue": "src/codemod/_codemod.rue",
+        "codemod/examples/rename_family.rue": "src/codemod/examples/rename_family.rue",
+        "codemod/examples/encapsulate_field.rue": "src/codemod/examples/encapsulate_field.rue",
+        "codemod/examples/remove_dead_code.rue": "src/codemod/examples/remove_dead_code.rue",
     },
     deps = [
         "//crates/rue:rue-driver",
@@ -91,6 +97,22 @@ rue_sh_test(
     test = ":protocol-test-runner",
     env = {
         "RUE_PROTOCOL_GROUP": "signatures",
+        "RUE_BINARY": "$(exe_target //crates/rue:rue)",
+        "RUE_STD_PATH": "$(location //std:std)",
+        "RUE_MCP_BINARY": "$(exe_target :rue-mcp)",
+        "RUE_EXAMPLES": "$(location //examples:examples)",
+        "RUE_SPEC_BINARY": "$(exe_target //crates/rue-spec:rue-spec)",
+        "RUE_SPEC_CASES": "$(location //crates/rue-spec:cases)/cases",
+        "RUE_SPEC_DIR": "$(location //docs:spec-src)",
+    },
+)
+
+rue_sh_test(
+    name = "protocol-codemod-test",
+    labels = ["rue_not_quick"],
+    test = ":protocol-test-runner",
+    env = {
+        "RUE_PROTOCOL_GROUP": "codemod",
         "RUE_BINARY": "$(exe_target //crates/rue:rue)",
         "RUE_STD_PATH": "$(location //std:std)",
         "RUE_MCP_BINARY": "$(exe_target :rue-mcp)",

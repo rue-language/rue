@@ -2175,11 +2175,12 @@ fn check_ops(ops: &[Value]) -> Result<(), Refusal> {
             "patch" => &["op", "handle", "old", "after", "before", "new", "count"],
             "insert" => &["op", "source", "after", "module"],
             "delete" => &["op", "handle"],
+            "splice" => &["op", "path", "start", "end", "old", "new"],
             other => {
                 return Err(Refusal::new(
                     "bad-arguments",
                     format!(
-                        "ops[{index}].op must be patch, replace, replace-body, insert or delete, not `{other}`"
+                        "ops[{index}].op must be patch, replace, replace-body, insert, delete or splice, not `{other}`"
                     ),
                 ));
             }
@@ -2214,6 +2215,21 @@ fn check_ops(ops: &[Value]) -> Result<(), Refusal> {
             }
             "patch" => {
                 patch_arguments(index, op)?;
+            }
+            "splice" => {
+                string_field(op, index, "path")?;
+                string_field(op, index, "old")?;
+                string_field(op, index, "new")?;
+                let (start, end) = (
+                    offset_field(op, index, "start")?,
+                    offset_field(op, index, "end")?,
+                );
+                if end < start {
+                    return Err(Refusal::new(
+                        "bad-arguments",
+                        format!("ops[{index}]: splice end {end} is before start {start}"),
+                    ));
+                }
             }
             "insert" => {
                 let source = string_field(op, index, "source")?;
@@ -2251,6 +2267,83 @@ fn declarations_in(source: &str, handle: &str) -> Result<usize, Refusal> {
     let item = handle.rsplit("::").next().unwrap_or(handle);
     let method = item.contains('.') || (handle.contains("::") && !handle.contains(".rue::"));
     read(method).or_else(|refusal| read(!method).map_err(|_: Refusal| refusal))
+}
+
+fn offset_field(op: &Map<String, Value>, index: usize, key: &str) -> Result<u32, Refusal> {
+    op.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            Refusal::new(
+                "bad-arguments",
+                format!("ops[{index}].{key} must be a byte offset"),
+            )
+        })
+}
+
+/// A splice: bytes `start..end` of a program file, which must still read
+/// `old`, become `new`. The edit a program computes from the offsets
+/// `references` and `find` report, so a stale offset is refused rather than
+/// applied to the wrong text.
+fn plan_splice(
+    analysis: &Analysis,
+    plan: &mut Plan,
+    index: usize,
+    op: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    let path = string_field(op, index, "path")?;
+    let old = string_field(op, index, "old")?;
+    let new = string_field(op, index, "new")?;
+    let (start, end) = (
+        offset_field(op, index, "start")?,
+        offset_field(op, index, "end")?,
+    );
+    let canonical = std::fs::canonicalize(path).ok();
+    let info = analysis
+        .files
+        .iter()
+        .find(|info| {
+            info.path == path
+                || canonical.as_ref().is_some_and(|canonical| {
+                    std::fs::canonicalize(&info.physical).ok().as_ref() == Some(canonical)
+                })
+        })
+        .ok_or_else(|| {
+            Refusal::new(
+                "no-such-path",
+                format!("ops[{index}]: `{path}` is not a file of the program"),
+            )
+        })?;
+    if !info.editable {
+        return Err(Refusal::new(
+            "outside-project",
+            format!(
+                "ops[{index}]: `{path}` is in the standard library or outside the root's directory"
+            ),
+        ));
+    }
+    let text = info.text();
+    let found = text.get(start as usize..end as usize);
+    if found != Some(old) {
+        return Err(Refusal::new(
+            "stale-splice",
+            format!(
+                "ops[{index}]: {path} bytes {start}..{end} do not read `{old}`; read the offsets again"
+            ),
+        )
+        .with(json!({"found": found})));
+    }
+    plan.edits.push(Planned {
+        file: info.file,
+        edit: TextEdit {
+            start,
+            end,
+            text: new.to_owned(),
+        },
+        op: index,
+        delete: false,
+    });
+    Ok(())
 }
 
 pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -2304,6 +2397,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )?,
                 "patch" => plan_patch(&catalog, analysis, &mut plan, index, op)?,
                 "insert" => plan_insert(&catalog, analysis, &mut plan, index, op)?,
+                "splice" => plan_splice(analysis, &mut plan, index, op)?,
                 _ => plan_delete(
                     &catalog,
                     analysis,

@@ -8,6 +8,7 @@
 
 mod batch;
 mod cli;
+mod codemod;
 mod commit;
 mod edits;
 mod pattern;
@@ -1370,14 +1371,17 @@ fn detailed_tools() -> Value {
             "required": ["root", "handles"],
             "additionalProperties": false
         })),
-        tool("edit", "Change the program by declaration handle, no paths or line numbers: patch, replace, replace-body, insert and delete in one transaction. patch is the cheapest for a small change: it replaces old, a snippet found once in the declaration (or count times), with new, or puts new after or before a snippet; whitespace differences are tolerated and all of a transaction's snippets are found in the text before it. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. Example: {root, ops: [{op: \"patch\", handle: \"Router.cost\", old: \"a + b\", new: \"a - b\"}, {op: \"replace-body\", handle: \"Router.route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router.route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
+        tool("edit", "Change the program by declaration handle, no paths or line numbers: patch, replace, replace-body, insert and delete in one transaction. patch is the cheapest for a small change: it replaces old, a snippet found once in the declaration (or count times), with new, or puts new after or before a snippet; whitespace differences are tolerated and all of a transaction's snippets are found in the text before it. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. splice replaces bytes start..end of path, which must read old (offsets from references or find), for edits a program computes. Example: {root, ops: [{op: \"patch\", handle: \"Router.cost\", old: \"a + b\", new: \"a - b\"}, {op: \"replace-body\", handle: \"Router.route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router.route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "ops": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
-                    "op": {"enum": ["patch", "replace", "replace-body", "insert", "delete"]},
+                    "op": {"enum": ["patch", "replace", "replace-body", "insert", "delete", "splice"]},
                     "handle": {"type": "string"},
-                    "old": {"type": "string", "description": "patch: the snippet to replace, whole tokens, as show prints it."},
+                    "old": {"type": "string", "description": "patch: the snippet to replace, whole tokens, as show prints it. splice: the exact text at start..end."},
+                    "path": {"type": "string", "description": "splice: the file, as tools print it."},
+                    "start": {"type": "integer", "minimum": 0, "description": "splice: first byte offset."},
+                    "end": {"type": "integer", "minimum": 0, "description": "splice: byte offset past the end."},
                     "new": {"type": "string", "description": "patch: the text to put there. Empty removes old."},
                     "before": {"type": "string", "description": "patch: the snippet to put new before, instead of old."},
                     "count": {"type": "integer", "minimum": 1, "description": "patch: how many matches to change. Default 1."},
