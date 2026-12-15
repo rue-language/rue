@@ -7,6 +7,7 @@
 //! compiler-owned `rue-error` records directly.
 
 mod cli;
+mod commit;
 mod edits;
 mod pattern;
 mod semantic;
@@ -133,6 +134,7 @@ fn main() {
         let _ = io::stdout().flush();
         std::process::exit(status);
     }
+    commit::handle_signals();
     let output: Output = Arc::new(Mutex::new(Box::new(io::stdout())));
     let requests: Requests = Arc::new(Mutex::new(HashMap::new()));
     let shutting_down = Arc::new(AtomicBool::new(false));
@@ -370,6 +372,9 @@ fn dispatch(
     if claim_response_for_dispatch(&control) {
         write_response(&output, response);
     }
+    // A signal that arrived during a commit ends the server now that the
+    // commit has been reported.
+    commit::end_if_signalled();
 }
 
 fn validate_request(request: &Value) -> Result<&str, Value> {

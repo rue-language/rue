@@ -12,14 +12,16 @@ use serde_json::{Map, Value, json};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Exit statuses: the tool ran, the tool refused, or the command was wrong.
+/// Exit statuses: the tool ran, the tool refused, the command was wrong, or
+/// the result could not be written to stdout (a full disk).
 const OK: i32 = 0;
 const REFUSED: i32 = 1;
 const USAGE: i32 = 2;
+const UNPRINTED: i32 = 3;
 
 /// Steps a script result lists; the rest are counted.
 const SHOWN_STEPS: usize = 50;
@@ -92,21 +94,40 @@ pub(crate) fn run(arguments: Vec<OsString>) -> Option<i32> {
             [tool] => help(tool),
             _ => usage("help needs one tool name"),
         },
-        "primer" if strings.is_empty() => {
-            print!("{PRIMER}");
-            OK
-        }
-        "-h" | "--help" => {
-            println!("{USAGE_TEXT}");
-            OK
-        }
+        "primer" if strings.is_empty() => print(PRIMER, OK),
+        "-h" | "--help" => print_line(USAGE_TEXT, OK),
         tool if tool_names().iter().any(|name| name == tool) => call(tool, &strings),
         other => usage(&format!("unknown mode or tool `{other}`")),
     })
 }
 
+/// Print a result and return the exit status: `status`, also when the reader
+/// has gone away, since what the tool did stands whether or not its result is
+/// read. Never panics, as `println!` would.
+fn print(text: &str, status: i32) -> i32 {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            warn(&format!(
+                "writing the result: {error}; the tool itself finished with status {status}"
+            ));
+            UNPRINTED
+        }
+        _ => status,
+    }
+}
+
+fn print_line(text: &str, status: i32) -> i32 {
+    print(&format!("{text}\n"), status)
+}
+
+/// A message on stderr, if anything still reads it.
+fn warn(message: &str) {
+    let _ = writeln!(std::io::stderr(), "rue-tool: {message}");
+}
+
 fn usage(message: &str) -> i32 {
-    eprintln!("rue-tool: {message}\n{USAGE_TEXT}");
+    warn(&format!("{message}\n{USAGE_TEXT}"));
     USAGE
 }
 
@@ -288,17 +309,20 @@ fn call(tool: &str, flags: &[String]) -> i32 {
         Ok(arguments) => arguments,
         Err(message) => return usage(&message),
     };
+    crate::commit::handle_signals();
     match dispatch(tool, arguments) {
         Ok(mut value) => {
             let status = if refused(&value) { REFUSED } else { OK };
             if let Some(object) = value.as_object_mut() {
                 object.remove("isError");
             }
-            println!("{}", serde_json::to_string(&value).unwrap_or_default());
+            let status = print_line(&serde_json::to_string(&value).unwrap_or_default(), status);
+            // A signal that arrived during a commit ends the process now.
+            crate::commit::end_if_signalled();
             status
         }
         Err(message) => {
-            eprintln!("rue-tool: {message}");
+            warn(&message);
             USAGE
         }
     }
@@ -307,10 +331,14 @@ fn call(tool: &str, flags: &[String]) -> i32 {
 fn tools() -> i32 {
     match dispatch("help", Map::new()) {
         Ok(value) => {
+            let mut lines = String::new();
             for (name, line) in value["tools"].as_object().into_iter().flatten() {
-                println!("{name:<18} {}", line.as_str().unwrap_or_default());
+                lines.push_str(&format!(
+                    "{name:<18} {}\n",
+                    line.as_str().unwrap_or_default()
+                ));
             }
-            OK
+            print(&lines, OK)
         }
         Err(message) => usage(&message),
     }
@@ -321,13 +349,10 @@ fn help(tool: &str) -> i32 {
     arguments.insert("tool".to_owned(), json!(tool));
     match dispatch("help", arguments) {
         Ok(value) if refused(&value) => {
-            eprintln!("rue-tool: no tool named `{tool}`");
+            warn(&format!("no tool named `{tool}`"));
             USAGE
         }
-        Ok(value) => {
-            println!("{}", serde_json::to_string(&value).unwrap_or_default());
-            OK
-        }
+        Ok(value) => print_line(&serde_json::to_string(&value).unwrap_or_default(), OK),
         Err(message) => usage(&message),
     }
 }
@@ -440,92 +465,6 @@ fn new_diagnostics(value: &Value) -> Vec<Value> {
         .find_map(Value::as_array)
         .cloned()
         .unwrap_or_default()
-}
-
-/// What a signal does: while the steps run, it removes the script's private
-/// copy and ends the process; during a commit, it lets the commit abandon
-/// (while the new files are prepared, removing them) or finish (once they
-/// are being renamed into place) before the process ends.
-enum Phase {
-    Idle,
-    Steps(PathBuf),
-    Commit,
-}
-
-static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
-
-/// The signal that arrived during a commit, or 0.
-static SIGNALLED: AtomicI32 = AtomicI32::new(0);
-
-/// The write end of the pipe the signal handler reports on.
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_signal(signal: libc::c_int) {
-    let byte = signal as u8;
-    // SAFETY: write(2) is async-signal-safe; the byte outlives the call.
-    unsafe {
-        libc::write(
-            SIGNAL_PIPE.load(Ordering::SeqCst),
-            (&raw const byte).cast(),
-            1,
-        )
-    };
-}
-
-fn set_phase(phase: Phase) {
-    *PHASE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = phase;
-}
-
-/// End the process by `signal`, as the signal's default action would.
-fn die(signal: i32) -> ! {
-    // SAFETY: restoring the default action and raising it ends the process.
-    unsafe {
-        libc::signal(signal, libc::SIG_DFL);
-        libc::raise(signal);
-        libc::_exit(128 + signal)
-    }
-}
-
-/// Report SIGINT, SIGTERM and SIGHUP through a pipe to a thread that acts
-/// on them as `Phase` says, outside the signal handler.
-fn handle_signals() {
-    let mut ends = [0; 2];
-    // SAFETY: `ends` has room for the two descriptors.
-    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
-        return;
-    }
-    SIGNAL_PIPE.store(ends[1], Ordering::SeqCst);
-    let read = ends[0];
-    std::thread::spawn(move || {
-        let mut byte = 0u8;
-        loop {
-            // SAFETY: reads at most one byte into `byte`.
-            match unsafe { libc::read(read, (&raw mut byte).cast(), 1) } {
-                1 => break,
-                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
-                }
-                _ => return,
-            }
-        }
-        let signal = i32::from(byte);
-        let phase = PHASE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &*phase {
-            Phase::Commit => SIGNALLED.store(signal, Ordering::SeqCst),
-            Phase::Steps(copy) => {
-                let _ = std::fs::remove_dir_all(copy);
-                die(signal)
-            }
-            Phase::Idle => die(signal),
-        }
-    });
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only writes one byte to a pipe.
-        unsafe { libc::signal(signal, on_signal as libc::sighandler_t) };
-    }
 }
 
 /// Arguments that name files, at any depth (`ops[].module` included).
@@ -665,21 +604,8 @@ impl Copy {
         Ok(changed)
     }
 
-    /// Sources whose real file no longer holds what the script copied.
-    fn stale(&self) -> Vec<String> {
-        self.files
-            .iter()
-            .filter(|(real, _, before)| std::fs::read(real).ok().as_ref() != Some(before))
-            .map(|(real, _, _)| crate::semantic::display_path(real))
-            .collect()
-    }
-
-    /// Write the changed files to the real tree, under the commit lock of
-    /// `root_dir`: refused, writing nothing, if any source changed on disk
-    /// since the script copied it. Every new file is prepared beside its
-    /// target before the first rename; `interrupted` abandons the commit
-    /// while they are prepared, removing them, and once the renames start,
-    /// they finish.
+    /// Write the changed files to the real tree: refused, writing nothing,
+    /// if any source changed on disk since the script copied it.
     fn commit(&self, root_dir: &Path, interrupted: &dyn Fn() -> bool) -> Result<(), Value> {
         let changed = self.changed()?;
         let std_root =
@@ -694,51 +620,17 @@ impl Copy {
                 "detail": {"path": crate::semantic::display_path(real)},
             }));
         }
-        let _lock = crate::edits::lock_for_commit(root_dir, interrupted)
-            .map_err(|refusal| refusal.into_value())?;
-        crate::edits::sweep_leftovers(changed.iter().filter_map(|(real, _)| real.parent()));
-        let stale = self.stale();
-        if !stale.is_empty() {
-            return Err(json!({
-                "refused": "stale",
-                "message": "files changed on disk while the script ran; nothing was written",
-                "detail": {"count": stale.len(), "files": stale.iter().take(SHOWN_FILES).collect::<Vec<_>>()},
-            }));
-        }
-        let abandoned = || {
-            json!({
-                "refused": "interrupted",
-                "message": "interrupted while preparing the commit; nothing was written",
-            })
-        };
-        // Dropping a prepared file removes it.
-        let mut prepared = Vec::new();
-        for (real, bytes) in &changed {
-            if interrupted() {
-                return Err(abandoned());
-            }
-            prepared.push((
-                *real,
-                crate::edits::prepare_replacement(real, bytes)
-                    .map_err(|error| io_refusal(format!("{}: {error}", real.display())))?,
-            ));
-        }
-        if interrupted() {
-            return Err(abandoned());
-        }
-        let mut written = Vec::new();
-        let total = prepared.len();
-        for (real, temporary) in prepared {
-            if let Err(error) = temporary.persist(real) {
-                return Err(json!({
-                    "refused": "io",
-                    "message": format!("{}: {}; {} of {total} files were written", real.display(), error.error, written.len()),
-                    "detail": {"written": written.iter().take(SHOWN_FILES).collect::<Vec<_>>()},
-                }));
-            }
-            written.push(crate::semantic::display_path(real));
-        }
-        Ok(())
+        let changed = changed
+            .iter()
+            .map(|(real, bytes)| (*real, bytes.as_slice()))
+            .collect::<Vec<_>>();
+        let sources = self
+            .files
+            .iter()
+            .map(|(real, _, before)| (real.as_path(), before.as_slice()))
+            .collect::<Vec<_>>();
+        crate::commit::commit_files(root_dir, &changed, &sources, &|| true, interrupted)
+            .map_err(|refusal| refusal.into_value())
     }
 }
 
@@ -761,8 +653,7 @@ fn script(flags: &[String]) -> i32 {
                 None => return usage("--root needs a value"),
             },
             "--help" | "-h" => {
-                println!("{USAGE_TEXT}");
-                return OK;
+                return print_line(USAGE_TEXT, OK);
             }
             _ if flag.starts_with("--root=") => root = Some(flag["--root=".len()..].to_owned()),
             _ if flag.starts_with("--") => return usage(&format!("unknown script flag `{flag}`")),
@@ -809,10 +700,8 @@ fn script(flags: &[String]) -> i32 {
     {
         return usage("give the program's root with --root or in every step");
     }
-    let report = |value: &Value| {
-        println!("{}", serde_json::to_string(value).unwrap_or_default());
-        REFUSED
-    };
+    let report =
+        |value: &Value| print_line(&serde_json::to_string(value).unwrap_or_default(), REFUSED);
     let Ok(cwd) = std::env::current_dir() else {
         return usage("the working directory is unreadable");
     };
@@ -843,8 +732,8 @@ fn script(flags: &[String]) -> i32 {
         // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("RUE_STD_PATH", cwd.join(std_path)) };
     }
-    handle_signals();
-    set_phase(Phase::Steps(directory.path().to_path_buf()));
+    crate::commit::remove_on_signal(directory.path());
+    crate::commit::handle_signals();
     let copy = match copy_program(&root, &cwd, directory) {
         Ok(copy) => copy,
         Err(refusal) => return report(&refusal),
@@ -959,8 +848,7 @@ fn script(flags: &[String]) -> i32 {
     let succeeded = failed.is_none();
     let mut commit_refusal = None;
     if succeeded && commit {
-        set_phase(Phase::Commit);
-        if let Err(refusal) = copy.commit(&root_dir, &|| SIGNALLED.load(Ordering::SeqCst) != 0) {
+        if let Err(refusal) = copy.commit(&root_dir, &crate::commit::signalled) {
             commit_refusal = Some(refusal);
         }
     }
@@ -1005,20 +893,15 @@ fn script(flags: &[String]) -> i32 {
         result["commit"] = refusal;
     }
     let text = copy.outward(&serde_json::to_string(&result).unwrap_or_default());
-    println!("{text}");
-    // A signal that arrived during the commit ends the process now, after
-    // the copy is removed.
-    drop(copy);
-    let signal = SIGNALLED.load(Ordering::SeqCst);
-    if signal != 0 {
-        let _ = std::io::stdout().flush();
-        die(signal);
-    }
-    if result["ok"] == json!(true) {
+    let status = if result["ok"] == json!(true) {
         OK
     } else {
         REFUSED
-    }
+    };
+    let status = print_line(&text, status);
+    // A signal that arrived during the commit ends the process now.
+    crate::commit::end_if_signalled();
+    status
 }
 
 #[cfg(test)]
@@ -1112,14 +995,40 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
-        let prefix = crate::edits::TEMPORARY_PREFIX;
-        let leftover = app.join(format!("{prefix}{dead}-abc"));
-        let live = app.join(format!("{prefix}{}-def", std::process::id()));
-        std::fs::write(&leftover, "partial").unwrap();
-        std::fs::write(&live, "in progress").unwrap();
+        let live = std::process::id();
+        let minutes_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        // Each name, whether it is two minutes old, and whether it is swept.
+        let files = [
+            (format!(".rue-tool-{dead}-aB3dE9.rue-tool-tmp"), true, true),
+            (
+                format!(".rue-tool-{dead}-fresh0.rue-tool-tmp"),
+                false,
+                false,
+            ),
+            (format!(".rue-tool-{live}-aB3dE9.rue-tool-tmp"), true, false),
+            (format!(".rue-tool-{dead}-notes.txt"), true, false),
+            (format!(".rue-tool-{dead}-notes1"), true, false),
+            (
+                format!(".rue-tool-{dead}-my-notes.rue-tool-tmp"),
+                true,
+                false,
+            ),
+            (
+                format!("x.rue-tool-{dead}-aB3dE9.rue-tool-tmp"),
+                true,
+                false,
+            ),
+        ];
+        for (name, old, _) in &files {
+            let file = std::fs::File::create(app.join(name)).unwrap();
+            if *old {
+                file.set_modified(minutes_ago).unwrap();
+            }
+        }
         copy.commit(&app, &|| false).unwrap();
-        assert!(!leftover.exists(), "a dead process's file is swept");
-        assert!(live.exists(), "a running process's file is kept");
+        for (name, _, swept) in &files {
+            assert_eq!(!app.join(name).exists(), *swept, "{name}");
+        }
     }
 
     #[test]
