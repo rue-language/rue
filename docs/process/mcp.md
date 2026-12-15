@@ -513,24 +513,35 @@ The tools are:
   - **A struct**: `literals`, with the value that one copies its fields from,
     `patterns`, the functions that take it (`takes`) or return it (`returns`),
     the types that hold it (`holds`), `members` (`T.new(..)`), its `methods`,
-    and in `fields` how often each field is read and written. **An enum**:
+    and in `fields` how often each field is read and written. `Self` in a
+    signature counts as its name. **An enum**:
     `matches`, which say whether they have an arm for the rest, and in
     `variants` how often each one is built and has an arm. **A function or
     method**: `callers`, what it `calls`, and where it is used as a value
     (`values`). **A field**: `writes`, `reads` and `inits`. **A variant**:
     `builds` and `matches`. **A constant**: `uses`.
+  - **What writes a field**: an assignment; `+=` and the like, which are among
+    the `reads` too; `f.x = ..` and `f[i] = ..`, marked `a part of it` at `f`
+    and a plain write at `x`; and an `inout` argument, a method that takes
+    `inout self` and `@raw_mut`, marked `lent inout: may write` at the field
+    and at what holds it. `references` gives these the roles `update`, `part`
+    and `inout`, in place of `read`.
   - **`tests`** counts the tests that reach it through calls the compiler
     resolved, the nearest first, as names that `in` takes. A call of a method
     of a type that a function builds, and a destructor, are not followed.
   - **Size**: a group gives its `count`, the number of `files` and 8 rows
-    (`limit`). Rows on the same line of source are shown once with how many are
-    `alike`; `more` counts the uses not shown. `role: "takes"` gives one group
-    one by one, 40 at a time, from `offset`. A result holds about 20 KB; the
-    names that did not fit are in `more`.
+    (`limit`). Uses with the same source line are shown once, with where the
+    others are (`also b.rue:98 push_route`); `more` counts the uses not shown.
+    `role: "takes"` gives one group one by one, 40 at a time, from `offset`;
+    `role: "tests"` does so for the tests. A result holds about 20 KB; the names
+    that did not fit are in `more`.
   - **What is not certain** is marked: `not checked` is in a function that no
     root reaches, and `unverified` lists names of a member that the compiler
     did not resolve. Constants that are other names for the declaration are in
-    `alsoNamed`, and uses through them are included.
+    `alsoNamed`, and uses through them are included; one that is asked for
+    beside its type only says `sameAs`. The compiler records no uses of a
+    member of a type that a function builds (`Stack.push`): all of those are
+    `unverified`, and tests are not looked for.
   - A name that cannot be answered is in `notShown` with its reason, and the
     others are still answered.
 - `outline`: the program as a map of handle, kind and one-line signature per

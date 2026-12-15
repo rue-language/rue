@@ -8,6 +8,7 @@
 use super::db::{Catalog, Decl};
 use super::fields::{Structure, counted};
 use super::paths::{Head, Paths, names_given};
+use super::writes::Writes;
 use super::*;
 use rue_lexer::TokenKind;
 use rue_parser::syntax::SyntaxToken;
@@ -30,6 +31,8 @@ const SOURCE_OF_MANY: usize = 500;
 const LINE: usize = 100;
 /// Fields, variants, methods or callees listed.
 const MEMBERS: usize = 40;
+/// Places given for the rows that are on the same line of source as another.
+const ALIKE: usize = 3;
 
 /// What a use does with the declaration: the groups of a result, in the order
 /// they are shown.
@@ -50,6 +53,7 @@ pub(crate) const ROLES: &[&str] = &[
     "members",
     "mentions",
     "unverified",
+    "tests",
 ];
 
 /// Groups that only their counts stand for until `role` asks for them: the
@@ -91,6 +95,7 @@ struct Program<'a> {
     /// Every written path to a module-level declaration, by that declaration.
     written: HashMap<&'a ResolvedDefinitionId, Vec<Written<'a>>>,
     by_place: HashMap<(u32, u32), Vec<&'a Site>>,
+    writes: Writes<'a>,
     /// Each file's checked bodies by start, with their owners.
     bodies: HashMap<u32, Vec<(u32, u32, &'a ResolvedDefinitionId)>>,
     /// Who calls each function, or names it as a value.
@@ -151,6 +156,7 @@ impl<'a> Program<'a> {
             paths,
             written,
             by_place,
+            writes: Writes::new(analysis),
             bodies,
             callers: HashMap::new(),
         };
@@ -234,6 +240,7 @@ impl<'a> Program<'a> {
                 found.add(place.info, place.start(), role, note);
             }
         }
+        self.by_self(id, found);
         let mut seen = BTreeSet::from([id]);
         let mut queue = VecDeque::from([id]);
         while let Some(named) = queue.pop_front() {
@@ -264,6 +271,77 @@ impl<'a> Program<'a> {
         if id.kind == "enum" {
             self.matches(id, found);
         }
+    }
+
+    /// What the type `id` is written `Self` for, but for literals and
+    /// patterns.
+    fn by_self(&self, id: &ResolvedDefinitionId, found: &mut Found<'a>) {
+        if !matches!(id.kind, "struct" | "enum") {
+            return;
+        }
+        let items = &self.paths.items;
+        let Some(declaration) = items.declaration(id) else {
+            return;
+        };
+        let file = declaration
+            .location
+            .and_then(|(file, ..)| self.analysis.file(file));
+        let (Some(node), Some(info)) = (items.node(declaration), file) else {
+            return;
+        };
+        for token in node.tokens() {
+            let nearest =
+                std::iter::successors(Some(token.parent()), |node| node.parent()).find(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::Struct | SyntaxKind::Enum | SyntaxKind::TypeLit
+                    )
+                });
+            if token.kind() != TokenKind::SelfType || nearest != Some(node) {
+                continue;
+            }
+            let role = role_of(id.kind, token, info)
+                .filter(|role| !matches!(*role, "literals" | "patterns"));
+            let checked = fields::is_analysed(self.analysis, info, token.parent())
+                || matches!(role, Some("takes" | "returns" | "holds"));
+            if let Some(role) = role {
+                let note = (!checked).then(|| UNCHECKED.to_owned());
+                found.add(info, token.text_range().start, role, note);
+            }
+        }
+    }
+
+    /// The uses of a member of a type that a function builds: the compiler
+    /// records none, so those of its name that it resolved to nothing else.
+    fn by_name(&self, member: SyntaxNode<'a>) -> Found<'a> {
+        let mut found = Found::default();
+        let Some(name) = direct_tokens(member).find(is_ident) else {
+            return found;
+        };
+        for info in self.analysis.files.iter().filter(|info| info.editable) {
+            let Some(tree) = info.tree() else { continue };
+            for token in tree.root().tokens() {
+                if !is_ident(&token) || token.text() != name.text() {
+                    continue;
+                }
+                let at = token.text_range().start;
+                let is = |token: Option<SyntaxToken<'_>>, kind: TokenKind| {
+                    token.is_some_and(|token| token.kind() == kind)
+                };
+                let called = is(next_token(tree, token), TokenKind::LParen);
+                let reached = is(previous_token(tree, token), TokenKind::Dot);
+                let given = token.parent().kind() == SyntaxKind::FieldInit;
+                let possible = match member.kind() {
+                    SyntaxKind::Method => reached && called,
+                    _ => reached && !called || given,
+                };
+                let resolved = self.by_place.get(&(info.file, at));
+                if possible && !resolved.is_some_and(|sites| sites.iter().any(|site| site.exact)) {
+                    found.add(info, at, "unverified", None);
+                }
+            }
+        }
+        found
     }
 
     /// The constant that `use_` is the whole value of: another name for what
@@ -326,7 +404,15 @@ impl<'a> Program<'a> {
                 ("pattern", _) => "patterns",
                 _ => "mentions",
             };
-            if let Some(info) = self.analysis.file(site.file).filter(|info| !info.is_std) {
+            let Some(info) = self.analysis.file(site.file).filter(|info| !info.is_std) else {
+                continue;
+            };
+            let written = self.writes.of(site);
+            if let Some(written) = written {
+                let note = written.note().map(str::to_owned);
+                found.add(info, site.start, "writes", note);
+            }
+            if written.is_none_or(|written| written.reads()) {
                 found.add(info, site.start, role, None);
             }
         }
@@ -357,11 +443,15 @@ impl<'a> Program<'a> {
             else {
                 continue;
             };
-            let Some(kind) = kinds.iter().position(|(role, _)| *role == site.role) else {
+            if owner != id {
                 continue;
-            };
-            if owner == id {
-                counts.entry(*index).or_insert_with(|| vec![0; kinds.len()])[kind] += 1;
+            }
+            let written = self.writes.of(site);
+            let read = written.is_none_or(|written| written.reads());
+            for (kind, (role, _)) in kinds.iter().enumerate() {
+                if *role == site.role && read || *role == "write" && written.is_some() {
+                    counts.entry(*index).or_insert_with(|| vec![0; kinds.len()])[kind] += 1;
+                }
             }
         }
         let mut table = Map::new();
@@ -397,20 +487,8 @@ impl<'a> Program<'a> {
         let Some(info) = self.analysis.file(decl.file) else {
             return entry;
         };
-        let (line, _) = info.line_col(decl.start);
-        entry.insert("at".into(), json!(format!("{}:{line}", info.path)));
-        let source = &info.text()[decl.extent as usize..decl.end as usize];
-        let kept = db::whole_lines(source, most.min(*room));
-        *room -= kept;
-        entry.insert("source".into(), json!(&source[..kept]));
-        if kept < source.len() {
-            let (first, _) = info.line_col(decl.extent + kept as u32);
-            let (last, _) = info.line_col(decl.end);
-            entry.insert(
-                "sourceMore".into(),
-                json!(format!("lines {first} to {last}: show")),
-            );
-        }
+        entry.insert("at".into(), json!(at(info, decl.start)));
+        source(&mut entry, info, decl.extent..decl.end, most, room);
         let ResolvedUseTarget::Definition(id) = &decl.target else {
             return entry;
         };
@@ -447,6 +525,9 @@ impl<'a> Program<'a> {
 
 /// A use the compiler did not check, in a function no root reaches.
 const UNCHECKED: &str = "not checked";
+
+/// Said of a member of a type that a function builds.
+const BUILT: &str = "a function builds its type, and the compiler records no uses of such members: unverified has those of its name that are nothing else's";
 
 fn insert_names(entry: &mut Map<String, Value>, key: &str, names: Vec<String>) {
     if names.is_empty() {
@@ -525,23 +606,98 @@ fn role_of(kind: &str, token: SyntaxToken<'_>, info: &FileInfo) -> Option<&'stat
     Some("mentions")
 }
 
-/// `row` as a result shows it: where it is, and the line it is on.
-fn written(row: &Row<'_>) -> (String, String) {
-    let (line, column) = row.info.line_col(row.at);
-    let token = row
-        .info
-        .tree()
-        .and_then(|tree| tree.token_at_offset(row.at));
-    let item = token.and_then(|token| enclosing_items(token.parent()).pop());
-    let place = match item {
-        Some(item) => format!("{}:{line} {item}", row.info.path),
-        None => format!("{}:{line}", row.info.path),
-    };
-    let mut text = row.info.line_quoted(line, column, LINE);
-    if let Some(note) = &row.note {
-        text.push_str(&format!(" [{note}]"));
+/// `path:line`.
+fn at(info: &FileInfo, offset: u32) -> String {
+    format!("{}:{}", info.path, info.line_col(offset).0)
+}
+
+/// Give `entry` the source of what is at `range`.
+fn source(
+    entry: &mut Map<String, Value>,
+    info: &FileInfo,
+    range: std::ops::Range<u32>,
+    most: usize,
+    room: &mut usize,
+) {
+    let source = &info.text()[range.start as usize..range.end as usize];
+    let kept = db::whole_lines(source, most.min(*room));
+    *room -= kept;
+    entry.insert("source".into(), json!(&source[..kept]));
+    if kept < source.len() {
+        let (first, _) = info.line_col(range.start + kept as u32);
+        let (last, _) = info.line_col(range.end);
+        entry.insert(
+            "sourceMore".into(),
+            json!(format!("lines {first} to {last}: show")),
+        );
     }
-    (place, text)
+}
+
+/// A row as a result shows it: where it is, the line it is on, and where the
+/// others on the same text are.
+struct Line<'a> {
+    path: &'a str,
+    line: u32,
+    item: String,
+    text: String,
+    /// Uses on this line.
+    times: usize,
+    /// All uses that it stands for.
+    uses: usize,
+    alike: Vec<String>,
+}
+
+impl<'a> Line<'a> {
+    fn of(row: &Row<'a>) -> Self {
+        let (line, column) = row.info.line_col(row.at);
+        let token = row
+            .info
+            .tree()
+            .and_then(|tree| tree.token_at_offset(row.at));
+        let item = token.and_then(|token| enclosing_items(token.parent()).pop());
+        let mut text = row.info.line_quoted(line, column, LINE);
+        if let Some(note) = &row.note {
+            text.push_str(&format!(" [{note}]"));
+        }
+        Self {
+            path: &row.info.path,
+            line,
+            item: item.unwrap_or_default(),
+            text,
+            times: 1,
+            uses: 1,
+            alike: Vec::new(),
+        }
+    }
+
+    /// Where it is, as far as that differs from `first`.
+    fn place(&self, first: Option<&Self>) -> String {
+        let path = match first {
+            Some(first) if first.path == self.path => "",
+            _ => self.path,
+        };
+        if self.item.is_empty() || first.is_some_and(|first| first.item == self.item) {
+            format!("{path}:{}", self.line)
+        } else {
+            format!("{path}:{} {}", self.line, self.item)
+        }
+    }
+
+    fn shown(&self) -> String {
+        let mut shown = format!("{}: {}", self.place(None), self.text);
+        if self.times > 1 {
+            shown.push_str(&format!(" ({} times)", self.times));
+        }
+        if !self.alike.is_empty() {
+            let places = &self.alike[..self.alike.len().min(ALIKE)];
+            shown.push_str(&format!(" (also {}", places.join(", ")));
+            if self.alike.len() > ALIKE {
+                shown.push_str(&format!(" and {} more", self.alike.len() - ALIKE));
+            }
+            shown.push(')');
+        }
+        shown
+    }
 }
 
 /// `rows` as far as `limit` and `room` go: from `offset` one by one, or with
@@ -551,28 +707,32 @@ fn group(rows: &[&Row<'_>], offset: Option<usize>, limit: usize, room: &mut usiz
         .iter()
         .map(|row| row.info.file)
         .collect::<BTreeSet<_>>();
-    // Each first row, its text and how many more have it.
-    let mut lines: Vec<(String, String, usize)> = Vec::new();
+    let mut lines: Vec<Line<'_>> = Vec::new();
     match offset {
-        Some(offset) => {
-            let wanted = rows.iter().skip(offset).take(limit);
-            lines.extend(wanted.map(|row| {
-                let (place, text) = written(row);
-                (place, text, 0)
-            }));
-        }
+        Some(offset) => lines.extend(
+            rows.iter()
+                .skip(offset)
+                .take(limit)
+                .map(|row| Line::of(row)),
+        ),
         None => {
             let mut known = HashMap::new();
             for row in rows {
-                let (place, text) = written(row);
-                match known.get(&text) {
+                let line = Line::of(row);
+                match known.get(&line.text) {
                     Some(index) => {
-                        let line: &mut (String, String, usize) = &mut lines[*index];
-                        line.2 += 1;
+                        let first: &mut Line<'_> = &mut lines[*index];
+                        let place = line.place(Some(first));
+                        first.uses += 1;
+                        if (first.path, first.line) == (line.path, line.line) {
+                            first.times += 1;
+                        } else if first.alike.last() != Some(&place) {
+                            first.alike.push(place);
+                        }
                     }
                     None => {
-                        known.insert(text.clone(), lines.len());
-                        lines.push((place, text, 0));
+                        known.insert(line.text.clone(), lines.len());
+                        lines.push(line);
                     }
                 }
             }
@@ -580,18 +740,15 @@ fn group(rows: &[&Row<'_>], offset: Option<usize>, limit: usize, room: &mut usiz
     }
     let mut shown = Vec::new();
     let mut covered = 0;
-    for (place, text, alike) in lines.into_iter().take(limit) {
-        let mut line = format!("{place}: {text}");
-        if alike > 0 {
-            line.push_str(&format!(" (+{alike} alike)"));
-        }
-        if line.len() > *room {
+    for line in lines.into_iter().take(limit) {
+        let written = line.shown();
+        if written.len() > *room {
             *room = 0;
             break;
         }
-        *room -= line.len();
-        covered += 1 + alike;
-        shown.push(line);
+        *room -= written.len();
+        covered += line.uses;
+        shown.push(written);
     }
     let start = offset.unwrap_or(0);
     let left = rows.len().saturating_sub(start + covered);
@@ -603,6 +760,38 @@ fn group(rows: &[&Row<'_>], offset: Option<usize>, limit: usize, room: &mut usiz
         }
     }
     value
+}
+
+/// What a name stands for.
+enum Meant<'a> {
+    Declared(ResolvedUseTarget),
+    /// Another name for a type whose own entry is in the same result.
+    Same(ResolvedUseTarget, ResolvedUseTarget),
+    /// A method or field of a type that a function builds, and its name.
+    Built(&'a FileInfo, SyntaxNode<'a>, String),
+}
+
+/// What `name` means as `F.member` of a type that the function `F` builds.
+fn built<'a>(analysis: &'a Analysis, name: &str) -> Vec<Meant<'a>> {
+    let (module, rest) = match name.rsplit_once(".rue::") {
+        Some((module, rest)) => (Some(format!("{module}.rue")), rest),
+        None => (None, name),
+    };
+    let Some((owner, member)) = rest.rsplit_once('.') else {
+        return Vec::new();
+    };
+    let found = extract::built_members(analysis, module.as_deref(), owner, member);
+    let several = found.len() > 1;
+    found
+        .into_iter()
+        .map(|(info, node)| {
+            let name = match several {
+                true => format!("{}::{rest}", info.path),
+                false => rest.to_owned(),
+            };
+            Meant::Built(info, node, name)
+        })
+        .collect()
 }
 
 /// A count argument from 0 to `most`.
@@ -662,12 +851,20 @@ pub(crate) fn impact_tool(arguments: &Map<String, Value>) -> ToolResult {
     let limit = number(arguments, "limit", default, 1)?.min(MOST_ROWS);
     with_program(root, |_, analysis, timing| {
         let mut refusals = Vec::new();
-        let mut targets = Vec::new();
+        let mut targets: Vec<ResolvedUseTarget> = Vec::new();
+        let mut members = Vec::new();
         for name in &names {
             // Reading changes nothing, so a name that means a few things is
             // answered for each.
             let mut meant = named_candidates(name, analysis);
             meant.retain(|target| analysis.declaration_names.contains_key(target));
+            if meant.is_empty() {
+                let found = built(analysis, name);
+                if (1..=MEANT).contains(&found.len()) {
+                    members.extend(found);
+                    continue;
+                }
+            }
             if !(1..=MEANT).contains(&meant.len()) {
                 let refusal = match select_by_name(name, analysis) {
                     Err(refusal) => refusal,
@@ -697,14 +894,21 @@ pub(crate) fn impact_tool(arguments: &Map<String, Value>) -> ToolResult {
                 .find_map(|kind| items.nominal(declaration, kind))?;
             Some(ResolvedUseTarget::Definition(named.clone()))
         };
-        let all = targets.clone();
-        targets.retain(|target| same(target).is_none_or(|named| !all.contains(&named)));
-        if targets.is_empty() && refusals.len() == 1 {
+        let meant = targets
+            .iter()
+            .map(|target| match same(target) {
+                Some(named) if targets.contains(&named) => Meant::Same(target.clone(), named),
+                _ => Meant::Declared(target.clone()),
+            })
+            .chain(members)
+            .collect::<Vec<_>>();
+        if meant.is_empty() && refusals.len() == 1 {
             return Err(refusals.remove(0).1);
         }
         let program = Program::new(analysis);
         let mut room = ROOM;
-        let most = if targets.len() > 1 {
+        let whole = |meant: &&Meant<'_>| !matches!(meant, Meant::Same(..));
+        let most = if meant.iter().filter(whole).count() > 1 {
             SOURCE_OF_MANY
         } else {
             SOURCE
@@ -712,23 +916,53 @@ pub(crate) fn impact_tool(arguments: &Map<String, Value>) -> ToolResult {
         let mut shown = Vec::new();
         let mut left = Vec::new();
         let mut paged = false;
-        for target in &targets {
-            let Some(decl) = program.catalog.of_target(target) else {
-                continue;
+        for meant in &meant {
+            let of = |target| program.catalog.of_target(target);
+            let (name, decl) = match meant {
+                Meant::Built(_, _, name) => (name.clone(), None),
+                Meant::Declared(target) | Meant::Same(target, _) => {
+                    let Some(decl) = of(target) else { continue };
+                    (program.catalog.handle(decl), Some(decl))
+                }
             };
             if room < most {
-                left.push(program.catalog.handle(decl));
+                left.push(name);
                 continue;
             }
-            let found = program.uses(target);
-            let mut entry =
-                Map::from_iter([("name".to_owned(), json!(program.catalog.handle(decl)))]);
+            let mut entry = Map::from_iter([("name".to_owned(), json!(name))]);
+            let found = match meant {
+                Meant::Declared(target) => program.uses(target),
+                Meant::Built(_, node, _) => program.by_name(*node),
+                Meant::Same(_, named) => {
+                    let place = decl.and_then(|decl| Some((analysis.file(decl.file)?, decl.start)));
+                    entry.extend(place.map(|(info, start)| ("at".into(), json!(at(info, start)))));
+                    let named = of(named).map(|named| program.catalog.handle(named));
+                    entry.insert("sameAs".into(), json!(named));
+                    shown.push(json!(entry));
+                    continue;
+                }
+            };
             if role.is_none() {
-                entry.extend(program.describe(decl, most, &mut room));
+                if let Some(decl) = decl {
+                    entry.extend(program.describe(decl, most, &mut room));
+                }
+                if let Meant::Built(info, node, _) = meant {
+                    let kind = match node.kind() {
+                        SyntaxKind::Method => "method",
+                        _ => "field",
+                    };
+                    let range = node.text_range();
+                    entry.insert("kind".into(), json!(kind));
+                    entry.insert("at".into(), json!(at(info, range.start)));
+                    source(&mut entry, info, range, most, &mut room);
+                }
                 insert_names(&mut entry, "alsoNamed", found.names.clone());
             }
+            if matches!(meant, Meant::Built(..)) {
+                entry.insert("note".into(), json!(BUILT));
+            }
             let mut unused = true;
-            for group_role in ROLES {
+            for group_role in ROLES.iter().filter(|role| **role != "tests") {
                 if role.is_some_and(|role| role != *group_role) {
                     continue;
                 }
@@ -754,7 +988,7 @@ pub(crate) fn impact_tool(arguments: &Map<String, Value>) -> ToolResult {
                 }
                 unused = false;
                 // A type's reads are in its table; a member's are its result.
-                let only = matches!(target, ResolvedUseTarget::Definition(_))
+                let only = matches!(meant, Meant::Declared(ResolvedUseTarget::Definition(_)))
                     && role.is_none()
                     && COUNTED.contains(group_role);
                 let value = if only {
@@ -762,30 +996,48 @@ pub(crate) fn impact_tool(arguments: &Map<String, Value>) -> ToolResult {
                 } else {
                     group(&rows, role.map(|_| offset), limit, &mut room)
                 };
-                paged |= only || value.get("more").is_some();
+                let cut = |row: &Value| row.as_str().is_some_and(|row| row.ends_with(" more)"));
+                let cut = value["rows"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(cut));
+                paged |= only || cut || value.get("more").is_some();
                 entry.insert((*group_role).to_owned(), value);
             }
-            if role.is_none() {
-                // `main` is called by whoever runs the program.
-                if unused && !(decl.kind == "fn" && decl.name == "main") {
-                    entry.insert("unused".into(), json!(true));
-                }
+            // Who uses the member of a built type is not known.
+            let known = !matches!(meant, Meant::Built(..));
+            // `main` is called by whoever runs the program.
+            let main = decl.is_some_and(|decl| decl.kind == "fn" && decl.name == "main");
+            if known && role.is_none() && unused && !main {
+                entry.insert("unused".into(), json!(true));
+            }
+            if known && role.is_none_or(|role| role == "tests") {
                 let mut from = found
                     .rows
                     .values()
                     .filter_map(|row| program.owner(row.info.file, row.at))
                     .collect::<BTreeSet<_>>();
-                if let ResolvedUseTarget::Definition(id) = target {
+                if let Meant::Declared(ResolvedUseTarget::Definition(id)) = meant {
                     from.insert(id);
                 }
                 let tests = program.tests(from);
-                if !tests.is_empty() {
-                    let mut value = json!({
-                        "count": tests.len(),
-                        "nearest": tests.iter().take(limit).collect::<Vec<_>>(),
-                    });
-                    if tests.len() > limit {
-                        value["more"] = json!(tests.len() - limit);
+                if !tests.is_empty() || role.is_some() {
+                    let mut nearest = Vec::new();
+                    for test in tests.iter().skip(offset).take(limit) {
+                        if test.len() > room {
+                            room = 0;
+                            break;
+                        }
+                        room -= test.len();
+                        nearest.push(test);
+                    }
+                    let next = offset + nearest.len();
+                    let mut value = json!({"count": tests.len(), "nearest": nearest});
+                    if tests.len() > next {
+                        value["more"] = json!(tests.len() - next);
+                        if role.is_some() {
+                            value["next"] = json!(next);
+                        }
+                        paged = true;
                     }
                     entry.insert("tests".into(), value);
                 }
