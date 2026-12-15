@@ -812,7 +812,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Find declarations with outline (by name or kind) and show, not file reads. Change them with edit, op patch if small. Use a dry run's newDiagnostics, not compile-and-fix. Use find or references, not scripted search. Batch reads or edits in one `script`. help {tool}: full docs.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Read declarations with outline and show, not files; change them with edit, op patch if small. Tools only check unless commit: true; use newDiagnostics, not compile-and-fix. Use find or references, not scripted search. Batch in one `script`. help {tool}: full docs.";
 
 fn discover_result() -> Value {
     json!({
@@ -866,109 +866,88 @@ fn single_surface() -> bool {
     })
 }
 
-/// One terse line per tool for the default list; `help` returns the long
-/// description and the fully described schema.
+/// One terse line per tool for the default list, saying when to use it;
+/// `help` returns the long description and the fully described schema.
 const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("compile", "Compile root .rue to an executable."),
-    ("check", "Check root .rue; returns diagnostics."),
+    ("check", "Diagnostics of root .rue."),
     ("explain-error", "Explain an E-code."),
     (
         "definition",
-        "Declaration of a name, or of path+line+column.",
+        "The declaration of a name, or of path+line+column.",
     ),
-    (
-        "references",
-        "Every use of a name (name, or path+line+column).",
-    ),
-    (
-        "rename",
-        "Rename everywhere; checked dry run unless commit. Reports newDiagnostics, behaviour, possibleCaptures.",
-    ),
+    ("references", "Every use of a name, or of path+line+column."),
+    ("rename", "Rename everywhere (name, or path+line+column)."),
     (
         "change-signature",
-        "Reorder, add or drop parameters at every call; checked dry run unless commit.",
+        "Reorder, add or drop parameters, and fix every call.",
     ),
     (
         "add-field",
-        "Add a struct field, and a value for it in every literal; checked dry run unless commit.",
+        "Add a struct field, with its value in every literal.",
     ),
-    (
-        "remove-field",
-        "Remove a struct field nothing reads, and its initializers; checked dry run unless commit.",
-    ),
+    ("remove-field", "Remove a field nothing reads."),
     (
         "add-variant",
-        "Add an enum variant, and an arm in every match needing one; checked dry run unless commit.",
+        "Add an enum variant, with an arm in every match.",
     ),
-    (
-        "remove-variant",
-        "Remove an enum variant nothing builds, and its arms; checked dry run unless commit.",
-    ),
-    (
-        "set-visibility",
-        "Make declarations pub or private; checked dry run unless commit.",
-    ),
+    ("remove-variant", "Remove a variant nothing builds."),
+    ("set-visibility", "Make declarations pub or private."),
     (
         "move",
-        "Move declarations to a module, new or not, fixing uses and imports; checked dry run unless commit.",
+        "Move declarations to another module, fixing uses and imports.",
     ),
-    (
-        "outline",
-        "Program map by handle; filter by name, kind, module.",
-    ),
-    ("show", "Read declarations by handle."),
+    ("outline", "Find declarations by name or module."),
+    ("show", "Read declarations, not files."),
     (
         "edit",
-        "Change declarations by handle; patch swaps a snippet in one. Checked dry run unless commit.",
+        "Change declarations. This and every tool with commit only checks unless commit: true.",
     ),
-    ("find", "Structural search with $holes."),
-    (
-        "rewrite",
-        "Rewrite $hole matches by template; checked dry run unless commit.",
-    ),
-    (
-        "introduce-enum",
-        "Integer constant fns to an enum, retyping where values flow; checked dry run unless commit; a placeholder merge is not checked.",
-    ),
-    (
-        "introduce-newtype",
-        "Wrap a primitive in a named type from seed slots; checked dry run unless commit.",
-    ),
-    (
-        "script",
-        "Run many tool calls, reads or edits, as one; edits are all or nothing, a dry run unless commit.",
-    ),
+    ("find", "Search code by shape, with $holes."),
+    ("rewrite", "Replace what a pattern finds, by template."),
+    ("introduce-enum", "Turn integer constants into an enum."),
+    ("introduce-newtype", "Give a primitive value a named type."),
+    ("script", "Many calls in one; its edits are all or nothing."),
     ("error-metadata", "All error codes (large)."),
-    (
-        "spec",
-        "Spec rules and errors by section, specId, errorCode or query (title words).",
-    ),
+    ("spec", "Spec rules by section, specId, errorCode or query."),
     (
         "primer",
-        "Rue for Rust users and which tool fits. Read once first.",
+        "Rue for Rust users, and which tool fits. Read it first.",
     ),
-    (
-        "help",
-        "Full docs for one tool; without one, every tool's usage.",
-    ),
+    ("help", "Full docs of one tool, or every tool's usage."),
 ];
 
-/// How a target is named, which the listed schema keeps.
+/// How a target is named.
 const NAME_FORMS: &str = "f, T.method, T.field, E.Variant or file.rue::f";
 
-/// How change-signature names the function it changes, which the listed
-/// schema keeps.
+/// How change-signature names the function it changes.
 const FUNCTION_FORMS: &str = "f, T.method, file.rue::f, a glob *_x.rue::f, or a list";
 
-/// How change-signature's new parameter list is written, which the listed
-/// schema keeps.
-const PARAMS_FORMS: &str = "New order: existing names, or {name, type, default} to add";
+/// The tool whose listed schema says how a target is named, which the others
+/// name in the same forms.
+const NAMING_TOOL: &str = "show";
 
-/// The listed form of a schema: types, required keys, enums and the two
-/// argument-form hints only. The other prose, the range and length bounds and
-/// the closed-object markers stay in the detailed schema, which `help` returns
+/// How the listed schema writes the arguments that are lists of objects: one
+/// line each, where their schemas take a fifth of the list.
+const SHAPES: &[(&str, &str)] = &[
+    (
+        "changes",
+        "[{name, params: [names kept, in order, or {name, type, default}], remove?: [names]}]",
+    ),
+    ("sites", "[{in: f, value}]"),
+    (
+        "ops",
+        "[{op: patch, handle, old, new}], or replace: handle, source; replace-body: handle, body; insert: after or module, source; delete: handle",
+    ),
+    ("rules", "[{pattern, template?}]"),
+    ("steps", "[{tool, ...its arguments}]"),
+];
+
+/// The listed form of a schema: types, required keys, enums and the argument
+/// shapes only. The other prose, the range and length bounds and the
+/// closed-object markers stay in the detailed schema, which `help` returns
 /// and the server validates every call against.
-fn without_descriptions(schema: &Value) -> Value {
+fn without_detail(schema: &Value, naming: bool) -> Value {
     const DETAIL: &[&str] = &[
         "description",
         "minimum",
@@ -979,14 +958,19 @@ fn without_descriptions(schema: &Value) -> Value {
         "uniqueItems",
         "additionalProperties",
     ];
+    // One or a list: the list form stands for both.
+    if let Some(list) = schema["anyOf"]
+        .as_array()
+        .and_then(|forms| forms.iter().find(|form| form["type"] == "array"))
+    {
+        return without_detail(list, naming);
+    }
     match schema {
         Value::Object(object) => Value::Object(
             object
                 .iter()
                 .filter(|(key, value)| {
-                    let hint = key.as_str() == "description"
-                        && [NAME_FORMS, FUNCTION_FORMS, PARAMS_FORMS]
-                            .contains(&value.as_str().unwrap_or_default());
+                    let hint = naming && key.as_str() == "description" && *value == NAME_FORMS;
                     hint || !DETAIL.contains(&key.as_str())
                 })
                 .map(|(key, value)| {
@@ -997,28 +981,54 @@ fn without_descriptions(schema: &Value) -> Value {
                             properties
                                 .iter()
                                 .map(|(name, property)| {
-                                    (name.clone(), without_descriptions(property))
+                                    let shape = SHAPES.iter().find(|(shaped, _)| shaped == name);
+                                    let property = match shape {
+                                        Some((_, shape)) => json!({"type": "array", "items": {}, "description": shape}),
+                                        None => without_detail(property, naming),
+                                    };
+                                    (name.clone(), property)
                                 })
                                 .collect(),
                         ),
-                        _ => without_descriptions(value),
+                        _ => without_detail(value, naming),
                     };
                     (key.clone(), value)
                 })
                 .collect(),
         ),
-        Value::Array(items) => Value::Array(items.iter().map(without_descriptions).collect()),
         other => other.clone(),
     }
 }
 
-/// Options most calls never need. The listed schema leaves them out, so the list stays small; the server still
-/// accepts and validates them, and `help` documents them.
+/// Tools the list leaves out, which are served and which `help` documents:
+/// `spec` and `explain-error` answer the same questions in less.
+const UNLISTED_TOOLS: &[&str] = &["error-metadata"];
+
+/// Options most calls never need. The listed schema leaves them out, so the
+/// list stays small; the server still accepts and validates them, and `help`
+/// documents them.
 const UNLISTED_OPTIONS: &[&str] = &[
+    "after",
+    "before",
+    "bind",
+    "copies",
+    "path",
+    "line",
+    "column",
+    "in",
+    "kind",
+    "terse",
+    "exclude",
+    "form",
+    "lines",
+    "makePub",
+    "paths",
+    "placeholder",
     "offset",
     "field",
     "variants",
     "query",
+    "diff",
     "allowUnchecked",
     "allowUnreached",
     "allowDropChange",
@@ -1035,8 +1045,8 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "optimization",
 ];
 
-fn listed_schema(schema: &Value) -> Value {
-    let mut listed = without_descriptions(schema);
+fn listed_schema(schema: &Value, naming: bool) -> Value {
+    let mut listed = without_detail(schema, naming);
     if let Some(Value::Object(properties)) = listed.get_mut("properties") {
         // An optional argument here may be a required one there.
         let required = schema["required"].as_array();
@@ -1099,12 +1109,13 @@ fn tools_result() -> Value {
     }
     let compact = tools
         .into_iter()
+        .filter(|entry| !UNLISTED_TOOLS.iter().any(|name| entry["name"] == *name))
         .map(|mut entry| {
             let name = entry["name"].as_str().unwrap_or_default().to_owned();
             if let Some((_, short)) = SHORT_DESCRIPTIONS.iter().find(|(tool, _)| *tool == name) {
                 entry["description"] = json!(short);
             }
-            entry["inputSchema"] = listed_schema(&entry["inputSchema"]);
+            entry["inputSchema"] = listed_schema(&entry["inputSchema"], name == NAMING_TOOL);
             entry["annotations"] = without_default_hints(&entry["annotations"]);
             entry
         })
@@ -1138,7 +1149,7 @@ fn detailed_tools() -> Value {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "changes": {"type": "array", "items": {"type": "object", "properties": {
                     "name": one_or_more(FUNCTION_FORMS),
-                    "params": {"type": "array", "description": PARAMS_FORMS, "items": {"anyOf": [
+                    "params": {"type": "array", "description": "New order: existing names, or {name, type, default} to add", "items": {"anyOf": [
                         {"type": "string"},
                         {"type": "object", "properties": {
                             "name": {"type": "string"},
@@ -2970,7 +2981,6 @@ mod tests {
                 "introduce-enum",
                 "introduce-newtype",
                 "script",
-                "error-metadata",
                 "spec",
                 "primer",
                 "help"
@@ -2980,7 +2990,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 11_010,
+            listed.len() <= 7_420,
             "tools/list is {} bytes",
             listed.len()
         );
