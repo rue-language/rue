@@ -284,23 +284,43 @@ behaves like `rue-tool <mode> ...`.
   the program's sources into a private directory, laid out as they are
   around the working directory, and runs every step there, so paths are
   spelled as in the real tree and each step, a read included, sees the
-  previous steps' edits. Each editing step commits to the copy after its
-  own check, which re-analyses the copy with the retained analysis
-  instead of a fresh one; since every step's check compares the
-  diagnostics with the state before it, a script whose steps all pass
-  ends with no diagnostic the program did not start with, and there is no
-  separate final check. A dry run, a failed step, an interrupt, a kill or
-  a panic leave the real tree untouched (a kill or a panic can leave the
-  copy in the temporary directory). With `--commit`, after every step
-  succeeds, the files the script changed are written once: refused as
-  `stale`, writing nothing, if any source differs on disk from what the
-  script copied (so a concurrent save, or another script's commit, is
-  never overwritten), and otherwise prepared as temporary files beside
-  their targets, with their mode and, where the process may set them,
-  owner and group, checked for staleness again, and then renamed into
-  place. Each file is replaced whole; the set is not atomic, so a kill
-  between two renames leaves the earlier files written and the later ones
-  not. Files the script did not change are never written.
+  previous steps' edits. A program with a source reached through a
+  symbolic link is refused as `symlinked-source`, because the copy could
+  not reproduce the link. Each editing step commits to the copy after its
+  own check, which re-analyses the copy with the retained analysis instead
+  of a fresh one. Every step's check compares the errors with the state
+  before it, so a script whose steps all pass ends with no error the
+  program did not start with, and there is no separate final check.
+  Warnings are not compared: an insert allowed with `allowUnreached` can
+  add an `unused function` warning. A dry run, a failed step, SIGINT,
+  SIGTERM, SIGHUP, a kill or a panic during the steps leave the real tree
+  untouched; the three signals also remove the copy, while a SIGKILL or a
+  panic can leave it in the temporary directory.
+
+  With `--commit`, after every step succeeds, the files the script changed
+  are written once, under an exclusive advisory lock (`flock`) on the
+  directory of the program's root. Single calls with `commit` and the MCP
+  server take the same lock, so two commits to programs rooted in one
+  directory cannot interleave; a commit that cannot have the lock within
+  ten seconds is refused as `locked`. The lock does not bind editors or
+  other programs, nor a program rooted in a different directory that
+  shares files. Under the lock the commit is refused as `stale`, writing
+  nothing, if any source differs on disk from what the script copied. That
+  covers every source of the program, changed by the script or not, so of
+  two overlapping scripts on one program the later commit is usually
+  refused even when they edit different files; run it again. Otherwise
+  each new file is prepared beside its target as `.rue-tool-<pid>-...`,
+  with the target's mode and, where the process may set them, owner and
+  group, and then all are renamed into place. Files the script did not
+  change are never written.
+
+  Each file is replaced whole, but the set is not atomic. A signal while
+  the files are prepared removes them and writes nothing (`interrupted`);
+  once the renames have begun they finish first. SIGKILL or a power loss
+  at that point can leave some files replaced and others not, and prepared
+  `.rue-tool-<pid>-...` files beside the sources. They have no `.rue`
+  extension, so nothing reads them as sources, and the next commit that
+  writes in the same directory removes those whose process is gone.
 
   A script runs every tool except `compile`, which writes a binary outside
   the program, and refuses the arguments `sourceManifest` and `output`.

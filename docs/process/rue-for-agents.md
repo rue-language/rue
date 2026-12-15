@@ -115,6 +115,6 @@ test "larger picks the bigger value" {
 - **A primitive that should be its own type:** use `introduce-newtype`.
 - **Errors:** read the dry run's `newDiagnostics` instead of looping on
   compile and fix.
-- **Scripts:** `rue-tool <tool> --flag v` runs one tool;
-  `rue-tool script s.jsonl --root main.rue --commit` runs one
-  `{"tool": ...}` per line, all or nothing.
+- **Scripts:** `rue-tool <tool> --flag v` runs one tool; `rue-tool script
+  s.jsonl --root main.rue --commit` runs `{"tool": ...}` lines, writing
+  only if all pass.

@@ -165,7 +165,9 @@ pub(crate) fn prepare_replacement(
     contents: &[u8],
 ) -> std::io::Result<tempfile::NamedTempFile> {
     let directory = path.parent().unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(&format!("{TEMPORARY_PREFIX}{}-", std::process::id()))
+        .tempfile_in(directory)?;
     std::io::Write::write_all(&mut temporary, contents)?;
     temporary.as_file().sync_all()?;
     if let Ok(metadata) = std::fs::metadata(path) {
@@ -183,6 +185,98 @@ pub(crate) fn prepare_replacement(
         }
     }
     Ok(temporary)
+}
+
+/// How a replacement file being prepared is named: the prefix, the pid of
+/// the process preparing it, a dash. A process killed while it prepares
+/// leaves such files; the next commit beside them removes them.
+pub(crate) const TEMPORARY_PREFIX: &str = ".rue-tool-";
+
+/// How long a commit waits for another commit to the same directory.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Hold the commit lock of `directory`, the directory of a program's root:
+/// an exclusive advisory lock on the directory itself, which no rename
+/// replaces and which creates no file. Every commit, a script's, a single
+/// call's and the MCP server's, takes it around its staleness check and its
+/// writes, so two commits that read the same files cannot both write them.
+/// It is released when the returned file closes, the process's exit included.
+pub(crate) fn lock_for_commit(
+    directory: &Path,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<std::fs::File, Refusal> {
+    let file = std::fs::File::open(directory)
+        .map_err(|error| Refusal::new("io", format!("{}: {error}", directory.display())))?;
+    let started = Instant::now();
+    let mut told = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(Refusal::new(
+                    "io",
+                    format!("locking {}: {error}", directory.display()),
+                ));
+            }
+        }
+        if interrupted() {
+            return Err(Refusal::new(
+                "interrupted",
+                "interrupted while waiting to commit; nothing was written",
+            ));
+        }
+        if started.elapsed() > LOCK_WAIT {
+            return Err(Refusal::new(
+                "locked",
+                format!(
+                    "another commit to {} held its lock for {} seconds; nothing was written",
+                    directory.display(),
+                    LOCK_WAIT.as_secs()
+                ),
+            ));
+        }
+        if !told {
+            eprintln!(
+                "rue-tool: waiting for another commit to {}",
+                directory.display()
+            );
+            told = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Remove the replacement files a killed process left in `directories`:
+/// those named for a pid that no longer runs. Called under the commit lock.
+pub(crate) fn sweep_leftovers<'a>(directories: impl IntoIterator<Item = &'a Path>) {
+    let mut seen = BTreeSet::new();
+    for directory in directories {
+        if !seen.insert(directory) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(TEMPORARY_PREFIX))
+                .and_then(|rest| rest.split_once('-'))
+                .and_then(|(pid, _)| pid.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            // SAFETY: signal 0 only asks whether the process exists.
+            let gone = pid > 0
+                && unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Set by a script, which works on a private copy of the program: an edit
@@ -1372,7 +1466,21 @@ pub(crate) fn check_and_apply(
             )
             .with(json!({"unchecked": not_checked, "diff": diffs})));
         }
-        // In place, the check already wrote the edits to the script's copy.
+        // The lock covers the staleness check and the writes. In place, the
+        // check already wrote the edits to the script's private copy.
+        let _lock = if in_place {
+            None
+        } else {
+            let root = std::fs::canonicalize(program.host.root_path())
+                .unwrap_or_else(|_| program.host.root_path().to_path_buf());
+            let lock = lock_for_commit(root.parent().unwrap_or(Path::new(".")), &|| false)?;
+            sweep_leftovers(
+                edited
+                    .iter()
+                    .filter_map(|(physical, _, _)| physical.parent()),
+            );
+            Some(lock)
+        };
         for (physical, original, _) in edited.iter().filter(|_| !in_place) {
             let current = std::fs::read_to_string(physical)
                 .map_err(|error| Refusal::new("io", error.to_string()))?;
