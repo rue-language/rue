@@ -781,7 +781,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Rewrite many similar sites with rewrite and $holes; find them first. Constant family to enum: introduce-enum. Wrap a primitive in a named type: introduce-newtype. To find or change declarations use outline, show and edit by handle, not file reads. Use a dry run's newDiagnostics instead of a compile-and-fix loop. Use find or references, not a scripted search; batch edits with rue-tool script. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Many similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Wrap a primitive in a named type: introduce-newtype. Find declarations with outline (filter by name or kind) and show, not file reads. Change them with edit, op patch if small. Use a dry run's newDiagnostics, not compile-and-fix. Use find or references, not a scripted search; batch edits with rue-tool script. help {tool} documents a tool.";
 
 fn discover_result() -> Value {
     json!({
@@ -844,12 +844,12 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "outline",
-        "Program map: handle, kind, signature per declaration; read this, not files.",
+        "Program map by handle; filter by name, kind, module; terse: handles only.",
     ),
     ("show", "Read declarations by handle."),
     (
         "edit",
-        "Replace, insert or delete declarations by handle; checked dry run unless commit.",
+        "Change declarations by handle; patch swaps a snippet in one. Checked dry run unless commit.",
     ),
     ("find", "Structural search with $holes."),
     (
@@ -1074,11 +1074,14 @@ fn detailed_tools() -> Value {
             "required": ["root", "changes"],
             "additionalProperties": false
         })),
-        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. Example: {root, module: \"routing.rue\", references: true}.", json!({
+        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "module": {"type": "string", "description": "Only this module: a path or path suffix."},
+                "name": {"type": "string", "description": "Only names (Type.method included) that contain this, case ignored; with * or ?, that match it whole."},
+                "kind": {"enum": ["fn", "type", "const", "field", "variant", "mod"], "description": "Only this kind; fn covers methods too, type is a struct or enum, mod an import."},
+                "terse": {"type": "boolean", "description": "Handles only, grouped by module and kind."},
                 "references": {"type": "boolean", "description": "Add a use count per row."},
                 "includeStd": {"type": "boolean", "description": "Include standard-library declarations."},
                 "limit": {"type": "integer", "description": "Rows returned. Default 2000."}
@@ -1086,27 +1089,32 @@ fn detailed_tools() -> Value {
             "required": ["root"],
             "additionalProperties": false
         })),
-        tool("show", "Read declarations by handle: exact source, or form: \"dense\" for comment-free tokens, with the use count and the declarations a function calls. Use instead of reading files. Example: {root, handles: [\"Router.route\", \"Scenario\"]}.", json!({
+        tool("show", "Read declarations by handle, several in one call: exact source, form: \"dense\" for comment-free tokens or form: \"signature\" for the header alone, with the use count and the declarations a function calls. lines: [first, last] reads part of one declaration by file line number. Long results end in truncated and more, which say how to read on. Use instead of reading files. Example: {root, handles: [\"Router.route\", \"Scenario\"]}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "handles": {"type": "array", "items": {"type": "string", "description": NAME_FORMS}, "minItems": 1, "description": "Handles from outline."},
-                "form": {"enum": ["source", "dense"], "description": "Default source."},
+                "form": {"enum": ["source", "dense", "signature"], "description": "Default source."},
+                "lines": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "[first, last] file line numbers, for one handle."},
                 "includeStd": {"type": "boolean", "description": "Allow standard-library declarations."}
             },
             "required": ["root", "handles"],
             "additionalProperties": false
         })),
-        tool("edit", "Change the program by declaration handle, no paths or line numbers: replace, replace-body, insert and delete in one transaction. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. Example: {root, ops: [{op: \"replace-body\", handle: \"Router.route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router.route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
+        tool("edit", "Change the program by declaration handle, no paths or line numbers: patch, replace, replace-body, insert and delete in one transaction. patch is the cheapest for a small change: it replaces old, a snippet found once in the declaration (or count times), with new, or puts new after or before a snippet; whitespace differences are tolerated and all of a transaction's snippets are found in the text before it. Leads with behaviour (unchanged or may-change) and one change per declaration (added, removed, signature, body, layout-only). Dry run by default; commit: true writes only if it compiles cleanly. Delete is refused while uses remain. Renames go through rename. Example: {root, ops: [{op: \"patch\", handle: \"Router.cost\", old: \"a + b\", new: \"a - b\"}, {op: \"replace-body\", handle: \"Router.route\", body: \"{ 0 }\"}, {op: \"insert\", after: \"Router.route\", source: \"fn reset(mutate self) {}\"}], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "ops": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
-                    "op": {"enum": ["replace", "replace-body", "insert", "delete"]},
+                    "op": {"enum": ["patch", "replace", "replace-body", "insert", "delete"]},
                     "handle": {"type": "string"},
+                    "old": {"type": "string", "description": "patch: the snippet to replace, whole tokens, as show prints it."},
+                    "new": {"type": "string", "description": "patch: the text to put there. Empty removes old."},
+                    "before": {"type": "string", "description": "patch: the snippet to put new before, instead of old."},
+                    "count": {"type": "integer", "minimum": 1, "description": "patch: how many matches to change. Default 1."},
                     "source": {"type": "string", "description": "replace: one declaration of the same kind and name. insert: one or more declarations."},
                     "body": {"type": "string", "description": "replace-body: the block, braces included."},
-                    "after": {"type": "string", "description": "insert: the handle of the declaration to follow (a method stays in its type)."},
+                    "after": {"type": "string", "description": "insert: the handle of the declaration to follow (a method stays in its type). patch: the snippet to put new after, instead of old."},
                     "module": {"type": "string", "description": "insert: append to this module instead."}
                 }, "required": ["op"], "additionalProperties": false}},
                 "commit": {"type": "boolean"},

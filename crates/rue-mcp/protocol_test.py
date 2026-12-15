@@ -2930,6 +2930,244 @@ def edit_case(process, files, ops, **extra):
         return result, pathlib.Path(root).read_bytes().decode("utf-8")
 
 
+def raw_call(process, name, arguments):
+    """The whole response, for a call the argument check refuses."""
+    request_id = "{}-{}".format(name, next(HANDLE_CALLS))
+    send(process, tool_call(request_id, name, arguments))
+    return receive_id(process, request_id, timeout=60)
+
+
+PATCH_MAIN = """const other = @import("other.rue");
+const A: i32 = 1; const B: i32 = 2;
+
+struct S {
+    n: i32,
+
+    // Adds.
+    fn add(borrow self, max: i32) -> i32 {
+        let sum = self.n + max; // the sum
+        if sum == 3 {
+            return sum;
+        }
+        sum
+    }
+}
+
+fn main() -> i32 {
+    let s = S { n: 1 };
+    s.add(2) + A + B + other.three()
+}
+"""
+PATCH_OTHER = """pub fn three() -> i32 { 3 }
+"""
+
+
+def patch_tests():
+    """edit's patch: a snippet inside one declaration, checked as a whole."""
+    process = server()
+    program = {"main.rue": PATCH_MAIN, "other.rue": PATCH_OTHER}
+
+    def patch(*ops, commit=True, files=program, **extra):
+        return edit_case(process, files, [dict({"op": "patch"}, **op) for op in ops], commit=commit, **extra)
+
+    # A line of input for a line of change, with edit's receipt.
+    result, text = patch({"handle": "S.add", "old": "self.n + max", "new": "self.n - max"})
+    assert result["committed"] is True and result["checked"] == "full", result
+    assert result["behaviour"] == "may-change" and result["changes"] == [{"handle": "S.add", "change": "body"}], result
+    assert text == PATCH_MAIN.replace("self.n + max", "self.n - max"), text
+    result, text = patch({"handle": "S.add", "old": "self.n + max", "new": "self.n - max"}, commit=False)
+    assert result["committed"] is False and text == PATCH_MAIN, result
+    # Its comments are part of it, and changing one changes no behaviour.
+    result, text = patch({"handle": "S.add", "old": "// Adds.", "new": "// Adds, or not."})
+    assert result["behaviour"] == "unchanged" and result["changes"] == [{"handle": "S.add", "change": "layout-only"}], result
+    assert "    // Adds, or not.\n    fn add" in text, text
+    # After and before a snippet.
+    result, text = patch({"handle": "S.add", "after": "let sum = self.n + max;", "new": "let more = sum + 1;"},
+                         {"handle": "S.add", "before": "if sum == 3", "new": "let most = more + 1;"},
+                         {"handle": "main", "after": "s.add(", "new": "1 +"})
+    assert "// the sum\n        let more = sum + 1;\n        let most = more + 1;\n        if sum" in text, (result, text)
+    assert "s.add(1 + 2)" in text, text
+
+    # Only the named declaration is searched; a bad snippet says where to look.
+    result, text = patch({"handle": "main", "old": "self.n + max", "new": "0"})
+    assert result["refused"] == "no-match" and "nearest" not in result.get("detail", {}), result
+    result, text = patch({"handle": "S.add", "old": "let sum = self.n * max;", "new": "0"})
+    assert result["refused"] == "no-match" and result["detail"]["nearest"] == {
+        "line": 9, "text": "let sum = self.n + max; // the sum", "snippet": "let sum = self.n * max;"}, result
+    result, text = patch({"handle": "S.add", "old": "sum", "new": "total"})
+    assert result["refused"] == "ambiguous" and result["detail"]["matches"] == 5, result
+    assert [line for line, _ in result["detail"]["lines"]] == [9, 9, 10, 11, 13], result
+    result, text = patch({"handle": "S.add", "old": "sum", "new": "total", "count": 5})
+    assert result["committed"] is True and "sum" not in text and "// the total" in text, (result, text)
+    many = {"main.rue": "fn main() -> i32 {\n    let mut x = 0;\n" + "    x += 1; // " + "long " * 100 + "\n" + "    x += 1;\n" * 400 + "    x\n}\n"}
+    result, text = patch({"handle": "main", "old": "x += 1;", "new": "x += 2;"}, files=many)
+    assert result["detail"]["matches"] == 401 and len(json.dumps(result)) < 1000, len(json.dumps(result))
+
+    # The declaration must stay one of the same kind and name.
+    for op, reason in [
+        ({"handle": "S.add", "old": "fn add", "new": "fn plus"}, "use-rename"),
+        ({"handle": "S.add", "old": "if sum == 3 {", "new": "if sum == 3 {{"}, "bad-rewrite"),
+        ({"handle": "S.add", "old": "        sum\n    }", "new": "        sum\n    }\n    fn more() {}"}, "bad-rewrite"),
+        ({"handle": "main", "after": "other.three()\n}", "new": "fn more() {}"}, "bad-rewrite"),
+        ({"handle": "A", "old": "const A: i32 = 1;", "new": "fn A() -> i32 { 1 }"}, "bad-rewrite"),
+        ({"handle": "S.n", "old": "n", "new": "m"}, "unsupported"),
+        ({"handle": "S.add", "old": "sum\n    }", "new": "true\n    }"}, "new-diagnostics"),
+    ]:
+        result, text = patch(op)
+        assert result.get("refused") == reason and text == PATCH_MAIN, (op, result)
+    for op in [{"handle": "main", "old": "s", "new": "s"}, {"handle": "main", "old": " ", "new": "s"},
+               {"handle": "main", "new": "s"}, {"handle": "main", "old": "A", "after": "B", "new": "s"},
+               {"handle": "main", "after": "A", "new": " "}]:
+        result, text = patch(op)
+        assert result.get("refused") == "bad-arguments", (op, result)
+    for op in [{"handle": "main", "old": "A", "new": "B", "bogus": 1}, {"handle": "main", "old": "A", "new": "B", "count": 0},
+               {"handle": "main", "old": 1, "new": "B"}]:
+        response = raw_call(process, "edit", {"root": "main.rue", "ops": [dict(op, op="patch")]})
+        assert_rpc_error(response, -32602)
+    result, text = patch({"handle": "main", "old": "A", "new": "B", "source": "x"})
+    assert result.get("refused") == "bad-arguments", result
+
+    # Ops of one transaction find their snippets in the text before it, may
+    # each be half of a change, and mix with the others.
+    result, text = patch({"handle": "S.add", "old": "if sum == 3 {", "new": "if sum == 3 { if sum > 2 {"},
+                         {"handle": "S.add", "old": "return sum;", "new": "return 4; }"})
+    assert result["committed"] is True and "if sum > 2 {" in text, (result, text)
+    result, text = patch({"handle": "S", "old": "n: i32,", "new": "n: i32,\n    m: i32,"},
+                         {"handle": "main", "old": "n: 1", "new": "n: 1, m: 2"},
+                         {"op": "replace-body", "handle": "S.add", "body": "{ self.n + self.m + max }"})
+    assert result["committed"] is True, result
+    assert result["changes"] == [{"handle": "S.add", "change": "body"}, {"handle": "S", "change": "signature"},
+                                 {"handle": "main", "change": "body"}], result
+    # A neighbour inserted right behind the patched declaration is not in it.
+    result, text = patch({"handle": "S.add", "old": "self.n", "new": "self.n * 2"},
+                         {"op": "insert", "after": "S.add", "source": "fn zero() -> i32 { 0 }"}, allowUnreached=True)
+    assert result["committed"] is True and "fn zero()" in text, (result, text)
+    result, text = patch({"handle": "A", "old": "1;", "new": "1; // one"})
+    assert result["committed"] is True and "const A: i32 = 1; // one\nconst B: i32 = 2;" in text, (result, text)
+    for other in [{"handle": "S.add", "old": "max; // the sum", "new": "max;"},
+                  {"op": "replace-body", "handle": "S.add", "body": "{ 0 }"}, {"op": "delete", "handle": "S.add"}]:
+        result, text = patch({"handle": "S.add", "old": "self.n + max", "new": ""}, other)
+        assert result["refused"] == "overlap" and text == PATCH_MAIN, (other, result)
+    # A patch that empties the end of a declaration is not a delete.
+    result, text = patch({"handle": "main", "old": " + other.three()", "new": ""},
+                         {"op": "insert", "module": "main.rue", "source": "fn z() -> i32 { 1 }"}, allowUnreached=True)
+    assert result["committed"] is True and text.endswith("s.add(2) + A + B\n}\n\nfn z() -> i32 { 1 }\n"), (result, text)
+
+    # Never the standard library.
+    with tempfile.TemporaryDirectory() as directory:
+        root = str(write_program(directory, "p", {
+            "main.rue": "const std = @import(\"std\");\nfn main() -> i32 { std.option.Option(i32).Some(1).unwrap_or(2) }\n"}) / "main.rue")
+        outline, _ = handle_call(process, "outline", {"root": root, "includeStd": True, "kind": "fn", "name": "*::*"})
+        handle = next(row[0] for rows in outline["modules"].values() for row in rows)
+        result, _ = handle_call(process, "edit", {"root": root, "commit": True, "ops": [
+            {"op": "patch", "handle": handle, "old": "fn", "new": "pub fn"}]})
+        assert result["refused"] == "standard-library", (handle, result)
+    close(process)
+
+
+def outline_show_tests():
+    """Narrow outlines and bounded shows."""
+    process = server()
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        long_body = "".join(f"    x += {index};\n" for index in range(3000))
+        files = {
+            "main.rue": """const lib = @import("lib.rue");
+enum Route { Direct, Indirect(i32) }
+struct Router {
+    route_count: i32,
+    fn route(borrow self, to: i32) -> i32 { self.route_count + to }
+    fn cost(borrow self) -> i32 { 1 }
+}
+fn find_route() -> i32 { 1 }
+fn main() -> i32 { let r = Router { route_count: 1 }; r.route(1) + r.cost() + find_route() + lib.long() + lib.reroute() }
+""",
+            "lib.rue": "const LIMIT: i32 = 1;\npub fn reroute() -> i32 { LIMIT }\npub fn long() -> i32 {\n    let mut x = 0;\n" + long_body + "    x\n}\n",
+        }
+        for name, text in files.items():
+            (base / name).write_text(text)
+        root = str(base / "main.rue")
+
+        def outline(**arguments):
+            return handle_call(process, "outline", dict(arguments, root=root))[0]
+
+        def handles(**arguments):
+            result = outline(**arguments)
+            found = sorted(row[0] for rows in result["modules"].values() for row in rows)
+            assert result["count"] == len(found), result
+            return found
+
+        # A name is part of the name, whatever the case; a glob is all of it.
+        assert handles(name="ROUTE", kind="fn") == ["Router.cost", "Router.route", "find_route", "reroute"]
+        assert handles(name="*route", kind="fn") == ["Router.route", "find_route", "reroute"]
+        assert handles(name="?eroute") == ["reroute"] and handles(name="route?") == ["Router"]
+        assert handles(name="Router.*") == ["Router.cost", "Router.route", "Router.route_count"]
+        assert handles(name="*o*t*e", kind="type") == ["Route"] and handles(name="nothing") == []
+        assert handles(kind="type") == ["Route", "Router"] and handles(kind="const") == ["LIMIT"]
+        assert handles(kind="variant") == ["Route.Direct", "Route.Indirect"] and handles(kind="field") == ["Router.route_count"]
+        assert handles(kind="mod") == ["lib"] and handles(name="l", kind="fn", module="lib.rue") == ["long"]
+        # Terse: the same handles by module and kind, without members, which
+        # are counted, unless something asks for them.
+        terse = outline(terse=True)
+        paths = sorted(terse["modules"])
+        assert terse["modules"][paths[0]] == {"const": ["LIMIT"], "fn": ["reroute", "long"]}, terse
+        assert terse["modules"][paths[1]] == {"enum": ["Route"], "struct": ["Router"], "method": ["Router.route", "Router.cost"],
+                                              "fn": ["find_route", "main"]}, terse
+        assert terse["omitted"] == {"field": 1, "mod": 1, "variant": 2} and terse["count"] == 9 and "columns" not in terse, terse
+        terse = outline(terse=True, name="route_count")
+        assert terse["modules"][paths[1]] == {"field": ["Router.route_count"]} and "omitted" not in terse, terse
+        terse = outline(terse=True, limit=3)
+        assert terse["count"] == 9 and terse["more"] == 6 and sum(len(names) for kinds in terse["modules"].values() for names in kinds.values()) == 3, terse
+        assert outline(terse=True, references=True)["refused"] == "bad-arguments"
+        assert outline(name="")["refused"] == "bad-arguments"
+        for bad in [{"kind": "method"}, {"kind": ["fn"]}, {"terse": "yes"}, {"names": "x"}]:
+            assert_rpc_error(raw_call(process, "outline", dict(bad, root=root)), -32602)
+
+        # A handle's module prefix is searched only for a name that has one.
+        write_program(directory, "twice", {"main.rue": "const lib = @import(\"lib.rue\");\nfn f() -> i32 { 1 }\nfn main() -> i32 { f() + lib.f() }\n",
+                                           "lib.rue": "pub fn f() -> i32 { 2 }\n"})
+        for name, wanted in [("lib", []), ("lib.rue::f", ["lib.rue::f"]), ("*.rue::f", ["lib.rue::f", "main.rue::f"])]:
+            result, _ = handle_call(process, "outline", {"root": str(base / "twice/main.rue"), "name": name, "kind": "fn"})
+            assert [row[0] for rows in result["modules"].values() for row in rows] == wanted, (name, result)
+
+        def show(*names, **arguments):
+            return handle_call(process, "show", dict(arguments, root=root, handles=list(names)))[0]
+
+        # The header alone; part of one declaration by file line.
+        result = show("Router.route", "Route", form="signature")
+        assert [entry["signature"] for entry in result["declarations"]] == ["fn route(borrow self, to: i32) -> i32", "enum Route"], result
+        assert "source" not in result["declarations"][0] and "calls" not in result["declarations"][0], result
+        entry = show("long", lines=[4, 6])["declarations"][0]
+        assert entry["source"] == "    let mut x = 0;\n    x += 0;\n    x += 1;" and entry["lines"] == [4, 6], entry
+        entry = show("long", lines=[1, 3])["declarations"][0]
+        assert entry["source"] == "pub fn long() -> i32 {" and entry["lines"] == [3, 3], entry
+        entry = show("long", lines=[3004, 9999])["declarations"][0]
+        assert entry["source"] == "    x += 2999;\n    x\n}" and entry["lines"] == [3004, 3006], entry
+        result = show("long", lines=[1, 2])
+        assert result["refused"] == "bad-arguments" and "lines 3 to 3006" in result["message"], result
+        for names, arguments in [(["reroute", "long"], {"lines": [2, 3]}), (["long"], {"lines": [5, 4]}), (["long"], {"lines": [5]}),
+                                 (["long"], {"lines": [3, 4], "form": "dense"}), (["long"], {"lines": [3, 4], "form": "signature"})]:
+            assert show(*names, **arguments)["refused"] == "bad-arguments", (names, arguments)
+        assert_rpc_error(raw_call(process, "show", {"root": root, "handles": ["long"], "lines": [0, 4]}), -32602)
+        # A long result ends at a whole line and says how to read on, which
+        # reads all of it; what no longer fits is named.
+        source = files["lib.rue"][files["lib.rue"].index("pub fn long"):].rstrip("\n")
+        result = show("find_route", "long", "main", "Router")
+        assert len(json.dumps(result)) < 40000, len(json.dumps(result))
+        assert [entry["handle"] for entry in result["declarations"]] == ["find_route", "long"], result["declarations"][2:]
+        assert result["more"] == {"count": 2, "handles": ["main", "Router"]}, result["more"]
+        entry, read = result["declarations"][1], ""
+        while "truncated" in entry:
+            assert entry["source"].endswith("\n"), entry["source"][-20:]
+            read += entry["source"]
+            following = json.loads(entry["truncated"].split("lines: ")[1])
+            entry = show("long", lines=following)["declarations"][0]
+        assert read + entry["source"] == source
+        entry = show("long", form="dense")["declarations"][0]
+        assert len(entry["dense"]) <= 24000 and "lines" in entry["truncated"], entry.keys()
+    close(process)
+
+
 def edit_robustness_tests():
     process = server()
     commit = {"commit": True, "allowUnreached": True}
@@ -3132,8 +3370,14 @@ def edit_robustness_tests():
         root.write_text('const std = @import("std");\n\nfn main() -> i32 {\n    0\n}\n', encoding="utf-8")
         outline, _ = handle_call(process, "outline", {"root": str(root), "includeStd": True, "limit": 100000})
         rows = [row for modules in outline["modules"].values() for row in modules]
-        shown, _ = handle_call(process, "show", {"root": str(root), "handles": [row[0] for row in rows], "includeStd": True})
-        assert [(entry["handle"], entry["kind"]) for entry in shown["declarations"]] == [(row[0], row[1]) for row in rows]
+        # One show holds a bounded amount of text, so headers, some at a time.
+        shown = []
+        for start in range(0, len(rows), 100):
+            result, _ = handle_call(process, "show", {"root": str(root), "handles": [row[0] for row in rows[start:start + 100]],
+                                                      "includeStd": True, "form": "signature"})
+            assert "more" not in result, result["more"]
+            shown += result["declarations"]
+        assert [(entry["handle"], entry["kind"]) for entry in shown] == [(row[0], row[1]) for row in rows]
         kinds = {row[0]: row[1] for row in rows}
         assert any(kind == "field" and handle.endswith("StrBuf.len") for handle, kind in kinds.items()), "no StrBuf.len field"
         assert any(kind == "method" and handle.endswith("StrBuf::len") for handle, kind in kinds.items()), "no StrBuf::len method"
@@ -3809,6 +4053,8 @@ def main():
     panic_response_test()
     handle_tools_tests()
     edit_robustness_tests()
+    patch_tests()
+    outline_show_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()
     cli_tests()

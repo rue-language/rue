@@ -21,6 +21,12 @@ use std::collections::HashSet;
 const SIGNATURE_LIMIT: usize = 200;
 /// Rows returned by `outline` before the result is cut with a `more` count.
 const OUTLINE_LIMIT: usize = 2000;
+/// Full rows from which `outline` suggests narrowing the request.
+const OUTLINE_HINT: usize = 200;
+/// Characters of declaration text one `show` returns; the rest is named.
+const SHOW_LIMIT: usize = 24_000;
+/// Handles `show` names when they no longer fit.
+const SHOW_MORE: usize = 50;
 /// Use sites listed when a delete is refused.
 const REFERENCE_LIMIT: usize = 20;
 /// Callees listed per declaration by `show`.
@@ -318,7 +324,7 @@ fn node_of<'t>(tree: &'t SyntaxTree, decl: &Decl) -> Option<SyntaxNode<'t>> {
 
 // --- Text helpers ---------------------------------------------------------------
 
-fn space_wanted(previous: &str, next: &str) -> bool {
+pub(super) fn space_wanted(previous: &str, next: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '"' || c == '\'';
     let operator = |c: char| "+-*/%=<>!&|^.:?~".contains(c);
     let (Some(a), Some(b)) = (previous.chars().last(), next.chars().next()) else {
@@ -408,14 +414,14 @@ fn is_break(c: char) -> bool {
 }
 
 /// Start of the line `offset` is on. `\r\n`, `\n` and a bare `\r` all end a line.
-fn line_start(text: &str, offset: u32) -> usize {
+pub(super) fn line_start(text: &str, offset: u32) -> usize {
     text[..offset as usize]
         .rfind(is_break)
         .map_or(0, |at| at + 1)
 }
 
 /// Length of the line break at `at`, or 0.
-fn break_len(text: &str, at: usize) -> usize {
+pub(super) fn break_len(text: &str, at: usize) -> usize {
     let rest = &text[at..];
     if rest.starts_with("\r\n") {
         2
@@ -427,7 +433,7 @@ fn break_len(text: &str, at: usize) -> usize {
 }
 
 /// The file's own line ending: the first one it uses.
-fn eol_of(text: &str) -> &'static str {
+pub(super) fn eol_of(text: &str) -> &'static str {
     match text.find(is_break) {
         Some(at) if text[at..].starts_with("\r\n") => "\r\n",
         Some(at) if text[at..].starts_with('\r') => "\r",
@@ -435,12 +441,12 @@ fn eol_of(text: &str) -> &'static str {
     }
 }
 
-fn uses_tabs(text: &str) -> bool {
+pub(super) fn uses_tabs(text: &str) -> bool {
     text.split(is_break).any(|line| line.starts_with('\t'))
 }
 
 /// Snippet text with every line ending as `\n`.
-fn normalised(text: &str) -> String {
+pub(super) fn normalised(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
@@ -456,7 +462,7 @@ fn indent_before(text: &str, offset: u32) -> String {
 }
 
 /// Whether anything but whitespace or a comment follows `end` on its line.
-fn code_follows(text: &str, end: u32) -> bool {
+pub(super) fn code_follows(text: &str, end: u32) -> bool {
     let line = text[end as usize..].split(is_break).next().unwrap_or("");
     let trimmed = line.trim_start();
     !(trimmed.is_empty() || trimmed.starts_with("//"))
@@ -464,7 +470,7 @@ fn code_follows(text: &str, end: u32) -> bool {
 
 /// The end of the line a declaration ends on when only whitespace or a
 /// comment follows it there, else the declaration's own end.
-fn end_of_line(text: &str, end: u32) -> usize {
+pub(super) fn end_of_line(text: &str, end: u32) -> usize {
     if code_follows(text, end) {
         return end as usize;
     }
@@ -473,7 +479,7 @@ fn end_of_line(text: &str, end: u32) -> usize {
 }
 
 /// Spaces and tabs at `at`.
-fn blanks_at(text: &str, at: usize) -> usize {
+pub(super) fn blanks_at(text: &str, at: usize) -> usize {
     text[at..].len() - text[at..].trim_start_matches([' ', '\t']).len()
 }
 
@@ -668,6 +674,49 @@ fn module_matches(info: &FileInfo, wanted: &str) -> bool {
     path_ends_with(&info.path, wanted) || path_ends_with(&info.logical, wanted)
 }
 
+/// Whether an outline `kind` selects rows labelled `kind`: `fn` covers
+/// methods and associated functions, `type` structs and enums.
+fn kind_selects(wanted: &str, kind: &str) -> bool {
+    match wanted {
+        "fn" => matches!(kind, "fn" | "method" | "assoc"),
+        "type" => matches!(kind, "struct" | "enum"),
+        _ => wanted == kind,
+    }
+}
+
+/// Whether `name` contains `wanted`, or matches it whole when `wanted` has
+/// `*` (any text) or `?` (one character). Case is ignored.
+fn name_matches(wanted: &str, name: &str) -> bool {
+    let (wanted, name) = (wanted.to_lowercase(), name.to_lowercase());
+    if !wanted.contains(['*', '?']) {
+        return name.contains(&wanted);
+    }
+    let (wanted, name) = (
+        wanted.chars().collect::<Vec<_>>(),
+        name.chars().collect::<Vec<_>>(),
+    );
+    let (mut w, mut n) = (0, 0);
+    // The last `*`, and where in `name` its text ends so far.
+    let mut star = None;
+    while n < name.len() {
+        match wanted.get(w) {
+            Some('*') => {
+                star = Some((w, n));
+                w += 1;
+            }
+            Some(c) if *c == '?' || *c == name[n] => (w, n) = (w + 1, n + 1),
+            _ => match star {
+                Some((at, taken)) => {
+                    star = Some((at, taken + 1));
+                    (w, n) = (at + 1, taken + 1);
+                }
+                None => return false,
+            },
+        }
+    }
+    wanted[w..].iter().all(|c| *c == '*')
+}
+
 pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let module = arguments.get("module").and_then(Value::as_str);
@@ -677,10 +726,19 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             "module must be a non-empty path",
         ));
     }
-    let references = arguments
-        .get("references")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let name = arguments.get("name").and_then(Value::as_str);
+    if name.is_some_and(str::is_empty) {
+        return Err(Refusal::new("bad-arguments", "name must not be empty"));
+    }
+    let kind = arguments.get("kind").and_then(Value::as_str);
+    let flag = |key: &str| arguments.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let (references, terse) = (flag("references"), flag("terse"));
+    if references && terse {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "a terse outline has no use counts; leave out terse or references",
+        ));
+    }
     let include_std = arguments
         .get("includeStd")
         .and_then(Value::as_bool)
@@ -709,7 +767,8 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
                 *uses.entry(&site.target).or_insert(0) += 1;
             }
         }
-        let mut rows: Vec<(&str, u32, Value)> = Vec::new();
+        let mut rows: Vec<(&str, u32, &str, Value)> = Vec::new();
+        let mut omitted: BTreeMap<&str, usize> = BTreeMap::new();
         for decl in &catalog.decls {
             if decl.std && !include_std {
                 continue;
@@ -720,14 +779,33 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             if module.is_some_and(|wanted| !module_matches(info, wanted)) {
                 continue;
             }
+            let handle = catalog.handle(decl);
+            if kind.is_some_and(|wanted| !kind_selects(wanted, decl.kind))
+                || name.is_some_and(|wanted| {
+                    // A handle's module prefix counts only for a name that
+                    // has one, or `routing` would select all of routing.rue.
+                    let whole = wanted.contains("::") && name_matches(wanted, &handle);
+                    !whole && !name_matches(wanted, &catalog.plain(decl))
+                })
+            {
+                continue;
+            }
+            if terse {
+                // A bare terse outline is for finding functions and types.
+                if name.is_none()
+                    && kind.is_none()
+                    && matches!(decl.kind, "field" | "variant" | "mod")
+                {
+                    *omitted.entry(decl.kind).or_insert(0) += 1;
+                } else {
+                    rows.push((&info.path, decl.start, decl.kind, json!(handle)));
+                }
+                continue;
+            }
             let Some(node) = info.tree().and_then(|tree| node_of(tree, decl)) else {
                 continue;
             };
-            let mut row = vec![
-                json!(catalog.handle(decl)),
-                json!(decl.kind),
-                json!(signature(node)),
-            ];
+            let mut row = vec![json!(handle), json!(decl.kind), json!(signature(node))];
             if references {
                 // Named constants are inlined, so the compiler records no
                 // uses of them: a count would read as zero.
@@ -737,23 +815,35 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
                     json!(uses.get(&decl.target).copied().unwrap_or(0))
                 });
             }
-            rows.push((&info.path, decl.start, Value::Array(row)));
+            rows.push((&info.path, decl.start, decl.kind, Value::Array(row)));
         }
         rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let total = rows.len();
-        let mut modules: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for (path, _, row) in rows.into_iter().take(limit) {
-            modules.entry(path).or_default().push(row);
+        let mut result = if terse {
+            let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<Value>>> = BTreeMap::new();
+            for (path, _, kind, handle) in rows.into_iter().take(limit) {
+                let kinds = modules.entry(path).or_default();
+                kinds.entry(kind).or_default().push(handle);
+            }
+            json!({"modules": modules, "count": total})
+        } else {
+            let mut modules: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+            for (path, _, _, row) in rows.into_iter().take(limit) {
+                modules.entry(path).or_default().push(row);
+            }
+            let mut columns = vec!["handle", "kind", "signature"];
+            if references {
+                columns.push("uses");
+            }
+            json!({"columns": columns, "modules": modules, "count": total})
+        };
+        if !omitted.is_empty() {
+            result["omitted"] = json!(omitted);
         }
-        let mut columns = vec!["handle", "kind", "signature"];
-        if references {
-            columns.push("uses");
+        if !terse && total.min(limit) > OUTLINE_HINT {
+            result["hint"] =
+                json!("large: narrow it with name, kind or module, or pass terse: true");
         }
-        let mut result = json!({
-            "columns": columns,
-            "modules": modules,
-            "count": total,
-        });
         if !analysis.rejected.is_empty() {
             result["warning"] = json!(format!(
                 "the program has compile errors ({}); declarations in bodies the compiler could not analyse and the use counts are incomplete",
@@ -775,6 +865,78 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 // --- show ---------------------------------------------------------------------------
 
+/// How much of `text` fits in `room`: whole lines, or part of a first line
+/// that alone does not fit.
+fn whole_lines(text: &str, room: usize) -> usize {
+    if text.len() <= room {
+        return text.len();
+    }
+    let mut cut = room;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text[..cut].rfind(is_break).map_or(cut, |at| at + 1)
+}
+
+/// Put a declaration's source in `entry`: the file lines `lines` names, or
+/// all of it, as far as `room` goes. `first` is the line it starts on.
+/// Whatever is left out is named by line.
+fn show_source(
+    entry: &mut Value,
+    source: &str,
+    first: usize,
+    lines: Option<(usize, usize)>,
+    room: &mut usize,
+) -> Result<(), Refusal> {
+    let mut starts = vec![0];
+    let mut at = 0;
+    while let Some(found) = source[at..].find(is_break) {
+        at += found + break_len(source, at + found);
+        starts.push(at);
+    }
+    let last = first + starts.len() - 1;
+    let (from, to) = match lines {
+        None => (first, last),
+        Some((from, to)) if from > last || to < first => {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!(
+                    "the declaration is lines {first} to {last} of its file, not {from} to {to}"
+                ),
+            ));
+        }
+        Some((from, to)) => (from.max(first), to.min(last)),
+    };
+    let start = starts[from - first];
+    let end = starts.get(to - first + 1).copied().unwrap_or(source.len());
+    let wanted = &source[start..end];
+    let kept = whole_lines(wanted, *room);
+    if lines.is_some() {
+        entry["lines"] = json!([from, to]);
+    }
+    if kept < wanted.len() {
+        let next = first + starts.partition_point(|line| *line <= start + kept) - 1;
+        entry["truncated"] = json!(if next > from {
+            format!(
+                "lines {from} to {} of {from} to {to}; for more pass lines: [{next}, {to}]",
+                next - 1
+            )
+        } else {
+            format!("the first {kept} characters of line {from}, which is too long to show whole")
+        });
+        *room = 0;
+    } else {
+        *room -= kept;
+    }
+    let text = &wanted[..kept];
+    entry["source"] = json!(if to < last {
+        text.trim_end_matches(is_break)
+    } else {
+        text
+    });
+    Ok(())
+}
+
 pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let handles = arguments
@@ -789,16 +951,39 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
                 .ok_or_else(|| Refusal::new("bad-arguments", "each handle must be a string"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let dense_form = match arguments.get("form").and_then(Value::as_str) {
-        None | Some("source") => false,
-        Some("dense") => true,
+    let form = match arguments.get("form").and_then(Value::as_str) {
+        None => "source",
+        Some(form @ ("source" | "dense" | "signature")) => form,
         Some(other) => {
             return Err(Refusal::new(
                 "bad-arguments",
-                format!("form must be source or dense, not `{other}`"),
+                format!("form must be source, dense or signature, not `{other}`"),
             ));
         }
     };
+    let lines = match arguments.get("lines").and_then(Value::as_array) {
+        None => None,
+        Some(lines) => {
+            let numbers = lines.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
+            match numbers.as_slice() {
+                [from, to] if lines.len() == 2 && 0 < *from && from <= to => {
+                    Some((*from as usize, *to as usize))
+                }
+                _ => {
+                    return Err(Refusal::new(
+                        "bad-arguments",
+                        "lines must be [first, last], file line numbers",
+                    ));
+                }
+            }
+        }
+    };
+    if lines.is_some() && (handles.len() != 1 || form != "source") {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "lines selects from the source of exactly one handle",
+        ));
+    }
     let include_std = arguments
         .get("includeStd")
         .and_then(Value::as_bool)
@@ -806,6 +991,8 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
     with_program(root, |_, analysis, timing| {
         let catalog = Catalog::build(analysis);
         let mut shown = Vec::new();
+        let mut room = SHOW_LIMIT;
+        let mut more = Vec::new();
         for handle in handles {
             let decl = catalog.resolve(analysis, handle)?;
             if decl.std && !include_std {
@@ -830,16 +1017,39 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
             let node = node_of(tree, decl).ok_or_else(|| {
                 Refusal::new("no-declaration-site", "the declaration's text moved")
             })?;
+            if room == 0 {
+                more.push(catalog.handle(decl));
+                continue;
+            }
             let (line, _) = info.line_col(decl.start);
             let mut entry = json!({
                 "handle": catalog.handle(decl),
                 "kind": decl.kind,
                 "at": format!("{}:{line}", info.path),
             });
-            if dense_form {
-                entry["dense"] = json!(dense(node.tokens()));
+            if form == "source" {
+                let source = &info.text()[decl.extent as usize..decl.end as usize];
+                let first = info.line_col(decl.extent).0 as usize;
+                show_source(&mut entry, source, first, lines, &mut room)?;
             } else {
-                entry["source"] = json!(&info.text()[decl.extent as usize..decl.end as usize]);
+                let text = if form == "dense" {
+                    dense(node.tokens())
+                } else {
+                    signature(node)
+                };
+                let kept = whole_lines(&text, room);
+                if kept < text.len() {
+                    entry["truncated"] = json!(format!(
+                        "{kept} of {} characters; read the rest with form source and lines",
+                        text.len()
+                    ));
+                }
+                entry[form] = json!(&text[..kept]);
+                room = if kept < text.len() { 0 } else { room - kept };
+            }
+            if form == "signature" {
+                shown.push(entry);
+                continue;
             }
             entry["uses"] = json!(
                 analysis
@@ -872,7 +1082,14 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
             shown.push(entry);
         }
-        Ok(json!({"declarations": shown, "time": timing.value(analysis)}))
+        let mut result = json!({"declarations": shown, "time": timing.value(analysis)});
+        if !more.is_empty() {
+            result["more"] = json!({
+                "count": more.len(),
+                "handles": more.iter().take(SHOW_MORE).collect::<Vec<_>>(),
+            });
+        }
+        Ok(result)
     })
 }
 
@@ -883,6 +1100,8 @@ struct Planned {
     file: u32,
     edit: TextEdit,
     op: usize,
+    /// Takes a whole declaration out.
+    delete: bool,
 }
 
 /// A function the transaction writes: its module, owner, name and handle.
@@ -897,6 +1116,9 @@ struct Plan {
     appends: Vec<(u32, String, usize)>,
     /// Functions and methods the transaction writes, for the unchecked report.
     touched: Vec<Touched>,
+    /// Patched declarations: catalog index, the ops that patch them, and the
+    /// handle the first gives.
+    patched: Vec<(usize, Vec<usize>, String)>,
 }
 
 fn string_field<'a>(
@@ -954,6 +1176,66 @@ fn as_rewrite(mut refusal: Refusal) -> Refusal {
     refusal
 }
 
+/// Check that `source` is one declaration of `decl`'s kind and name, and say
+/// how it differs.
+fn check_replacement(
+    decl: &Decl,
+    before: SyntaxNode<'_>,
+    op: &str,
+    handle: &str,
+    source: &str,
+) -> Result<&'static str, Refusal> {
+    let snippet = parse_snippet(source, is_member_decl(decl)).map_err(as_rewrite)?;
+    let items = snippet.items().map_err(as_rewrite)?;
+    let [after] = items.as_slice() else {
+        return Err(Refusal::new(
+            "bad-rewrite",
+            format!(
+                "{op} must leave exactly one declaration, got {}",
+                items.len()
+            ),
+        ));
+    };
+    if after.kind() != decl.syntax {
+        return Err(Refusal::new(
+            "bad-rewrite",
+            format!(
+                "`{handle}` is a {}; {op} would make it a different kind of declaration",
+                decl.kind
+            ),
+        ));
+    }
+    let new_name = ident_text(*after).unwrap_or_default();
+    if new_name != decl.name {
+        return Err(Refusal::new(
+            "use-rename",
+            format!(
+                "{op} keeps the name `{}`; the new text is named `{new_name}`. Use the rename tool: {{name: \"{handle}\", newName: \"{new_name}\"}}",
+                decl.name
+            ),
+        ));
+    }
+    Ok(classify(before, *after))
+}
+
+/// Record a rewritten declaration: its receipt row and, for a function, that
+/// the check must reach it.
+fn record_rewritten(catalog: &Catalog, plan: &mut Plan, decl: &Decl, change: &'static str) {
+    // A type whose only change is inside its methods has no row of its own:
+    // the method rows carry the change.
+    if !(matches!(decl.syntax, SyntaxKind::Struct | SyntaxKind::Enum) && change == "body") {
+        plan.changes.push((catalog.handle(decl), change));
+    }
+    if matches!(decl.kind, "fn" | "method" | "assoc") {
+        plan.touched.push((
+            decl.module.clone(),
+            decl.owner.clone(),
+            decl.name.clone(),
+            catalog.handle(decl),
+        ));
+    }
+}
+
 fn plan_replace(
     catalog: &Catalog,
     analysis: &Analysis,
@@ -973,34 +1255,7 @@ fn plan_replace(
     }
     let info = file_of(analysis, decl)?;
     let before = node_in(info, decl)?;
-    let snippet = parse_snippet(source, is_member_decl(decl)).map_err(as_rewrite)?;
-    let items = snippet.items().map_err(as_rewrite)?;
-    let [after] = items.as_slice() else {
-        return Err(Refusal::new(
-            "bad-rewrite",
-            format!("replace takes exactly one declaration, got {}", items.len()),
-        ));
-    };
-    if after.kind() != decl.syntax {
-        return Err(Refusal::new(
-            "bad-rewrite",
-            format!(
-                "`{handle}` is a {}; the snippet is a different kind of declaration",
-                decl.kind
-            ),
-        ));
-    }
-    let new_name = ident_text(*after).unwrap_or_default();
-    if new_name != decl.name {
-        return Err(Refusal::new(
-            "use-rename",
-            format!(
-                "replace keeps the name `{}`; the snippet is named `{new_name}`. Use the rename tool: {{name: \"{handle}\", newName: \"{new_name}\"}}",
-                decl.name
-            ),
-        ));
-    }
-    let change = classify(before, *after);
+    let change = check_replacement(decl, before, "replace", handle, source)?;
     let text = info.text();
     let indent = indent_before(text, decl.extent);
     let body = reindent(source.trim(), &indent, false, uses_tabs(text));
@@ -1013,20 +1268,9 @@ fn plan_replace(
             text: body.replace('\n', eol_of(text)),
         },
         op: index,
+        delete: false,
     });
-    // A type whose only change is inside its methods has no row of its own:
-    // the method rows carry the change.
-    if !(matches!(decl.syntax, SyntaxKind::Struct | SyntaxKind::Enum) && change == "body") {
-        plan.changes.push((catalog.handle(decl), change));
-    }
-    if matches!(decl.kind, "fn" | "method" | "assoc") {
-        plan.touched.push((
-            decl.module.clone(),
-            decl.owner.clone(),
-            decl.name.clone(),
-            catalog.handle(decl),
-        ));
-    }
+    record_rewritten(catalog, plan, decl, change);
     Ok(())
 }
 
@@ -1085,6 +1329,7 @@ fn plan_replace_body(
             text: new_text.replace('\n', eol_of(text)),
         },
         op: index,
+        delete: false,
     });
     plan.changes.push((
         catalog.handle(decl),
@@ -1096,6 +1341,126 @@ fn plan_replace_body(
         decl.name.clone(),
         catalog.handle(decl),
     ));
+    Ok(())
+}
+
+/// Replace a snippet inside one declaration, or put text after or before it.
+fn plan_patch(
+    catalog: &Catalog,
+    analysis: &Analysis,
+    plan: &mut Plan,
+    index: usize,
+    op: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    use super::patch::{Place, Scope};
+    let bad = |message: String| Refusal::new("bad-arguments", format!("ops[{index}]{message}"));
+    let handle = string_field(op, index, "handle")?;
+    let new = string_field(op, index, "new")?;
+    let places = [
+        ("old", Place::Replace),
+        ("after", Place::After),
+        ("before", Place::Before),
+    ];
+    let given = places
+        .iter()
+        .filter(|(key, _)| op.contains_key(*key))
+        .collect::<Vec<_>>();
+    let [(key, place)] = given.as_slice() else {
+        return Err(bad(
+            ": patch takes exactly one of old, after or before".to_owned()
+        ));
+    };
+    let snippet = string_field(op, index, key)?;
+    if snippet.trim().is_empty() {
+        return Err(bad(format!(".{key} must not be blank")));
+    }
+    if *place == Place::Replace && snippet == new {
+        return Err(bad(": old and new are the same".to_owned()));
+    }
+    if *place != Place::Replace && new.trim().is_empty() {
+        return Err(bad(".new must not be blank".to_owned()));
+    }
+    let count = match op.get("count") {
+        None => None,
+        Some(count) => Some(
+            count
+                .as_u64()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| bad(".count must be a positive integer".to_owned()))?
+                as usize,
+        ),
+    };
+    let decl = require_user(catalog.resolve(analysis, handle)?, "patch")?;
+    if matches!(decl.kind, "field" | "variant") {
+        return Err(Refusal::new(
+            "unsupported",
+            "a field or variant is changed by patching its type",
+        ));
+    }
+    let info = file_of(analysis, decl)?;
+    let scope = Scope {
+        file: info.text(),
+        start: decl.extent as usize,
+        end: decl.end as usize,
+    };
+    let splices = scope
+        .patch(snippet, new, *place, count)
+        .map_err(|mut refusal| {
+            refusal.message = format!("ops[{index}] (`{handle}`): {}", refusal.message);
+            refusal
+        })?;
+    for (start, end, text) in splices {
+        plan.edits.push(Planned {
+            file: decl.file,
+            edit: TextEdit {
+                start: start as u32,
+                end: end as u32,
+                text,
+            },
+            op: index,
+            delete: false,
+        });
+    }
+    let known = catalog.by_target[&decl.target];
+    match plan.patched.iter_mut().find(|(decl, _, _)| *decl == known) {
+        Some((_, ops, _)) => ops.push(index),
+        None => plan.patched.push((known, vec![index], handle.to_owned())),
+    }
+    Ok(())
+}
+
+/// Check each patched declaration as the whole transaction leaves it, so two
+/// patches may each be half of one change.
+fn check_patches(catalog: &Catalog, analysis: &Analysis, plan: &mut Plan) -> Result<(), Refusal> {
+    for (known, ops, handle) in std::mem::take(&mut plan.patched) {
+        let decl = &catalog.decls[known];
+        let info = file_of(analysis, decl)?;
+        // Its own patches, and what other ops change inside it. An op that
+        // puts a declaration right behind this one is not inside.
+        let mut inside = plan
+            .edits
+            .iter()
+            .filter(|planned| {
+                planned.file == decl.file
+                    && (ops.contains(&planned.op)
+                        || (decl.extent <= planned.edit.start && planned.edit.start < decl.end))
+            })
+            .map(|planned| TextEdit {
+                start: planned.edit.start - decl.extent,
+                end: planned.edit.end.min(decl.end) - decl.extent,
+                text: planned.edit.text.clone(),
+            })
+            .collect::<Vec<_>>();
+        inside.sort_by_key(|edit| (edit.start, edit.end));
+        let before = &info.text()[decl.extent as usize..decl.end as usize];
+        let after = normalised(&crate::edits::apply(before, &inside)?);
+        let change = check_replacement(decl, node_in(info, decl)?, "patch", &handle, &after)
+            .map_err(|mut refusal| {
+                refusal.message = format!("ops[{}]: {}", ops[0], refusal.message);
+                refusal
+            })?;
+        record_rewritten(catalog, plan, decl, change);
+    }
     Ok(())
 }
 
@@ -1162,6 +1527,7 @@ fn plan_insert(
                     text: new_text.replace('\n', eol_of(text)),
                 },
                 op: index,
+                delete: false,
             });
             for (name, kind) in item_names(&items) {
                 let handle = catalog.new_handle(&anchor.module, anchor.owner.as_deref(), &name);
@@ -1300,6 +1666,7 @@ fn plan_delete(
             text: String::new(),
         },
         op: index,
+        delete: true,
     });
     plan.changes.push((catalog.handle(decl), "removed"));
     plan.deletes.push(catalog.by_target[&decl.target]);
@@ -1529,7 +1896,7 @@ fn merge_deletes(plan: &mut Plan, analysis: &Analysis) {
     let mut merged: Vec<(Planned, bool)> = Vec::new();
     let (mut deletes, others): (Vec<_>, Vec<_>) = std::mem::take(&mut plan.edits)
         .into_iter()
-        .partition(|planned| planned.edit.text.is_empty() && planned.edit.start < planned.edit.end);
+        .partition(|planned| planned.delete);
     deletes.sort_by_key(|planned| (planned.file, planned.edit.start));
     for delete in deletes {
         match merged.last_mut() {
@@ -1598,16 +1965,14 @@ fn resolve_appends(plan: &mut Plan, analysis: &Analysis) {
         let mut boundary = text.trim_end().len();
         while let Some(delete) = plan.edits.iter().find(|planned| {
             planned.file == file
-                && planned.edit.text.is_empty()
+                && planned.delete
                 && (planned.edit.start as usize) < boundary
                 && planned.edit.end as usize >= boundary
         }) {
             boundary = text[..delete.edit.start as usize].trim_end().len();
         }
         plan.edits.retain(|planned| {
-            !(planned.file == file
-                && planned.edit.text.is_empty()
-                && planned.edit.start as usize >= boundary)
+            !(planned.file == file && planned.delete && planned.edit.start as usize >= boundary)
         });
         let mut tail = String::new();
         let mut first_op = usize::MAX;
@@ -1627,6 +1992,7 @@ fn resolve_appends(plan: &mut Plan, analysis: &Analysis) {
                 text: tail.replace('\n', eol_of(text)),
             },
             op: first_op,
+            delete: false,
         });
     }
     plan.appends.clear();
@@ -1658,6 +2024,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             deletes: Vec::new(),
             appends: Vec::new(),
             touched: Vec::new(),
+            patched: Vec::new(),
         };
         for (index, op) in ops.iter().enumerate() {
             let op = op.as_object().ok_or_else(|| {
@@ -1667,13 +2034,14 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             let allowed: &[&str] = match name {
                 "replace" => &["op", "handle", "source"],
                 "replace-body" => &["op", "handle", "body"],
+                "patch" => &["op", "handle", "old", "after", "before", "new", "count"],
                 "insert" => &["op", "source", "after", "module"],
                 "delete" => &["op", "handle"],
                 other => {
                     return Err(Refusal::new(
                         "bad-arguments",
                         format!(
-                            "ops[{index}].op must be replace, replace-body, insert or delete, not `{other}`"
+                            "ops[{index}].op must be patch, replace, replace-body, insert or delete, not `{other}`"
                         ),
                     ));
                 }
@@ -1701,6 +2069,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
                     string_field(op, index, "handle")?,
                     string_field(op, index, "body")?,
                 )?,
+                "patch" => plan_patch(&catalog, analysis, &mut plan, index, op)?,
                 "insert" => plan_insert(&catalog, analysis, &mut plan, index, op)?,
                 _ => plan_delete(
                     &catalog,
@@ -1713,6 +2082,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         merge_deletes(&mut plan, analysis);
         check_overlaps(&plan)?;
+        check_patches(&catalog, analysis, &mut plan)?;
         check_deletes(&catalog, analysis, &plan, unverified)?;
         resolve_appends(&mut plan, analysis);
         let mut by_file: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
