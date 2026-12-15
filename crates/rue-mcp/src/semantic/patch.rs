@@ -275,7 +275,7 @@ impl Scope<'_> {
     }
 
     /// Every place the code `snippet` is at, of which there is one at least.
-    fn code(&self, snippet: &str) -> Result<Vec<(usize, usize)>, Refusal> {
+    pub(super) fn code(&self, snippet: &str) -> Result<Vec<(usize, usize)>, Refusal> {
         let snippet = super::db::normalised(snippet);
         let (all, text) = (elements(self.text()).unwrap_or_default(), self.text());
         let mut found = by_tokens(text, &all, &snippet);

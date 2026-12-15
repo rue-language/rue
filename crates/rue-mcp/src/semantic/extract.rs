@@ -621,7 +621,7 @@ fn checked_around<'a>(analysis: &Analysis, selection: &Selection<'a>) -> Option<
 }
 
 /// The function, method or test that `written` names.
-fn item_named<'a>(
+pub(super) fn item_named<'a>(
     items: &Items<'a>,
     written: &str,
 ) -> Result<(&'a FileInfo, SyntaxNode<'a>), Refusal> {

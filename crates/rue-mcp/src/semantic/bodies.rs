@@ -208,6 +208,11 @@ impl<'a> Selection<'a> {
         part: &Part<'_>,
     ) -> Result<Self, Refusal> {
         let (start, end) = part.locate(info, item)?;
+        Self::at(info, start, end)
+    }
+
+    /// What is from `start` to `end`.
+    fn at(info: &'a FileInfo, start: u32, end: u32) -> Result<Self, Refusal> {
         let tree = info
             .tree()
             .ok_or_else(|| Refusal::new("no-tree", "the file has no syntax tree"))?;
@@ -280,6 +285,37 @@ impl<'a> Selection<'a> {
             }));
         }
         Err(refusal)
+    }
+
+    /// The first whole part that is written as `snippet`, on `line` if one is
+    /// given.
+    pub(super) fn first(
+        info: &'a FileInfo,
+        item: SyntaxNode<'a>,
+        snippet: &str,
+        line: Option<u32>,
+    ) -> Result<Self, Refusal> {
+        let scope = Scope {
+            file: info.text(),
+            start: super::db::extent_start(item) as usize,
+            end: item.text_range().end as usize,
+        };
+        let mut refusal = None;
+        for (start, end) in scope.code(snippet)? {
+            if line.is_some_and(|line| info.line_col(start as u32).0 != line) {
+                continue;
+            }
+            match Self::at(info, start as u32, end as u32) {
+                Ok(found) => return Ok(found),
+                Err(refused) => refusal = Some(refused),
+            }
+        }
+        Err(refusal.unwrap_or_else(|| {
+            Refusal::new(
+                "no-match",
+                "the snippet is not on that line of the function",
+            )
+        }))
     }
 
     fn new(
@@ -532,30 +568,89 @@ pub(super) fn is_mut(tree: &SyntaxTree, binder: SyntaxToken<'_>) -> bool {
 /// What the compiler found in the analysed instances of one function.
 pub(super) struct Facts {
     pub(super) bodies: Vec<BodyFacts>,
+    /// The expressions and the locals whose type has a destructor.
+    dropped: HashSet<(u32, u32)>,
+    dropped_locals: HashSet<(u32, u32)>,
 }
 
 impl Facts {
-    /// The facts of the function whose body holds `at`, asked of the
-    /// compiler.
+    /// The facts of `function`, in `info`, asked of the compiler.
     pub(super) fn of(
         program: &mut Program,
         analysis: &Analysis,
         info: &FileInfo,
         function: SyntaxNode<'_>,
     ) -> Result<Self, Refusal> {
-        let body = body_of(function).map(|body| body.text_range());
-        let body = body.ok_or_else(|| Refusal::new("no-tree", "the function has no body"))?;
+        if body_of(function).is_none() {
+            return Err(Refusal::new("no-tree", "the function has no body"));
+        }
+        let mut found = Self::several(program, analysis, &[(info, function)])?;
+        Ok(found.pop().expect("one for each"))
+    }
+
+    /// The facts of each of `functions`.
+    pub(super) fn several(
+        program: &mut Program,
+        analysis: &Analysis,
+        functions: &[(&FileInfo, SyntaxNode<'_>)],
+    ) -> Result<Vec<Self>, Refusal> {
+        let ranges = functions.iter().map(|(info, function)| {
+            let body = body_of(*function).map(|body| body.text_range());
+            (info.file, body.unwrap_or(function.text_range()))
+        });
+        let ranges = ranges.collect::<Vec<_>>();
         // A body is recorded from its block or, without statements, from its
         // value.
-        let inner = function
-            .tokens()
-            .map(|token| token.text_range().start)
-            .find(|start| *start > body.start)
-            .unwrap_or(body.start);
-        let mut bodies = program.body_facts(analysis, &[(info.file, inner)])?;
-        // Not of a function around it, nor of one written inside.
-        bodies.retain(|facts| body.start <= facts.start && facts.end <= body.end);
-        Ok(Self { bodies })
+        let inner = functions
+            .iter()
+            .zip(&ranges)
+            .map(|((info, function), (_, body))| {
+                let mut starts = function.tokens().map(|token| token.text_range().start);
+                let inner = starts.find(|start| *start > body.start);
+                (info.file, inner.unwrap_or(body.start))
+            });
+        let inner = inner.collect::<Vec<_>>();
+        let found = if inner.is_empty() {
+            Vec::new()
+        } else {
+            program.body_facts(analysis, &inner)?
+        };
+        let each = ranges.iter().map(|(file, body)| {
+            // Not of a function around it, nor of one written inside.
+            let own = found.iter().filter(|facts| {
+                facts.file == *file && body.start <= facts.start && facts.end <= body.end
+            });
+            Self::new(own.cloned().collect())
+        });
+        Ok(each.collect())
+    }
+
+    fn new(bodies: Vec<BodyFacts>) -> Self {
+        let has = |body: &BodyFacts, ty: u32| body.types[ty as usize].destructor.is_some();
+        let of = |pick: fn(&BodyFacts) -> &Vec<(u32, u32, u32)>| {
+            let all = bodies.iter().flat_map(|body| {
+                let dropped = pick(body).iter().filter(move |(.., ty)| has(body, *ty));
+                dropped.map(|(start, end, _)| (*start, *end))
+            });
+            all.collect::<HashSet<_>>()
+        };
+        Self {
+            dropped: of(|body| &body.expressions),
+            dropped_locals: of(|body| &body.locals),
+            bodies,
+        }
+    }
+
+    /// Whether a value that `node` gives has a destructor.
+    pub(super) fn drops(&self, node: SyntaxNode<'_>) -> bool {
+        let range = node.text_range();
+        self.dropped.contains(&(range.start, range.end))
+    }
+
+    /// Whether the local that the `let` at `node` declares has one.
+    pub(super) fn drops_local(&self, node: SyntaxNode<'_>) -> bool {
+        let start = node.text_range().start;
+        self.dropped_locals.iter().any(|(at, _)| *at == start)
     }
 
     pub(super) fn is_empty(&self) -> bool {

@@ -155,14 +155,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8550
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9210
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -6280,6 +6280,8 @@ def argument_order_tests():
         "change-signature": [{"changes": [{"name": "m.rue::f*", "params": [added]}]}],
         "edit": [{"ops": [{"op": "replace", "handle": "f", "source": "fn f() {}"}, {"op": "insert", "after": "T.f", "source": "fn g(borrow self) {}"}, {"op": "insert", "module": "main.rue", "source": "fn g() {}"}, {"op": "replace-body", "handle": "f", "body": "{ }"}]}],
         "extract-function": [{"in": "f", "snippet": "a + b", "name": "g"}, {"in": "f", "from": "let a", "to": "b;", "name": "g", "types": {"a": "i32"}}, {"in": "test t", "lines": [1, 2], "name": "g"}],
+        "extract-variable": [{"in": "f", "snippet": "a + b", "name": "c"}, {"in": "test t", "snippet": "a", "name": "c", "all": True, "line": 3, "type": "[i32; 2]"}],
+        "inline-variable": [{"in": "T.f", "name": "c"}, {"in": "f", "name": "c", "line": 3}],
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
@@ -6310,6 +6312,8 @@ def argument_order_tests():
             {"in": "f", "name": "g", **part}
             for part in [{}, {"snippet": "a", "lines": [1, 2]}, {"from": "a"}, {"to": "a"}, {"lines": [2, 1]}, {"lines": [1]}, {"snippet": ""}, {"snippet": "a", "types": {"a": "not a type"}}, {"snippet": "a", "name": "not one"}, {"snippet": "a", "in": "f*"}]
         ],
+        "extract-variable": [{"in": "f*", "snippet": "a", "name": "c"}, {"in": "f", "snippet": " ", "name": "c"}, {"in": "f", "snippet": "a", "name": "not one"}, {"in": "f", "snippet": "a", "name": "c", "type": "not a type"}],
+        "inline-variable": [{"in": "f*", "name": "c"}, {"in": "f", "name": "not one"}],
         "inline-function": [{"name": "f*"}, {"name": "f", "sites": []}],
         "introduce-enum": [
             {"name": "Mode", "prefix": "MODE_", "variants": ["A", "A"]},
@@ -8223,6 +8227,9 @@ def inline_function_tests():
     inline(within("let mut a = [1, 2, 3];\nlet i: u64 = 1;\nset(inout a[i], 5);\na[1]", head), "set")
     refused(within("let mut a = [1, 2, 3];\nlet i: u64 = 1;\nset(inout a[i + 1], 5);\na[2]", head), "set", "not-supported")
 
+    # Two calls side by side do not say what type their numbers are of.
+    inline(within("@dbg(~(top() | top()));\n0", "fn top() -> u8 { 200 }\n"), "top")
+
     # Statements, braces where a name is in use, and what is dropped when.
     run = GUARD + "fn run(x: i32) { let g = make(x); @dbg(peek(borrow g)); }\n"
     result, after = inline(within("run(1);\n@dbg(50);\nrun(2);\n0", run), "run")
@@ -8368,6 +8375,209 @@ fn hid(a: i32) -> i32 { a }
     close(process)
 
 
+SAY = "fn say(n: i32) -> i32 { @dbg(n); n }\nfn next(inout n: i32) -> i32 { n = n + 1; n }\n"
+POINTED = "fn rd(p: ptr mut i32) -> i32 { checked { @ptr_read(p) } }\nfn wr(p: ptr mut i32, n: i32) { checked { @ptr_write(p, n); } }\n"
+STD_LIST = "const std = @import(\"std\");\nconst L = std.arraybuf.ArrayBuf(i32);\n"
+
+
+def in_main(body, head=""):
+    return head + "fn main() -> i32 {\n" + "".join(f"    {line}\n" for line in body.split("\n")) + "}\n"
+
+
+def main_body(after):
+    """The lines of main, without their first indentation."""
+    lines = after[after.index("fn main() -> i32 {\n"):].split("\n")[1:]
+    return "\n".join(line[4:] for line in lines[:lines.index("}")])
+
+
+def extract_variable_tests():
+    """extract-variable: evaluated once and first, where nothing can tell."""
+    process = server()
+
+    def extract(before, snippet, wanted, head="", **extra):
+        """The result, where the program is `wanted` and does what it did unless it is noted."""
+        source = in_main(before, head)
+        result, after = run_on_files(process, "extract-variable", source, {"in": "main", "snippet": snippet, "name": "d", **extra})
+        assert "refused" not in result, (before, result)
+        assert main_body(after) == wanted, (result, after)
+        same = program_output(source) == program_output(after)
+        assert same or result["behaviourMayChange"], after
+        return result, same
+
+    def refused(before, snippet, reason, head="", **extra):
+        result, _ = run_on_files(process, "extract-variable", in_main(before, head), {"in": "main", "snippet": snippet, "name": "d", **extra})
+        return refused_as(result, reason), result["message"]
+
+    for head, snippet, before, wanted in [
+        ("", "x * 2", "let x = 3;\nlet y = x * 2 + 1;\ny", "let x = 3;\nlet d = x * 2;\nlet y = d + 1;\ny"),
+        # The parentheses around it go, and a value that starts there too.
+        ("", "x + 1", "let x = 1; (x + 1) * 2", "let x = 1; let d = x + 1; d * 2"),
+        (SAY, "say(1)", "say(1) + say(2)", "let d = say(1);\nd + say(2)"),
+        (SAY, "say(3)", "say(3)", "let d = say(3);\nd"),
+        (SAY, "say(3)", "say(3);\n0", "let d = say(3);\n0"),
+        # What may not be evaluated is first only when nothing can tell.
+        ("", "a == 4", "let a = 4;\nif a < 3 && a == 1 { 1 } else if a == 4 { 2 } else { 0 }", "let a = 4;\nlet d = a == 4;\nif a < 3 && a == 1 { 1 } else if d { 2 } else { 0 }"),
+        ("", "n * 2", "let mut i = 0;\nlet n = 3;\nwhile i < n * 2 { i = i + 1; }\ni", "let mut i = 0;\nlet n = 3;\nlet d = n * 2;\nwhile i < d { i = i + 1; }\ni"),
+        # The value is evaluated before the place it goes to.
+        (SAY + "fn at(n: u64) -> u64 { @dbg(n); n }\n", "say(1)", "let mut a = [1, 2];\na[at(0)] = say(1);\na[0]", "let mut a = [1, 2];\nlet d = say(1);\na[at(0)] = d;\na[0]"),
+        # An arm gets a block, on one line or over several.
+        ("", "a * 7", "let a = 2;\nmatch a { 1 => 5, 2 => a * 7 + 1, _ => 0 }", "let a = 2;\nmatch a { 1 => 5, 2 => { let d = a * 7; d + 1 }, _ => 0 }"),
+        (SAY, "a * 7", "let a = 2;\nmatch a {\n    2 => say(\n        a * 7,\n    ),\n    _ => 0,\n}", "let a = 2;\nmatch a {\n    2 => {\n        let d = a * 7;\n        say(\n            d,\n        )\n    },\n    _ => 0,\n}"),
+        # A type only where the code around it says it.
+        ("", "200", "let x: u64 = 200 + 1;\n@intCast(x)", "let d: u64 = 200;\nlet x: u64 = d + 1;\n@intCast(x)"),
+        (GUARD, "make(1)", "let a = eat(make(1));\n@dbg(50);\na", "let d = make(1);\nlet a = eat(d);\n@dbg(50);\na"),
+        # The receiver is lent when the arguments are there.
+        (STD_LIST, "v.len()", "let mut v = L.new();\nv.push(@intCast(v.len()));\nv.get_or(0, 9)", "let mut v = L.new();\nlet d = v.len();\nv.push(@intCast(d));\nv.get_or(0, 9)"),
+    ]:
+        result, same = extract(before, snippet, wanted, head)
+        assert same and not result["behaviourMayChange"] and result["replaced"] == 1, result
+    # It is only named: what it drops is dropped later, and that is said.
+    result, same = extract("let a = peek(borrow make(1));\n@dbg(50);\na", "make(1)", "let d = make(1);\nlet a = peek(borrow d);\n@dbg(50);\na", GUARD)
+    assert not same and "destructor" in result["behaviour"][1], result
+    result, _ = extract("let a = 4;\nsay(1) + a * 9", "a * 9", "let a = 4;\nlet d = a * 9;\nsay(1) + d", SAY)
+    assert "stops the program" in result["behaviour"][1], result
+
+    # Every place that has the same value, and why the others are left.
+    _, same = extract("let x = 3;\nx * 2 + x * 2", "x * 2", "let x = 3;\nlet d = x * 2;\nd + d", all=True)
+    assert same
+    result, same = extract("let mut x = 3;\nlet a = x * 2;\n@dbg(x * 2);\nx = 5;\na + x * 2", "x * 2", "let mut x = 3;\nlet d = x * 2;\nlet a = d;\n@dbg(d);\nx = 5;\na + x * 2", all=True)
+    assert same and result["left"] == {"count": 1, "sites": ["6:9 `x` may be another by then"]}, result
+    result, same = extract(
+        "let mut v = L.new();\nlet mut i = 0;\nwhile i < v.len() { i = i + 1; }\nif v.len() == 0 { @dbg(v.len()); }\nv.push(1);\n@intCast(v.len() + i)",
+        "v.len()",
+        "let mut v = L.new();\nlet mut i = 0;\nlet d = v.len();\nwhile i < d { i = i + 1; }\nif d == 0 { @dbg(d); }\nv.push(1);\n@intCast(v.len() + i)", STD_LIST, all=True)
+    assert same and result["replaced"] == 3, result
+    # One `let` for both branches goes before them, if it cannot trap.
+    result, same = extract("let a = 2;\nif a == 2 { @dbg(a == 3); } else { @dbg(a == 3); }\n0", "a == 3", "let a = 2;\nlet d = a == 3;\nif a == 2 { @dbg(d); } else { @dbg(d); }\n0", all=True)
+    assert same and result["replaced"] == 2, result
+    result, same = extract("let a = 2;\nif a == 2 { @dbg(a * 3); } else { @dbg(a * 3); }\n0", "a * 3", "let a = 2;\nif a == 2 { let d = a * 3; @dbg(d); } else { @dbg(a * 3); }\n0", all=True)
+    assert same and result["replaced"] == 1 and "where the first may not be" in result["left"]["sites"][0], result
+    # Something else of that name, and effects.
+    result, same = extract("let x = 1;\nlet a = x + 1;\n{ let x = 5; @dbg(x + 1); }\na", "x + 1", "let x = 1;\nlet d = x + 1;\nlet a = d;\n{ let x = 5; @dbg(x + 1); }\na", all=True)
+    assert same and "left" not in result, result
+    result, same = extract("say(1) + say(1)", "say(1)", "let d = say(1);\nd + say(1)", SAY, all=True)
+    assert same and "not the same as each time" in result["left"]["sites"][0], result
+    result, same = extract("eat(G { x: 1 }) + eat(G { x: 1 })", "G { x: 1 }", "let d = G { x: 1 };\neat(d) + eat(G { x: 1 })", GUARD, all=True)
+    assert same and "cannot be copied" in result["left"]["sites"][0], result
+    result, same = extract("let mut x = 1;\nlet p = checked { @raw_mut(x) };\nlet a = rd(p);\nwr(p, 5);\na + rd(p)", "rd(p)", "let mut x = 1;\nlet p = checked { @raw_mut(x) };\nlet d = rd(p);\nlet a = d;\nwr(p, 5);\na + rd(p)", POINTED, all=True)
+    assert same and "may have changed" in result["left"]["sites"][0], result
+    # One of several, by its line.
+    extract("let x = 3;\n@dbg(x * 2);\nx * 2", "x * 2", "let x = 3;\n@dbg(x * 2);\nlet d = x * 2;\nd", line=4)
+
+    # What must stay where it is.
+    detail, _ = refused("let a = [1, 2];\nlet i: u64 = 5;\nif i < 2 && a[i] > 1 { 1 } else { 0 }", "a[i]", "not-always-evaluated")
+    assert detail[0][:2] == [4, 17], detail
+    refused("let mut i = 0;\nwhile i * 2 < 5 { i = i + 1; }\ni", "i * 2", "evaluated-again")
+    _, message = refused("say(1) + say(2)", "say(2)", "order", SAY)
+    assert "`say(1)` before" in message, message
+    refused("let mut a = 4;\na + next(inout a)", "next(inout a)", "order", SAY)
+    refused("let mut a = [1, 2];\na[1] = 3;\na[1]", "a[1]", "not-a-value", line=3)
+    refused("let g = make(1);\npeek(borrow g)", "g", "not-a-value", GUARD, line=8)
+    _, message = refused("let mut a = 4;\nnext(inout a)", "a", "not-a-value", SAY, line=5)
+    assert "written to" in message, message
+    refused("let x = 3;\n@dbg(x);\nx", "@dbg(x)", "not-a-value")
+    refused("let d = 3;\nd + 1", "d + 1", "name-taken")
+    refused("let x = 3;\nx + x", "x + 5", "no-match")
+    refused("let x = 3;\nx * 2 + x * 2", "x * 2", "ambiguous")
+    refused("let x = 3;\nlet y = 4;\nx + y", "let x = 3;\nlet y = 4;", "not-an-expression")
+    close(process)
+
+
+def inline_variable_tests():
+    """inline-variable: the value where the name was, if it is the same there."""
+    process = server()
+
+    def inline(before, wanted, head="", **extra):
+        source = in_main(before, head)
+        result, after = run_on_files(process, "inline-variable", source, {"in": "main", "name": "d", **extra})
+        assert "refused" not in result, (before, result)
+        assert main_body(after) == wanted, (result, after)
+        same = program_output(source) == program_output(after)
+        assert same or result["behaviourMayChange"], after
+        return result, same
+
+    def refused(before, reason, head="", **extra):
+        result, _ = run_on_files(process, "inline-variable", in_main(before, head), {"in": "main", "name": "d", **extra})
+        return refused_as(result, reason)
+
+    for head, before, wanted in [
+        ("", "let x = 3;\nlet d = x + 1; // why\nd * 2 + d", "let x = 3;\n// why\n(x + 1) * 2 + (x + 1)"),
+        ("", "let x = 3;\n// the sum\nlet d = x + 1;\nd", "let x = 3;\n// the sum\nx + 1"),
+        (SAY, "let d = say(1);\nlet r = 3;\nd + r", "let r = 3;\nsay(1) + r"),
+        (SAY, "let d = say(1);\nif d > 4 { 1 } else { 0 }", "if say(1) > 4 { 1 } else { 0 }"),
+        (SAY, "let d = say(3);\nfor i in [d, 2] { @dbg(i); }\n0", "for i in [say(3), 2] { @dbg(i); }\n0"),
+        # What it does is still done when nothing uses it.
+        (SAY, "let d = say(1);\n0", "say(1);\n0"),
+        ("", "let x = 4;\nlet d = x;\nx", "let x = 4;\nx"),
+        ("struct P { d: i32 }\n", "let d = 3;\nlet p = P { d };\np.d", "let p = P { d: 3 };\np.d"),
+        ("struct P { a: i32 }\n", "let d = P { a: 3 };\nif d.a == 3 { 1 } else { 0 }", "if (P { a: 3 }).a == 3 { 1 } else { 0 }"),
+        ("", "let b = 3;\nlet d = if b > 2 { 5 } else { 6 };\nd + 1", "let b = 3;\n(if b > 2 { 5 } else { 6 }) + 1"),
+        ("", "let x = 1; let d = x + 1; { let x = d; x }", "let x = 1; { let x = x + 1; x }"),
+        (GUARD, "let d = make(1);\nlet a = eat(d);\n@dbg(50);\na", "let a = eat(make(1));\n@dbg(50);\na"),
+        (GUARD, "let g = make(3);\nlet d = g;\n@dbg(1);\neat(d)", "let g = make(3);\n@dbg(1);\neat(g)"),
+        (STD_LIST, "let mut v = L.new();\nv.push(1);\nlet d = v.len();\n@dbg(v.get_or(0, 9));\nif d > 0 { @dbg(d); }\n0", "let mut v = L.new();\nv.push(1);\n@dbg(v.get_or(0, 9));\nif v.len() > 0 { @dbg(v.len()); }\n0"),
+        # A number is of the type that the code around it says.
+        ("", "let d: u64 = 2;\nlet e: u64 = 5 + d;\n@intCast(e)", "let e: u64 = 5 + 2;\n@intCast(e)"),
+        ("", "let d: u64 = 1;\nlet a = [1, 2];\na[d]", "let a = [1, 2];\na[1]"),
+    ]:
+        result, same = inline(before, wanted, head)
+        assert same and not result["behaviourMayChange"], result
+    twice = "let d = 2;\n{ let d = 3; @dbg(d); }\nd"
+    assert len(refused(twice, "ambiguous")["lines"]) == 2
+    inline(twice, "{ let d = 3; @dbg(d); }\n2", line=2)
+    inline(twice, "let d = 2;\n{ @dbg(3); }\nd", line=3)
+
+    # Dropped, or trapping, at another time.
+    result, same = inline("let d = make(1);\nlet a = peek(borrow d);\n@dbg(50);\na", "let a = peek(borrow make(1));\n@dbg(50);\na", GUARD)
+    assert not same and "dropped where it is used" in result["behaviour"][1], result
+    result, same = inline("let a = [1, 2];\nlet i: u64 = 5;\nlet d = a[i];\nif a[0] == 2 { d } else { 0 }", "let a = [1, 2];\nlet i: u64 = 5;\nif a[0] == 2 { a[i] } else { 0 }")
+    assert not same and "stops the program" in result["behaviour"][1], result
+
+    changed = refused("let mut x = 3;\nlet d = x + 1;\nx = 9;\nd + x", "order")
+    assert changed[0][:2] == [4, 5], changed
+    refused("let d = say(1);\nlet r = say(3);\nd + r", "order", SAY)
+    refused("let d = say(1);\nd + d", "used-again", SAY)
+    refused("let d = make(1);\npeek(borrow d) + peek(borrow d)", "used-again", GUARD)
+    refused("let d = say(1);\nif say(2) == 2 { d } else { 0 }", "not-always-evaluated", SAY)
+    refused("let d = say(1);\nlet mut i = 0;\nwhile i < 2 { i = i + d; }\ni", "evaluated-again", SAY)
+    refused("let mut i = 0;\nlet d = i + 4;\nwhile i < d { i = i + 1; }\ni", "order")
+    refused("let mut v = L.new();\nlet d = v.len();\nv.push(1);\n@intCast(d)", "order", STD_LIST)
+    # Through a pointer, through a `fn` parameter, past a return.
+    refused("let mut x = 1;\nlet p = checked { @raw_mut(x) };\nlet d = rd(p);\nwr(p, 5);\nd", "order", POINTED)
+    refused("let d = ap(say);\nlet r = say(3);\nd + r", "order", SAY + "fn f(n: i32) -> i32 { n }\nfn ap(f: fn(i32) -> i32) -> i32 { f(7) }\n")
+    refused("let d = twice(1);\nlet r = say(3);\nd + r", "order", SAY + "fn twice(n: i32) -> i32 { say(n) }\n")
+    # What is made and only lent is dropped there.
+    refused("let d = peek(borrow G { x: 1 });\n@dbg(3);\nd", "order", GUARD)
+    refused("let d = 5;\nlet p = checked { @raw(d) };\nchecked { @ptr_read(p) }", "not-supported")
+    refused("let d = say(1);\nlet c = 2;\nif c == 2 { return 0; }\nd", "not-always-evaluated", SAY)
+    refused("let d = G { x: 1 };\npeek(borrow d) + peek(borrow d)", "used-again", GUARD)
+    refused("let mut d = 1;\nd = 2;\nd", "assigned")
+    refused("let mut d = 1;\nnext(inout d)", "assigned", SAY)
+    detail = refused("let x = 1;\nlet d = x + 1;\n{ let x = 9; @dbg(x); d }", "capture")
+    assert detail[0][:2] == [4, 27], detail
+    refused("0", "not-found")
+    # A type would change: of the sum, of a variable, of what is printed.
+    for rest in ["let e = d + d;\n@intCast(e)", "let m = d;\nlet e = m + 100;\n@intCast(e)", "let mut x = 0;\nx = d;\n@dbg(x);\n0"]:
+        refused("let d: u8 = 200;\n" + rest, "type-change")
+
+    # Methods of a type that a function builds, and back again.
+    built = """fn Box(comptime T: type) -> type { struct { v: T, n: i32,
+    fn get(borrow self) -> i32 { let t = self.n * 2; t + self.n * 2 }
+    fn put(inout self, v: T) { let old = self.n; self.v = v; self.n = old + 1; }
+} }
+fn main() -> i32 { let mut b = Box(u8) { v: 1, n: 2 }; b.put(4); b.get() }
+"""
+    result, after = refactored(process, "extract-variable", built, {"in": "Box.get", "snippet": "self.n * 2", "name": "d", "all": True})
+    assert "{ let d = self.n * 2; let t = d; t + d }" in after and result["replaced"] == 2, after
+    _, after = refactored(process, "inline-variable", after, {"in": "Box.get", "name": "t"})
+    assert "{ let d = self.n * 2; d + d }" in after, after
+    _, after = refactored(process, "inline-variable", after, {"in": "Box.get", "name": "d"})
+    assert "{ self.n * 2 + self.n * 2 }" in after, after
+    result, _ = run_on_files(process, "inline-variable", built, {"in": "Box.put", "name": "old"})
+    refused_as(result, "order")
+    close(process)
+
+
 def extract_inline_round_trip_tests():
     """Extracting any one part and inlining it again leaves the program as it was."""
     process = server()
@@ -8453,6 +8663,8 @@ def main():
     id_reuse_tests()
     output_limit_test()
     impact_tests()
+    extract_variable_tests()
+    inline_variable_tests()
 
 
 if __name__ == "__main__":

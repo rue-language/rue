@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 mod bodies;
+mod effects;
 mod extract;
 mod fields;
 mod impact;
@@ -49,6 +50,7 @@ mod paths;
 mod program;
 mod selector;
 mod signature;
+mod variable;
 mod variants;
 mod visibility;
 mod writes;
@@ -64,6 +66,7 @@ pub(crate) use program::{
 };
 pub(crate) use selector::{SiteSelector, enclosing_items};
 pub(crate) use signature::change_signature_tool;
+pub(crate) use variable::{extract_variable_tool, inline_variable_tool};
 pub(crate) use variants::{add_variant_tool, remove_variant_tool};
 pub(crate) use visibility::set_visibility_tool;
 
@@ -115,7 +118,7 @@ pub(crate) struct FileInfo {
     /// whose location cannot be established are never editable.
     pub(crate) editable: bool,
     /// The module's logical path, as declarations name it.
-    logical: String,
+    pub(crate) logical: String,
     module: rue_compiler::SyntaxModuleView,
     line_starts: Vec<u32>,
 }

@@ -337,6 +337,38 @@ The tools are:
     commit is. `extract-function` does the same.
   - Calls in code that no root reaches are `unverified-sites`, as for
     `change-signature`.
+- `extract-variable {root, in, snippet, name}`: bind one expression of a
+  function, method or test with a `let` before its statement, and write the
+  name in its place. In a match arm without a block the arm gets one.
+  - **`all: true`** does so for each place that is written the same and has the
+    same value: nothing the expression reads may change in between. `left` lists
+    the others with the reason.
+  - **Effects** are looked up through calls, so `v.len()` is known to only read
+    `v`. Where the compiler does not say which method a call means, the call is
+    taken to do what any method of that name does.
+  - **Moving it first** is refused where it would show: `order` (the statement
+    does something before it that affects it, or the other way round),
+    `not-always-evaluated` (it is after `&&`, and could trap or do something),
+    `evaluated-again` (it is the condition of a loop that changes it).
+  - **The type** is written only where the expression does not say it, as for a
+    number that is not an `i32`. `type` gives one the tool cannot write.
+  - **Several places** with that text are `ambiguous`: give `line`, or `all`.
+- `inline-variable {root, in, name}`: put the value of a `let` where the
+  variable is used, and remove the `let`. Its comments stay.
+  - **Any number of uses** is fine for a value that only computes, while nothing
+    it reads changes before them (`order`). One that does something, moves what
+    it reads or has a destructor must be used once and always: `used-again`,
+    `evaluated-again` and `not-always-evaluated` say why not.
+  - **Refused** as well: a variable that gets another value or is lent `inout`
+    (`assigned`), and a value with a name that is a different local at the use
+    (`capture`).
+  - A value that nothing uses goes, or stays as a statement when it does
+    something.
+- Both compare the types of what is left in the function before and after the
+  edit. A number is of the type that the code around it says, so
+  `let d: u8 = 200; let e = d + d;` would become a sum of `i32`s: that is refused
+  as `type-change`. Both say in `behaviour` when a trap or a destructor would
+  come at another time.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
   `paths` and `exclude` choose files; `in` limits the matches to code inside
   some declarations, named as in `sites` above
@@ -859,8 +891,8 @@ whose process no longer runs and that are over a minute old.
 
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
-`extract-function`, `inline-function`, `find`, `rewrite`, `outline`, `show` and
-`edit` (ADR-0099) take the program's `root` and work on the module closure the
+`extract-function`, `inline-function`, `extract-variable`, `inline-variable`,
+`find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
