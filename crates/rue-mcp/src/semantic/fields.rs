@@ -17,13 +17,12 @@ use super::introduce::{
 };
 use super::list_text::{Element, List};
 use super::owned::{Owned, is_linear};
-use super::selector::{SiteSelector, enclosing_items};
 use super::*;
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
 use rue_lexer::TokenKind;
 
 /// Rows listed for each kind of site before the rest are counted.
-const SHOWN_SITES: usize = 20;
+pub(super) const SHOWN_SITES: usize = 20;
 
 // --- Names written in a program ------------------------------------------------
 
@@ -34,7 +33,7 @@ pub(super) struct Items<'a> {
 }
 
 impl<'a> Items<'a> {
-    fn new(analysis: &'a Analysis) -> Self {
+    pub(super) fn new(analysis: &'a Analysis) -> Self {
         let by_name = analysis
             .resolved
             .declarations
@@ -56,7 +55,7 @@ impl<'a> Items<'a> {
         Self { analysis, by_name }
     }
 
-    fn get(&self, module: &str, name: &str) -> Option<&'a ResolvedDeclaration> {
+    pub(super) fn get(&self, module: &str, name: &str) -> Option<&'a ResolvedDeclaration> {
         self.by_name.get(&(module, name)).copied()
     }
 
@@ -76,7 +75,10 @@ impl<'a> Items<'a> {
     }
 
     /// The struct `declaration` is, or is another name for.
-    fn structure(&self, declaration: &'a ResolvedDeclaration) -> Option<&'a ResolvedDefinitionId> {
+    pub(super) fn structure(
+        &self,
+        declaration: &'a ResolvedDeclaration,
+    ) -> Option<&'a ResolvedDefinitionId> {
         if declaration.id.kind == "struct" {
             return Some(&declaration.id);
         }
@@ -153,7 +155,7 @@ impl<'a> Items<'a> {
 }
 
 /// A node's text without the whitespace and comments before it.
-fn code<'t>(node: SyntaxNode<'t>) -> &'t str {
+pub(super) fn code<'t>(node: SyntaxNode<'t>) -> &'t str {
     let (text, range) = (node.text(), node.text_range());
     &text[text.len() - range.len()..]
 }
@@ -246,7 +248,7 @@ impl<'a> Place<'a> {
     }
 }
 
-fn label(info: &FileInfo, node: SyntaxNode<'_>) -> String {
+pub(super) fn label(info: &FileInfo, node: SyntaxNode<'_>) -> String {
     let (line, _) = info.line_col(node.text_range().start);
     match enclosing_items(node).pop() {
         Some(item) => format!("{}:{line} {item}", info.path),
@@ -848,13 +850,13 @@ impl<'a> Structure<'a> {
 }
 
 /// `1 site`, `2 sites`.
-fn counted(count: usize, what: &str) -> String {
+pub(super) fn counted(count: usize, what: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {what}{plural}")
 }
 
 /// Labels as a result shows them: the count, the first ones, how many more.
-fn listed(rows: Vec<String>) -> Value {
+pub(super) fn listed(rows: Vec<String>) -> Value {
     let count = rows.len();
     let mut value = json!({
         "count": count,
@@ -869,8 +871,8 @@ fn listed(rows: Vec<String>) -> Value {
 // --- Values ------------------------------------------------------------------------
 
 /// A Rue expression given as an argument, parsed on its own.
-struct Written {
-    text: String,
+pub(super) struct Written {
+    pub(super) text: String,
     snippet: Snippet,
 }
 
@@ -878,7 +880,7 @@ struct Written {
 const EXPRESSION_PREFIX: &str = "const value = ";
 
 impl Written {
-    fn parse(what: &str, text: &str) -> Result<Self, Refusal> {
+    pub(super) fn parse(what: &str, text: &str) -> Result<Self, Refusal> {
         let text = text.trim();
         let bad = || {
             Refusal::new(
@@ -908,14 +910,14 @@ impl Written {
         }
     }
 
-    fn node(&self) -> Option<SyntaxNode<'_>> {
+    pub(super) fn node(&self) -> Option<SyntaxNode<'_>> {
         child_nodes(child_nodes(self.snippet.tree().root()).next()?).last()
     }
 
     /// Each name the expression takes from around it, with its offset and
     /// whether a `.` follows: not a member after a `.`, a field's label, an
     /// intrinsic or a name it binds itself.
-    fn free_names(&self) -> Vec<(usize, &str, bool)> {
+    pub(super) fn free_names(&self) -> Vec<(usize, &str, bool)> {
         let Some(node) = self.node() else {
             return Vec::new();
         };
@@ -954,10 +956,66 @@ impl Written {
     }
 }
 
+/// One Rue type given as an argument, parsed on its own.
+pub(super) fn parse_type(what: &str, text: &str) -> Result<Snippet, Refusal> {
+    parse_snippet(&format!("struct S {{ f: {text} }}"), false)
+        .ok()
+        .filter(|holder| type_in(holder).is_some_and(|written| code(written) == text))
+        .ok_or_else(|| {
+            Refusal::new(
+                "bad-arguments",
+                format!("{what} must be one Rue type, not `{text}`"),
+            )
+        })
+}
+
+/// The type [`parse_type`] parsed.
+pub(super) fn type_in(holder: &Snippet) -> Option<SyntaxNode<'_>> {
+    let item = child_nodes(holder.tree().root()).next()?;
+    let mut members = child_nodes(item);
+    let only = members.next()?;
+    if members.next().is_some() {
+        return None;
+    }
+    child_nodes(only).find(|child| child.kind() == SyntaxKind::Type)
+}
+
+/// The values a `sites: [{in, value}]` argument gives, called `what`.
+pub(super) fn parse_sites(
+    what: &str,
+    sites: Option<&Value>,
+) -> Result<Vec<(SiteSelector, Written)>, Refusal> {
+    sites
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, entry)| {
+            let text = |key: &str| {
+                entry.get(key).and_then(Value::as_str).ok_or_else(|| {
+                    Refusal::new(
+                        "bad-arguments",
+                        format!("{what}[{index}].{key} must be a string"),
+                    )
+                })
+            };
+            Ok((
+                SiteSelector::parse(text("in")?)?,
+                Written::parse(&format!("{what}[{index}].value"), text("value")?)?,
+            ))
+        })
+        .collect()
+}
+
 /// Whether evaluating `node`, written in `module`, only produces a value: no
 /// call but of a function that returns a literal, and nothing that can panic
 /// or have an effect. `places` also allows reading a variable or its fields.
-fn only_a_value(items: &Items<'_>, module: &str, node: SyntaxNode<'_>, places: bool) -> bool {
+pub(super) fn only_a_value(
+    items: &Items<'_>,
+    module: &str,
+    node: SyntaxNode<'_>,
+    places: bool,
+) -> bool {
     descendants(node).into_iter().all(|node| match node.kind() {
         SyntaxKind::Literal
         | SyntaxKind::Paren
@@ -975,7 +1033,7 @@ fn only_a_value(items: &Items<'_>, module: &str, node: SyntaxNode<'_>, places: b
 }
 
 /// The dotted names an expression is, when it is nothing else.
-fn path_of<'t>(node: SyntaxNode<'t>) -> Option<Vec<&'t str>> {
+pub(super) fn path_of<'t>(node: SyntaxNode<'t>) -> Option<Vec<&'t str>> {
     node.tokens()
         .filter(|token| token.kind() != TokenKind::Dot)
         .map(|token| is_ident(&token).then(|| token.text()))
@@ -1029,7 +1087,7 @@ enum Source {
     Carried,
 }
 
-fn policy_argument(arguments: &Map<String, Value>) -> Result<&str, Refusal> {
+pub(super) fn policy_argument(arguments: &Map<String, Value>) -> Result<&str, Refusal> {
     match arguments.get("unverified") {
         None => Ok("refuse"),
         Some(value) => value
@@ -1079,65 +1137,82 @@ fn is_copy(node: SyntaxNode<'_>) -> bool {
         .any(|directive| code(directive).trim_start_matches('@').trim() == "copy")
 }
 
-/// A default as each file writes it. The default is written as in the
-/// struct's own module; elsewhere, a name of that module is reached through
-/// the file's import of it.
-struct Default<'d> {
-    written: &'d Written,
+/// The module a default is written in: the struct's, or the function's.
+#[derive(Clone, Copy)]
+pub(super) struct Home<'a> {
+    pub(super) items: &'a Items<'a>,
+    pub(super) info: &'a FileInfo,
+    /// Whether a name the module does not declare is the caller's to give
+    /// meaning to, rather than a mistake.
+    pub(super) open: bool,
+}
+
+/// A default as each file writes it. The default is written as in its home
+/// module; elsewhere, a name of that module is reached through the file's
+/// import of it.
+pub(super) struct Default {
+    pub(super) written: Written,
     /// The text for each file, with where its names are, or why a name does
     /// not reach.
     by_file: HashMap<u32, Result<Localised, String>>,
 }
 
 #[derive(Clone)]
-struct Localised {
-    text: String,
-    /// Each name of the struct's module in `text`, and what it must mean.
-    names: Vec<(usize, usize, ResolvedDefinitionId)>,
+pub(super) struct Localised {
+    pub(super) text: String,
+    /// Each name of the home module in `text`, and what it must mean.
+    pub(super) names: Vec<(usize, usize, ResolvedDefinitionId)>,
     /// Names at the front of a path, which no local may hide.
-    heads: Vec<String>,
+    pub(super) heads: Vec<String>,
+    /// Names the home module does not declare.
+    pub(super) foreign: Vec<String>,
 }
 
-impl<'d> Default<'d> {
-    fn new(written: &'d Written) -> Self {
+impl Default {
+    pub(super) fn new(written: Written) -> Self {
         Self {
             written,
             by_file: HashMap::new(),
         }
     }
 
-    fn localise(&self, structure: &Structure<'_>, info: &FileInfo) -> Result<Localised, String> {
-        let home = &structure.info.logical;
+    fn localise(&self, home: Home<'_>, info: &FileInfo) -> Result<Localised, String> {
         let mut text = String::new();
         let mut cursor = 0;
         let mut names = Vec::new();
         let mut heads = Vec::new();
+        let mut foreign = Vec::new();
         for (offset, name, _) in self.written.free_names() {
             text.push_str(&self.written.text[cursor..offset]);
             cursor = offset + name.len();
-            let there = structure.items.get(home, name);
-            let here = structure.items.get(&info.logical, name);
+            let there = home.items.get(&home.info.logical, name);
+            let here = home.items.get(&info.logical, name);
             let prefix = match (there, here) {
-                _ if info.file == structure.info.file => None,
-                (Some(there), Some(here)) if structure.items.same_meaning(there, here) => None,
+                (None, _) if home.open => {
+                    foreign.push(name.to_owned());
+                    text.push_str(name);
+                    continue;
+                }
+                _ if info.file == home.info.file => None,
+                (Some(there), Some(here)) if home.items.same_meaning(there, here) => None,
                 (Some(there), _) => {
                     let binding =
-                        import_binding(structure.analysis, info.file, &structure.info.physical)
+                        import_binding(home.items.analysis, info.file, &home.info.physical)
                             .ok_or_else(|| {
                                 format!(
                                     "`{name}` is declared in {}, which this file does not import",
-                                    structure.info.path
+                                    home.info.path
                                 )
                             })?;
                     if !there.is_public {
-                        return Err(format!("`{name}` is private to {}", structure.info.path));
+                        return Err(format!("`{name}` is private to {}", home.info.path));
                     }
                     Some(binding)
                 }
                 (None, Some(_)) => {
                     return Err(format!(
                         "`{name}` is declared in this file, not in {}",
-                        structure.info.path
+                        home.info.path
                     ));
                 }
                 (None, None) => None,
@@ -1153,19 +1228,30 @@ impl<'d> Default<'d> {
             text.push_str(name);
         }
         text.push_str(&self.written.text[cursor..]);
-        Ok(Localised { text, names, heads })
+        Ok(Localised {
+            text,
+            names,
+            heads,
+            foreign,
+        })
     }
 
-    fn at(&mut self, structure: &Structure<'_>, place: &Place<'_>) -> Result<Localised, String> {
-        if !self.by_file.contains_key(&place.info.file) {
-            let localised = self.localise(structure, place.info);
-            self.by_file.insert(place.info.file, localised);
+    /// The default as it is written at `offset` of `info`.
+    pub(super) fn at(
+        &mut self,
+        home: Home<'_>,
+        info: &FileInfo,
+        offset: u32,
+    ) -> Result<Localised, String> {
+        if !self.by_file.contains_key(&info.file) {
+            let localised = self.localise(home, info);
+            self.by_file.insert(info.file, localised);
         }
-        let localised = self.by_file[&place.info.file].clone()?;
-        let tree = place.info.tree().ok_or("no syntax tree")?;
+        let localised = self.by_file[&info.file].clone()?;
+        let tree = info.tree().ok_or("no syntax tree")?;
         for head in &localised.heads {
-            if let Some((start, _)) = shadowing_binding(tree, place.start(), head) {
-                let (line, _) = place.info.line_col(start);
+            if let Some((start, _)) = shadowing_binding(tree, offset, head) {
+                let (line, _) = info.line_col(start);
                 return Err(format!(
                     "`{head}` is the local declared on line {line} here"
                 ));
@@ -1176,17 +1262,19 @@ impl<'d> Default<'d> {
 }
 
 impl Localised {
-    fn verbatim(text: &str) -> Self {
+    /// A value written as it is at its site.
+    pub(super) fn verbatim(text: &str) -> Self {
         Self {
             text: text.to_owned(),
             names: Vec::new(),
             heads: Vec::new(),
+            foreign: Vec::new(),
         }
     }
 
     /// With its lines after the first indented as `offset`'s in `text`, and
     /// ended as they are there.
-    fn laid_out(mut self, text: &str, offset: u32) -> Self {
+    pub(super) fn laid_out(mut self, text: &str, offset: u32) -> Self {
         let end = format!("{}{}", line_ending(text, offset), line_indent(text, offset));
         let mut at = 0;
         while let Some(found) = self.text[at..].find('\n') {
@@ -1204,14 +1292,14 @@ impl Localised {
     }
 }
 
-/// A default written as it is from outside the struct's module,
-/// `model.NONE()`, without the import's name.
-fn without_own_module(structure: &Structure<'_>, written: Written) -> Result<Written, Refusal> {
-    let home = &structure.info.logical;
+/// A default written as it is from outside its home module, `model.NONE()`,
+/// without the import's name.
+pub(super) fn without_own_module(home: Home<'_>, written: Written) -> Result<Written, Refusal> {
+    let module = &home.info.logical;
     let own = |name: &str| {
-        structure.items.get(home, name).is_none()
-            && structure.items.by_name.iter().any(|((_, known), item)| {
-                *known == name && item.imports.as_deref() == Some(home.as_str())
+        home.items.get(module, name).is_none()
+            && home.items.by_name.iter().any(|((_, known), item)| {
+                *known == name && item.imports.as_deref() == Some(module.as_str())
             })
     };
     let mut text = String::new();
@@ -1232,7 +1320,7 @@ fn without_own_module(structure: &Structure<'_>, written: Written) -> Result<Wri
 }
 
 /// Diagnostics an outcome or a refused commit reports.
-fn diagnostics_of(outcome: &Result<Vec<(&'static str, Value)>, Refusal>) -> Vec<String> {
+pub(super) fn diagnostics_of(outcome: &Result<Vec<(&'static str, Value)>, Refusal>) -> Vec<String> {
     let value = match outcome {
         Ok(outcome) => outcome
             .iter()
@@ -1271,44 +1359,10 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         ));
     }
     let default = Written::parse("default", string_arg(arguments, "default")?)?;
-    let holder = parse_snippet(&format!("struct S {{ f: {field_type} }}"), false).ok();
-    let written_type = holder
-        .as_ref()
-        .and_then(|holder| {
-            let item = child_nodes(holder.tree().root()).next()?;
-            let mut members = child_nodes(item);
-            let only = members.next()?;
-            members.next().is_none().then_some(only)
-        })
-        .and_then(|field| child_nodes(field).find(|child| child.kind() == SyntaxKind::Type))
-        .filter(|written| code(*written) == field_type)
-        .ok_or_else(|| {
-            Refusal::new(
-                "bad-arguments",
-                format!("fieldType must be one Rue type, not `{field_type}`"),
-            )
-        })?;
-    let selected = arguments
-        .get("sites")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(index, entry)| {
-            let text = |key: &str| {
-                entry.get(key).and_then(Value::as_str).ok_or_else(|| {
-                    Refusal::new(
-                        "bad-arguments",
-                        format!("sites[{index}].{key} must be a string"),
-                    )
-                })
-            };
-            Ok((
-                SiteSelector::parse(text("in")?)?,
-                Written::parse(&format!("sites[{index}].value"), text("value")?)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, Refusal>>()?;
+    let holder = parse_type("fieldType", field_type)?;
+    let written_type = type_in(&holder)
+        .ok_or_else(|| Refusal::new("bad-arguments", "fieldType must be one Rue type"))?;
+    let selected = parse_sites("sites", arguments.get("sites"))?;
 
     with_program(root, |program, analysis, timing| {
         let structure = Structure::find(analysis, type_name)?;
@@ -1320,7 +1374,12 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             ));
         }
         let at = declared_position(arguments, &structure)?;
-        let default = without_own_module(&structure, default)?;
+        let home = Home {
+            items: &structure.items,
+            info: structure.info,
+            open: false,
+        };
+        let mut localised = Default::new(without_own_module(home, default)?);
         let (places, left) = structure.choose(policy)?;
         let exact = exact_sites(analysis);
 
@@ -1332,7 +1391,6 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             .or_default()
             .extend(declared.insert(at, &format!("{field}: {field_type}")));
 
-        let mut localised = Default::new(&default);
         let mut decisions = Vec::new();
         let mut probes = Vec::new();
         let mut review = Vec::new();
@@ -1398,14 +1456,14 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     }
                     (Localised::verbatim(&value.text), Source::Selected)
                 }
-                (None, Some((base, _))) if carry => {
-                    let value = Localised::verbatim(&format!("{base}.{field}"));
-                    (value, Source::Carried)
-                }
-                _ => match localised.at(&structure, place) {
-                    Ok(localised) => {
-                        values.insert(default.text.clone());
-                        (localised, Source::Default)
+                (None, Some((base, _))) if carry => (
+                    Localised::verbatim(&format!("{base}.{field}")),
+                    Source::Carried,
+                ),
+                _ => match localised.at(home, place.info, place.start()) {
+                    Ok(value) => {
+                        values.insert(localised.written.text.clone());
+                        (value, Source::Default)
                     }
                     Err(reason) => {
                         decisions.push(decide(reason));
@@ -1474,6 +1532,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             )
             .with(json!({"literals": listed(known)})));
         }
+        let default = &localised.written;
         if !decisions.is_empty() {
             let count = decisions.len();
             decisions.truncate(SHOWN_SITES);
@@ -1613,7 +1672,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
     })
 }
 
-fn file_changes(
+pub(super) fn file_changes(
     analysis: &Analysis,
     edits: BTreeMap<u32, Vec<TextEdit>>,
 ) -> Vec<crate::edits::FileChange> {

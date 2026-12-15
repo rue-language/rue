@@ -9,7 +9,7 @@ use super::db::{glob, module_selects};
 use super::*;
 
 /// One `in` selector.
-pub(super) struct SiteSelector {
+pub(crate) struct SiteSelector {
     written: String,
     /// The module part, as a path ending or a glob over as many trailing
     /// components as it has.
@@ -20,7 +20,7 @@ pub(super) struct SiteSelector {
 }
 
 impl SiteSelector {
-    pub(super) fn parse(written: &str) -> Result<Self, Refusal> {
+    pub(crate) fn parse(written: &str) -> Result<Self, Refusal> {
         let written = written.trim();
         let (module, item) = match written.rsplit_once(".rue::") {
             Some((module, item)) => (Some(format!("{module}.rue")), Some(item)),
@@ -42,14 +42,38 @@ impl SiteSelector {
         })
     }
 
-    pub(super) fn written(&self) -> &str {
+    pub(crate) fn written(&self) -> &str {
         &self.written
+    }
+
+    /// Whether an editable file of the program holds something it names.
+    pub(crate) fn names_something(&self, analysis: &Analysis) -> bool {
+        analysis
+            .files
+            .iter()
+            .filter(|info| info.editable)
+            .any(|info| match &self.item {
+                None => self.selects(info, &[]),
+                Some(_) => info.tree().is_some_and(|tree| {
+                    super::introduce::descendants(tree.root())
+                        .into_iter()
+                        .any(|node| {
+                            declared_name(node).is_some()
+                                && self.selects(info, &enclosing_items(node))
+                        })
+                }),
+            })
+    }
+
+    /// Whether it names modules and no declaration in them.
+    pub(crate) fn whole_module(&self) -> bool {
+        self.item.is_none()
     }
 
     /// Whether a site in `info` written inside `items` (outermost first, as
     /// [`enclosing_items`] gives them) is selected. Naming a type selects the
     /// sites in its methods.
-    pub(super) fn selects(&self, info: &FileInfo, items: &[String]) -> bool {
+    pub(crate) fn selects(&self, info: &FileInfo, items: &[String]) -> bool {
         let module = self.module.as_deref().is_none_or(|module| {
             [info.path.as_str(), info.logical.as_str()]
                 .iter()
@@ -68,31 +92,35 @@ impl SiteSelector {
 /// The declarations `node` is written inside, outermost first, each with the
 /// names of those around it: `Vehicle`, `Vehicle.new`. A test goes by `test`
 /// and its name, which is free text and may be a function's too.
-pub(super) fn enclosing_items(node: SyntaxNode<'_>) -> Vec<String> {
+pub(crate) fn enclosing_items(node: SyntaxNode<'_>) -> Vec<String> {
     let mut names = Vec::new();
     let mut current = Some(node);
     while let Some(node) = current {
-        let name = match node.kind() {
-            SyntaxKind::Function
-            | SyntaxKind::Method
-            | SyntaxKind::Struct
-            | SyntaxKind::Enum
-            | SyntaxKind::DropFn
-            | SyntaxKind::Const => direct_tokens(node)
-                .find(is_ident)
-                .map(|token| token.text().to_owned()),
-            SyntaxKind::Test => direct_tokens(node)
-                .find(|token| token.text().starts_with('"'))
-                .map(|token| format!("test {}", token.text().trim_matches('"'))),
-            _ => None,
-        };
-        names.extend(name);
+        names.extend(declared_name(node));
         current = node.parent();
     }
     names.reverse();
     (1..=names.len())
         .map(|count| names[..count].join("."))
         .collect()
+}
+
+/// The name of the declaration `node` is, when it is one.
+fn declared_name(node: SyntaxNode<'_>) -> Option<String> {
+    match node.kind() {
+        SyntaxKind::Function
+        | SyntaxKind::Method
+        | SyntaxKind::Struct
+        | SyntaxKind::Enum
+        | SyntaxKind::DropFn
+        | SyntaxKind::Const => direct_tokens(node)
+            .find(is_ident)
+            .map(|token| token.text().to_owned()),
+        SyntaxKind::Test => direct_tokens(node)
+            .find(|token| token.text().starts_with('"'))
+            .map(|token| format!("test {}", token.text().trim_matches('"'))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

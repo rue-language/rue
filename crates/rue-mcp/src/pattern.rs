@@ -6,7 +6,9 @@
 //! syntax node (or one token), and a hole named twice must capture the same
 //! token sequence both times. Whitespace and comments between tokens are ignored.
 
-use crate::semantic::{Refusal, TextEdit, ToolResult, string_arg, with_program};
+use crate::semantic::{
+    Refusal, SiteSelector, TextEdit, ToolResult, enclosing_items, string_arg, with_program,
+};
 use rue_parser::syntax::{SyntaxNode, SyntaxTree};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -761,6 +763,62 @@ fn path_selected(info: &crate::semantic::FileInfo, arguments: &Map<String, Value
     included && !excluded
 }
 
+/// The `in` argument: one handle or glob, or a list of them.
+fn scopes(arguments: &Map<String, Value>) -> Result<Vec<SiteSelector>, Refusal> {
+    let bad = || {
+        Refusal::new(
+            "bad-arguments",
+            "in must be a handle or a glob over handles, or a list of them",
+        )
+    };
+    match arguments.get("in") {
+        None => Ok(Vec::new()),
+        Some(Value::String(written)) => Ok(vec![SiteSelector::parse(written)?]),
+        Some(Value::Array(list)) if !list.is_empty() => list
+            .iter()
+            .map(|written| SiteSelector::parse(written.as_str().ok_or_else(bad)?))
+            .collect(),
+        Some(_) => Err(bad()),
+    }
+}
+
+/// Keep the matches written inside what one of `scopes` names. A scope that
+/// names nothing in the program is a mistake, not an empty filter.
+fn keep_in_scope(
+    analysis: &crate::semantic::Analysis,
+    scopes: &[SiteSelector],
+    matches: &mut Vec<Match>,
+) -> Result<(), Refusal> {
+    let mut used = vec![false; scopes.len()];
+    matches.retain(|m| {
+        let Some(info) = analysis.file(m.file) else {
+            return false;
+        };
+        let items = info
+            .tree()
+            .and_then(|tree| tree.covering_node(m.start..m.end))
+            .map(enclosing_items)
+            .unwrap_or_default();
+        let mut inside = false;
+        for (index, scope) in scopes.iter().enumerate() {
+            if scope.selects(info, &items) {
+                used[index] = true;
+                inside = true;
+            }
+        }
+        inside
+    });
+    for (scope, _) in scopes.iter().zip(&used).filter(|(_, used)| !**used) {
+        if !scope.names_something(analysis) {
+            return Err(Refusal::new(
+                "no-such-scope",
+                format!("in: nothing in the program is called `{}`", scope.written()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn short(text: &str) -> String {
     let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if squashed.chars().count() > 60 {
@@ -773,6 +831,7 @@ fn short(text: &str) -> String {
 fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let rules = parse_rules(arguments, rewrite)?;
+    let scopes = scopes(arguments)?;
     let limit = arguments
         .get("limit")
         .and_then(Value::as_u64)
@@ -832,6 +891,9 @@ fn run(arguments: &Map<String, Value>, rewrite: bool) -> ToolResult {
             }
             let Some(tree) = info.tree() else { continue };
             find_matches(&rules, info.file, tree, info.text(), &mut matches);
+        }
+        if !scopes.is_empty() {
+            keep_in_scope(analysis, &scopes, &mut matches)?;
         }
         let nesting = nest(&mut matches);
         let mut per_rule = vec![0usize; rules.len()];

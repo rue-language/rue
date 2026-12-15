@@ -87,6 +87,11 @@ impl<'a> Owned<'a> {
                 return;
             }
             TokenKind::Ident(_) => {}
+            // The type around a method.
+            TokenKind::SelfType => {
+                self.opaque.insert(spelled(written));
+                return;
+            }
             // A type with a name of its own: `i32`, `bool`, `type`; `()`, `!`.
             _ if written.len() == 1 || *kind == TokenKind::LParen => return,
             _ => {
@@ -129,11 +134,12 @@ impl<'a> Owned<'a> {
         match items.path(module, &path) {
             Some((declaration, [])) => self.add_named(items, declaration, written),
             // A name no module declares is the compiler's own: `StrBuf`,
-            // which std declares, or `Str(8)`, which has no destructor.
-            None if path.len() == 1 => {
-                if let Some(declaration) = items.std_type(text) {
-                    self.add_type(items, declaration);
-                }
+            // which std declares, or one that has no destructor. Any other is
+            // a type parameter.
+            None if path.len() == 1 && matches!(*text, "Str" | "Arch" | "Os") => {}
+            None if path.len() == 1 && items.std_type(text).is_some() => {
+                let declaration = items.std_type(text).expect("found above");
+                self.add_type(items, declaration);
             }
             _ => {
                 self.opaque.insert(spelled(written));

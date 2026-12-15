@@ -160,7 +160,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8760
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9100
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -1688,12 +1688,14 @@ fn main() -> i32 {
 def change_signature_behaviour_tests(process, directory):
     """change-signature says what runs differently at its call sites."""
     root = write_program(directory, "default-scope", {"main.rue": DEFAULT_SCOPE_SOURCE}) / "main.rue"
-    # The default resolves per call site: c1's local, c2's constant.
-    result = program_call(process, "default-per-site", "change-signature", {
-        "root": str(root), "changes": [{"name": "f", "params": ["a", {"name": "x", "type": "i32", "default": "limit"}]}],
-    })
-    notes = result["behaviour"]
-    assert len(notes) == 1 and "evaluated there" in notes[0] and "1 resolve its names to a different declaration" in notes[0], result
+    # A default is written as in the function's own module: where c1's local
+    # hides the constant it names, the call needs an argument of its own.
+    limit = {"name": "f", "params": ["a", {"name": "x", "type": "i32", "default": "limit"}]}
+    result = program_call(process, "default-hidden", "change-signature", {"root": str(root), "changes": [limit]})
+    assert result["refused"] == "needs-decision" and "`limit` is the local" in result["detail"]["sites"][0]["reason"], result
+    limit["params"][1]["sites"] = [{"in": "c1", "value": "limit"}]
+    result = program_call(process, "default-per-site", "change-signature", {"root": str(root), "changes": [limit]})
+    assert "refused" not in result and result["calls"] == 2 and "behaviour" not in result, result
     # A literal default needs no note.
     result = program_call(process, "default-literal", "change-signature", {
         "root": str(root), "changes": [{"name": "f", "params": ["a", {"name": "x", "type": "i32", "default": "0"}]}],
@@ -2892,7 +2894,7 @@ def agent_surface_tests():
     listed = {tool["name"]: tool["inputSchema"] for tool in receive_id(process, "hints")["result"]["tools"]}
     assert "E.Variant" in listed["rename"]["properties"]["name"]["description"], listed["rename"]
     change = listed["change-signature"]["properties"]["changes"]["items"]["properties"]
-    assert change["name"]["description"] == "f, T.method or file.rue::f", change
+    assert change["name"]["description"] == "f, T.method, file.rue::f, a glob *_x.rue::f, or a list", change
     assert "{name, type, default}" in change["params"]["description"]
     assert change["params"]["items"]["anyOf"][1]["required"] == ["name", "type", "default"], change
     listed_schema_tests(process)
@@ -3185,6 +3187,344 @@ def run_on_files(process, tool, files, arguments, commit=True):
             assert result["committed"] is True and result["checked"] == "full", result
             assert result["newDiagnostics"] == [], result
         return result, after if len(files) > 1 else after["main.rue"]
+
+
+SIGNATURE_MAIN = """const a = @import("sys_a.rue");
+const b = @import("sys_b.rue");
+const model = @import("model.rue");
+const other = @import("other.rue");
+const short = a.evaluate;
+
+fn unreached(w: i32) -> i32 {
+    short(w) + a.evaluate(w)
+}
+
+fn run(w: i32) -> i32 {
+    let limit: i32 = 7;
+    short(w) + b.evaluate(a.evaluate(w)) + other.evaluate(w) + limit
+}
+
+test "the first system" {
+    let seven: i32 = 7;
+    @assert(a.evaluate(1) + seven == 12);
+}
+
+fn main() -> i32 {
+    run(1)
+}
+"""
+SIGNATURE_A = """const model = @import("model.rue");
+
+pub fn evaluate(w: i32) -> i32 {
+    w + 4
+}
+
+fn render() -> i32 {
+    evaluate(2)
+}
+"""
+SIGNATURE_OTHER = """pub fn evaluate(w: i32) -> i32 {
+    w
+}
+
+fn local() -> i32 {
+    evaluate(1)
+}
+"""
+SIGNATURE_PROGRAM = {
+    "main.rue": SIGNATURE_MAIN,
+    "sys_a.rue": SIGNATURE_A,
+    "sys_b.rue": SIGNATURE_A.replace("w + 4", "w * 3"),
+    "other.rue": SIGNATURE_OTHER,
+    "model.rue": "pub struct Settings { limit: i32 }\n\npub fn defaults() -> Settings { Settings { limit: 16 } }\n\npub const LIMIT: i32 = 16;\n\nconst HIDDEN: i32 = 1;\n\npub fn hidden(w: i32) -> i32 { w + HIDDEN }\n",
+}
+
+
+def signature_tests():
+    """change-signature over many functions, with arguments chosen call by call."""
+    process = server()
+
+    def change(files, *changes, commit=True, **extra):
+        return run_on_files(process, "change-signature", files, dict({"changes": list(changes)}, **extra), commit)
+
+    def one(files, name, params, commit=True, remove=None, **extra):
+        entry = {"name": name, "params": params}
+        if remove:
+            entry["remove"] = remove
+        return change(files, entry, commit=commit, **extra)
+
+    def refused(outcome, reason):
+        result = outcome[0]
+        assert result.get("refused") == reason, result
+        detail = result.get("detail") or {}
+        return dict(detail if isinstance(detail, dict) else {"at": detail}, message=result["message"])
+
+    def added(default="0", name="x", type_name="i32", **extra):
+        return dict({"name": name, "type": type_name, "default": default}, **extra)
+
+    program = SIGNATURE_PROGRAM
+    settings = added("model.defaults()", "settings", "model.Settings", mode="borrow")
+    # Calls in code no root reaches, found by the written path, an alias
+    # included; a function of the same name elsewhere is not one.
+    glob = {"name": "sys_*.rue::evaluate", "params": ["w", settings]}
+    detail = refused(change(program, glob), "unverified-sites")
+    assert detail["count"] == 4 and detail["calls"] == 4 and "these 2 functions" in detail["message"], detail
+    assert {path.rsplit("/")[-1]: [row[0] for row in rows] for path, rows in detail["sites"].items()} == {
+        "main.rue": [8, 8], "sys_a.rue": [8], "sys_b.rue": [8]}, detail
+    assert [row[-1] for rows in detail["sites"].values() for row in rows] == ["unanalysed"] * 4, detail
+
+    # Both functions and every call, nested ones and the alias's included,
+    # from one call with one check.
+    result, after = change(program, glob, unverified="include")
+    assert result["functions"] == 2 and result["calls"] == 8 and result["includedUnverified"] == 4, result
+    assert result["matched"] == [{"name": "sys_*.rue::evaluate", "functions": 2}], result
+    assert result["changed"] == [{"name": "sys_a.rue::evaluate", "calls": 6}, {"name": "sys_b.rue::evaluate", "calls": 2}], result
+    assert any("evaluated at each call it is passed at (8)" in note for note in result["behaviour"]), result
+    assert any(note.startswith("4 calls changed in code the compiler did not resolve") for note in result["behaviour"]), result
+    passed = "borrow model.defaults()"
+    main = after["main.rue"]
+    assert f"short(w, {passed}) + a.evaluate(w, {passed})\n" in main, main
+    assert f"short(w, {passed}) + b.evaluate(a.evaluate(w, {passed}), {passed}) + other.evaluate(w) + limit" in main, main
+    assert "pub fn evaluate(w: i32, borrow settings: model.Settings) -> i32 {" in after["sys_b.rue"], after
+    assert f"    evaluate(2, {passed})" in after["sys_a.rue"] and after["other.rue"] == program["other.rue"], after
+    # A list of names means the same.
+    listed = {"name": ["sys_a.rue::evaluate", "sys_b.rue::evaluate", "sys_*.rue::evaluate"], "params": ["w", settings]}
+    assert change(program, listed, unverified="include")[1] == after
+    # skip leaves the calls the compiler did not resolve, and says where.
+    result, after = change(program, glob, unverified="skip")
+    assert result["calls"] == 4 and result["possiblyAffected"]["count"] == 4 and "includedUnverified" not in result, result
+    assert any(row.endswith(":8 unreached") for row in result["possiblyAffected"]["sites"]), result
+    assert "    short(w) + a.evaluate(w)\n" in after["main.rue"] and "    evaluate(2)\n" in after["sys_a.rue"], after
+    assert "possiblyAffected" not in change(program, glob, unverified="include")[0]
+
+    # Names that match nothing, or nothing that can change.
+    assert "`nope_*.rue::evaluate`" in refused(one(program, "nope_*.rue::evaluate", ["w"]), "no-such-function")["message"]
+    refused(one(program, "sys_*.rue", ["w"]), "bad-arguments")
+    refused(one(program, "model.rue::Settings", ["w"]), "not-a-function")
+    refused(one(program, "model.rue::Set*", ["w"]), "no-such-function")
+    detail = refused(one(program, "*.rue::*", ["w"], unverified="include"), "unknown-parameter")
+    assert detail["parameters"] == [], detail
+    twice = refused(change(program, glob, {"name": "sys_a.rue::evaluate", "params": ["w"]}), "duplicate-change")
+    assert "changes[0] and changes[1]" in twice["message"], twice
+    refused(one(program, "sys_a.rue::evaluate", ["w", "w"]), "duplicate-parameter")
+    refused(one(program, "sys_a.rue::evaluate", ["w", added(name="w")]), "duplicate-parameter")
+    refused(one(program, "sys_a.rue::evaluate", ["w"], remove=["w"]), "bad-arguments")
+    refused(one(program, "sys_a.rue::evaluate", ["w"], remove=["q"]), "unknown-parameter")
+    assert "`w` of `sys_a.rue::evaluate`" in refused(one(program, "sys_a.rue::evaluate", []), "missing-parameter")["message"]
+
+    # Another argument for the calls in some places: the last entry that
+    # matches wins, and one that matches no call is a mistake.
+    limit = added("model.LIMIT", "limit", sites=[
+        {"in": "main.rue::*", "value": "limit"},
+        {"in": "main.rue::test the first system", "value": "seven"},
+        {"in": "main.rue::unreached", "value": "w"},
+    ])
+    result, after = one(program, "sys_*.rue::evaluate", ["w", limit], unverified="include")
+    main = after["main.rue"]
+    assert result["selected"] == 6 and result["calls"] == 8, result
+    assert "short(w, w) + a.evaluate(w, w)" in main and "short(w, limit) + b.evaluate(a.evaluate(w, limit), limit)" in main, main
+    assert "@assert(a.evaluate(1, seven) + seven == 12);" in main and "evaluate(2, model.LIMIT)" in after["sys_b.rue"], after
+    # Neither a variable nor a constant costs anything to read.
+    assert [note for note in result["behaviour"] if "evaluated at" in note] == [], result
+    nowhere = dict(limit, sites=[{"in": "main", "value": "0"}])
+    detail = refused(one(program, "sys_a.rue::evaluate", ["w", nowhere], unverified="skip"), "no-such-site")
+    assert detail["calls"]["count"] == 3 and "`main`" in detail["message"], detail
+
+    # The default is written as in the function's module. Where a local hides
+    # the import's name, or a name there is private, the caller decides.
+    hiding = dict(program, **{"main.rue": SIGNATURE_MAIN.replace("let limit: i32 = 7;", "let limit: i32 = 7;\n    let model: i32 = 0;").replace("+ limit", "+ limit + model")})
+    detail = refused(one(hiding, "sys_a.rue::evaluate", ["w", settings], unverified="include"), "needs-decision")
+    assert detail["count"] == 2 and all("`model` is the local declared on line 13" in row["reason"] for row in detail["sites"]), detail
+    assert detail["sites"][0]["parameter"] == "settings" and detail["sites"][0]["site"].endswith(":14 run"), detail
+    home = {"main.rue": "const m = @import(\"m.rue\");\n\nfn main() -> i32 {\n    m.f(1)\n}\n",
+            "m.rue": "pub const ONE: i32 = 1;\nconst TWO: i32 = 2;\n\npub fn three() -> i32 { 1 + 2 }\n\npub fn f(w: i32) -> i32 {\n    if w > 3 { w } else { f(w + 1) }\n}\n"}
+    result, after = one(home, "m.rue::f", ["w", added("three() + m.ONE")])
+    assert "m.f(1, m.three() + m.ONE)" in after["main.rue"] and "f(w + 1, three() + ONE)" in after["m.rue"], after
+    assert "private to" in refused(one(home, "m.rue::f", ["w", added("TWO")]), "needs-decision")["sites"][0]["reason"]
+    # In a recursive call the new parameter hides the constant it is named for.
+    detail = refused(one(home, "m.rue::f", ["w", added("ONE", name="ONE")]), "needs-decision")
+    assert detail["count"] == 1 and "`ONE` is a parameter being added here" in detail["sites"][0]["reason"], detail
+    # A name that module does not declare is the caller's.
+    result, after = one(home, "m.rue::f", ["w", added("w")], commit=False)
+    detail = refused((result, after), "needs-decision")
+    assert any("'w'" in line for line in detail["newDiagnostics"]), detail
+    callers = {"main.rue": "const k: i32 = 5;\n\nfn f(a: i32) -> i32 { a }\n\nfn one(k: i32) -> i32 { f(k) }\n\nfn two() -> i32 {\n    let k2: i32 = 1;\n    f(k2)\n}\n\nfn main() -> i32 { one(1) + two() }\n"}
+    assert "`k` is the local" in str(refused(one(callers, "f", ["a", added("k")]), "needs-decision")["sites"])
+
+    # Modes, as Rue writes them at each end.
+    modes = {"main.rue": "struct Log { n: i32 }\n\nstruct T {\n    v: i32,\n\n    fn add(borrow self) -> i32 {\n        self.v\n    }\n}\n\nfn step(a: i32) -> i32 { a }\n\nfn main() -> i32 {\n    let mut log = Log { n: 0 };\n    let t = T { v: 1 };\n    log.n = log.n + 1;\n    step(2) + t.add() + log.n\n}\n"}
+    result, after = change(modes,
+        {"name": "step", "params": [added("log", "log", "Log", mode="inout"), "a"]},
+        {"name": "T.add", "params": [added("log", "log", "Log", mode="borrow"), added("3", "by")]})
+    assert "fn step(inout log: Log, a: i32) -> i32 { a }" in after and "fn add(borrow self, borrow log: Log, by: i32) -> i32 {" in after, after
+    assert "step(inout log, 2) + t.add(borrow log, 3) + log.n" in after, after
+    assert "behaviour" not in result, result
+    refused(one(modes, "step", ["a", added("Log { n: 0 }", "log", "Log", mode="inout")]), "bad-arguments")
+    for bad in [added(name="borrow log"), added(type_name="borrow i32"), added("borrow log"), added("1, 2"), added("1 // one")]:
+        refused(one(modes, "step", ["a", bad]), "bad-arguments")
+    # A method's other callers are known only by their value's type.
+    unknown = {"main.rue": modes["main.rue"] + "\nfn lost(t: T) -> i32 {\n    t.add()\n}\n"}
+    for policy in ("include", "skip"):
+        result, after = one(unknown, "T.add", [added()], unverified=policy)
+        assert result["possiblyAffected"]["sites"][0].endswith(" lost") and "    t.add()\n" in after, (result, after)
+    detail = refused(one(unknown, "T.add", [added()]), "unverified-sites")
+    assert detail["count"] == 1 and detail["calls"] == 0, detail
+
+    # So with a receiver that is no name, and a parameter called like the function.
+    for lost in ["make().add()", "T { v: 1 }.add()"]:
+        unknown = {"main.rue": modes["main.rue"] + f"\nfn make() -> T {{ T {{ v: 1 }} }}\n\nfn lost() -> i32 {{\n    {lost}\n}}\n"}
+        result, after = one(unknown, "T.add", [added()], unverified="include")
+        assert result["possiblyAffected"]["sites"][0].endswith(" lost") and f"    {lost}\n" in after, (result, after)
+    unknown = {"main.rue": modes["main.rue"] + "\nfn lost(step: fn(i32) -> i32) -> i32 {\n    step(1)\n}\n"}
+    result, after = one(unknown, "step", ["a", added()], unverified="include")
+    assert result["possiblyAffected"]["sites"][0].endswith(" lost") and "    step(1)\n" in after and "step(2, 0)" in after, (result, after)
+
+    # A new parameter may not take over a constant that the body reads.
+    reads = {"main.rue": "const LIMIT: i32 = 5;\n\nfn f(a: i32) -> i32 { a + LIMIT }\n\nfn main() -> i32 { f(1) }\n"}
+    result = refused(one(reads, "f", ["a", {"name": "LIMIT", "type": "i32", "default": "0"}]), "capture")
+    assert result["count"] == 1, result
+
+    # A name moved inside a nested changed call still may not be captured.
+    nested = {"main.rue": "const K: i32 = 10;\n\nfn size() -> i32 { 3 }\n\nfn g(a: i32, b: i32) -> i32 { a - b }\n\nfn f(a: i32) -> i32 {\n    g(g(a, size()), 1)\n}\n\nfn main() -> i32 { f(9) }\n"}
+    result, after = change(nested, {"name": "g", "params": ["b", "a", added("2", "c")]})
+    assert "g(1, g(size(), a, 2), 2)" in after and "fn g(b: i32, a: i32, c: i32)" in after, after
+    assert result["behaviour"] == ["2 call sites move an argument that is not a literal, name or field path past another; its evaluation order changes"], result
+    reads = {"main.rue": "fn one() -> i32 { 1 }\n\nfn two() -> i32 { 2 }\n\nfn g(a: i32, b: fn() -> i32) -> i32 { a - b() }\n\nfn f(a: i32) -> i32 {\n    g(g(a, one), two)\n}\n\nfn main() -> i32 { f(9) }\n"}
+    for order in (["b", "a"], ["a", "b", added("2", "c")]):
+        moved = {"name": "g", "params": order}
+        refused(change(reads, moved, {"name": "f", "params": ["a", added("two", "one", "fn() -> i32")]}), "capture")
+        assert "g(g(" in change(reads, moved, {"name": "f", "params": ["a", added("two", "fresh", "fn() -> i32")]})[1] or order[0] == "b"
+    # Adding in front moves nothing past anything.
+    result, after = one(nested, "g", [added("2", "c"), "a", "b"])
+    assert "behaviour" not in result and "g(2, g(2, a, size()), 1)" in after, (result, after)
+    # A dropped argument takes the changed call in it along.
+    result, after = one(nested, "g", ["b"], remove=["a"], commit=False)
+    assert any("no longer evaluated" in note for note in result["behaviour"]), result
+
+    # The layout of the list, and its comments, stay.
+    laid = {"main.rue": "fn f(\n    a: i32, // first\n    b: i32,\n) -> i32 {\n    a - b\n}\n\nfn g() -> i32 { 1 }\n\nfn main() -> i32 {\n    f(\n        // one\n        1, // after\n        2,\n    ) + f(g(), g(),)\n}\n"}
+    result, after = one(laid, "f", ["a", added("5", "m"), "b"])
+    assert "    a: i32, // first\n    m: i32,\n    b: i32,\n)" in after, after
+    assert "        // one\n        1, // after\n        5,\n        2,\n    ) + f(g(), 5, g(),)" in after, after
+    result, after = change(laid, {"name": "g", "params": [added("5", "m")]}, {"name": "f", "params": ["b", "a"]})
+    assert "f(g(5), g(5),)" in after and "fn g(m: i32) -> i32 { 1 }" in after and "        2, // after\n        1,\n" in after, after
+
+    # Where a name is written as a type or a length, it is called too.
+    types = {"main.rue": "fn Pair(comptime T: type, comptime n: i32) -> type { struct { a: T, b: T } }\n\nconst P = Pair(i32, 1);\n\nfn size(comptime a: i32, comptime b: i32) -> i32 { a - b }\n\nfn mk(x: Pair(i32, 1)) -> i32 { x.a }\n\nfn main() -> i32 {\n    let xs: [i32; size(3, 1)] = [1, 2];\n    mk(P { a: 1, b: 2 }) + xs[0]\n}\n"}
+    result, after = change(types, {"name": "Pair", "params": ["n", "T"]}, {"name": "size", "params": ["b", "a"]}, unverified="include")
+    assert "const P = Pair(1, i32);" in after and "x: Pair(1, i32)" in after and "size(1, 3)]" in after, after
+    # One call in a generic's body that is a call of two functions.
+    generic = {"main.rue": "struct A {\n    v: i32,\n\n    fn get(borrow self) -> i32 { self.v }\n}\n\nstruct B {\n    v: i32,\n\n    fn get(borrow self) -> i32 { self.v }\n}\n\nfn show(comptime T: type, borrow x: T) -> i32 { x.get() }\n\nfn main() -> i32 {\n    show(A, borrow A { v: 1 }) + show(B, borrow B { v: 2 })\n}\n"}
+    result, after = one(generic, ["A.get", "B.get"], [added("1", "k")])
+    assert "{ x.get(1) }" in after and result["calls"] == 1, (result, after)
+    both = refused(change(generic, {"name": "A.get", "params": [added("1", "k")]}, {"name": "B.get", "params": [added("2", "k")]}), "conflicting-calls")
+    assert "B.get" in both["message"], both
+    # Passed as a value, by its name or another.
+    value = {"main.rue": "fn twice(a: i32) -> i32 { a * 2 }\n\nconst dup = twice;\n\nfn apply(f: fn(i32) -> i32, a: i32) -> i32 { f(a) }\n\nfn main() -> i32 { apply(twice, 1) + apply(dup, 2) }\n"}
+    refused(one(value, "twice", ["a", added()]), "function-reference")
+    refused(one({"main.rue": value["main.rue"].replace("apply(twice, 1) + ", "")}, "twice", ["a", added()]), "function-reference")
+    # A function owns and drops what is passed by value, last to first, so a
+    # removed, moved or added parameter with a destructor changes what runs.
+    drops = {"main.rue": """struct D { n: i32 }
+
+drop fn D(self) { println(if self.n == 1 { "one" } else { "two" }); }
+
+struct Holds { d: D }
+
+fn f(a: D, b: Holds, n: i32) -> i32 { println("body"); 0 }
+
+fn lent(borrow a: D, n: i32, inout b: D) -> i32 { 0 }
+
+fn main() -> i32 {
+    let d = D { n: 1 };
+    let r = f(d, Holds { d: D { n: 2 } }, 0);
+    let e = D { n: 2 };
+    let mut g = D { n: 1 };
+    lent(borrow e, r, inout g)
+}
+"""}
+    detail = refused(one(drops, "f", ["a", "n"], remove=["b"]), "needs-decision")
+    assert "allowDropChange" in detail["message"] and detail["sites"] == ["`b` of `main.rue::f`: `D` has a destructor (`drop fn`)"], detail
+    result, after = one(drops, "f", ["n"], remove=["a", "b"], allowDropChange=True)
+    assert result["behaviourChanged"] is True and "(and 1 more)" in result["behaviour"][0], result
+    assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): `a` of `main.rue::f`: `D`"), result
+    assert "    let r = f(0);" in after, after
+    result, after = one(drops, "f", ["b", "n", "a"])
+    assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): `b` and `a` of `main.rue::f`; both have"), result
+    result, after = one(drops, "f", ["a", "b", "n", added("D { n: 1 }", "more", "D")])
+    assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): `more` of `main.rue::f`: `D`"), result
+    # Nothing else does: a plain value moved past them, or one only lent.
+    for name, params, remove in [("f", ["n", "a", "b"], None), ("f", ["a", "b"], ["n"]), ("lent", ["b", "n", "a"], None),
+                                 ("lent", ["n"], ["a", "b"]), ("lent", ["a", "n", "b", added("e", "more", "D", mode="borrow")], None)]:
+        result, after = one(drops, name, params, remove=remove)
+        assert "refused" not in result and "behaviourChanged" not in result, (name, params, result)
+    # A type parameter's type may have one.
+    generic = {"main.rue": "fn pick(comptime T: type, a: T, n: i32) -> i32 { n }\n\nfn main() -> i32 { pick(i32, 1, 0) }\n"}
+    detail = refused(one(generic, "pick", ["T", "n"], remove=["a"]), "needs-decision")
+    assert "`T` may hold" in detail["sites"][0], detail
+
+    # An argument of several lines is laid out where it goes.
+    for end in ["\n", "\r\n"]:
+        lines = {"main.rue": "struct V { x: i32, y: i32 }\n\nfn f(a: i32) -> i32 { a }\n\nfn main() -> i32 {\n    f(\n        1,\n    )\n}\n".replace("\n", end)}
+        result, after = one(lines, "f", ["a", added("V {\n    x: 1,\n    y: 2,\n}", "v", "V")])
+        assert "        1,\n        V {\n            x: 1,\n            y: 2,\n        },\n    )".replace("\n", end) in after, after
+
+    # A misspelled key is refused, not ignored.
+    for bad in ({"name": "twice", "params": ["a"], "removes": ["a"]}, {"name": "twice", "params": ["a", dict(added(), site=[])]},
+                {"name": "twice", "params": ["a", dict(added(), sites=[{"in": "main", "value": "1", "by": 2}])]}):
+        send(process, tool_call("unknown-key", "change-signature", {"root": "main.rue", "changes": [bad]}))
+        assert_rpc_error(receive_id(process, "unknown-key"), -32602)
+    # Never a file outside the root's directory.
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory).resolve()
+        (base / "app").mkdir()
+        (base / "app" / "main.rue").write_text("const u = @import(\"u.rue\");\n\nfn main() -> i32 { u.f(1) }\n")
+        (base / "u.rue").write_text("pub fn f(a: i32) -> i32 { a }\n")
+        (base / "app" / "u.rue").symlink_to(base / "u.rue")
+        for name, reason in [("u.rue::f", "outside-project"), ("*.rue::f", "no-such-function")]:
+            result, _ = handle_call(process, "change-signature", {
+                "root": str(base / "app" / "main.rue"), "changes": [{"name": name, "params": ["a", added()]}], "commit": True})
+            assert result["refused"] == reason, result
+        assert (base / "u.rue").read_text() == "pub fn f(a: i32) -> i32 { a }\n"
+    std = {"main.rue": "const std = @import(\"std\");\n\nfn main() -> i32 { 0 }\n"}
+    refused(one(std, "*.rue::with_capacity*", ["a"]), "no-such-function")
+    library = {"main.rue": "const std = @import(\"std\");\nconst StrBuf = std.strbuf.StrBuf;\n\nfn main() -> i32 {\n    let s = StrBuf.new();\n    @intCast(s.len())\n}\n"}
+    refused(one(library, "StrBuf.len", [added()]), "standard-library")
+
+    # Many functions stay a short result.
+    many = {"main.rue": "".join(f"const m{i} = @import(\"m{i}.rue\");\n" for i in range(60))
+            + "\nfn main() -> i32 {\n    " + " + ".join(f"m{i}.f(1)" for i in range(60)) + "\n}\n"}
+    many.update({f"m{i}.rue": "pub fn f(a: i32) -> i32 { a }\n" for i in range(60)})
+    result, after = one(many, "m*.rue::f", ["a", added("2", "b")])
+    assert result["functions"] == 60 and len(result["changed"]) == 10 and result["moreChanged"] == 50, result
+    own = json.dumps({key: value for key, value in result.items() if key not in ("lines", "moreFiles")})
+    assert len(own) < 1000 and "m59.f(1, 2)" in after["main.rue"], own
+    close(process)
+
+
+def scope_tests():
+    """find and rewrite limited to what some handles name."""
+    process = server()
+    program = {
+        "main.rue": "const a = @import(\"sys_a.rue\");\nconst b = @import(\"sys_b.rue\");\n\nfn main() -> i32 {\n    let x: i32 = 16;\n    a.f() + b.f() + b.g() + x\n}\n",
+        "sys_a.rue": "pub fn f() -> i32 { 16 }\n",
+        "sys_b.rue": "pub fn f() -> i32 { 16 }\n\npub fn g() -> i32 { 16 }\n",
+    }
+
+    def rewrite(scope, commit=True, **extra):
+        return run_on_files(process, "rewrite", program, dict({"in": scope, "rules": [{"pattern": "16", "template": "17"}]}, **extra), commit)
+
+    result, after = rewrite("sys_*.rue::f")
+    assert result["count"] == 2 and result["files"] == 2, result
+    assert after == dict(program, **{"sys_a.rue": "pub fn f() -> i32 { 17 }\n", "sys_b.rue": "pub fn f() -> i32 { 17 }\n\npub fn g() -> i32 { 16 }\n"}), after
+    assert rewrite(["sys_*.rue::f", "main"])[0]["count"] == 3
+    assert rewrite(["sys_*.rue::f"], exclude=["sys_a.rue"])[0]["count"] == 1
+    result, _ = rewrite(["sys_a.rue::f", "sys_c.rue::f"])
+    assert result["refused"] == "no-such-scope" and "`sys_c.rue::f`" in result["message"], result
+    assert rewrite("a")[0]["refused"] == "no-matches"
+    found, _ = run_on_files(process, "find", program, {"in": "g", "rules": [{"pattern": "16"}]}, False)
+    assert found["count"] == 1, found
+    close(process)
 
 
 def field_tests():
@@ -4944,6 +5284,8 @@ def main():
     patch_tests()
     field_tests()
     field_effect_tests()
+    signature_tests()
+    scope_tests()
     outline_show_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()

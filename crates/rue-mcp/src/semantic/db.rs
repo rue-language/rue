@@ -91,7 +91,11 @@ fn ident_text<'t>(node: SyntaxNode<'t>) -> Option<&'t str> {
 /// blank line between them and the declaration, and not trailing the
 /// previous line's code.
 pub(super) fn extent_start(node: SyntaxNode<'_>) -> u32 {
-    let first = node.first_token();
+    comments_before(node.first_token())
+}
+
+/// [`extent_start`] of what begins with `first`.
+pub(super) fn comments_before(first: SyntaxToken<'_>) -> u32 {
     let mut position = first.full_range().start;
     let mut seen_newline = position == 0;
     let mut candidate = None;
