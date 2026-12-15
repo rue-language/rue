@@ -49105,6 +49105,14 @@
       "platform": "x86_64-linux",
       "report": "e81421fdac03f5fff3cb0e82e1ff9d6e8691fb18bbb5106593570456f1d7090e",
       "suite_revision": 6
+    },
+    {
+      "commit": "1e81ccb340edeb715474a86fd48a6702f77450af",
+      "epoch": 6,
+      "finished_at": "2026-12-15T02:26:49Z",
+      "platform": "aarch64-macos",
+      "report": "bf122cbec2787fa731176cd9908c8dbf4e5453b6e54bdb93935338a4eaf3a652",
+      "suite_revision": 6
     }
   ],
   "schema_version": 1
