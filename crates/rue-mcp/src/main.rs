@@ -897,6 +897,14 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "move",
         "Move declarations to another module, fixing uses and imports.",
     ),
+    (
+        "extract-function",
+        "Move statements or an expression into a new function.",
+    ),
+    (
+        "inline-function",
+        "Put a function's body at its calls, and remove it.",
+    ),
     ("outline", "Find declarations by name or module."),
     ("show", "Read declarations, not files."),
     (
@@ -1269,6 +1277,40 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "to"],
             "additionalProperties": false
         })),
+        tool("extract-function", "Move statements, or one expression, of a function, method or test into a new function beside it, and call that. The code moves as it is written, comments included. The locals it uses become parameters, passed by what the compiler recorded of each use: by value when it is moved or is a plain number or bool, borrow when it is only read, inout when it is changed. A local it declares and the rest uses becomes the result. With self, Self or a type function's parameters in it, the new function is a method of the same type. behaviour notes locals with a destructor that are now dropped earlier. Refused, with the sites: nothing-selected, not-a-whole-part, leaves-function (a return, ?, break or continue that would leave the new function instead), several-results, not-a-value (a place that is written to or lent), name-taken, needs-decision (a type the tool cannot write: give it in types), not-analysed (no root reaches the function). To put it in another module, follow with move in a script. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, in: \"Router.route\", from: \"let mut best\", to: \"best = cost;\", name: \"cheapest\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "in": {"type": "string", "description": "The function it is in: f, T.method, file.rue::f, or test name, or file.rue::test name."},
+                "snippet": {"type": "string", "description": "The statements or the expression, as written, found once; whitespace differences are tolerated. Or give from and to, or lines."},
+                "from": {"type": "string", "description": "With to: a snippet, found once, in which the first statement starts."},
+                "to": {"type": "string", "description": "The first snippet at or after from's in which the last statement ends."},
+                "lines": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Or [first, last]: the file's line numbers of whole statements."},
+                "name": {"type": "string", "description": "The new function's name."},
+                "pub": {"type": "boolean", "description": "Make it pub."},
+                "types": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Types the tool cannot write, by local, and result for the result: {\"x\": \"T\"}."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "in", "name"],
+            "additionalProperties": false
+        })),
+        tool("inline-function", "Put a function's or method's body where it is called, and remove the function when no call is left. Arguments are evaluated once and in order: a name or constant goes where the parameter was, in parentheses where they are needed, and one that computes or has effects becomes a let. A call that is a whole statement becomes the body's statements, unless one of their names is in use there or the body owns something with a destructor, which keeps its braces so that it is dropped when it was; any other call becomes an expression or a block. Names of the function's module are reached through the file's import of it. sites rows say what each call became. Refused: recursive, function-reference (it is used as a value), leaves-function (a return or ? in the body, where the call is not what its caller returns), capture (a local hides a name the body uses), needs-import, not-supported, not-analysed, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"routing.rue::clamp\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": {"type": "string", "description": "The function: f, T.method or file.rue::f."},
+                "sites": one_or_more("Only the calls inside these: f, T.method, test NAME, file.rue, or a glob such as file.rue::*, or a list of them. The function stays while calls are left."),
+                "keep": {"type": "boolean", "description": "Keep the function even when no call is left."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions no root reaches, which the compiler does not check. Default refuse; include inlines them too; skip leaves them and the function."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name"],
+            "additionalProperties": false
+        })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
@@ -1495,6 +1537,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "remove-variant"
             | "set-visibility"
             | "move"
+            | "extract-function"
+            | "inline-function"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1507,7 +1551,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1679,6 +1723,8 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "remove-variant" => semantic::remove_variant_tool,
         "set-visibility" => semantic::set_visibility_tool,
         "move" => semantic::move_tool,
+        "extract-function" => semantic::extract_function_tool,
+        "inline-function" => semantic::inline_function_tool,
         "find" => pattern::find_tool,
         "rewrite" => pattern::rewrite_tool,
         "introduce-enum" => semantic::introduce_enum_tool,
@@ -2975,6 +3021,8 @@ mod tests {
                 "remove-variant",
                 "set-visibility",
                 "move",
+                "extract-function",
+                "inline-function",
                 "outline",
                 "show",
                 "edit",
@@ -2992,7 +3040,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 7_420,
+            listed.len() <= 8_240,
             "tools/list is {} bytes",
             listed.len()
         );

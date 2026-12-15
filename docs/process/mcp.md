@@ -263,6 +263,57 @@ The tools are:
   - Moving back restores the text of the declarations and their uses. It leaves
     the added imports and the `pub`s, an emptied new file, a spelled-out
     `S { x: x }`, and one name for a module that was reached in several ways.
+- `extract-function {root, in, name}` with `snippet`, `from` and `to`, or
+  `lines: [first, last]`: move statements, or one expression, of a function,
+  method or test (`in: "test NAME"`) into a new function, and call that. The
+  text moves as it is, comments included.
+  - **Parameters** are the locals the code uses, passed by what the compiler
+    recorded of each use: by value when the code moves the local or it is a
+    plain number or `bool`, `borrow` when it is only read, `inout` when it is
+    changed. A constant or alias declared in the function is
+    copied along.
+  - **The result** is the last expression, or the local the code declares and
+    the rest of the function uses. Two of those are refused as
+    `several-results`.
+  - **Place**: after the function. Code that uses `self`, `Self` or a type
+    function's parameters becomes a method of the same type. For another
+    module, follow with `move` in a script.
+  - **`leaves-function`** lists each `return`, `?`, `break` and `continue` that
+    would leave the new function instead of the old one. A `return` is fine
+    when the selection runs to the end of the function.
+  - **Drops**: a local with a destructor that the code declares and does not
+    move is dropped when the new function returns, so earlier. `behaviour`
+    names those, with `behaviourMayChange`.
+  - **Types** that no text spells, such as those of a generic's local, are
+    asked for as `needs-decision`: `types: {"x": "T", "result": "T"}`.
+  - **Refused** as well: a place that is written to or lent (`not-a-value`),
+    part of an expression or statement (`not-a-whole-part`), a name the module
+    or the function has (`name-taken`), the address of a local
+    (`not-supported`), and code no root reaches (`not-analysed`).
+- `inline-function {root, name}`: put a function's or method's body where it is
+  called and remove the function when no call is left, unless `keep: true`.
+  `sites` limits it to the calls inside some declarations, named as for
+  `add-field`.
+  - **Arguments** are evaluated once and in the order they are written. A name
+    or a constant goes where the parameter was, in parentheses where they are
+    needed. Any other argument becomes a `let`, unless the body starts by using
+    it.
+  - **The call** becomes an `expression`, a `block`, or, when it was a whole
+    statement, `statements` (`nothing` for an empty body); `sites` says which.
+    It stays a block when a name of the body is used after it, or when the body
+    owns something with a destructor, so that it is dropped when it was.
+  - **Names**: what the body names is reached through the file's import of the
+    function's module, or refused as `needs-import`. A local of the body gets
+    another name (`t_2`) when an argument uses its name. A local at the call that hides a
+    name of the body is refused as `capture`.
+  - **`leaves-function`**: a body with an early `return` or `?` can only replace
+    a call whose value the caller returns.
+  - **Refused** as well: a function that calls itself (`recursive`) or is used
+    as a value (`function-reference`), and as `not-supported` what has no
+    text with the same effect, such as an `inout` argument whose index is
+    computed (`a[i + 1]`).
+  - Calls in code that no root reaches are `unverified-sites`, as for
+    `change-signature`.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
   `paths` and `exclude` choose files; `in` limits the matches to code inside
   some declarations, named as in `sites` above
@@ -651,8 +702,9 @@ whose process no longer runs and that are over a minute old.
 
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
-`find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module
-closure the driver would compile. The server keeps one `FilesystemCompilerHost` per root,
+`extract-function`, `inline-function`, `find`, `rewrite`, `outline`, `show` and
+`edit` (ADR-0099) take the program's `root` and work on the module closure the
+driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
 
@@ -711,7 +763,7 @@ as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse as `unverified-sites` when any
 unverified site exists. `rename` accepts `unverified: "include"` (rename
 them too) or `"skip"` (leave them). `change-signature`, `add-field`,
-`remove-field`, `add-variant`, `remove-variant` and `move` accept both as well, for
+`remove-field`, `add-variant`, `remove-variant`, `move` and `inline-function` accept both as well, for
 calls, literals, matches or paths in code the compiler did not check: they are found by
 following the written path through the modules' declarations, and what is left
 alone is listed under `possiblyAffected` (`unverified` for `move`, and for

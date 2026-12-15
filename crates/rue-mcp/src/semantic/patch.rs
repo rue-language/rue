@@ -236,6 +236,23 @@ impl Scope<'_> {
         Ok((splices, matched))
     }
 
+    /// Where `snippet` is, which must occur once.
+    pub(super) fn one(&self, snippet: &str) -> Result<(usize, usize), Refusal> {
+        let snippet = super::db::normalised(snippet);
+        let (found, _) = self.locate(&self.elements(), snippet.trim(), None)?;
+        Ok(found[0])
+    }
+
+    /// Where `snippet` occurs first.
+    pub(super) fn first(&self, snippet: &str) -> Result<(usize, usize), Refusal> {
+        let snippet = super::db::normalised(snippet);
+        let elements = elements(self.text()).unwrap_or_default();
+        match by_tokens(self.text(), &elements, snippet.trim()).first() {
+            Some((start, end)) => Ok((self.start + start, self.start + end)),
+            None => self.one(&snippet),
+        }
+    }
+
     /// The matches in the file, and whether they are as written.
     fn locate(
         &self,

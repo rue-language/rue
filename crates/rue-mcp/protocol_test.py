@@ -154,14 +154,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 7420
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8240
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -6181,6 +6181,8 @@ def argument_order_tests():
         "add-variant": [{"type": "T", "variant": "V(i32)"}],
         "change-signature": [{"changes": [{"name": "m.rue::f*", "params": [added]}]}],
         "edit": [{"ops": [{"op": "replace", "handle": "f", "source": "fn f() {}"}, {"op": "insert", "after": "T.f", "source": "fn g(borrow self) {}"}, {"op": "insert", "module": "main.rue", "source": "fn g() {}"}, {"op": "replace-body", "handle": "f", "body": "{ }"}]}],
+        "extract-function": [{"in": "f", "snippet": "a + b", "name": "g"}, {"in": "f", "from": "let a", "to": "b;", "name": "g", "types": {"a": "i32"}}, {"in": "test t", "lines": [1, 2], "name": "g"}],
+        "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
         "rename": [{"name": "f", "newName": "g"}, {"path": "main.rue", "line": 1, "newName": "g"}],
@@ -6206,6 +6208,11 @@ def argument_order_tests():
                 {"op": "patch", "handle": "f", "new": "a"},
             ]
         ],
+        "extract-function": [
+            {"in": "f", "name": "g", **part}
+            for part in [{}, {"snippet": "a", "lines": [1, 2]}, {"from": "a"}, {"to": "a"}, {"lines": [2, 1]}, {"lines": [1]}, {"snippet": ""}, {"snippet": "a", "types": {"a": "not a type"}}, {"snippet": "a", "name": "not one"}, {"snippet": "a", "in": "f*"}]
+        ],
+        "inline-function": [{"name": "f*"}, {"name": "f", "sites": []}],
         "introduce-enum": [
             {"name": "Mode", "prefix": "MODE_", "variants": ["A", "A"]},
             {"name": "Mode", "prefix": "MODE_", "placeholder": "not one"},
@@ -7154,6 +7161,501 @@ fn main() -> i32 { mk().a + mk2().b }
         assert (base / "there.rue").read_text() == "mine"
 
 
+def program_output(files):
+    """What a program prints, and its exit code."""
+    files = files if isinstance(files, dict) else {"main.rue": files}
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        for name, text in files.items():
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_bytes(text.encode())
+        built = subprocess.run([os.environ["RUE_BINARY"], "main.rue", str(base / "out")], cwd=base, capture_output=True, text=True)
+        assert built.returncode == 0, (files, built.stderr)
+        done = subprocess.run([str(base / "out")], capture_output=True, text=True, timeout=60)
+        return done.stdout, done.returncode
+
+
+def refactored(process, tool, files, arguments):
+    """Commit a refactoring that must leave what the program prints alone: the result and the files."""
+    result, after = run_on_files(process, tool, files, arguments)
+    assert "refused" not in result, (arguments, result)
+    assert program_output(files) == program_output(after), (arguments, after)
+    return result, after
+
+
+# A value that says when it is made and dropped.
+GUARD = """struct G { x: i32 }
+drop fn G(self) { @dbg(self.x); }
+fn make(x: i32) -> G { @dbg(100 + x); G { x } }
+fn eat(g: G) -> i32 { g.x }
+fn peek(borrow g: G) -> i32 { g.x }
+"""
+
+
+def extract_function_tests():
+    """extract-function: what moves, how the locals reach it and what it gives."""
+    process = server()
+
+    def extract(source, inside, part, **extra):
+        return refactored(process, "extract-function", source, {"in": inside, "name": "part", **part, **extra})
+
+    def refused(source, inside, part, reason, **extra):
+        result, _ = run_on_files(process, "extract-function", source, {"in": inside, "name": "part", **part, **extra})
+        return refused_as(result, reason)
+
+    def snippet(text):
+        return {"snippet": text}
+
+    # An expression, statements by snippet, by ends and by lines.
+    source = """fn main() -> i32 {
+    let a = 3;
+    let b = a + 1; // one more
+    @dbg(b);
+    a * b
+}
+"""
+    result, after = extract(source, "main", snippet("a * b"))
+    assert result["signature"] == "fn part(a: i32, b: i32) -> i32" and result["call"] == "part(a, b)", result
+    assert result["function"] == "part" and result["behaviourMayChange"] is False, result
+    assert after == source.replace("    a * b\n}\n", "    part(a, b)\n}\n\nfn part(a: i32, b: i32) -> i32 {\n    a * b\n}\n"), after
+    wanted = None
+    for part in [snippet("let b = a + 1; // one more\n @dbg(b);"), {"from": "let b", "to": "@dbg(b);"}, {"lines": [3, 4]}]:
+        result, after = extract(source, "main", part)
+        wanted = wanted or after
+        assert after == wanted, after
+        assert "    let b = part(a);\n    a * b\n" in after, after
+        assert "fn part(a: i32) -> i32 {\n    let b = a + 1; // one more\n    @dbg(b);\n    b\n}\n" in after, after
+    # A dry run says the same and writes nothing.
+    result, _ = run_on_files(process, "extract-function", source, {"in": "main", "name": "part", "lines": [3, 4]}, commit=False)
+    assert result["call"] == "let b = part(a);" and result["checked"] == "full" and result["committed"] is False, result
+
+    # What does not select whole code, or code that can move.
+    for part, reason in [
+        (snippet("b * a"), "no-match"), (snippet("a"), "ambiguous"), ({"lines": [2, 40]}, "not-a-whole-part"), ({"lines": [5, 6]}, "not-a-whole-part"),
+        ({"from": "let b", "to": "let a"}, "no-match"), (snippet("let b ="), "not-a-whole-part"), ({"lines": [1, 2]}, "not-a-whole-part"),
+        (snippet("fn main"), "not-a-whole-part"),
+    ]:
+        refused(source, "main", part, reason)
+    refused(source.replace("    let a = 3;", "    // nothing\n    let a = 3;"), "main", {"lines": [2, 2]}, "nothing-selected")
+    refused(source, "mian", snippet("a * b"), "not-found")
+
+    # By value, borrow or inout: as the compiler recorded the uses.
+    source = """struct V { n: i32, xs: [i32; 2],
+    fn grow(inout self, by: i32) { self.n = self.n + by; }
+    fn sum(borrow self) -> i32 { self.n + self.xs[0] }
+}
+fn eat(v: V) -> i32 { v.n }
+fn main() -> i32 {
+    let mut v = V { n: 1, xs: [2, 3] };
+    let w = V { n: 5, xs: [6, 7] };
+    let mut k = 2;
+    v.grow(k);
+    k = k + v.sum();
+    let t = eat(w);
+    v.xs[1] = t;
+    v.n + k + v.xs[1]
+}
+"""
+    for part, signature, call in [
+        (snippet("v.grow(k);"), "fn part(inout v: V, k: i32)", "part(inout v, k);"),
+        (snippet("k = k + v.sum();"), "fn part(borrow v: V, inout k: i32)", "part(borrow v, inout k);"),
+        (snippet("let t = eat(w);"), "fn part(w: V) -> i32", "let t = part(w);"),
+        (snippet("v.xs[1] = t;"), "fn part(inout v: V, t: i32)", "part(inout v, t);"),
+        (snippet("v.n + k + v.xs[1]"), "fn part(borrow v: V, k: i32) -> i32", "part(borrow v, k)"),
+    ]:
+        result, _ = extract(source, "main", part)
+        assert (result["signature"], result["call"]) == (signature, call), result
+    # One that is changed and then moved is a variable of the new function.
+    result, after = extract(source.replace("eat(w)", "eat(w); v.grow(4); let u = eat(v); let v = V { n: u, xs: [1, 1] }").replace("v.xs[1] = t;\n", ""), "main", snippet("v.grow(4); let u = eat(v);"))
+    assert result["signature"] == "fn part(v: V) -> i32" and "    let mut v = v;\n    v.grow(4);" in after, after
+    # A place that is written to or lent is no value.
+    place = "fn up(inout n: i32) { n = n + 1; }\nfn main() -> i32 {\n    let mut a = [1, 2];\n    a[0] = 4;\n    up(inout a[1]);\n    0\n}\n"
+    for text in ["a[0]", "a[1]"]:
+        refused(place, "main", snippet(text), "not-a-value")
+
+    # What leaves the function it would move to.
+    source = """fn f(n: i32) -> i32 {
+    let mut t = 0;
+    while true {
+        t = t + 1;
+        if t > n { break; }
+        if t == 7 { return 70; }
+    }
+    if t == 4 { return 40; }
+    t * 2
+}
+fn main() -> i32 { f(3) + f(5) + f(9) }
+"""
+    for part, count in [(snippet("if t > n { break; }"), 1), (snippet("if t == 7 { return 70; }"), 1), ({"lines": [3, 7]}, 1)]:
+        detail = refused(source, "f", part, "leaves-function")
+        assert detail["count"] == count and len(detail["sites"]) == count, detail
+    # Up to the end, what it returns is what the function does.
+    result, after = extract(source, "f", {"lines": [8, 9]})
+    assert result["call"] == "part(t)" and "fn part(t: i32) -> i32 {\n    if t == 4 { return 40; }\n    t * 2\n}" in after, after
+    result, _ = extract(source, "f", snippet("return 40;"))
+    assert result["call"] == "return part();", result
+    loop = "fn main() -> i32 {\n    let mut t = 0;\n    while true {\n        t = t + 1;\n        if t > 3 { break; }\n    }\n    t\n}\n"
+    result, _ = extract(loop, "main", {"lines": [3, 6]})
+    assert result["signature"] == "fn part(inout t: i32)", result
+
+    # Several results, and one that is used later.
+    source = "fn main() -> i32 {\n    let a = 1;\n    let b = a + 1;\n    a + b\n}\n"
+    detail = refused(source, "main", {"lines": [2, 3]}, "several-results")
+    assert detail["locals"] == ["a", "b"], detail
+    # `;` at the end: the value is not used, and a tail is.
+    source = "fn one() -> i32 { @dbg(1); 1 }\nfn main() -> i32 {\n    one();\n    one()\n}\n"
+    result, _ = extract(source, "main", snippet("one();"))
+    assert result["signature"] == "fn part()" and result["call"] == "part();", result
+    result, _ = extract(source, "main", {"lines": [3, 4]})
+    assert result["signature"] == "fn part() -> i32" and result["call"] == "part()", result
+
+    # A local with a destructor that stays behind is dropped earlier: said.
+    source = GUARD + """fn main() -> i32 {
+    let g = make(1);
+    let n = peek(borrow g);
+    let m = eat(make(2));
+    @dbg(n + m);
+    n
+}
+"""
+    result, after = run_on_files(process, "extract-function", source, {"in": "main", "name": "part", "lines": [7, 8]})
+    assert result["behaviourMayChange"] is True and "`g` (`G`)" in result["behaviour"][1] and "dropped when `part` returns" in result["behaviour"][1], result
+    assert program_output(source)[0].split() == ["101", "102", "2", "3", "1"] and program_output(after)[0].split() == ["101", "1", "102", "2", "3"], after
+    # Not when it is moved there, is the result, or goes at the block's end anyway.
+    for lines in [[7, 7], [7, 11], [9, 9]]:
+        result, _ = extract(source, "main", {"lines": lines})
+        assert result["behaviourMayChange"] is False, result
+    moved = source.replace("peek(borrow g)", "eat(g)")
+    result, _ = extract(moved, "main", {"lines": [7, 8]})
+    assert result["behaviourMayChange"] is False, result
+    # One that is moved only sometimes is dropped in the new function otherwise.
+    sometimes = GUARD + "fn main() -> i32 {\n    let mut n = 0;\n    let g = make(1);\n    if n == 1 { n = eat(g); }\n    @dbg(50);\n    n\n}\n"
+    result, after = run_on_files(process, "extract-function", sometimes, {"in": "main", "name": "part", "snippet": "if n == 1 { n = eat(g); }"})
+    assert result["behaviourMayChange"] is (program_output(sometimes) != program_output(after)), (result, after)
+
+    # A method's self, and Self.
+    source = """const std = @import("std");
+struct V { n: i32,
+    fn new(n: i32) -> Self { Self { n: n + 1 } }
+    fn grow(inout self, by: i32) -> i32 {
+        self.n = self.n + by;
+        let t = self.n * 2;
+        t + 1
+    }
+    fn eat(self) -> i32 { let d = self.n; d + 1 }
+}
+fn main() -> i32 { let mut v = V.new(1); v.grow(3) + v.n + v.eat() }
+"""
+    for inside, text, signature, call in [
+        ("V.grow", "self.n = self.n + by;", "fn part(inout self, by: i32)", "self.part(by);"),
+        ("V.grow", "self.n * 2", "fn part(borrow self) -> i32", "self.part()"),
+        ("V.grow", "t + 1", "fn part(t: i32) -> i32", "part(t)"),
+        ("V.new", "Self { n: n + 1 }", "fn part(n: i32) -> Self", "Self.part(n)"),
+        ("V.eat", "self.n", "fn part(borrow self) -> i32", "self.part()"),
+    ]:
+        result, after = extract(source, inside, snippet(text))
+        assert (result["signature"], result["call"]) == (signature, call), result
+        assert result["function"] == ("part" if call == "part(t)" else "V.part"), result
+    assert "already has `n`" in run_on_files(process, "extract-function", source, {"in": "V.grow", "name": "n", "snippet": "self.n * 2"})[0]["message"]
+    refused(source, "V.grow", snippet("self.n * 2"), "bad-arguments", pub=True)
+    result, _ = extract(source, "V.grow", snippet("t + 1"), pub=True)
+    assert result["signature"] == "pub fn part(t: i32) -> i32", result
+
+    # Names that are taken.
+    source = "fn part() -> i32 { 3 }\nfn f(n: i32) -> i32 { n + 1 }\nfn main() -> i32 {\n    let helper = f(1);\n    part() + helper\n}\n"
+    refused(source, "main", snippet("part() + helper"), "name-taken")
+    result, _ = run_on_files(process, "extract-function", source, {"in": "main", "name": "helper", "snippet": "part()"})
+    refused_as(result, "name-taken")
+    result, _ = run_on_files(process, "extract-function", source, {"in": "f", "name": "n", "snippet": "n + 1"})
+    assert result["refused"] == "name-taken", result
+
+    # A type function's method, a generic, a test and checked code.
+    source = """fn Box(comptime T: type) -> type {
+    struct { v: T,
+        fn both(borrow self, by: i32) -> i32 {
+            let k = by + 1;
+            k * 2
+        }
+        fn give(self) -> T { self.v }
+    }
+}
+fn pick(comptime T: type, a: T, b: T) -> T { let c = if a > b { a } else { b }; c }
+fn main() -> i32 {
+    let b = Box(i32) { v: 4 };
+    @dbg(pick(i64, 3, 4));
+    b.both(2) + pick(i32, 5, 6) + b.give()
+}
+"""
+    result, _ = extract(source, "Box", snippet("k * 2"))
+    assert result["signature"] == "fn part(k: i32) -> i32", result
+    result, _ = extract(source, "pick", snippet("if a > b { a } else { b }"))
+    assert result["signature"] == "fn part(comptime T: type, a: T, b: T) -> T" and result["call"] == "part(T, a, b)", result
+    # Another instance may have no copies of it: lent when it is used again.
+    result, _ = extract(source, "pick", snippet("a > b"))
+    assert result["signature"] == "fn part(comptime T: type, borrow a: T, borrow b: T) -> bool", result
+    # With one instance T and i32 are the same type: the code says which is meant.
+    source = "fn one(comptime T: type, a: T, k: i32) -> T { let c = a; let n = k + 1; @dbg(n); c }\nfn main() -> i32 { one(i32, 3, 4) }\n"
+    for text, signature in [("@dbg(n);", "fn part(n: i32)"), ("let c = a;", "fn part(comptime T: type, a: T) -> T")]:
+        result, _ = extract(source, "one", snippet(text))
+        assert result["signature"] == signature, result
+    source = "fn dbl(n: i32) -> i32 { n * 2 }\ntest \"adds up\" {\n    let a = dbl(2);\n    let b = a + 1;\n    @assert_eq(b, 5);\n}\nfn main() -> i32 { dbl(1) }\n"
+    for inside in ["test adds up", 'test "adds up"', "main.rue::test adds up"]:
+        result, after = extract(source, inside, snippet("a + 1"))
+        assert "let b = part(a);" in after, after
+    refused(source, "test adds", snippet("a + 1"), "not-found")
+    source = "fn main() -> i32 {\n    let mut x = 5;\n    let y = checked {\n        let p = @raw_mut(x);\n        @ptr_write(p, 7);\n        @ptr_read(p)\n    };\n    y\n}\n"
+    result, after = extract(source, "main", snippet("@ptr_write(p, 7);"))
+    assert "        part(p);\n" in after and "\n    checked {\n        @ptr_write(p, 7);\n    }\n}" in after, after
+    refused(source, "main", snippet("let p = @raw_mut(x);"), "not-supported")
+
+    # Code no root reaches has no types; a type nobody wrote is asked for.
+    detail = refused("fn idle(n: i32) -> i32 { n + 1 }\nfn main() -> i32 { 0 }\n", "idle", snippet("n + 1"), "not-analysed")
+    # A type that a local names goes along.
+    source = """const std = @import("std");
+fn main() -> i32 {
+    let O = std.option.Option(i32);
+    let m = std.cmp.max(i32, 2, 3);
+    let t = match O.Some(m) { O.Some(v) => v, O.None => 0 };
+    t
+}
+"""
+    result, after = extract(source, "main", snippet("match O.Some(m) { O.Some(v) => v, O.None => 0 }"))
+    assert "fn part(m: i32) -> i32 {\n    let O = std.option.Option(i32);\n    match O.Some(m)" in after, after
+
+    # Text: comments, tabs, CRLF and no newline at the end.
+    source = "fn main() -> i32 {\r\n\tlet a = 1;\r\n\t// before\r\n\tlet b = a + 1; // two\r\n\t@dbg(b); // three\r\n\r\n\ta\r\n}"
+    _, after = extract(source, "main", {"lines": [4, 5]})
+    assert after == "fn main() -> i32 {\r\n\tlet a = 1;\r\n\tpart(a);\r\n\r\n\ta\r\n}\r\n\r\nfn part(a: i32) {\r\n\t// before\r\n\tlet b = a + 1; // two\r\n\t@dbg(b); // three\r\n}\r\n", after
+    # A file that is one function, with nothing after it.
+    _, after = extract("fn main() -> i32 { 1 + 2 }", "main", snippet("1 + 2"))
+    assert after == "fn main() -> i32 { part() }\n\nfn part() -> i32 {\n    1 + 2\n}\n", after
+    close(process)
+
+    # In a script, then moved to another file.
+    with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+        base = pathlib.Path(directory)
+        (base / "main.rue").write_text("fn main() -> i32 {\n    let a = 3;\n    a * 2 + 1\n}\n")
+        steps = [{"tool": "extract-function", "in": "main", "snippet": "a * 2", "name": "twice"}, {"tool": "move", "name": "twice", "to": "math.rue"}]
+        status, output, error = cli(["script", "-", "--root", "main.rue", "--commit"], cwd=directory, stdin="".join(json.dumps(step) + "\n" for step in steps))
+        assert status == 0, (output, error)
+        assert "math.twice(a) + 1" in (base / "main.rue").read_text() and "fn twice(a: i32) -> i32 {\n    a * 2\n}" in (base / "math.rue").read_text()
+        status, output, error = cli(["extract-function", "--json", "-"], cwd=directory, stdin=json.dumps({"root": "main.rue", "in": "main", "snippet": "a", "name": "x y"}))
+        assert status == 1 and output["refused"] == "bad-arguments", (output, error)
+
+
+def inline_function_tests():
+    """inline-function: the body in place of each call, evaluated as the call was."""
+    process = server()
+
+    def inline(source, name, **extra):
+        return refactored(process, "inline-function", source, {"name": name, **extra})
+
+    def refused(source, name, reason, **extra):
+        result, _ = run_on_files(process, "inline-function", source, {"name": name, **extra})
+        return refused_as(result, reason)
+
+    def within(body, head=""):
+        return head + "fn main() -> i32 {\n" + "".join(f"    {line}\n" for line in body.split("\n")) + "}\n"
+
+    def body(after):
+        """The lines of main, without their first indentation."""
+        lines = after[after.index("fn main() -> i32 {\n"):].split("\n")[1:]
+        return "\n".join(line[4:] for line in lines[:lines.index("}")])
+
+    # Parentheses where they are needed, and only there.
+    sq = "// Square.\nfn sq(a: i32) -> i32 { a * a }\n\n"
+    half = "fn half(a: i32) -> i32 { a / 2 }\n"
+    for head, name, before, wanted in [
+        (sq, "sq", "let x = 3;\nsq(x) + 1", "let x = 3;\nx * x + 1"),
+        (sq, "sq", "let x = 3;\n-sq(x) + 20", "let x = 3;\n-(x * x) + 20"),
+        (half, "half", "let x = 9;\n2 * half(x)", "let x = 9;\n2 * (x / 2)"),
+        (half, "half", "let x = 9;\nhalf(x + 4) * 2", "let x = 9;\n(x + 4) / 2 * 2"),
+        (half, "half", "let x = 9;\nhalf(x) - half(half(x)) % 3", "let x = 9;\nx / 2 - x / 2 / 2 % 3"),
+        ("fn add(a: i32, b: i32) -> i32 { a + b }\n", "add", "add(1, 2) * add(3, 4)", "(1 + 2) * (3 + 4)"),
+        ("fn sub(a: i32, b: i32) -> i32 { a - b }\n", "sub", "sub(9, 2) - sub(3, 1)", "9 - 2 - (3 - 1)"),
+        # Twice in the body, or effects: evaluated once.
+        (sq + "fn next(inout n: i32) -> i32 { n = n + 1; @dbg(n); n }\n", "sq", "let mut n = 1;\nlet s = sq(next(inout n));\ns", "let mut n = 1;\nlet a = next(inout n);\nlet s = a * a;\ns"),
+        (sq, "sq", "let x = 2;\nlet a = 5;\nsq(x + 1) + a", "let x = 2;\nlet a = 5;\n({ let a = x + 1; a * a }) + a"),
+    ]:
+        result, after = inline(within(before, head), name)
+        assert body(after) == wanted, after
+        assert result["removed"] is True and f"fn {name}" not in after and "// Square" not in after, result
+
+    # The order of evaluation, when an argument is used late or not at all.
+    say = "fn say(n: i32) -> i32 { @dbg(n); n }\n"
+    for head, before in [
+        ("fn f(a: i32, b: i32) -> i32 { let t = b; a - t }\n", "f(say(1), say(2)) + 5"),
+        ("fn f(a: i32, b: i32) -> i32 { @dbg(b); b }\n", "f(say(1), say(2))"),
+        ("fn f(a: i32) -> i32 { @dbg(0); a }\n", "f(say(1))"),
+        ("fn f(a: i32, b: i32) -> i32 { if a > 5 { b } else { 0 } }\n", "f(say(1), say(2))"),
+        ("fn f(c: bool, a: i32) -> i32 { if c { a } else { 0 } }\n", "let no = false;\nf(no, say(1))"),
+        ("fn f(a: i32) -> i32 { let mut t = 0; while t < a { t = t + 2; } t }\n", "f(say(5))"),
+        ("fn f(a: i32, b: i32) -> i32 { say(a + b) }\n", "let x = 3;\nf(x, f(x, 1)) + f(say(x), x)"),
+    ]:
+        inline(within(before, say + head), "f")
+    # A variable an argument changes, or the body changes through another name.
+    head = "fn both(a: i32, b: i32) -> i32 { a * 10 + b }\nfn up(inout n: i32) -> i32 { n = n + 1; n }\nfn set(inout v: i32, k: i32) -> i32 { v = v + 5; v + k }\n"
+    inline(within("let mut n = 1;\nboth(n, up(inout n)) + both(up(inout n), n)", head), "both")
+    inline(within("let mut n = 1;\nlet r = set(inout n, n);\nr + n", head), "set")
+    # An index is computed once for the call.
+    head = "fn set(inout v: i32, k: i32) { @dbg(v); v = k; }\n"
+    inline(within("let mut a = [1, 2, 3];\nlet i: u64 = 1;\nset(inout a[i], 5);\na[1]", head), "set")
+    refused(within("let mut a = [1, 2, 3];\nlet i: u64 = 1;\nset(inout a[i + 1], 5);\na[2]", head), "set", "not-supported")
+
+    # Statements, braces where a name is in use, and what is dropped when.
+    run = GUARD + "fn run(x: i32) { let g = make(x); @dbg(peek(borrow g)); }\n"
+    result, after = inline(within("run(1);\n@dbg(50);\nrun(2);\n0", run), "run")
+    assert [row[1] for row in result["sites"]] == ["block", "block"], result
+    assert "let g = make(1);" in after, after
+    note = "fn note(x: i32) { let t = x + 1; @dbg(t); }\n"
+    result, after = inline(within("note(4);\n0", note), "note")
+    assert body(after) == "let t = 4 + 1; @dbg(t);\n0" and result["sites"][0][1] == "statements", (result, after)
+    result, after = inline(within("let t = 8;\nnote(4);\nt", note), "note")
+    assert result["sites"][0][1] == "block", (result, after)
+    for head, before in [
+        ("fn f(g: G) -> i32 { @dbg(7); 5 }\n", "let n = f(make(1));\n@dbg(50);\nlet g = make(2);\nn + f(g)"),
+        ("fn f(g: G, c: bool) -> i32 { if c { eat(g) } else { 7 } }\n", "let g = make(1);\nlet n = f(g, false);\n@dbg(50);\nn + f(make(3), true)"),
+        ("fn f(g: G) -> i32 { eat(g) }\n", "let g = make(1);\nlet n = f(g);\n@dbg(50);\nn + f(make(3))"),
+    ]:
+        inline(within(before, GUARD + head), "f")
+    # An empty body goes with its line.
+    result, after = inline(within("no(3);\n0", "fn no(a: i32) { }\n"), "no")
+    assert body(after) == "0" and result["sites"][0][1] == "nothing", (result, after)
+
+    # return: only where the caller returns the call.
+    head = "fn f(a: i32) -> i32 { if a > 2 { return 1; } a }\n"
+    inline(within("if f(1) == 1 { return 5; }\n0", head).replace("if f(1) == 1", "if true") + "fn g(a: i32) -> i32 { if a == 9 { return f(a); } f(a + 1) }\ntest \"t\" { @assert_eq(g(1), 2); }\n", "f")
+    refused(within("let n = f(1);\nn", head), "f", "leaves-function")
+
+    # A local here hides a name of the body; one in the body gets another name.
+    head = "const K: i32 = 4;\nfn f(a: i32) -> i32 { let t = K; a + t }\n"
+    detail = refused(within("let K = 2;\nf(1) + K", head), "f", "capture")
+    assert detail[1][0] == 5, detail
+    _, after = inline(within("let t = 2;\nlet y = f(t);\ny + t", head), "f")
+    assert "t_2" in after, after
+    # Types the parameters gave are kept.
+    head = "fn gen(comptime T: type, a: T, b: T) -> T { if a > b { a } else { b } }\nfn wide(x: i64) -> i64 { let y = x; y * 2 }\nfn zero() -> u8 { 200 }\nfn big() -> i64 { 4000000000 }\n"
+    for name in ["gen", "wide", "zero", "big"]:
+        inline(within("@dbg(gen(u8, 250, 3));\nlet z = gen(i64, 5, 6);\n@dbg(z);\n@dbg(wide(4000000000));\n@dbg(zero());\nlet q = zero();\n@dbg(q);\n@dbg(big());\nlet r = big();\n@dbg(r);\n0", head), name)
+    # Methods, through self and Self, from outside the type.
+    source = """struct V { n: i32,
+    fn of(n: i32) -> Self { Self { n } }
+    fn get(borrow self, k: i32) -> i32 { self.n * k + self.n }
+    fn set(inout self, k: i32) { self.n = k; }
+    fn eat(self) -> i32 { let mut v = self; v.set(9); v.n }
+}
+fn main() -> i32 {
+    let mut v = V.of(3);
+    v.set(4);
+    let a = v.get(2);
+    a + V.of(5).n + v.eat()
+}
+"""
+    for name in ["V.of", "V.get", "V.set", "V.eat"]:
+        result, after = inline(source, name)
+        assert result["function"] == name and f"fn {name[2:]}(" not in after, after
+
+    # What cannot be inlined.
+    refused(within("f(3)", "fn f(a: i32) -> i32 { if a == 0 { 0 } else { f(a - 1) } }\n"), "f", "recursive")
+    refused(within("ap(f, 1)", "fn f(a: i32) -> i32 { a }\nfn ap(g: fn(i32) -> i32, a: i32) -> i32 { g(a) }\n"), "f", "function-reference")
+    refused(within("0", "fn f(a: i32) -> i32 { a }\n"), "f", "not-analysed")
+    refused(within("f(1)", "fn f(a: i32) -> i32 { a }\n"), "g", "not-found")
+    # The compiler cannot build a block that branches in an assertion.
+    asserted = "fn f(a: i32) -> i32 { let mut r = a; if a > 2 { r = 1; } r }\n"
+    refused(within("@assert(f(1) == 1);\n0", asserted), "f", "not-supported")
+    inline(within("let r = f(1);\n@assert(r == 1);\n0", asserted), "f")
+
+    # Which calls, and what happens to the function.
+    source = """fn f(a: i32) -> i32 { a * 2 }
+fn one() -> i32 { f(1) }
+fn two() -> i32 { f(2) }
+fn never() -> i32 { f(3) }
+test "t" { @assert_eq(f(4), 8); }
+fn main() -> i32 { one() + two() }
+"""
+    detail = refused(source, "f", "unverified-sites")
+    assert detail["count"] == 1 and [[4, 21, 100, 104, "unanalysed"]] in detail["sites"].values(), detail
+    detail = refused(source, "f", "no-such-site", sites=["one", "nowhere"])
+    assert detail["calls"], detail
+    result, after = inline(source, "f", sites="one")
+    assert (result["inlined"], result["removed"], result["left"]) == (1, False, 3) and "fn one() -> i32 { 1 * 2 }" in after and "fn f(" in after, result
+    result, after = inline(source, "f", sites=["test t", "two"])
+    assert result["inlined"] == 2 and "f(1)" in after and "f(2)" not in after and "f(4)" not in after, after
+    result, after = inline(source, "f", unverified="skip")
+    assert (result["inlined"], result["removed"], result["left"]) == (3, False, 1) and "fn never() -> i32 { f(3) }" in after, result
+    result, after = inline(source, "f", unverified="include")
+    assert (result["inlined"], result["removed"], result["includedUnverified"]) == (4, True, 1) and "not type-checked" in result["behaviour"][-1], result
+    calls = source.replace("fn never() -> i32 { f(3) }\n", "")
+    result, after = inline(calls, "f", keep=True)
+    assert result["removed"] is False and "left" not in result and "fn f(" in after and "f(1)" not in after, result
+    # Another name for it keeps it.
+    result, after = inline("const g = f;\n" + calls.replace("one() + two()", "one() + two() + g(4)"), "f")
+    assert result["removed"] is False and "fn f(" in after and result["keptBecause"], (result, after)
+
+    # From another file: what the body names is reached through the import.
+    lib = """pub const K: i32 = 3;
+pub struct S { n: i32, fn new(a: i32) -> Self { Self { n: a + K } } }
+pub fn f(a: i32) -> i32 { let s = S.new(a); s.n + hid(a) }
+fn hid(a: i32) -> i32 { a }
+"""
+    files = {"main.rue": "const m = @import(\"m.rue\");\nfn main() -> i32 { let a = m.f(3); a + m.S.new(2).n }\n", "m.rue": lib}
+    result, after = inline(files, "m.rue::f")
+    assert "m.S.new(" in after["main.rue"] and "m.hid(" in after["main.rue"] and "fn f(" not in after["m.rue"], after
+    assert "`f` was pub" in result["behaviour"][-1], result
+    result, after = inline(files, "S.new")
+    assert "m.S { n: 2 + m.K }" in after["main.rue"] and "S { n: a + K }" in after["m.rue"].replace("Self", "S"), after
+    far = {"main.rue": files["main.rue"].replace("m.rue", "lib/m.rue"), "lib/m.rue": lib}
+    refused(far, "m.rue::f", "needs-import")
+
+    # A file that is one function, with nothing after it.
+    alone = {"main.rue": "const m = @import(\"m.rue\");\nfn main() -> i32 { m.f(3) }", "m.rue": "pub fn f(a: i32) -> i32 { a * 2 }"}
+    result, after = inline(alone, "m.rue::f", keep=True)
+    assert after["main.rue"].endswith("{ 3 * 2 }") and after["m.rue"] == alone["m.rue"], after
+
+    # Text: comments, CRLF.
+    source = "// Doc.\r\nfn f(a: i32) -> i32 {\r\n    // first\r\n    let b = a + 1; // why\r\n\r\n    // last\r\n    b * 2 // end\r\n}\r\nfn main() -> i32 {\r\n    // call\r\n    let x = f(3);\r\n    x\r\n}\r\n"
+    _, after = inline(source, "f")
+    assert after == "fn main() -> i32 {\r\n    // call\r\n    // first\r\n    let b = 3 + 1; // why\r\n\r\n    // last\r\n    let x = b * 2; // end\r\n    x\r\n}\r\n", after
+    close(process)
+
+
+def extract_inline_round_trip_tests():
+    """Extracting any one part and inlining it again leaves the program as it was."""
+    process = server()
+    source = """struct V { n: i32, xs: [i32; 3] }
+fn step(inout v: V, by: i32) -> i32 { v.n = v.n + by; @dbg(v.n); v.n }
+fn main() -> i32 {
+    let mut v = V { n: 1, xs: [4, 5, 6] };
+    let mut total = 0;
+    let mut i: u64 = 0;
+    while i < 3 {
+        let x = v.xs[i] * 2;
+        if x > 8 {
+            total = total + x;
+            @dbg(total);
+        }
+        i = i + 1;
+    }
+    let s = step(inout v, total);
+    let t = s - step(inout v, 2) * 2;
+    v.xs[0] = t;
+    t + v.xs[0] + total
+}
+"""
+    wanted = program_output(source)
+    parts = [{"lines": lines} for lines in [[5, 5], [8, 8], [9, 12], [7, 14], [8, 13], [10, 11], [15, 15], [15, 16], [16, 17], [17, 17], [18, 18], [15, 18], [7, 18]]]
+    parts += [{"snippet": text} for text in ["v.xs[i] * 2", "x > 8", "i + 1", "step(inout v, 2) * 2", "s - step(inout v, 2) * 2", "t + v.xs[0] + total", "v.xs[i]", "step(inout v, 2)"]]
+    same = 0
+    for part in parts:
+        _, after = refactored(process, "extract-function", source, {"in": "main", "name": "part", **part})
+        result, back = run_on_files(process, "inline-function", after, {"name": "part"})
+        assert "refused" not in result and result["removed"] is True, (part, after, result)
+        assert program_output(back) == wanted, (part, back)
+        same += back == source
+    assert same >= len(parts) - 2, same
+    close(process)
+
+
 def main():
     protocol_and_real_producer_tests()
     program_tool_tests()
@@ -7184,6 +7686,9 @@ def main():
     cli_tests()
     script_tests()
     commit_tests()
+    extract_function_tests()
+    inline_function_tests()
+    extract_inline_round_trip_tests()
 
 
 if __name__ == "__main__":
