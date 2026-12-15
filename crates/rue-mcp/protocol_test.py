@@ -7423,8 +7423,8 @@ def codemod_tests():
         (base / "encapsulate" / "app" / "use.rue").write_text("")
         status, output, error = cli(["run", str(examples / "encapsulate_field.rue"), "--root", root,
                                      "--", "Point.x", "x_value"], cwd=directory)
-        # Point is read only in its own module: the getter would have no caller.
-        assert status == 1 and not output["ok"], (output, error)
+        # Point is read only in its own module: nothing to do, nothing changes.
+        assert status == 0 and output["files"]["count"] == 0 and "nothing to do" in error, (output, error)
         write_program(directory, "getter", {
             "app/main.rue": 'const shapes = @import("shapes.rue");\n\nfn main() -> i32 {\n'
                             '    let mut b = shapes.Box { n: 1 };\n    b.n = 2;\n    b.n + shapes.twice(borrow b)\n}\n',

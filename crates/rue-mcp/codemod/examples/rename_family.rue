@@ -46,19 +46,42 @@ fn rename_site(borrow site: codemod.Site, borrow old: str, borrow new: str, inou
     edits.replace(borrow site, borrow renamed(borrow site.text, borrow old, borrow new));
 }
 
+// Move every declaration of `more` to the end of `into`.
+fn append(inout into: codemod.Decls, more: codemod.Decls) {
+    let mut more = more;
+    let mut reversed = codemod.Decls.new();
+    loop {
+        match more.pop() {
+            std.option.Option(codemod.Decl).Some(decl) => reversed.push(decl),
+            std.option.Option(codemod.Decl).None => break,
+        }
+    }
+    loop {
+        match reversed.pop() {
+            std.option.Option(codemod.Decl).Some(decl) => into.push(decl),
+            std.option.Option(codemod.Decl).None => break,
+        }
+    }
+}
+
 fn main() -> i32 {
     let old = argument(1, borrow "OLD_PREFIX");
     let new = argument(2, borrow "NEW_PREFIX");
     let mut tool = codemod.Tool.open();
 
     // 1. The family: functions and methods whose name starts with OLD.
-    let family = tool.outline(borrow codemod.cat(borrow old, borrow "*"), borrow "fn");
+    //    A glob matches a whole handle, so methods (`T.observe_x`) take a
+    //    second query.
+    let mut family = tool.outline(borrow codemod.cat(borrow old, borrow "*"), borrow "fn");
+    append(inout family, tool.outline(borrow codemod.cat3(borrow "*.", borrow old, borrow "*"), borrow "fn"));
     if family.len() == 0 {
         codemod.fail(borrow codemod.cat(borrow "no function starts with ", borrow old));
     }
 
     // 2. Refuse a collision: a declaration that already has a new name.
-    let taken = tool.outline(borrow codemod.cat(borrow new, borrow "*"), borrow "");
+    //    Conservative: any declaration, function or member, with that name.
+    let mut taken = tool.outline(borrow codemod.cat(borrow new, borrow "*"), borrow "");
+    append(inout taken, tool.outline(borrow codemod.cat3(borrow "*.", borrow new, borrow "*"), borrow ""));
     let mut i: u64 = 0;
     while i < family.len() {
         let wanted = renamed(borrow codemod.last_name(borrow family.get_ref(i).handle), borrow old, borrow new);

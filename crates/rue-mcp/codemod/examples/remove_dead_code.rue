@@ -4,10 +4,11 @@
 //     rue-tool run remove_dead_code.rue --root main.rue -- '*render*'
 //
 // The classic Remove Dead Code, decided per function with the compiler's
-// own references, not a text search: a function counts as used if any
-// resolved use names it, from any module, including tests. `main` is never
-// deleted. Deleting one dead function can make another dead; run again until
-// it reports nothing to delete.
+// own use counts (`outline`'s `uses`), not a text search. A function's
+// calls to itself do not count, and neither do calls from functions no
+// root reaches (the compiler does not analyse those), so a dead cycle is
+// deleted whole. A call from a test counts. `main` is never deleted.
+// Methods match too (`'*'` covers them).
 //
 // The `edit` tool's delete op refuses a declaration that still has uses, so
 // a mistake in the decision below cannot delete live code: the whole batch

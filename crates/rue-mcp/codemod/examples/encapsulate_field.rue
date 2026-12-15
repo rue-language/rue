@@ -40,7 +40,11 @@ fn field_type(borrow declaration: str) -> StrBuf {
     while start < declaration.len() && declaration[start] == 32 {
         start += 1;
     }
-    let mut end = declaration.len();
+    // The type ends at the comma, or at a comment.
+    let mut end = start;
+    while end < declaration.len() && declaration[end] != 44 && declaration[end] != 47 && declaration[end] != 10 {
+        end += 1;
+    }
     while end > start && (declaration[end - 1] == 44 || declaration[end - 1] == 32 || declaration[end - 1] == 10) {
         end -= 1;
     }
@@ -100,6 +104,10 @@ fn main() -> i32 {
             kept += 1;
         }
         i += 1;
+    }
+    if edits.len() == 1 {
+        codemod.note(borrow "nothing outside the type's module reads the field; nothing to do");
+        return 0;
     }
     codemod.report(borrow "reads that now call the getter", edits.len() - 1);
     codemod.report(borrow "uses kept (declaration, writes, literals, the type's own module)", kept);
