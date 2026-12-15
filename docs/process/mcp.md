@@ -655,6 +655,9 @@ behaves like `rue-tool <mode> ...`.
   `behaviourMayChange`, a refused commit's reason under `commit`, and
   `time`. Exit status 0 when it succeeded (a dry run included), 1 when a
   step failed or the commit was refused.
+- `rue-tool run SCRIPT.rue --root R [--commit] [-- ARGS...]` runs a codemod
+  written in Rue; see "Codemods in Rue" below. `rue-tool codemod-lib DIR`
+  writes the `codemod` module it imports and the annotated examples to `DIR`.
 - `rue-tool tools`, `rue-tool help <tool>` (or `rue-tool <tool> --help`)
   and `rue-tool primer` print the tool list, a tool's full description and
   schema, and the primer.
@@ -723,6 +726,95 @@ files and takes 23 s in a release build on an Apple silicon Mac: 8 s for the
 first step, which analyses the program, then 6.5 s and 5.6 s. The dry run
 takes 22 s. The changed program's `demo`, `selftest`, `stress1` and
 `benchmark` output is the same as before.
+
+### Codemods in Rue
+
+A JSON Lines script is a fixed list of calls. A codemod that has to look at
+each site and decide (rename only the reads outside a module, delete only the
+functions nothing calls) is a Rue program instead (unstable preview,
+RUE-2704):
+
+```sh
+rue-tool codemod-lib /tmp/codemods          # the module and three examples
+rue-tool run /tmp/codemods/examples/remove_dead_code.rue \
+  --root examples/caldera/main.rue -- '*render*'            # dry run
+rue-tool run /tmp/codemods/examples/remove_dead_code.rue \
+  --root examples/caldera/main.rue --commit -- '*render*'   # write
+```
+
+The program imports the toolchain module `codemod` (`@import("codemod")`),
+which is not part of std: `rue-tool run` stages it beside a copy of the
+codemod's directory (its `.rue` files, so its own relative imports resolve;
+a `codemod` directory there is replaced by the toolchain's) and compiles the
+codemod with the compiler `RUE_BINARY` names. A codemod that does not compile
+is refused as `codemod-does-not-compile` with the compiler's diagnostics, and
+nothing runs. Arguments after `--` are the codemod's own (`std.env.arg`).
+
+The codemod runs as a native process against a private copy of the program,
+set up as for a script that edits (above), with its working directory inside
+the copy. `codemod.Tool.open()` connects it; its calls are the tools agents
+use, as typed Rue values:
+
+- `references(name)` and `find(pattern)` / `find_in(pattern, scope)` return
+  `codemod.Sites`: each `Site` has `path`, `line`, `column`, the byte range
+  `start..end`, the `text` there, and `extra`: for a reference how it uses
+  the name (`call`, `read`, `init`, ...; the declaration's name comes first,
+  marked `definition`), for a match its holes (`site.hole("x")`, the whole
+  text, not the short form `find` prints).
+- `outline(name, kind)` returns `codemod.Decls`: handle, kind, module,
+  signature and `uses`, the number of resolved uses (one call answers
+  "what is dead").
+- `show(handle)` returns a declaration's source.
+- `rename`, `rewrite`, `patch`, `insert_after`, and `apply(edits)`, which
+  sends a `codemod.Edits` batch (`replace(site, text)`, `insert_before`,
+  `insert_after`, `splice`, or any `edit` op as JSON) as one `edit` call,
+  return a `codemod.Outcome`: `ok`, `refused`, `message`, `files`, and the
+  tool's whole result as `json`. `outcome.expect()` stops the codemod unless
+  it succeeded.
+- `call(tool, args, view)` and `json(tool, args)` reach any tool.
+
+Every editing call is checked as a single call is, and lands in the copy only
+when it adds no compile error, so later calls see it; a refused one is put
+back and returned to the codemod as an outcome, not an end. Reads between
+which no file of the copy changed reuse the retained analysis without reading
+the files again (about 50 ms a `references` call on examples/caldera).
+
+The changed files are written only when the codemod exits 0 and `--commit`
+was given, once, as for a script ("Commits" below); any other exit status, a
+`codemod.fail`, or a refused commit writes nothing. Files the codemod wrote
+itself rather than through a tool are found at the end (`writtenDirectly`),
+new modules the program now imports included, and the copy is checked once
+more: if it does not compile, nothing is written. A write that compiles is
+reported as `behaviourMayChange`, since nothing checked what it does. The
+codemod's working directory is the copy's place for yours, so the paths
+tools report open the copy's files; a program file is reached from the
+directory of `RUE_TOOL_ROOT`, the root as the tools spell it. A file the
+program does not import is not part of the change.
+
+The codemod's own output (`println`, `eprintln`) goes to standard error;
+standard output carries one JSON result: `ok`, `committed`, `exitCode`,
+`calls`, the editing and refused `steps`, `files`, `output` (its first forty
+lines), `behaviour` notes, and `message`. Exit status 0 when the codemod
+succeeded (a dry run included), 1 otherwise.
+
+The examples are classic refactorings, annotated as a starting point:
+
+- `rename_family.rue OLD NEW`: every function whose name starts with OLD
+  gets NEW instead, with every use, in one checked edit. On examples/caldera,
+  `role_ part_` renames 128 functions (384 edits in 128 files).
+- `encapsulate_field.rue TYPE.FIELD GETTER`: adds a getter and turns every
+  read of the field outside its module into a call, leaving writes and
+  literals alone.
+- `remove_dead_code.rue GLOB`: deletes every matching function with no
+  resolved use. On examples/caldera, `'*render*'` deletes 672 functions in
+  672 files in one checked edit, in about 50 s.
+
+The protocol under the module is internal: a request is a JSON object
+`{tool, arguments, view}` on the codemod's standard output after the byte
+0x1E, to the end of its line (what precedes the byte is output); the answer, on its standard input, is a line `ok N` or
+`refused N` and N rows of tab-separated fields (`\\`, `\t`, `\n`, `\r`
+escaped), shaped by the view: `json`, `sites`, `handles`, `text` or
+`outcome`. A refused call's row is its kind, message and whole result.
 
 ### Commits
 
@@ -973,6 +1065,14 @@ tools do.
   whole transaction leaves it: it must parse as one declaration of the same
   kind and name, as for `replace`. Fields and variants are changed by
   patching their type.
+- `splice {path, start, end, old, new}`: replaces bytes `start..end` of the
+  program file `path` (as tools print it) with `new`. The bytes must still
+  read `old`, or the op is refused as `stale-splice` with what is `found`
+  there; a file outside the program is `no-such-path`, the standard library
+  `outside-project`. It is the op a program uses for edits it computed from
+  the offsets `references` and `find` report: a Rue codemod collects many and
+  checks them in one call. A splice is not limited to one declaration, so
+  the result's `behaviour` is `may-change` unless only layout changed.
 - `replace {handle, source}`: `source` must re-parse as exactly one declaration
   of the same kind and name, or the edit is refused as `bad-rewrite` (a
   different name is refused with `use-rename`, which points at `rename`).
