@@ -33,8 +33,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+mod fields;
 mod introduce;
+mod list_text;
 mod patch;
+mod selector;
+pub(crate) use fields::{add_field_tool, remove_field_tool};
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 
 /// Sites returned per call before the result is cut with a `more` count.

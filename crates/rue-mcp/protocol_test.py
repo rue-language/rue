@@ -153,14 +153,18 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "rewrite", "edit"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "rewrite", "edit"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 7300
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8400
+    # An argument a call must have is never left out of the listed schema.
+    for entry in tools["tools"]:
+        schema = entry["inputSchema"]
+        assert set(schema.get("required", [])) <= set(schema["properties"]), entry
 
     extended = request("extended", "tools/list", {"cursor": "next", "extension": True})
     extended["params"]["_meta"].update({
@@ -2777,6 +2781,15 @@ def program_tool_tests():
     close(process)
 
 
+def deep_nesting_test():
+    """Source nested as deep as the compiler accepts does not end the server."""
+    process = server()
+    deep = "fn f(a: i32) -> i32 { a }\nfn main() -> i32 { " + "f(" * 240 + "0" + ")" * 240 + " }\n"
+    result, text = edit_case(process, {"main.rue": deep}, [{"op": "patch", "handle": "f", "old": "a }", "new": "a + 1 }"}], commit=True)
+    assert result["committed"] is True and "{ a + 1 }" in text, result
+    close(process)
+
+
 def panic_response_test():
     """A panicking request is answered with an error before the server exits."""
     process = server({"RUE_MCP_TEST_PANIC_TOOL": "find"})
@@ -2798,7 +2811,8 @@ def schema_shape(schema, top=False):
         return None
     properties = schema.get("properties", {})
     if top:
-        properties = {name: value for name, value in properties.items() if name not in UNLISTED_OPTIONS}
+        properties = {name: value for name, value in properties.items()
+                      if name not in UNLISTED_OPTIONS or name in schema.get("required", [])}
     shape = {
         "properties": {name: schema_shape(value) for name, value in sorted(properties.items())},
         "required": sorted(schema.get("required", [])),
@@ -2813,7 +2827,7 @@ def schema_shape(schema, top=False):
 
 def listed_schema_tests(process):
     """The listed schemas keep every property name and required key of the
-    full ones, minus exactly the documented unlisted options."""
+    full ones, minus exactly the documented unlisted options that a call may leave out."""
     send(process, request("listed-schemas", "tools/list"))
     tools = receive_id(process, "listed-schemas")["result"]["tools"]
     for entry in tools:
@@ -3093,6 +3107,354 @@ def patch_tests():
         result, _ = handle_call(process, "edit", {"root": root, "commit": True, "ops": [
             {"op": "patch", "handle": handle, "old": "fn", "new": "pub fn"}]})
         assert result["refused"] == "standard-library", (handle, result)
+    close(process)
+
+
+FIELD_MODEL = """const NONE_YET: u64 = 7;
+pub const START: u64 = 5;
+pub fn zero() -> u64 { 0 }
+
+pub struct Car {
+    id: u64,
+    // Litres.
+    fuel: u64,
+
+    fn new(id: u64) -> Self {
+        Self { id: id, fuel: 1 }
+    }
+
+    fn refuelled(borrow self) -> Car {
+        Car { id: self.id, fuel: self.fuel + 1 }
+    }
+}
+
+pub struct Box { car: Car, fuel: u64 }
+"""
+FIELD_MAIN = """const model = @import("model.rue");
+const Auto = model.Car;
+
+struct Car { id: u64 }
+
+fn sum(borrow car: model.Car) -> u64 { car.id + car.fuel }
+
+fn main() -> i32 {
+    let other = Car { id: 1 };
+    let alias = Auto { id: 2, fuel: 3 };
+    let nested = model.Box {
+        car: model.Car {
+            id: 4,
+            fuel: 5,
+        },
+        fuel: 6,
+    };
+    let backwards = model.Car { fuel: 1, id: 2 };
+    let made = model.Car.new(1);
+    let more = made.refuelled();
+    if sum(borrow alias) + sum(borrow nested.car) + nested.fuel + sum(borrow backwards) + sum(borrow more) + other.id == 27 {
+        27
+    } else {
+        1
+    }
+}
+
+test "a car" {
+    let car = Auto { id: 1, fuel: 2 };
+    @assert(sum(borrow car) == 3);
+}
+"""
+
+
+def field_tests():
+    """add-field and remove-field: the struct and every place that builds or takes apart one."""
+    process = server()
+
+    def run(tool, files, arguments, commit=True):
+        files = files if isinstance(files, dict) else {"main.rue": files}
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            for name, text in files.items():
+                (base / name).parent.mkdir(parents=True, exist_ok=True)
+                (base / name).write_text(text)
+            root = str(base / "main.rue")
+            result, _ = handle_call(process, tool, dict({"root": root, "commit": commit}, **arguments))
+            after = {name: (base / name).read_text() for name in files}
+            if not commit or "refused" in result:
+                assert after == files, (arguments, result)
+            else:
+                assert result["committed"] is True and result["checked"] == "full", result
+                assert result["newDiagnostics"] == [], result
+            return result, after if len(files) > 1 else after["main.rue"]
+
+    def add(files, type_name="S", field="b", field_type="i32", default="0", commit=True, **extra):
+        return run("add-field", files, dict(
+            {"type": type_name, "field": field, "fieldType": field_type, "default": default}, **extra), commit)
+
+    def remove(files, field="S.b", commit=True, **extra):
+        return run("remove-field", files, dict({"field": field}, **extra), commit)
+
+    def refused(outcome, reason):
+        result = outcome[0]
+        assert result.get("refused") == reason, result
+        return dict(result.get("detail") or {}, message=result["message"])
+
+    program = {"main.rue": FIELD_MAIN, "model.rue": FIELD_MODEL}
+    # Every literal: Self, its own name, module.Name, an alias, inside another
+    # literal and in a test; not the other struct named Car.
+    result, after = add(program, "model.rue::Car", "trips", "u64", "0")
+    assert result.get("field") == "Car.trips" and result["sites"]["literals"] == 6, result
+    model, main = after["model.rue"], after["main.rue"]
+    assert "    fuel: u64,\n    trips: u64,\n\n    fn new" in model, model
+    assert "Self { id: id, fuel: 1, trips: 0 }" in model and "fuel: self.fuel + 1, trips: 0 }" in model, model
+    assert "let other = Car { id: 1 };" in main and "struct Car { id: u64 }" in main, main
+    assert "            fuel: 5,\n            trips: 0,\n        },\n        fuel: 6,\n    };" in main, main
+    assert main.count("trips: 0") == 4 and "Car { fuel: 1, id: 2, trips: 0 }" in main, main
+    # An alias names the same struct.
+    assert add(program, "main.rue::Auto", "trips", "u64", "0")[1] == after
+    # And back: the program it started from.
+    back, undone = remove(after, "model.rue::Car.trips")
+    assert back["sites"]["literals"] == 6 and undone == program, (back, undone)
+
+    # In declaration order where the literal follows it, last where not.
+    result, after = add(program, "model.rue::Car", "trips", "u64", "0", after="id")
+    assert "    id: u64,\n    trips: u64,\n    // Litres.\n    fuel" in after["model.rue"], after["model.rue"]
+    assert "{ id: 2, trips: 0, fuel: 3 }" in after["main.rue"] and "{ fuel: 1, id: 2, trips: 0 }" in after["main.rue"], after
+    result, after = add(program, "model.rue::Car", "trips", "u64", "0", before="id")
+    assert "{ trips: 0, id: 2, fuel: 3 }" in after["main.rue"] and "    trips: u64,\n    id: u64," in after["model.rue"], after
+    assert "{ fuel: 1, id: 2, trips: 0 }" in after["main.rue"], after
+    unknown = refused(add(program, "model.rue::Car", "trips", "u64", "0", after="nope"), "unknown-field")
+    assert unknown["fields"] == ["id", "fuel"], unknown
+    refused(add(program, "model.rue::Car", "trips", "u64", "0", after="id", before="id"), "bad-arguments")
+
+    # A default is written as in the struct's module and reaches the others
+    # through their import; written as from outside, it means the same.
+    for default in ["START", "model.START"]:
+        result, after = add(program, "model.rue::Car", "trips", "u64", default)
+        assert after["model.rue"].count("trips: START") == 2 and after["main.rue"].count("trips: model.START") == 4, after
+        assert not any("evaluated at each" in line for line in result["behaviour"]), result
+    result, after = add(program, "model.rue::Car", "trips", "u64", "zero()")
+    assert after["main.rue"].count("trips: model.zero()") == 4, after
+    assert not any("evaluated at each" in line for line in result["behaviour"]), result
+    result, after = add(program, "model.rue::Car", "trips", "u64", "zero() + 1")
+    assert any("`zero() + 1` is evaluated at each literal it fills (6)" in line for line in result["behaviour"]), result
+    # One that cannot be reached is a decision for those sites only.
+    result = refused(add(program, "model.rue::Car", "trips", "u64", "NONE_YET"), "needs-decision")
+    assert result["count"] == 4 and "private" in result["sites"][0]["reason"], result
+    result, after = add(program, "model.rue::Car", "trips", "u64", "NONE_YET", sites=[{"in": "main.rue", "value": "9"}])
+    assert after["model.rue"].count("trips: NONE_YET") == 2 and after["main.rue"].count("trips: 9") == 4, after
+    assert result["sites"]["selected"] == 4, result
+    assert any("differ between literals" in line for line in result["behaviour"]), result
+
+    # sites: by function, method, type, test name, module or glob; later wins.
+    for where, changed in [("main", 3), ("main.rue::main", 3), ("a car", 1), ("model.rue::Car.new", 1), ("model.rue::Car", 0),
+                           ("Car.*", 2), ("model.rue::*", 2), ("*.rue::*", 6), ("*", 6)]:
+        result, after = add(program, "model.rue::Car", "trips", "u64", "0", sites=[{"in": where, "value": "9"}])
+        count = after["model.rue"].count("trips: 9") + after["main.rue"].count("trips: 9")
+        assert count == (changed or 2) and result["sites"]["selected"] == count, (where, result, after)
+    result, after = add(program, "model.rue::Car", "trips", "u64", "0",
+                        sites=[{"in": "*", "value": "8"}, {"in": "Car.new", "value": "9"}])
+    assert after["model.rue"].count("trips: 9") == 1 and after["model.rue"].count("trips: 8") == 1, after
+    result = refused(add(program, "model.rue::Car", "trips", "u64", "0", sites=[{"in": "sum", "value": "9"}]), "no-such-site")
+    assert result["literals"]["count"] == 6, result
+
+    # Names that mean something else.
+    shadow = {"model.rue": FIELD_MODEL, "main.rue": """const model = @import("model.rue");
+const START: u64 = 100;
+fn main() -> i32 {
+    let car = model.Car { id: 1, fuel: 2 };
+    if car.id == 1 { 0 } else { 1 }
+}
+"""}
+    result, after = add(shadow, "model.rue::Car", "trips", "u64", "START", unverified="include")
+    assert "trips: model.START" in after["main.rue"], after
+    local = """const LIMIT: i32 = 3;
+struct S { a: i32 }
+fn make(LIMIT: i32) -> S { S { a: LIMIT } }
+fn main() -> i32 { let s = make(0); s.a }
+"""
+    result = refused(add(local, default="LIMIT"), "needs-decision")
+    assert "local" in result["sites"][0]["reason"], result
+    result = refused(add("struct S { a: i32 }\nfn main() -> i32 { let s = S { a: 0 }; s.a }\n", default="nowhere"), "needs-decision")
+    assert result["newDiagnostics"], result
+    # A value, field, method or parameter named like the struct or the field.
+    names = """struct S {
+    a: i32,
+    fn b(borrow self) -> i32 { self.a }
+}
+fn f(S: i32) -> i32 { S }
+fn main() -> i32 { let b = 1; let s = S { a: b }; s.b() + f(0) - 1 }
+"""
+    result, after = add(names)
+    assert result["sites"]["literals"] == 1 and "S { a: b, b: 0 }" in after, (result, after)
+
+    # A literal that copies another value says so, and can carry the field.
+    copying = """struct S { a: i32, c: i32 }
+fn next(borrow s: S) -> S { S { a: s.a, c: s.c + 1 } }
+fn same(borrow s: S) -> S { S { a: s.a, c: s.c } }
+fn main() -> i32 { let s = S { a: 0, c: 0 }; let t = same(borrow s); next(borrow t).a }
+"""
+    result, after = add(copying)
+    assert after.count("b: 0") == 3 and result["review"]["count"] == 2, (result, after)
+    assert "same: copies 2 fields of `s`" in result["review"]["sites"][0], result
+    assert any("copies: \"carry\"" in line for line in result["behaviour"]), result
+    result, after = add(copying, copies="carry")
+    assert "S { a: s.a, c: s.c, b: s.b }" in after and result["sites"]["carried"] == 1, (result, after)
+    # A function reading every field is for the caller to look at.
+    reading = """struct S { a: i32, c: i32 }
+fn equal(borrow s: S, borrow t: S) -> bool { s.a == t.a && s.c == t.c }
+fn main() -> i32 {
+    let s = S { a: 0, c: 0 };
+    let t = S { a: 0, c: 0 };
+    let size = @size_of(S);
+    if equal(borrow s, borrow t) && size > 0 { 0 } else { 1 }
+}
+"""
+    result, after = add(reading)
+    assert result["review"]["count"] == 2, result
+    assert "equal: reads 2 of 2 fields" in result["review"]["sites"][0], result
+    assert "@size_of" in result["review"]["sites"][1], result
+
+    # Patterns, still a preview so only in code not yet checked, name every
+    # field: a plain type is ignored there, a linear one must be consumed.
+    pattern = """linear struct Token { n: i32 }
+struct S { a: i32 }
+fn take(s: S) -> i32 { let S { a } = s; a }
+fn main() -> i32 { let s = S { a: 0 }; s.a }
+"""
+    assert "take" in refused(add(pattern), "unverified-sites")["sites"][0]
+    result, after = add(pattern, unverified="include")
+    assert "let S { a, b: _ } = s;" in after and result["sites"]["patterns"] == 1, (result, after)
+    result, undone = remove(after, unverified="include")
+    assert undone == pattern and result["sites"]["patterns"] == 1, (result, undone)
+    binding = after.replace("b: _", "b")
+    assert "binds" in refused(remove(binding, unverified="include"), "needs-decision")["sites"][0]["reason"]
+    result = refused(add(pattern, field_type="Token", default="Token { n: 1 }", unverified="include"), "needs-decision")
+    assert "`Token` is linear" in result["sites"][0]["reason"], result
+    # Linear makes the struct linear.
+    linear = """linear struct Token { n: i32 }
+struct S { a: i32 }
+fn main() -> i32 { let s = S { a: 0 }; s.a }
+"""
+    result, _ = add(linear, field_type="Token", default="Token { n: 1 }", commit=False)
+    assert any("linear" in line for line in result["behaviour"]) and result["newDiagnostics"], result
+
+    # Copy.
+    copy = """struct Name { n: i32 }
+@copy
+struct S { a: i32 }
+fn main() -> i32 { let s = S { a: 0 }; let t = s; s.a + t.a }
+"""
+    refused(add(copy, field_type="Name", default="Name { n: 1 }"), "not-copy")
+    result, after = add(copy)
+    assert "struct S { a: i32, b: i32 }" in after, after
+
+    # A constant's literal is changed where it is written, not where it is used.
+    constant = """@copy
+struct S { a: i32 }
+@copy
+struct Pair { one: S, two: S }
+const ORIGIN: S = S { a: 1 };
+const UNUSED: S = S { a: 2 };
+fn main() -> i32 { let p = Pair { one: ORIGIN, two: S { a: ORIGIN.a } }; p.one.a - p.two.a }
+"""
+    result, after = add(constant)
+    assert result["sites"]["literals"] == 3 and "S { a: 2, b: 0 };" in after, (result, after)
+    assert "Pair { one: ORIGIN, two: S { a: ORIGIN.a, b: 0 } }" in after, after
+    assert remove(after)[1] == constant
+
+    # Code no root reaches: nothing without being told.
+    unreached = """struct S { a: i32 }
+fn unused() -> S { S { a: 1 } }
+fn main() -> i32 { let s = S { a: 0 }; s.a }
+"""
+    result = refused(add(unreached), "unverified-sites")
+    assert result["count"] == 1 and "unused" in result["sites"][0], result
+    result, after = add(unreached, unverified="include")
+    assert result["sites"]["literals"] == 2 and "S { a: 1, b: 0 }" in after, (result, after)
+    result, after = add(unreached, unverified="skip")
+    assert "S { a: 1 }" in after and result["possiblyAffected"]["count"] == 1, (result, after)
+
+    # There the written name decides: the struct's, an alias or Self, but not
+    # another struct or a type parameter called the same.
+    written = {"main.rue": """const other = @import("other.rue");
+const Same = S;
+struct S {
+    a: i32,
+    fn make() -> Self { Self { a: 1 } }
+}
+fn alias() -> S { Same { a: 2 } }
+fn far() -> other.S { other.S { a: 3 } }
+fn generic(comptime S: type) -> S { S { a: 4 } }
+fn main() -> i32 { let s = S { a: 0 }; s.a }
+""", "other.rue": "pub struct S { a: i32 }\nfn near() -> S { S { a: 5 } }\n"}
+    result, after = add(written, "main.rue::S", unverified="include")
+    main = after["main.rue"]
+    assert all("a: {}, b: 0".format(n) in main for n in (0, 1, 2)) and "a: 3 }" in main and "a: 4 }" in main, main
+    assert after["other.rue"] == written["other.rue"] and result["possiblyAffected"]["count"] == 1, result
+
+    # Not a struct declaration, or not this program's.
+    other = """const std = @import("std");
+enum E { A }
+fn Pair(comptime T: type) -> type { struct { a: T } }
+struct S { a: i32 }
+fn main() -> i32 { let s = S { a: 0 }; let e = E.A; let p = Pair(i32) { a: 0 }; s.a + p.a }
+"""
+    refused(add(other, "E"), "not-a-struct")
+    assert "function" in refused(add(other, "Pair"), "not-a-struct")["message"]
+    refused(add(other, "S.a"), "not-a-struct")
+    refused(add(other, field="a"), "name-taken")
+    # Only the program's own files are written.
+    library = """const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+fn main() -> i32 { let s = StrBuf.new(); @intCast(s.len()) }
+"""
+    refused(add(library, "StrBuf"), "standard-library")
+    refused(remove(library, field="StrBuf.len"), "standard-library")
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        (base / "app").mkdir()
+        (base / "lib.rue").write_text("pub struct S { a: i32 }\npub fn make() -> S { S { a: 0 } }\n")
+        (base / "app" / "lib.rue").symlink_to(base / "lib.rue")
+        (base / "app" / "main.rue").write_text('const lib = @import("lib.rue");\nfn main() -> i32 { lib.make().a }\n')
+        result, _ = handle_call(process, "add-field", {"root": str(base / "app" / "main.rue"), "type": "S", "field": "b", "fieldType": "i32",
+                                                       "default": "0", "commit": True})
+        assert result["refused"] == "outside-project" and "b:" not in (base / "lib.rue").read_text(), result
+    for field, field_type, default in [("1b", "i32", "0"), ("if", "i32", "0"), ("b", "i32, c: i32", "0"), ("b", "", "0"), ("b", "i32", ""),
+                                       ("b", "i32", "0 }"), ("b", "i32", "0; 1"), ("b", "i32", "0 // x"), ("b", "i32", "0, c: 1"), ("b", "i32", "0; const c: i32 = 1"),
+                                       ("b", "i32", "// x\n0"),
+                                       ("b", "i32 // x", "0")]:
+        result, _ = add(other, "S", field, field_type, default)
+        assert result.get("refused") == "bad-arguments", (field, field_type, default, result)
+    # A value of the wrong type is the check's to refuse.
+    result, _ = add("struct S { a: i32 }\nfn main() -> i32 { let s = S { a: 0 }; s.a }\n", default="true")
+    assert result["refused"] == "new-diagnostics" or result["newDiagnostics"], result
+
+    # remove-field.
+    gone = """struct S { a: i32, b: i32 }
+const ONE: i32 = 1;
+fn one() -> i32 { 1 }
+fn calls() -> i32 { let x = 1; x }
+fn main() -> i32 { let s = S { a: 0, b: %s }; s.a%s }
+"""
+    for value in ["-(1)", "ONE", "one()"]:
+        result, after = remove(gone % (value, ""))
+        assert "struct S { a: i32 }" in after and "S { a: 0 };" in after, after
+    result = refused(remove(gone % ("1", " + s.b - 1")), "still-read")
+    assert result["count"] == 1 and "main: read" in result["sites"][0], result
+    for value in ["calls()", "1 + 1", "{ 1 }"]:
+        result = refused(remove(gone % (value, "")), "needs-decision")
+        assert value in result["sites"][0]["reason"], result
+    refused(remove(gone % ("1", ""), field="S"), "not-a-field")
+    hidden = (gone % ("1", "")) + "fn unused(borrow s: S) -> i32 { s.b }\n"
+    refused(remove(hidden), "unverified-sites")
+    result, after = remove(hidden, unverified="skip")
+    assert "struct S { a: i32 }" in after and result["unverified"]["count"] == 1, (result, after)
+    written = """struct S { a: i32, b: i32 }
+fn main() -> i32 { let mut s = S { a: 0, b: 1 }; s.b = 2; s.a }
+"""
+    assert "write" in refused(remove(written), "still-read")["sites"][0]
+    for tool, arguments in [("add-field", {"root": "x", "type": "S", "field": "b", "fieldType": "i32", "default": "0", "visibility": "pub"}),
+                            ("remove-field", {"root": "x", "field": "S.b", "type": "S"})]:
+        assert "error" in raw_call(process, tool, arguments), tool
     close(process)
 
 
@@ -4119,9 +4481,11 @@ def main():
     program_tool_tests()
     agent_surface_tests()
     panic_response_test()
+    deep_nesting_test()
     handle_tools_tests()
     edit_robustness_tests()
     patch_tests()
+    field_tests()
     outline_show_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()

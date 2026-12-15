@@ -39,6 +39,10 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const SERVER_BUSY: i64 = -32000;
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_PRODUCER_STREAM_BYTES: usize = 8 * 1024 * 1024;
+/// The compiler recurses through nested source on the stack it is called on.
+/// A thread's default is a quarter of a main thread's, too little for the
+/// nesting `rue` itself accepts, and an overflow would end the whole server.
+const WORKER_STACK: usize = 64 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 8;
 const MAX_CAPTURE_READERS: usize = MAX_IN_FLIGHT * 2;
 const CACHE_TTL_MS: u64 = 3_600_000;
@@ -243,7 +247,8 @@ fn main() {
         let output = Arc::clone(&output);
         let requests = Arc::clone(&requests);
         let shutting_down = Arc::clone(&shutting_down);
-        workers.push(thread::spawn(move || {
+        let worker = thread::Builder::new().stack_size(WORKER_STACK);
+        let worker = worker.spawn(move || {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             CURRENT_REQUEST.with(|current| *current.borrow_mut() = Some(id));
             CURRENT_CONTROL.with(|current| *current.borrow_mut() = Some(Arc::clone(&control)));
@@ -252,7 +257,8 @@ fn main() {
                 .lock()
                 .expect("request registry poisoned")
                 .remove(&key);
-        }));
+        });
+        workers.push(worker.expect("a thread for a request"));
     }
 
     shutting_down.store(true, Ordering::Relaxed);
@@ -781,7 +787,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename or change a signature with rename / change-signature, not text edits. Many similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Wrap a primitive in a named type: introduce-newtype. Find declarations with outline (filter by name or kind) and show, not file reads. Change them with edit, op patch if small. Use a dry run's newDiagnostics, not compile-and-fix. Use find or references, not a scripted search; batch edits with rue-tool script. help {tool} documents a tool.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Many similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Find declarations with outline (by name or kind) and show, not file reads. Change them with edit, op patch if small. Use a dry run's newDiagnostics, not compile-and-fix. Use find or references, not scripted search; batch with rue-tool script. help {tool}: full docs.";
 
 fn discover_result() -> Value {
     json!({
@@ -841,6 +847,14 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "change-signature",
         "Reorder, add or drop parameters at every call; checked dry run unless commit.",
+    ),
+    (
+        "add-field",
+        "Add a struct field, and a value for it in every literal; checked dry run unless commit.",
+    ),
+    (
+        "remove-field",
+        "Remove a struct field nothing reads, and its initializers; checked dry run unless commit.",
     ),
     (
         "outline",
@@ -963,7 +977,12 @@ fn listed_schema(schema: &Value) -> Value {
     if let Some(object) = listed.as_object_mut() {
         object.remove("additionalProperties");
         if let Some(Value::Object(properties)) = object.get_mut("properties") {
-            properties.retain(|name, _| !UNLISTED_OPTIONS.contains(&name.as_str()));
+            // An optional argument here may be a required one there.
+            let required = schema["required"].as_array();
+            properties.retain(|name, _| {
+                !UNLISTED_OPTIONS.contains(&name.as_str())
+                    || required.is_some_and(|required| required.iter().any(|key| key == name))
+            });
         }
     }
     listed
@@ -1072,6 +1091,42 @@ fn detailed_tools() -> Value {
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
             "required": ["root", "changes"],
+            "additionalProperties": false
+        })),
+        tool("add-field", "Add a field to a struct and give every literal of it a value, in one call: each literal the compiler resolves to the struct, by its name, an alias or Self, in functions, methods and tests, gets field: default, in declaration order when the literal follows it. default is one Rue expression, written as in the struct's own module; other modules reach its names through their import of that module. It is evaluated at each literal, so use a literal or a call of a named constant. sites gives some literals another value by where they are written: {in: \"Vehicle.new\" or \"tests.rue::*\", value}. Where a literal copies another value field by field, copies: \"carry\" copies the new field too; by default it is reported in review. Functions that read every field (equality, hashing, printing) are in review as well: they compile but may need the new field. Refused: needs-decision (a name that does not reach a site, or means something else there), not-copy, name-taken, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Fields have no visibility of their own. Example: {root, type: \"Vehicle\", field: \"fuel\", fieldType: \"u64\", default: \"0\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "type": {"type": "string", "description": "The struct: T or file.rue::T."},
+                "field": {"type": "string", "description": "The new field's name."},
+                "fieldType": {"type": "string", "description": "Its type, written as in the struct's module."},
+                "default": {"type": "string", "description": "The value every literal gets: a Rue expression written as in the struct's module."},
+                "after": {"type": "string", "description": "The field to put it after. Default last."},
+                "before": {"type": "string", "description": "Or the field to put it before."},
+                "sites": {"type": "array", "items": {"type": "object", "properties": {
+                    "in": {"type": "string", "description": "What the literals are written in: f, T, T.method, a test's name, file.rue, or a glob such as *_tests.rue::*."},
+                    "value": {"type": "string", "description": "Their value, written as at that site."}
+                }, "required": ["in", "value"], "additionalProperties": false}, "description": "Other values for some literals; a later entry wins."},
+                "copies": {"enum": ["default", "carry"], "description": "For a literal that copies another value field by field: carry copies the new field from it too. Default default."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "type", "field", "fieldType", "default"],
+            "additionalProperties": false
+        })),
+        tool("remove-field", "Remove a struct's field and its initializer in every literal. Refused with still-read while anything reads or writes the field, listing where, and with needs-decision when an initializer does more than give a value (a call, arithmetic that can panic). Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, field: \"Vehicle.fuel\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "field": {"type": "string", "description": "T.field or file.rue::T.field."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals and uses of the name in functions no root reaches. Default refuse; include removes the initializers there; skip leaves that code alone, where it no longer compiles."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "field"],
             "additionalProperties": false
         })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
@@ -1267,6 +1322,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         name,
         "rename"
             | "change-signature"
+            | "add-field"
+            | "remove-field"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1278,7 +1335,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1429,6 +1486,8 @@ fn dispatch_tool(
         "references" => program_tool(&id, name, arguments, semantic::references_tool),
         "rename" => program_tool(&id, name, arguments, semantic::rename_tool),
         "change-signature" => program_tool(&id, name, arguments, semantic::change_signature_tool),
+        "add-field" => program_tool(&id, name, arguments, semantic::add_field_tool),
+        "remove-field" => program_tool(&id, name, arguments, semantic::remove_field_tool),
         "find" => program_tool(&id, name, arguments, pattern::find_tool),
         "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
         "introduce-enum" => program_tool(&id, name, arguments, semantic::introduce_enum_tool),
@@ -2714,6 +2773,8 @@ mod tests {
                 "references",
                 "rename",
                 "change-signature",
+                "add-field",
+                "remove-field",
                 "outline",
                 "show",
                 "edit",
@@ -2731,7 +2792,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 7_300,
+            listed.len() <= 8_400,
             "tools/list is {} bytes",
             listed.len()
         );

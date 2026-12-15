@@ -166,7 +166,7 @@ struct Walker<'a> {
 }
 
 /// Sites narrowed to their name token, by token.
-fn exact_sites(analysis: &Analysis) -> HashMap<(u32, u32), Vec<&Site>> {
+pub(super) fn exact_sites(analysis: &Analysis) -> HashMap<(u32, u32), Vec<&Site>> {
     let mut sites: HashMap<(u32, u32), Vec<&Site>> = HashMap::new();
     for site in analysis.sites.iter().filter(|site| site.exact) {
         sites.entry((site.file, site.start)).or_default().push(site);
@@ -480,7 +480,7 @@ impl<'a> Walker<'a> {
 
 /// A block's tail expression: its last child node when that is not a
 /// statement.
-fn block_tail(block: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+pub(super) fn block_tail(block: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     child_nodes(block).last().filter(|node| {
         !matches!(
             node.kind(),
@@ -547,7 +547,7 @@ fn integer_body(node: SyntaxNode<'_>) -> Option<String> {
 
 /// The binding through which `file` names the module in `target`, read from
 /// its `const name = @import("path");` items.
-fn import_binding(analysis: &Analysis, file: u32, target: &Path) -> Option<String> {
+pub(super) fn import_binding(analysis: &Analysis, file: u32, target: &Path) -> Option<String> {
     let info = analysis.file(file)?;
     let directory = info.physical.parent()?;
     let wanted = std::fs::canonicalize(target).ok()?;
@@ -588,10 +588,18 @@ fn slot_type<'t>(tree: &'t SyntaxTree, slot: Slot) -> Option<SyntaxNode<'t>> {
     }
 }
 
-/// A parameter, `let` or pattern binding named `name` in the function
-/// around `offset`: its name token's start.
-fn shadowing_binding(tree: &SyntaxTree, offset: u32, name: &str) -> Option<(u32, String)> {
-    let function = enclosing_function(tree.token_at_offset(offset)?.parent())?;
+/// A parameter, `let` or pattern binding named `name` in the function or
+/// test around `offset`: its name token's start.
+pub(super) fn shadowing_binding(
+    tree: &SyntaxTree,
+    offset: u32,
+    name: &str,
+) -> Option<(u32, String)> {
+    let node = tree.token_at_offset(offset)?.parent();
+    let function = enclosing_function(node).or_else(|| {
+        std::iter::successors(Some(node), |node| node.parent())
+            .find(|node| node.kind() == SyntaxKind::Test)
+    })?;
     // The parameters of every enclosing function are in scope too, such as
     // the comptime parameter of a type function around a method.
     let mut outer = enclosing_function(function);
@@ -651,7 +659,7 @@ fn shadowing_binding(tree: &SyntaxTree, offset: u32, name: &str) -> Option<(u32,
 }
 
 /// Every node of a tree, parents before children.
-fn descendants(node: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+pub(super) fn descendants(node: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
     let mut out = vec![node];
     let mut index = 0;
     while index < out.len() {
@@ -829,7 +837,7 @@ fn rewritten(text: &str, start: u32, end: u32, edits: &[TextEdit]) -> String {
     out
 }
 
-fn line_indent(text: &str, offset: u32) -> String {
+pub(super) fn line_indent(text: &str, offset: u32) -> String {
     let line_start = text[..offset as usize]
         .rfind('\n')
         .map_or(0, |index| index + 1);
@@ -899,7 +907,7 @@ fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
 }
 
 /// Whether only whitespace precedes `offset` on its line.
-fn first_on_line(text: &str, offset: u32) -> bool {
+pub(super) fn first_on_line(text: &str, offset: u32) -> bool {
     let line_start = text[..offset as usize]
         .rfind('\n')
         .map_or(0, |index| index + 1);
@@ -907,7 +915,7 @@ fn first_on_line(text: &str, offset: u32) -> bool {
 }
 
 /// Whether only whitespace or a `//` comment follows `offset` on its line.
-fn last_on_line(text: &str, offset: u32) -> bool {
+pub(super) fn last_on_line(text: &str, offset: u32) -> bool {
     let line_end = text[offset as usize..]
         .find('\n')
         .map_or(text.len(), |index| offset as usize + index);
@@ -961,7 +969,7 @@ fn doc_start(text: &str, start: u32) -> u32 {
 }
 
 /// The line ending of the line at `offset`, which inserted lines follow.
-fn line_ending(text: &str, offset: u32) -> &'static str {
+pub(super) fn line_ending(text: &str, offset: u32) -> &'static str {
     let rest = &text[offset as usize..];
     match rest.find('\n') {
         Some(index) if rest[..index].ends_with('\r') => "\r\n",

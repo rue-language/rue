@@ -104,9 +104,9 @@ test "larger picks the bigger value" {
 
 ## Working with rue-mcp
 
-- **Renames and signatures:** `rename`, `change-signature`, not text
-  edits. Targets are named `f`, `Type.method`, `Enum.Variant` or
-  `file.rue::f`.
+- **Renames, signatures, struct fields:** `rename`, `change-signature`,
+  `add-field`, not text edits. Targets: `f`, `Type.method`,
+  `Enum.Variant` or `file.rue::f`.
 - **Finding a declaration:** `outline` by `name` or `kind` (`terse`: handles
   only), then `show`, not file reads.
 - **Changing one:** `edit`; for a few lines its `patch` op (`old`, `new`).
@@ -115,5 +115,5 @@ test "larger picks the bigger value" {
 - **A primitive to its own type:** `introduce-newtype`.
 - **Errors:** read the dry run's `newDiagnostics`, not compile and fix.
 - **Scripts:** `rue-tool <tool> --flag v` runs one tool; `rue-tool script
-  s.jsonl --root main.rue --commit` runs `{"tool": ...}` lines, writing
-  only if all pass.
+  s.jsonl --root main.rue --commit` runs `{"tool": ...}` lines, all or
+  none.
