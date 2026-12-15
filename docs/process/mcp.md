@@ -157,7 +157,10 @@ The tools are:
   - **A value that names what you have still to add**, such as a parameter or
     a constant, is refused as `needs-decision`. `detail.script` is then the
     call to make instead: the arguments of a `script` that declares it and
-    then adds the field, with `<type>` and `<value>` for you to fill in.
+    then adds the field, with `<type>` and `<value>` for you to fill in. Where
+    it is a module of the program, the script imports it. The declaration is
+    `pub` when a literal in another directory needs it, as private is per
+    directory (spec 10.3:2).
   - **`copies: "carry"`** copies the new field too in a literal that copies
     another value field by field (`S { a: s.a, c: s.c }`). By default such a
     literal gets the default and is listed under `review`.
