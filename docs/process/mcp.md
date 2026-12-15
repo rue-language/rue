@@ -37,12 +37,13 @@ For agents:
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
 - **Compact tool list.** `tools/list` is kept small: the `tools` array is
-  about 11 KB (the response around it adds about 200 bytes), because a client
-  re-sends it every turn. Each tool gets one line, and its listed schema
-  keeps names, types, enums and required keys, plus two hints: how a target
-  `name` is written and how change-signature's `params` are. Rarely needed options
-  (`offset`, `allowUnchecked`, `unverified`, `bindings`, `with`, `verbose`, `limit`,
-  `full`, `sourceManifest`, `preview`, `target`, `optimization`) are accepted but not listed.
+  about 7.4 KB, because a client re-sends it every turn. Each tool gets one
+  line, and its listed schema keeps names, types, enums and required keys. A
+  list of objects (`ops`, `sites`, `rules`, `changes`, `steps`) is one line
+  that says what each must have. How a declaration is named is written once,
+  at `show`. Options that most calls do not need, such as `path`, `kind`,
+  `unverified` and `makePub` (`UNLISTED_OPTIONS` in `main.rs`), are accepted
+  but not listed, and so is the tool `error-metadata`.
 - **Full docs.** `help {tool}` returns a tool's full description and
   documented schema, which the server validates every call against,
   including each alternative form (`anyOf`) and unknown keys in closed objects. `help`

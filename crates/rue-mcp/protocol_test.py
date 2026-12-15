@@ -161,7 +161,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 11010
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 7420
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -2810,38 +2810,38 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
-
-
-def schema_shape(schema, top=False):
-    """Property names and required keys at every depth of a schema."""
-    if not isinstance(schema, dict):
-        return None
-    properties = schema.get("properties", {})
-    if top:
-        properties = {name: value for name, value in properties.items()
-                      if name not in UNLISTED_OPTIONS or name in schema.get("required", [])}
-    shape = {
-        "properties": {name: schema_shape(value) for name, value in sorted(properties.items())},
-        "required": sorted(schema.get("required", [])),
-    }
-    if "items" in schema:
-        shape["items"] = schema_shape(schema["items"])
-    for key in ("anyOf", "oneOf"):
-        if key in schema:
-            shape[key] = [schema_shape(branch) for branch in schema[key]]
-    return shape
+UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def listed_schema_tests(process):
-    """The listed schemas keep every property name and required key of the
-    full ones, minus exactly the documented unlisted options that a call may leave out."""
+    """The list leaves out the documented unlisted options and no other
+    argument; what an argument's description alone says, it says in full."""
     send(process, request("listed-schemas", "tools/list"))
     tools = receive_id(process, "listed-schemas")["result"]["tools"]
+    send(process, tool_call("help-all", "help", {}))
+    every = assert_tool_views(receive_id(process, "help-all"))["tools"]
+    # Every tool but one is listed; the unlisted one is served all the same.
+    assert set(every) - {tool["name"] for tool in tools} == {"error-metadata"}, every
+    unlisted = set()
     for entry in tools:
         send(process, tool_call("help-" + entry["name"], "help", {"tool": entry["name"]}))
         full = assert_tool_views(receive_id(process, "help-" + entry["name"]))["inputSchema"]
-        assert schema_shape(entry["inputSchema"]) == schema_shape(full, top=True), entry["name"]
+        listed, required = entry["inputSchema"], full.get("required", [])
+        missing = set(full["properties"]) - set(listed["properties"])
+        assert missing <= UNLISTED_OPTIONS and not missing & set(required), (entry["name"], missing)
+        assert listed.get("required", []) == required and set(listed["properties"]) <= set(full["properties"]), entry
+        unlisted |= missing
+        for name, shown in listed["properties"].items():
+            forms = full["properties"][name].get("anyOf", [full["properties"][name]])
+            assert shown.get("type") in [form.get("type") for form in forms] or "enum" in shown, (entry["name"], name)
+            if shown.get("items") == {}:
+                # A list of objects: one line says what each must have.
+                rows = forms[-1]["items"]
+                for key in rows.get("required", []):
+                    assert key in shown["description"], (entry["name"], name, key)
+            else:
+                assert "description" not in json.dumps(shown) or entry["name"] == "show", (entry["name"], shown)
+    assert unlisted == UNLISTED_OPTIONS, UNLISTED_OPTIONS ^ unlisted
 
 
 def agent_surface_tests():
@@ -2893,14 +2893,14 @@ def agent_surface_tests():
     send(process, tool_call("see-help-unknown", "renmae", {}))
     response = receive_id(process, "see-help-unknown")
     assert response["error"]["message"] == "unknown tool: renmae; see help for the list", response
-    # The listed schemas keep how a target and new parameters are written.
+    # The listed schemas say how a target and new parameters are written, the
+    # first once; and that nothing is written unasked.
     send(process, request("hints", "tools/list"))
-    listed = {tool["name"]: tool["inputSchema"] for tool in receive_id(process, "hints")["result"]["tools"]}
-    assert "E.Variant" in listed["rename"]["properties"]["name"]["description"], listed["rename"]
-    change = listed["change-signature"]["properties"]["changes"]["items"]["properties"]
-    assert change["name"]["description"] == "f, T.method, file.rue::f, a glob *_x.rue::f, or a list", change
-    assert "{name, type, default}" in change["params"]["description"]
-    assert change["params"]["items"]["anyOf"][1]["required"] == ["name", "type", "default"], change
+    tools = receive_id(process, "hints")["result"]["tools"]
+    listed = {tool["name"]: tool["inputSchema"]["properties"] for tool in tools}
+    assert "E.Variant" in listed["show"]["handles"]["items"]["description"], listed["show"]
+    assert "{name, type, default}" in listed["change-signature"]["changes"]["description"]
+    assert "unless commit: true" in next(tool["description"] for tool in tools if tool["name"] == "edit")
     listed_schema_tests(process)
     close(process)
 
