@@ -16,7 +16,7 @@ use super::introduce::{
     shadowing_binding,
 };
 use super::list_text::{Element, List};
-use super::owned::{Owned, is_linear};
+use super::owned::{Owned, discarded, is_linear};
 use super::*;
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
 use rue_lexer::TokenKind;
@@ -1029,7 +1029,7 @@ pub(super) fn only_a_value(
         }
         SyntaxKind::Call | SyntaxKind::MethodCall => constant_call(items, module, node).is_some(),
         _ => false,
-    })
+    }) && discarded(items, module, node).is_none()
 }
 
 /// The dotted names an expression is, when it is nothing else.

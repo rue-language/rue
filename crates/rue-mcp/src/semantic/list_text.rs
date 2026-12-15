@@ -24,7 +24,7 @@ pub(super) struct Element {
 
 /// The comma after `end`, past whitespace and comments: the offset just
 /// after it.
-fn comma_after(text: &str, end: u32) -> Option<u32> {
+pub(super) fn comma_after(text: &str, end: u32) -> Option<u32> {
     let mut at = end as usize;
     loop {
         let rest = &text[at..];
@@ -41,7 +41,7 @@ fn comma_after(text: &str, end: u32) -> Option<u32> {
 }
 
 /// The end of the line `offset` is on, before its line break.
-fn line_end(text: &str, offset: u32) -> u32 {
+pub(super) fn line_end(text: &str, offset: u32) -> u32 {
     let rest = &text[offset as usize..];
     let line = rest.find('\n').map_or(rest, |index| &rest[..index]);
     offset + line.trim_end_matches('\r').len() as u32

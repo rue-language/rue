@@ -103,15 +103,22 @@ The tools are:
     argument, written as at that call. It works as `add-field`'s does.
   - **`behaviour`** also counts the calls that move or drop an argument that
     is not a literal, name or field path.
+  - **Comments** above an argument or parameter, or after it on its line, go
+    where it goes. One that cannot, such as a comment on a line of several
+    arguments, stays, and `behaviour` counts those lists.
   - **Destructors.** A function drops what is passed to it by value, its last
-    parameter first. Adding a by-value parameter whose type has or holds a
-    destructor, or reordering two of them, therefore starts `behaviour` with
-    a `BEHAVIOUR CHANGE (requested):` line. Removing one is refused as
-    `needs-decision` unless `allowDropChange: true`, as for `remove-field`.
+    parameter first. What a call builds only to lend it (`borrow D { n: 1 }`)
+    or to read a field of it (`D { n: 1 }.n`) is dropped by the call. Adding
+    an argument of either kind whose type has or holds a destructor, or
+    reordering two, therefore starts `behaviour` with a
+    `BEHAVIOUR CHANGE (requested):` line and sets `behaviourChanged`. Removing
+    one is refused as `needs-decision` unless `allowDropChange: true`, as for
+    `remove-field`.
   - **`unverified`** is about calls in code the compiler did not resolve, such
     as functions no root reaches: `refuse` them (the default), `include` those
     whose written name leads to the function, or `skip` them, where they no
-    longer compile. What is left alone is listed under `possiblyAffected`.
+    longer compile. What is left alone is listed under `possiblyAffected`,
+    each as `path:line:column`.
   - A function used as a value (`apply(f)`, `const g = f;`) is refused as
     `function-reference`, since its type would change. A call in a generic's
     body that reaches two changed functions with different results is refused
@@ -135,8 +142,10 @@ The tools are:
     that literal. `in` is what they are written in: a function, `T.method`, a
     type, a module, a test written `test NAME` (`test main` is the test, `main`
     the function), or a glob over those (`*_tests.rue::*`, `test add*`). A
-    glob selects tests only when it starts with `test ` or is `*` alone;
-    `\*` and `\?` stand for the characters themselves.
+    glob selects tests only when it starts with `test ` or is `*` alone
+    (`*`, `file.rue::*`). A file name takes everything in the file, tests too,
+    also as a glob (`*.rue`). `\*` and `\?` stand for the characters
+    themselves.
     The last entry that matches wins; one that matches nothing is refused as
     `no-such-site`.
   - **`copies: "carry"`** copies the new field too in a literal that copies
@@ -314,7 +323,8 @@ The tools are:
     failed step ends it, and the files are written once, only with
     `commit: true`. A request cancelled before the files are written writes
     nothing. So does one that runs longer than fifteen minutes, or than
-    `RUE_SCRIPT_TIMEOUT` seconds in the server's environment. A process that
+    `RUE_SCRIPT_TIMEOUT` seconds in the server's environment; `rue-tool script`
+    run by hand has no limit and does not read it. A process that
     does not end when told to is killed after three seconds. Its private
     directory is readable by its user only and is removed with it, also when
     a signal ends the server.
