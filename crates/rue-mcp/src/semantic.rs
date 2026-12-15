@@ -342,17 +342,26 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let options = CompileOptions::default();
-    let mut resolved = ResolvedUses::default();
+    // One analysis of both root selections where neither has errors. Where
+    // one has, each is asked for by itself, the executable's last: the
+    // compiler keeps the bodies of the last one, and it has the most.
+    let both = [RootSelection::Executable, RootSelection::Tests];
     let mut failures = Vec::new();
-    for (name, selection) in [
-        ("executable", RootSelection::Executable),
-        ("tests", RootSelection::Tests),
-    ] {
-        match host.unstable_resolved_uses(&options, &[selection]) {
-            Ok(uses) => merge(&mut resolved, uses),
-            Err(errors) => failures.push((name, errors)),
-        }
-    }
+    let resolved = host
+        .unstable_resolved_uses(&options, &both)
+        .unwrap_or_else(|_| {
+            let mut resolved = ResolvedUses::default();
+            for (name, selection) in [
+                ("tests", RootSelection::Tests),
+                ("executable", RootSelection::Executable),
+            ] {
+                match host.unstable_resolved_uses(&options, &[selection]) {
+                    Ok(uses) => merge(&mut resolved, uses),
+                    Err(errors) => failures.insert(0, (name, errors)),
+                }
+            }
+            resolved
+        });
     // Read the published syntax only after analysing: analysis acquires the
     // standard-library modules the program reaches, and they must be listed
     // (and classified) on the first call too.

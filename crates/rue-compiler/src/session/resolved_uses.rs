@@ -306,22 +306,29 @@ struct Collector {
 impl CompilerSession {
     /// Resolved uses of the analysis rooted by each of `selections` over the
     /// current revision, merged. A selection whose analysis is rejected fails
-    /// the whole request with its diagnostics.
+    /// the whole request with its diagnostics. The executable and the tests
+    /// together are one analysis, which the next revision reuses whole.
     pub(crate) fn resolved_uses(
         &mut self,
         options: &CompileOptions,
         selections: &[crate::RootSelection],
     ) -> Result<ResolvedUses, CompileErrors> {
+        use crate::RootSelection::{Executable, Tests};
         let mut collector = Collector::default();
+        let both = selections.contains(&Executable) && selections.contains(&Tests);
         for selection in selections {
+            if both && *selection == Tests {
+                continue;
+            }
             let mut options = options.clone();
             options.root_selection = *selection;
             let cancellation = rue_query::CancellationToken::new();
-            let graph = self
-                .rooted_body_graph_with_cancellation(&options, cancellation.clone())
-                .map_err(|control| {
-                    super::rooted_projections::semantic_control_errors("resolved uses", control)
-                })?;
+            self.test_roots_too = both && *selection == Executable;
+            let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
+            self.test_roots_too = false;
+            let graph = graph.map_err(|control| {
+                super::rooted_projections::semantic_control_errors("resolved uses", control)
+            })?;
             self.collect_resolved_uses(&graph, &cancellation, &mut collector)?;
         }
         let mut bodies = vec![None; collector.bodies.len()];

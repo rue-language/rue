@@ -7709,6 +7709,67 @@ fn resolved_uses_reports_each_resolved_instruction_with_its_role() {
     );
 }
 
+/// `main` calls `f0` to `f19` and each test calls one of `g0` to `g19`, with
+/// `first` the body of `f0`.
+fn many_bodies_snapshot(first: &str) -> SourceSnapshot {
+    let mut source = format!("fn f0() -> i32 {{ {first} }}\n");
+    for index in 1..20 {
+        source.push_str(&format!("fn f{index}() -> i32 {{ {index} }}\n"));
+    }
+    for index in 0..20 {
+        source.push_str(&format!("fn g{index}() -> i32 {{ f1() + {index} }}\n"));
+        source.push_str(&format!("test \"t{index}\" {{ let x = g{index}(); }}\n"));
+    }
+    let calls = (0..20).map(|index| format!("f{index}()"));
+    source.push_str(&format!(
+        "fn main() -> i32 {{ {} }}\n",
+        calls.collect::<Vec<_>>().join(" + ")
+    ));
+    snapshot(&[(1, "/p/main.rue", "main.rue", &source)], 1)
+}
+
+#[test]
+fn resolved_uses_of_both_selections_keep_the_bodies_an_edit_leaves_alone() {
+    let options = CompileOptions::default();
+    let both = [
+        crate::RootSelection::Executable,
+        crate::RootSelection::Tests,
+    ];
+    let names = (0..20)
+        .flat_map(|index| [format!("f{index}"), format!("g{index}")])
+        .collect::<Vec<_>>();
+    let mut warm = CompilerSession::new();
+    publish_with_test_imports(&mut warm, &many_bodies_snapshot("0"));
+    warm.resolved_uses(&options, &both).unwrap();
+    let before = warm.retained_body_transaction_origins_for_test(&names);
+    publish_with_test_imports(&mut warm, &many_bodies_snapshot("f1()"));
+    let uses = warm.resolved_uses(&options, &both).unwrap();
+    let after = warm.retained_body_transaction_origins_for_test(&names);
+    let changed = names
+        .iter()
+        .filter(|name| before.get(*name) != after.get(*name))
+        .collect::<Vec<_>>();
+    assert_eq!(changed, ["f0"]);
+
+    let mut fresh = CompilerSession::new();
+    publish_with_test_imports(&mut fresh, &many_bodies_snapshot("f1()"));
+    assert_eq!(uses, fresh.resolved_uses(&options, &both).unwrap());
+    // Both at once are what each alone reaches, and no test stays rooted.
+    let calls = |uses: &ResolvedUses| {
+        uses.uses
+            .iter()
+            .filter(|found| found.role == ResolvedUseRole::Call)
+            .map(|found| (found.start, found.target.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    let [executable, tests] =
+        both.map(|selection| calls(&fresh.resolved_uses(&options, &[selection]).unwrap()));
+    assert_eq!(executable.len(), 21);
+    assert_eq!(tests.len(), 40);
+    assert!(executable.is_disjoint(&tests));
+    assert_eq!(calls(&uses), executable.union(&tests).cloned().collect());
+}
+
 #[test]
 fn resolved_uses_fails_when_a_selected_root_is_rejected() {
     let mut session = CompilerSession::new();
