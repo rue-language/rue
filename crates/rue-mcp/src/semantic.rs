@@ -1415,7 +1415,8 @@ fn check_target(arguments: &Map<String, Value>) -> Result<(), Refusal> {
         given("offset") || given("line"),
         given("name"),
     ) {
-        (true, false, _) => "give offset, or line (and column)",
+        // With a name as well, whether the program has the file comes first.
+        (true, false, false) => "give offset, or line (and column)",
         (false, _, false) => "give path with offset or line/column, or name",
         _ => return Ok(()),
     };
