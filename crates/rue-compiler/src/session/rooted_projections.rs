@@ -292,6 +292,19 @@ impl CompilerSession {
                         .iter()
                         .map(|export| crate::FunctionInstanceKey::Definition(export.key.clone())),
                 );
+                if self.test_roots_too {
+                    roots.extend(
+                        projection
+                            .declarations
+                            .iter()
+                            .filter(|declaration| {
+                                declaration.key.kind() == crate::StableDefinitionKind::Test
+                            })
+                            .map(|declaration| {
+                                crate::FunctionInstanceKey::Definition(declaration.key.clone())
+                            }),
+                    );
+                }
                 (Some(main), roots)
             }
         };

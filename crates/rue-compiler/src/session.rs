@@ -302,6 +302,14 @@ pub struct CompilerSession {
     /// dispatcher's CFG by its table — so no downstream artifact built from
     /// the fuller root set can be selected in its place.
     excluded_test_roots: Arc<[crate::FunctionInstanceKey]>,
+    /// Whether an executable request roots every test too.
+    ///
+    /// Set by the resolved-uses request alone, which reads the bodies either
+    /// selection reaches. One body closure is retained at a time, so asking
+    /// for the two in turn would drop the first one's bodies each time and
+    /// analyse them again after every edit. Like the exclusions above it
+    /// reaches the body closure's key, which is its roots.
+    test_roots_too: bool,
     /// Opaque import lifecycle and selector authority. Its fields are private
     /// to `import_discovery_owner`, making sibling reachability compiler-enforced.
     imports: ImportDiscoveryOwner,
