@@ -8578,6 +8578,25 @@ fn main() -> i32 { let mut b = Box(u8) { v: 1, n: 2 }; b.put(4); b.get() }
     close(process)
 
 
+def temporary_field_tests():
+    """A field of what is no variable is found where it is written."""
+    process = server()
+    source = """struct Q { x: i32, y: R }
+struct R { z: i32 }
+struct B { v: Q }
+fn f() -> B { B { v: Q { x: 1, y: R { z: 2 } } } }
+fn main() -> i32 {
+    let b = f();
+    b.v.x + f().v.x + f().v.y.z + (f().v).x + (b.v).y.z
+}
+"""
+    for name, lines in [("Q.x", "b.v.n + f().v.n + f().v.y.z + (f().v).n + (b.v).y.z"), ("R.z", "b.v.x + f().v.x + f().v.y.n + (f().v).x + (b.v).y.n"), ("B.v", "b.n.x + f().n.x + f().n.y.z + (f().n).x + (b.n).y.z")]:
+        result, after = run_on_files(process, "rename", source, {"name": name, "newName": "n"})
+        assert "refused" not in result, (name, result)
+        assert after.splitlines()[6].strip() == lines, after
+    close(process)
+
+
 def extract_inline_round_trip_tests():
     """Extracting any one part and inlining it again leaves the program as it was."""
     process = server()
@@ -8623,6 +8642,7 @@ def main():
         signature_tests()
         destructor_type_tests()
         destructor_corpus_tests()
+        temporary_field_tests()
         return
     if group == "scripts":
         cli_tests()

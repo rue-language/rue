@@ -84,12 +84,16 @@ pub enum ResolvedUseRole {
     FunctionReference,
     StructLiteral,
     /// A field projection. `position` counts the field projections before it
-    /// in the same place expression, so `a.b.c` reports `b` at 0 and `c` at 1.
+    /// in the same place, so `a.b.c` reports `b` at 0 and `c` at 1. `of` is how
+    /// many the place has: what is in front of them may be a place of its own,
+    /// as in `f().b.c`, where each field is read by itself.
     FieldRead {
         position: u32,
+        of: u32,
     },
     FieldWrite {
         position: u32,
+        of: u32,
     },
     /// The `position`-th field initializer of a struct literal, in source
     /// order.
@@ -723,6 +727,10 @@ fn collect_body_uses(
                 // `position` counts every field projection, named or not, so
                 // it lines up with the `.name` segments of the expression.
                 let last = place.projections.len().saturating_sub(1);
+                let field = |projection: &&rue_air::SemanticBodyProjection<_, _>| {
+                    matches!(projection, rue_air::SemanticBodyProjection::Field { .. })
+                };
+                let of = place.projections.iter().filter(field).count() as u32;
                 let mut position = 0u32;
                 for (index, projection) in place.projections.iter().enumerate() {
                     let rue_air::SemanticBodyProjection::Field {
@@ -734,9 +742,9 @@ fn collect_body_uses(
                     };
                     if let rue_air::NominalInstanceKey::Named(key) = struct_key {
                         let role = if write && index == last {
-                            ResolvedUseRole::FieldWrite { position }
+                            ResolvedUseRole::FieldWrite { position, of }
                         } else {
-                            ResolvedUseRole::FieldRead { position }
+                            ResolvedUseRole::FieldRead { position, of }
                         };
                         push(
                             anchor,

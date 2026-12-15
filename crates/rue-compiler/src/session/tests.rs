@@ -7739,16 +7739,16 @@ fn resolved_uses_reports_each_resolved_instruction_with_its_role() {
         ["P { x: 1, y: 2 }"]
     );
     assert_eq!(
-        find(&y, ResolvedUseRole::FieldRead { position: 0 }),
+        find(&y, ResolvedUseRole::FieldRead { position: 0, of: 1 }),
         ["p.y"]
     );
     assert_eq!(
-        find(&x, ResolvedUseRole::FieldWrite { position: 0 }).len(),
+        find(&x, ResolvedUseRole::FieldWrite { position: 0, of: 1 }).len(),
         1
     );
     // A nested place reports each field with its position along the path.
     assert_eq!(
-        find(&x, ResolvedUseRole::FieldRead { position: 1 }),
+        find(&x, ResolvedUseRole::FieldRead { position: 1, of: 2 }),
         ["w.p.x"]
     );
 
