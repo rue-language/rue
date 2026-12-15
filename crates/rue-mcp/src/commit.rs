@@ -388,6 +388,14 @@ pub(crate) fn remove_on_signal(copy: &Path) {
     signals().copy = Some(copy.to_path_buf());
 }
 
+/// Ask the process `id`, a script this server started, to end.
+pub(crate) fn interrupt(id: u32) {
+    // SAFETY: a positive pid names only the child, which is not yet reaped.
+    unsafe {
+        libc::kill(id.min(i32::MAX as u32) as libc::pid_t, libc::SIGTERM);
+    }
+}
+
 /// Whether a signal is waiting for a commit to end.
 pub(crate) fn signalled() -> bool {
     PENDING.load(Ordering::SeqCst) != 0

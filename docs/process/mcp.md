@@ -34,7 +34,7 @@ For agents:
   knows Rust. It is served by the `primer` tool and as the resource
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
-- **Compact tool list.** `tools/list` is kept small, under 8 KB, because a
+- **Compact tool list.** `tools/list` is kept small, under 9 KB, because a
   client re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
@@ -258,6 +258,32 @@ The tools are:
   refusals: `bad-seed` (including `main`, whose result is the exit code),
   `bad-name` and `bad-arguments`.
 - `primer`: the Rue primer for agents (plain markdown).
+- `script`: many calls on one program in one. `steps` holds
+  `{tool, ...that tool's arguments}`, run in order; `root` is given once and
+  a step may not pass `commit`. It runs every tool but `compile`
+  and itself.
+  - **Reads only.** When no step's tool takes `commit`, nothing can be
+    written: the steps run in the server, on its retained analysis, with no
+    private copy. Each step reports `{step, tool, ok, result}`, where
+    `result` is what the tool returns when called alone. A step that fails
+    does not stop the others; `failed` counts and lists them.
+  - **With an editing step**, dry run or not, it is
+    [`rue-tool script`](#command-line-and-scripts) with `--results`, run as
+    its own process: a private copy, each step sees the edits before it, a
+    failed step ends it, and the files are written once, only with
+    `commit: true`. A request cancelled before the files are written writes
+    nothing.
+  - **Bounds.** The whole result keeps to about 24 KB. If the steps' results
+    do not fit, the longest are cut to an equal share: a list keeps its first
+    items, a text its first lines, and the step gets
+    `truncated: {bytes, omitted}`, the full size and what is missing. The
+    first fifty steps are listed, then `moreSteps`.
+
+  Six outlines, four shows and two references on examples/harbor: 12 calls
+  took 3.4 KB in, 37 KB out and 0.95 s from a cold start (0.50 s warm); one
+  `script` call took 0.9 KB in, 25 KB out and 0.94 s (0.49 s warm), with the
+  two longest of its 32 KB of results cut. The time is the tools' own; what
+  it saves is eleven turns.
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.
 - `outline`: the program as a map of handle, kind and one-line signature per
@@ -326,13 +352,17 @@ behaves like `rue-tool <mode> ...`.
   pipe early (`| head -1`) changes none of these; a result that cannot be
   written for another reason, such as a full disk, is status 3, and the
   message on stderr gives the status the tool itself had.
-- `rue-tool script [FILE|-] [--root R] [--commit]` runs a JSON Lines
+- `rue-tool script [FILE|-] [--root R] [--commit] [--results]` runs a JSON Lines
   script, one `{"tool": ..., ...arguments}` per line (blank lines, `#`
   lines and a leading byte-order mark are skipped), in one process. Every
   step works on one program (`--root`, or `root` in each step). A step may
   not pass `commit`: the script commits as a whole.
 
-  A script never writes the real tree before its commit. It first copies
+  A script with no editing step reads the program where it is and returns
+  every step's result, as the `script` tool does (above); it exits 1 when a
+  step failed. The rest of this section is about a script that edits.
+
+  Such a script never writes the real tree before its commit. It first copies
   the program's sources into a private directory, laid out as they are
   around the working directory, and runs every step there, so paths are
   spelled as in the real tree and each step, a read included, sees the
@@ -358,7 +388,9 @@ behaves like `rue-tool <mode> ...`.
   `check` runs the compiler on the copy.
 
   The result lists each step (`{step, line, tool, ok, ms, summary |
-  refusal}`, the first fifty, then `moreSteps`), `failedStep`, the files
+  refusal}`, the first fifty and one that failed, then `moreSteps`; with
+  `--results`, each step's whole `result` instead, bounded as for the
+  `script` tool), `failedStep`, the files
   the script changes (fifty named, then a count; none when a step failed),
   the failing step's `newDiagnostics` (twenty, then a count), every step's
   `behaviour` notes with any behaviour change first and

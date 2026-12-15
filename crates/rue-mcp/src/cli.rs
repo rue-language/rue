@@ -7,6 +7,7 @@
 //! each call goes through the server's own dispatch, so the two surfaces
 //! cannot drift apart. With no mode, `rue-mcp` stays the MCP server.
 
+use crate::batch::{self, SHOWN_STEPS};
 use crate::{PRIMER, RequestControl, RequestPhase, RequestState, call_tool, detailed_tools};
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
@@ -23,9 +24,6 @@ const REFUSED: i32 = 1;
 const USAGE: i32 = 2;
 const UNPRINTED: i32 = 3;
 
-/// Steps a script result lists; the rest are counted.
-const SHOWN_STEPS: usize = 50;
-
 /// Files a script result names; the rest are counted.
 const SHOWN_FILES: usize = 50;
 
@@ -37,11 +35,12 @@ const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 
 const USAGE_TEXT: &str = "usage: rue-tool call <tool> [--root R] [--key value ...] [--json '{...}' | --json -] [--commit]
        rue-tool <tool> ...            (the same as call; <tool> --help for its flags)
-       rue-tool script [FILE|-] [--root R] [--commit]
+       rue-tool script [FILE|-] [--root R] [--commit] [--results]
        rue-tool tools | help <tool> | primer
-A script runs every tool but compile, on a private copy of the program,
-and writes the files it changed only if every step succeeds and --commit
-is given.";
+A script runs every tool but compile. One with an editing step works on a
+private copy of the program, writes the files it changed only if every step
+succeeds and --commit is given, and sums up each step, or with --results
+gives its result. One that only reads gives every step's result.";
 
 /// Set once a command-line mode runs: the server's own options, such as
 /// `--surface`, then mean nothing.
@@ -268,19 +267,34 @@ fn arguments(tool: &str, flags: &[String]) -> Result<Map<String, Value>, String>
 /// Run one tool through the server's dispatch: the tool result, or the
 /// protocol error's message.
 fn dispatch(tool: &str, arguments: Map<String, Value>) -> Result<Value, String> {
+    dispatch_with(tool, arguments, &open_control(), &AtomicBool::new(false))
+}
+
+fn open_control() -> Arc<RequestControl> {
+    Arc::new(RequestControl {
+        state: Mutex::new(RequestState {
+            child: None,
+            phase: RequestPhase::Open,
+        }),
+    })
+}
+
+/// [`dispatch`], as part of a request that can be cancelled.
+pub(crate) fn dispatch_with(
+    tool: &str,
+    arguments: Map<String, Value>,
+    control: &Arc<RequestControl>,
+    shutting_down: &AtomicBool,
+) -> Result<Value, String> {
     let request = json!({
         "jsonrpc": "2.0",
         "id": "cli",
         "method": "tools/call",
         "params": {"name": tool, "arguments": arguments},
+        // A step of the single surface's `script` op names its tool.
+        crate::FORWARDED_KEY: true,
     });
-    let control = Arc::new(RequestControl {
-        state: Mutex::new(RequestState {
-            child: None,
-            phase: RequestPhase::Open,
-        }),
-    });
-    let response = call_tool(&request, json!("cli"), &control, &AtomicBool::new(false));
+    let response = call_tool(&request, json!("cli"), control, shutting_down);
     if let Some(error) = response.get("error") {
         return Err(error["message"].as_str().unwrap_or("error").to_owned());
     }
@@ -297,7 +311,7 @@ fn dispatch(tool: &str, arguments: Map<String, Value>) -> Result<Value, String> 
     Ok(value)
 }
 
-fn refused(value: &Value) -> bool {
+pub(crate) fn refused(value: &Value) -> bool {
     value.get("refused").is_some() || value.get("isError") == Some(&json!(true))
 }
 
@@ -369,21 +383,76 @@ fn help(tool: &str) -> i32 {
 
 // --- Scripts -----------------------------------------------------------
 
-/// Tools a script refuses: `compile` writes a binary outside the program.
-const NOT_IN_SCRIPTS: &[&str] = &["compile"];
+/// Tools a script refuses, and why.
+const NOT_IN_SCRIPTS: &[(&str, &str)] = &[
+    (
+        "compile",
+        "`compile` writes outside the program, so a script cannot run it; run it after the script",
+    ),
+    ("script", "a script cannot run another"),
+];
 
 /// Arguments a script refuses: files the script's copy does not hold.
 const NOT_IN_SCRIPT_ARGUMENTS: &[&str] = &["sourceManifest", "output"];
 
-/// One script line: its tool and arguments.
-struct Step {
+/// One script step: its tool and arguments.
+pub(crate) struct Step {
+    /// Its line in the script, from 1.
+    pub(crate) line: usize,
+    pub(crate) tool: String,
+    pub(crate) arguments: Map<String, Value>,
+}
+
+impl Step {
+    /// Whether the step edits the program: its tool takes `commit`, as every
+    /// tool that writes sources does and no other.
+    pub(crate) fn edits(&self) -> bool {
+        takes(&self.tool, "commit")
+    }
+}
+
+/// Whether `tool` has an argument named `key`.
+fn takes(tool: &str, key: &str) -> bool {
+    schema(tool).is_some_and(|schema| schema["properties"].get(key).is_some())
+}
+
+/// The step `object` describes, on the program `root` unless it names one.
+pub(crate) fn step(
+    mut object: Map<String, Value>,
     line: usize,
-    tool: String,
-    arguments: Map<String, Value>,
+    root: Option<&str>,
+) -> Result<Step, String> {
+    let Some(Value::String(tool)) = object.remove("tool") else {
+        return Err("the step needs \"tool\"".to_owned());
+    };
+    if !tool_names().contains(&tool) {
+        return Err(format!("no tool named `{tool}`"));
+    }
+    if let Some((_, why)) = NOT_IN_SCRIPTS.iter().find(|(name, _)| *name == tool) {
+        return Err((*why).to_owned());
+    }
+    if object.contains_key("commit") {
+        return Err("a step cannot commit; the script commits as a whole".to_owned());
+    }
+    if let Some(key) = NOT_IN_SCRIPT_ARGUMENTS
+        .iter()
+        .find(|key| object.contains_key(**key))
+    {
+        return Err(format!("a script cannot pass `{key}`"));
+    }
+    if let Some(root) = root.filter(|_| takes(&tool, "root")) {
+        object
+            .entry("root".to_owned())
+            .or_insert_with(|| json!(root));
+    }
+    Ok(Step {
+        line,
+        tool,
+        arguments: object,
+    })
 }
 
 fn parse_script(text: &str, root: Option<&str>) -> Result<Vec<Step>, String> {
-    let names = tool_names();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut steps = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -392,41 +461,12 @@ fn parse_script(text: &str, root: Option<&str>) -> Result<Vec<Step>, String> {
             continue;
         }
         let number = index + 1;
-        let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) else {
             return Err(format!("line {number}: each step is one JSON object"));
         };
-        let Some(Value::String(tool)) = object.remove("tool") else {
-            return Err(format!("line {number}: the step needs \"tool\""));
-        };
-        if !names.contains(&tool) {
-            return Err(format!("line {number}: no tool named `{tool}`"));
-        }
-        if NOT_IN_SCRIPTS.contains(&tool.as_str()) {
-            return Err(format!(
-                "line {number}: `{tool}` writes outside the program, so a script cannot run it; run it after the script"
-            ));
-        }
-        if object.contains_key("commit") {
-            return Err(format!(
-                "line {number}: a step cannot commit; the script commits as a whole with --commit"
-            ));
-        }
-        if let Some(key) = NOT_IN_SCRIPT_ARGUMENTS
-            .iter()
-            .find(|key| object.contains_key(**key))
-        {
-            return Err(format!("line {number}: a script cannot pass `{key}`"));
-        }
-        if let Some(root) = root {
-            object
-                .entry("root".to_owned())
-                .or_insert_with(|| json!(root));
-        }
-        steps.push(Step {
-            line: number,
-            tool,
-            arguments: object,
-        });
+        steps.push(
+            step(object, number, root).map_err(|message| format!("line {number}: {message}"))?,
+        );
     }
     if steps.is_empty() {
         return Err("the script has no steps".to_owned());
@@ -616,7 +656,12 @@ impl Copy {
 
     /// Write the changed files to the real tree: refused, writing nothing,
     /// if any source changed on disk since the script copied it.
-    fn commit(&self, root_dir: &Path, interrupted: &dyn Fn() -> bool) -> Result<(), Value> {
+    fn commit(
+        &self,
+        root_dir: &Path,
+        claim: &dyn Fn() -> bool,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<(), Value> {
         let changed = self.changed()?;
         let std_root =
             std::env::var_os("RUE_STD_PATH").and_then(|path| std::fs::canonicalize(path).ok());
@@ -639,7 +684,7 @@ impl Copy {
             .iter()
             .map(|(real, _, before)| (real.as_path(), before.as_slice()))
             .collect::<Vec<_>>();
-        crate::commit::commit_files(root_dir, &changed, &sources, &|| true, interrupted)
+        crate::commit::commit_files(root_dir, &changed, &sources, claim, interrupted)
             .map_err(|refusal| refusal.into_value())
     }
 }
@@ -649,12 +694,17 @@ fn script(flags: &[String]) -> i32 {
     let mut source: Option<String> = None;
     let mut root: Option<String> = None;
     let mut commit = false;
+    let mut results = false;
+    // Set by the server, which answers before anything is written.
+    let mut confirm = false;
     let mut index = 0;
     while index < flags.len() {
         let flag = flags[index].as_str();
         index += 1;
         match flag {
             "--commit" => commit = true,
+            "--results" => results = true,
+            "--confirm" => confirm = true,
             "--root" => match flags.get(index) {
                 Some(value) => {
                     root = Some(value.clone());
@@ -706,9 +756,21 @@ fn script(flags: &[String]) -> i32 {
     };
     if steps
         .iter()
-        .any(|step| step.arguments.get("root").is_none())
+        .any(|step| step.arguments.get("root").is_none() && takes(&step.tool, "root"))
     {
         return usage("give the program's root with --root or in every step");
+    }
+    if !steps.iter().any(Step::edits) {
+        // Nothing can be written, so the steps read the program where it is.
+        crate::commit::handle_signals();
+        let result = batch::read(&steps, &open_control(), &AtomicBool::new(false));
+        let result = result.unwrap_or_default();
+        let status = if result["ok"] == json!(true) {
+            OK
+        } else {
+            REFUSED
+        };
+        return print_line(&serde_json::to_string(&result).unwrap_or_default(), status);
     }
     let report =
         |value: &Value| print_line(&serde_json::to_string(value).unwrap_or_default(), REFUSED);
@@ -759,7 +821,9 @@ fn script(flags: &[String]) -> i32 {
         root.clone()
     };
     for step in &mut steps {
-        step.arguments.insert("root".to_owned(), json!(step_root));
+        if step.arguments.contains_key("root") {
+            step.arguments.insert("root".to_owned(), json!(step_root));
+        }
         for (key, value) in step.arguments.iter_mut() {
             if key != "root" {
                 copy.inward(Some(key), value);
@@ -781,8 +845,7 @@ fn script(flags: &[String]) -> i32 {
     let mut changed_behaviour = false;
     for (position, step) in steps.iter().enumerate() {
         let mut arguments = step.arguments.clone();
-        // The editing tools take commit; the others only read.
-        if schema(&step.tool).is_some_and(|schema| schema["properties"].get("commit").is_some()) {
+        if step.edits() {
             arguments.insert("commit".to_owned(), json!(true));
         }
         let step_started = Instant::now();
@@ -815,7 +878,13 @@ fn script(flags: &[String]) -> i32 {
         if let (Some(entry), Some(report)) = (entry.as_object_mut(), report.as_object()) {
             entry.extend(report.clone());
         }
-        reports.push(entry);
+        if results {
+            entry = batch::report(position, step, ok, outcome);
+        }
+        // Past the listed steps, only the one that failed.
+        if reports.len() < SHOWN_STEPS || !ok {
+            reports.push(entry);
+        }
         if !ok {
             failed = Some(position);
             break;
@@ -858,7 +927,8 @@ fn script(flags: &[String]) -> i32 {
     let succeeded = failed.is_none();
     let mut commit_refusal = None;
     if succeeded && commit {
-        if let Err(refusal) = copy.commit(&root_dir, &crate::commit::signalled) {
+        let claim = || !confirm || batch::confirmed();
+        if let Err(refusal) = copy.commit(&root_dir, &claim, &crate::commit::signalled) {
             commit_refusal = Some(refusal);
         }
     }
@@ -866,8 +936,8 @@ fn script(flags: &[String]) -> i32 {
 
     // A behaviour change is listed first.
     behaviour.sort_by_key(|note| !note.starts_with("BEHAVIOUR CHANGE"));
-    let step_count = reports.len();
-    reports.truncate(SHOWN_STEPS);
+    let step_count = failed.map_or(steps.len(), |failed| failed + 1);
+    let shown_steps = reports.len();
     let mut result = json!({
         "ok": committed || (succeeded && !commit),
         "committed": committed,
@@ -886,8 +956,8 @@ fn script(flags: &[String]) -> i32 {
     if !behaviour.is_empty() {
         result["behaviour"] = json!(behaviour);
     }
-    if step_count > SHOWN_STEPS {
-        result["moreSteps"] = json!(step_count - SHOWN_STEPS);
+    if step_count > shown_steps {
+        result["moreSteps"] = json!(step_count - shown_steps);
     }
     if failed_diagnostics.len() > SHOWN_DIAGNOSTICS {
         result["moreDiagnostics"] = json!(failed_diagnostics.len() - SHOWN_DIAGNOSTICS);
@@ -896,13 +966,18 @@ fn script(flags: &[String]) -> i32 {
         (Some(_), _, _) => "every step succeeded, but the commit was refused",
         (None, Some(_), _) => "a step failed; nothing was written",
         (None, None, false) =>
-            "dry run: every step succeeded and nothing was written; run again with --commit to write",
+            "dry run: every step succeeded and nothing was written; run again with commit to write",
         (None, None, true) => "every step succeeded and the changed files were written",
     });
     if let Some(refusal) = commit_refusal {
         result["commit"] = refusal;
     }
-    let text = copy.outward(&serde_json::to_string(&result).unwrap_or_default());
+    let mut text = copy.outward(&serde_json::to_string(&result).unwrap_or_default());
+    if results && let Ok(mut result) = serde_json::from_str::<Value>(&text) {
+        // Cut once the paths are the real ones, which differ in length.
+        batch::fit_steps(&mut result);
+        text = serde_json::to_string(&result).unwrap_or_default();
+    }
     let status = if result["ok"] == json!(true) {
         OK
     } else {
@@ -939,7 +1014,7 @@ mod tests {
             working: mirror,
             files: vec![(outside.clone(), copy_of_outside, b"x".to_vec())],
         };
-        let refusal = copy.commit(&app, &|| false).unwrap_err();
+        let refusal = copy.commit(&app, &|| true, &|| false).unwrap_err();
         assert_eq!(refusal["refused"], "outside-project");
         assert_eq!(std::fs::read(&outside).unwrap(), b"x");
     }
@@ -982,7 +1057,7 @@ mod tests {
             calls.set(calls.get() + 1);
             calls.get() >= 3
         };
-        let refusal = copy.commit(&app, &interrupted).unwrap_err();
+        let refusal = copy.commit(&app, &|| true, &interrupted).unwrap_err();
         assert_eq!(refusal["refused"], "interrupted");
         let mut names = std::fs::read_dir(&app)
             .unwrap()
@@ -993,7 +1068,7 @@ mod tests {
         for name in &names {
             assert_eq!(std::fs::read(app.join(name)).unwrap(), b"old");
         }
-        copy.commit(&app, &|| false).unwrap();
+        copy.commit(&app, &|| true, &|| false).unwrap();
         assert_eq!(std::fs::read(app.join("c.rue")).unwrap(), b"new");
     }
 
@@ -1035,7 +1110,7 @@ mod tests {
                 file.set_modified(minutes_ago).unwrap();
             }
         }
-        copy.commit(&app, &|| false).unwrap();
+        copy.commit(&app, &|| true, &|| false).unwrap();
         for (name, _, swept) in &files {
             assert_eq!(!app.join(name).exists(), *swept, "{name}");
         }

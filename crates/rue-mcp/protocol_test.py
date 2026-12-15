@@ -153,14 +153,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "rewrite", "edit"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8400
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8760
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -4535,10 +4535,15 @@ def cli_tests():
         # A refusal that names a path names the real one, never the copy's.
         other = base / "away/app/other.rue"
         other.write_text("fn other() {}\n")
-        status, output, error = cli(["script", "-", "--root", str(base / "away/app/main.rue")], cwd=outside,
-                                    stdin=json.dumps({"tool": "references", "path": str(other), "line": 1, "column": 4}) + "\n")
-        message = output["steps"][0]["refusal"]["message"]
-        assert status == 1 and os.path.realpath(other) in message and "/tree/" not in message, (status, output, error)
+        missing = {"tool": "references", "path": str(other), "line": 1, "column": 4}
+        renamed = {"tool": "rename", "name": "lib.rue::one", "newName": "uno"}
+        # The same from the program itself, when no step edits.
+        for steps, flags, key in [([renamed, missing], [], "refusal"), ([renamed, missing], ["--results"], "result"), ([missing], [], "result")]:
+            status, output, error = cli(["script", "-", "--root", str(base / "away/app/main.rue"), *flags], cwd=outside,
+                                        stdin="".join(json.dumps(step) + "\n" for step in steps))
+            message = output["steps"][-1][key]["message"]
+            assert status == 1 and (str(other) in message if len(steps) == 1 else os.path.realpath(other) in message), (status, output, error)
+            assert "/tree/" not in json.dumps(output), output
 
         # From a directory inside the program, a script spells its files as a
         # single call does.
@@ -4693,11 +4698,18 @@ def cli_tests():
         program("many")
         status, output, error = script("many", [{"tool": "references", "name": "lib.rue::one"}] * 55)
         assert status == 0 and len(output["steps"]) == 50 and output["moreSteps"] == 5, (status, error)
+        # With an editing step too, where a step past them that failed is shown.
+        read = {"tool": "references", "name": "lib.rue::one"}
+        edit = {"tool": "rename", "name": "lib.rue::two", "newName": "deux"}
+        status, output, error = script("many", [edit] + [read] * 54 + [{"tool": "references", "name": "nope"}, read])
+        assert status == 1 and [step["step"] for step in output["steps"]] == list(range(50)) + [55], (status, error)
+        assert output["moreSteps"] == 5 and output["failedStep"] == 55, output
 
         # A step cannot commit; compile and its output are not for scripts;
         # a script needs one root.
         for step, needle in [({"tool": "rename", "name": "lib.rue::one", "newName": "u", "commit": True}, "cannot commit"),
                              ({"tool": "compile"}, "cannot run it"),
+                             ({"tool": "script", "steps": []}, "cannot run another"),
                              ({"tool": "check", "sourceManifest": "m.toml"}, "cannot pass `sourceManifest`")]:
             status, output, error = script("many", [step])
             assert status == 2 and needle in error, (step, error)
@@ -4706,6 +4718,220 @@ def cli_tests():
         for bad in ["{", "[]", json.dumps({"name": "x"}), json.dumps({"tool": "nope"}), "", "\ufeff"]:
             status, output, error = cli(["script", "-", "--root", "many/app/main.rue"], cwd=directory, stdin=bad)
             assert status == 2 and "panicked" not in error, (bad, error)
+
+
+
+def without_time(value):
+    return {key: field for key, field in value.items() if key not in ("time", "checkMs")}
+
+
+def script_tests():
+    """Many calls in one: the `script` tool, and what rue-tool shares with it."""
+    with tempfile.TemporaryDirectory(prefix="rue-script-") as directory:
+        base = pathlib.Path(directory)
+        wide = "pub struct Wide {\n" + "".join(f"    field_{index}: i32,\n" for index in range(1200)) + "}\n"
+        main = CLI_MAIN.replace("\n\nfn", "\nconst wide = @import(\"wide.rue\");\n\nfn")
+
+        def program(name):
+            write_program(directory, name, {"app/main.rue": main, "app/lib.rue": CLI_LIB, "app/wide.rue": wide})
+            return name + "/app/main.rue"
+
+        def files(name):
+            return {path.name: path.read_text() for path in (base / name / "app").iterdir()}
+
+        def rejected(process, message, **arguments):
+            send(process, tool_call("rejected", "script", arguments))
+            response = receive_id(process, "rejected", timeout=60)
+            assert_rpc_error(response, -32602)
+            assert message in response["error"]["message"], response
+
+        root = program("reads")
+        # A script that only reads makes no copy: there is nowhere for one.
+        nowhere = {"TMPDIR": str(base / "missing"), "RUE_SPEC_BINARY": str(base / "missing")}
+        process = server(nowhere, cwd=directory)
+        steps = [
+            {"tool": "outline", "name": "t", "kind": "fn"},
+            {"tool": "references", "name": "nope"},
+            {"tool": "show", "handles": ["lib.rue::two"]},
+            {"tool": "references"},
+            {"tool": "explain-error", "code": "E0481"},
+            {"tool": "find", "rules": [{"pattern": "lib.one()"}]},
+        ]
+        result, _ = handle_call(process, "script", {"root": root, "steps": steps})
+        # Each step's result is the tool's own; one that fails stops nothing.
+        assert [step["ok"] for step in result["steps"]] == [True, False, True, False, True, True], result
+        assert result["ok"] is False and result["failed"] == {"count": 2, "steps": [1, 3]}, result
+        assert [(step["step"], step["tool"]) for step in result["steps"]] == [(index, step["tool"]) for index, step in enumerate(steps)], result
+        for index in [0, 1, 2, 4, 5]:
+            alone = {key: value for key, value in steps[index].items() if key != "tool"}
+            if steps[index]["tool"] != "explain-error":
+                alone["root"] = root
+            alone, _ = handle_call(process, steps[index]["tool"], alone)
+            assert without_time(result["steps"][index]["result"]) == without_time(alone), (index, result, alone)
+        assert result["steps"][1]["result"]["refused"] == "not-found", result
+        assert result["steps"][3]["result"]["refused"] == "bad-arguments", result
+        assert "truncated" not in json.dumps(result) and "more" not in result, result
+        result, _ = handle_call(process, "script", {"root": root, "steps": [steps[0]], "commit": True})
+        assert result["ok"] is True and "failed" not in result, result
+        # Only the first fifty are listed, and every failure is counted.
+        result, _ = handle_call(process, "script", {"root": root, "steps": [steps[0]] * 52 + [steps[1]]})
+        assert len(result["steps"]) == 50 and result["moreSteps"] == 3, result
+        assert result["ok"] is False and result["failed"] == {"count": 1, "steps": [52]}, result
+
+        # Together they keep to 24 KB: the longest are cut and say so, the
+        # short ones and the refusals stay whole.
+        everything = {"tool": "show", "handles": ["Wide"]}
+        fields = {"tool": "outline", "kind": "field"}
+        result, _ = handle_call(process, "script", {"root": root, "steps": [everything, steps[1], fields, steps[2]]})
+        assert 20000 < len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()) <= 24 * 1024, len(json.dumps(result))
+        assert [bool(step.get("truncated")) for step in result["steps"]] == [True, False, True, False], result
+        assert "truncated" in result["more"] and result["steps"][1]["result"]["message"], result
+        shown = json.dumps(result["steps"][0]["result"])
+        assert "field_0: i32," in shown and "field_1199" not in shown, shown
+        source = next(value for value in result["steps"][0]["result"]["declarations"][0].values() if isinstance(value, str) and "field_0" in value)
+        assert source.endswith(",\n") and wide.startswith(source), source[-80:]
+        cut = result["steps"][0]["truncated"]
+        assert cut["bytes"] > 20000 and any(place.endswith(" bytes") and " of " in place for place in cut["omitted"]), cut
+        assert any(" of 1200 items" in place for place in result["steps"][2]["truncated"]["omitted"]), result["steps"][2]["truncated"]
+        result, _ = handle_call(process, "script", {"root": root, "steps": [everything, steps[1]] * 25})
+        assert len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()) <= 24 * 1024, len(json.dumps(result))
+        assert all(step["result"]["refused"] == "not-found" and "truncated" not in step for step in result["steps"][1::2]), result
+        assert all(step["truncated"]["bytes"] > 20000 for step in result["steps"][0::2]), result
+
+        # Of a result in many parts, the first few places cut are named and
+        # the rest counted; what has no room at all is counted too.
+        many = base / "parts/app"
+        write_program(directory, "parts", {"app/main.rue": "".join(f"const m{index} = @import(\"m{index}.rue\");\n" for index in range(8)) + "fn main() -> i32 { 0 }\n"})
+        for index in range(8):
+            (many / f"m{index}.rue").write_text("".join(f"pub const C{index}_{at}: i32 = {at};\n" for at in range(200)))
+        consts = {"tool": "outline", "kind": "const"}
+        result, _ = handle_call(process, "script", {"root": "parts/app/main.rue", "steps": [consts, steps[4]]})
+        cut = result["steps"][0]["truncated"]
+        assert len(cut["omitted"]) == 3 and cut["moreOmitted"] >= 5 and "truncated" not in result["steps"][1], cut
+        result, _ = handle_call(process, "script", {"root": "parts/app/main.rue", "steps": [consts] * 50})
+        assert any(" fields" in place for place in result["steps"][0]["truncated"]["omitted"]), result["steps"][0]
+        # A tool's error reads like any other failure.
+        result, _ = handle_call(process, "script", {"root": root, "steps": [{"tool": "spec"}]})
+        assert result["ok"] is False and result["steps"][0]["ok"] is False and list(result["steps"][0]["result"]) == ["error"], result
+
+        # What is not a script runs nothing.
+        rename = {"tool": "rename", "name": "lib.rue::two", "newName": "deux"}
+        for step, message in [({"tool": "nope"}, "steps[1]: no tool named `nope`"), ({"name": "x"}, "steps[1].tool is required"),
+                              ({"tool": "compile"}, "cannot run it"), ({"tool": "script", "steps": []}, "cannot run another"),
+                              (dict(rename, commit=True), "steps[1]: a step cannot commit"), ("outline", "steps[1] must be an object"),
+                              (dict(steps[0], root="other.rue"), "steps[1]: every step uses the script's root"),
+                              ({"tool": "check", "sourceManifest": "m"}, "cannot pass `sourceManifest`")]:
+            rejected(process, message, root=root, steps=[steps[0], step])
+        rejected(process, "at least one step", root=root, steps=[])
+        rejected(process, "root is required", steps=[steps[0]])
+        rejected(process, "unknown argument: dryRun; see help script", root=root, steps=[steps[0]], dryRun=True)
+        # An editing step needs the copy.
+        send(process, tool_call("no-copy", "script", {"root": root, "steps": [rename]}))
+        refused = receive_id(process, "no-copy", timeout=60)["result"]
+        assert refused["isError"] is True and "running the script" in refused["content"][0]["text"], refused
+        close(process)
+        # The command line reads the same way.
+        text = "# a comment\n" + "".join(json.dumps(step) + "\n" for step in steps)
+        status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=text, extra_env=nowhere)
+        assert status == 1 and output["failed"] == {"count": 2, "steps": [1, 3]}, (status, output, error)
+        assert output["steps"][2]["line"] == 4 and "two() -> i32 { 2 }" in json.dumps(output["steps"][2]["result"]), output
+        status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=json.dumps(steps[0]), extra_env=nowhere)
+        assert status == 0 and output["ok"] is True and "line" not in output["steps"][0], (status, output, error)
+
+        # With an editing step, it is rue-tool's script: each step sees the
+        # edits before it, and the files are written once or not at all.
+        scratch = base / "scratch"
+        scratch.mkdir()
+        root = program("edits")
+        before = files("edits")
+        process = server({"TMPDIR": str(scratch)}, cwd=directory)
+        edits = [rename, {"tool": "references", "name": "lib.rue::deux"}, {"tool": "explain-error", "code": "E0481"}]
+        result, _ = handle_call(process, "script", {"root": root, "steps": edits})
+        assert result["ok"] is True and result["committed"] is False and files("edits") == before, result
+        assert result["files"]["names"] == ["edits/app/lib.rue", "edits/app/main.rue"], result
+        renamed, uses = result["steps"][0]["result"], result["steps"][1]["result"]
+        assert renamed["edits"] == 2 and "committed" not in renamed and uses["count"] == 1, result
+        assert "edits/app/main.rue" in uses["sites"] and "/tree/" not in json.dumps(result), result
+        # Under an absolute root, paths are the real ones too.
+        absolute, _ = handle_call(process, "script", {"root": str(base / root), "steps": edits})
+        assert absolute["ok"] is True and "/tree/" not in json.dumps(absolute) and str(scratch) not in json.dumps(absolute), absolute
+        assert [path for path in absolute["steps"][1]["result"]["sites"] if path.endswith("edits/app/main.rue")], absolute
+        # A step that fails ends it, with its whole refusal.
+        breaking = {"tool": "edit", "ops": [{"op": "replace-body", "handle": "lib.rue::deux", "body": "{ true }"}]}
+        result, _ = handle_call(process, "script", {"root": root, "steps": [rename, breaking, edits[1]], "commit": True})
+        assert result["ok"] is False and result["failedStep"] == 1 and len(result["steps"]) == 2, result
+        assert result["steps"][1]["result"]["detail"]["newDiagnostics"] and files("edits") == before, result
+        # Bounded as well.
+        result, _ = handle_call(process, "script", {"root": root, "steps": [rename, everything, fields]})
+        assert len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()) <= 24 * 1024 and "truncated" in result["steps"][1], result
+        result, _ = handle_call(process, "script", {"root": root, "steps": edits, "commit": True})
+        assert result["committed"] is True and "fn deux" in files("edits")["lib.rue"] and "lib.deux()" in files("edits")["main.rue"], result
+        # The server's own analysis follows.
+        assert handle_call(process, "references", {"root": root, "name": "lib.rue::deux"})[0]["count"] == 1
+        result, _ = handle_call(process, "script", {"root": "missing.rue", "steps": edits})
+        assert result["refused"] == "io", result
+        close(process)
+        assert list(scratch.iterdir()) == [], list(scratch.iterdir())
+
+        # A script that cannot start says why.
+        gone = base / "gone"
+        gone.mkdir()
+        process = server(cwd=gone)
+        gone.rmdir()
+        send(process, tool_call("gone", "script", {"root": str(base / root), "steps": edits}))
+        refused = receive_id(process, "gone", timeout=60)["result"]
+        assert refused["isError"] is True and "working directory" in refused["content"][0]["text"], refused
+        close(process)
+
+        # rue-tool sums up each step unless asked for the results.
+        root = program("tool")
+        text = "".join(json.dumps(step) + "\n" for step in edits)
+        status, output, error = cli(["script", "-", "--root", root], cwd=directory, stdin=text)
+        assert status == 0 and output["steps"][1]["summary"] == {"count": 1}, (status, output, error)
+        status, output, error = cli(["script", "-", "--root", root, "--results"], cwd=directory, stdin=text)
+        assert status == 0 and output["steps"][1]["result"]["count"] == 1 and "summary" not in output["steps"][1], (status, output, error)
+        # Asked to confirm, it writes only once answered.
+        (base / "edits.jsonl").write_text(text)
+        before = files("tool")
+        for answer, committed in [("", False), ("no\n", False), ("go\n", True)]:
+            done = subprocess.run([os.environ["RUE_MCP_BINARY"], "script", "edits.jsonl", "--root", root, "--commit", "--confirm"],
+                                  cwd=directory, input=answer, capture_output=True, text=True, timeout=60)
+            ready, result = done.stdout.splitlines()
+            assert json.loads(ready) == {"ready": True} and json.loads(result)["committed"] is committed, done
+            assert (files("tool") == before) is not committed, (answer, files("tool"))
+
+        # As an op of the single tool.
+        root = program("single")
+        process = server(cwd=directory, extra_args=["--surface", "single"])
+        for wanted in [steps[:1], edits]:
+            result, _ = handle_call(process, "rue", {"op": "script", "root": root, "steps": wanted})
+            assert result["ok"] is True and len(result["steps"]) == len(wanted), result
+        close(process)
+
+        # A cancelled script ends, writes nothing and leaves no copy.
+        for ending in ["cancel", "close"]:
+            root = program(ending)
+            before = files(ending)
+            marker = base / (ending + "-started")
+            slow = base / (ending + ".sh")
+            slow.write_text(f"#!/bin/sh\ntouch {marker}\nsleep 4\nexec \"$REAL_RUE_BINARY\" \"$@\"\n")
+            slow.chmod(0o755)
+            process = server({"TMPDIR": str(scratch), "RUE_BINARY": str(slow), "REAL_RUE_BINARY": os.environ["RUE_BINARY"]}, cwd=directory)
+            send(process, tool_call("slow", "script", {"root": root, "steps": [rename, {"tool": "check"}], "commit": True}))
+            deadline = time.time() + 60
+            while not marker.exists() and time.time() < deadline:
+                time.sleep(0.02)
+            assert marker.exists(), "the check step never started"
+            started = time.monotonic()
+            if ending == "cancel":
+                send(process, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow"}})
+                # The next response is the next request's.
+                send(process, request("after", "tools/list"))
+                assert receive_id(process, "after")["result"]["tools"]
+            close(process)
+            assert time.monotonic() - started < 3, "the script must not run on"
+            assert files(ending) == before and list(scratch.iterdir()) == [], (files(ending), list(scratch.iterdir()))
+
 
 def main():
     protocol_and_real_producer_tests()
@@ -4722,6 +4948,7 @@ def main():
     cancellation_and_cleanup_tests()
     output_limit_test()
     cli_tests()
+    script_tests()
     commit_tests()
 
 
