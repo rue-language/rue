@@ -161,9 +161,15 @@ The tools are:
     it is a module of the program, the script imports it. The declaration is
     `pub` when a literal in another directory needs it, as private is per
     directory (spec 10.3:2).
-  - **`copies: "carry"`** copies the new field too in a literal that copies
-    another value field by field (`S { a: s.a, c: s.c }`). By default such a
-    literal gets the default and is listed under `review`.
+  - **Copies carry the field.** A literal that copies another value field by
+    field (`S { a: s.a, c: s.c }`: two thirds of the fields or all but one, and
+    two or more unless that is all of them) gets `b: s.b`, not the default, when
+    the field's type can be copied: a number, a `bool`, a pointer, a `@copy`
+    struct, or an enum that holds only those.
+    `behaviour` says so first and `sites.carriedAt` lists them.
+    `copies: "carry"` does so for those that copy half of the fields and for any
+    type; `copies: "default"` gives every literal the default and lists the
+    copies under `review`. `remove-field` takes such copies out again.
   - **`review`** also lists functions that read all or nearly all of the
     fields one by one (an equality, a hash, a printer): they compile, but may
     need the new field.

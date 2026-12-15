@@ -4004,18 +4004,51 @@ fn main() -> i32 { let b = 1; let s = S { a: b }; s.b() + f(0) - 1 }
     result, after = add(names)
     assert result["sites"]["literals"] == 1 and "S { a: b, b: 0 }" in after, (result, after)
 
-    # A literal that copies another value says so, and can carry the field.
+    # A literal that copies another value carries the field, unless told not to.
     copying = """struct S { a: i32, c: i32 }
 fn next(borrow s: S) -> S { S { a: s.a, c: s.c + 1 } }
 fn same(borrow s: S) -> S { S { a: s.a, c: s.c } }
 fn main() -> i32 { let s = S { a: 0, c: 0 }; let t = same(borrow s); next(borrow t).a }
 """
-    result, after = add(copying)
-    assert after.count("b: 0") == 3 and result["review"]["count"] == 2, (result, after)
+    for arguments in ({}, {"copies": "carry"}):
+        result, after = add(copying, **arguments)
+        assert "S { a: s.a, c: s.c, b: s.b }" in after and after.count("b: 0") == 2, (result, after)
+        sites = result["sites"]
+        assert (sites["carried"], sites["default"]) == (1, 2) and remove(after)[1] == copying and [at.endswith("main.rue:3 same: s.b") for at in sites["carriedAt"]] == [True], result
+        assert "carried over by 1 literal" in result["behaviour"][0] and "the other 2 get `0`" in result["behaviour"][0], result
+    result, after = add(copying, copies="default")
+    assert after.count("b: 0") == 3 and "carried" not in result["sites"] and result["review"]["count"] == 2, (result, after)
     assert "same: copies 2 fields of `s`" in result["review"]["sites"][0], result
     assert any("copies: \"carry\"" in line for line in result["behaviour"]), result
-    result, after = add(copying, copies="carry")
-    assert "S { a: s.a, c: s.c, b: s.b }" in after and result["sites"]["carried"] == 1, (result, after)
+    # All other fields but one: still a copy. Half, or of two values: only
+    # when asked. A value that moves is never carried without being asked.
+    partly = """struct S { a: i32, c: i32, d: i32, e: i32 }
+fn step(borrow s: S) -> S { S { a: s.a, c: s.c, d: s.d, e: 9 } }
+fn half(borrow s: S) -> S { S { a: s.a, c: s.c, d: 8, e: 9 } }
+fn mixed(borrow s: S, borrow t: S) -> S { S { a: s.a, c: s.c, d: t.d, e: t.e } }
+fn main() -> i32 { let s = S { a: 0, c: 0, d: 0, e: 0 }; let t = half(borrow s); step(borrow t).a + mixed(borrow s, borrow t).a }
+"""
+    result, after = add(partly)
+    assert "e: 9, b: s.b" in after and after.count("b: 0") == 3 and result["sites"]["carried"] == 1, (result, after)
+    # A longer struct: two thirds of the fields.
+    names = list("cdefgh")
+    for copied, carried in [(4, 1), (3, None)]:
+        literal = ", ".join(f"{n}: s.{n}" if i < copied else f"{n}: {i}" for i, n in enumerate(names))
+        source = "struct S { " + ", ".join(f"{n}: i32" for n in names) + " }\nfn step(borrow s: S) -> S { S { " + literal + " } }\nfn main() -> i32 { let s = S { " + ", ".join(f"{n}: 0" for n in names) + " }; step(borrow s).c }\n"
+        result, after = add(source)
+        assert result["sites"].get("carried") == carried, (result, after)
+    result, after = add(partly, copies="carry")
+    assert after.count("e: 9, b: s.b") == 2, (result, after)
+    moves = "struct Name { n: i32 }\n" + copying.replace("borrow s: S) -> S { S { a: s.a, c: s.c }", "s: S) -> S { S { a: s.a, c: s.c }").replace("same(borrow s)", "same(s)")
+    result, after = add(moves, field_type="Name", default="Name { n: 1 }")
+    assert after.count("b: Name { n: 1 }") == 3 and result["review"]["count"] == 2, (result, after)
+    result, after = add(moves, field_type="Name", default="Name { n: 1 }", copies="carry")
+    assert "c: s.c, b: s.b }" in after, (result, after)
+    for declared, carried in [("enum E { A, B(i32) }", 1), ("enum E { A, B(Name) }", None)]:
+        result, after = add("struct Name { n: i32 }\n" + declared + "\n" + copying, field_type="E", default="E.A")
+        assert result["sites"].get("carried") == carried and after.count("b: E.A") == 3 - (carried or 0), (result, after)
+    result, after = add(moves, field_type="Name", default="Name { n: 1 }", copies="carry")
+    assert "c: s.c, b: s.b }" in after, (result, after)
     # A function reading every field is for the caller to look at.
     reading = """struct S { a: i32, c: i32 }
 fn equal(borrow s: S, borrow t: S) -> bool { s.a == t.a && s.c == t.c }
@@ -4076,7 +4109,7 @@ fn main() -> i32 { let p = Pair { one: ORIGIN, two: S { a: ORIGIN.a } }; p.one.a
 """
     result, after = add(constant)
     assert result["sites"]["literals"] == 3 and "S { a: 2, b: 0 };" in after, (result, after)
-    assert "Pair { one: ORIGIN, two: S { a: ORIGIN.a, b: 0 } }" in after, after
+    assert "Pair { one: ORIGIN, two: S { a: ORIGIN.a, b: ORIGIN.b } }" in after, after
     assert remove(after)[1] == constant
 
     # Code no root reaches: nothing without being told.
