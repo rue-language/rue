@@ -1269,7 +1269,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "to"],
             "additionalProperties": false
         })),
-        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
+        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},

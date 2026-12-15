@@ -6201,7 +6201,7 @@ def argument_order_tests():
             {"name": "f", "to": "b.rue", "after": "g", "before": "h"},
         ],
         "rename": [{"newName": "g"}, {"name": "f", "newName": "not one"}, {"path": "main.rue", "newName": "g"}],
-        "references": [{"path": "main.rue"}],
+        "references": [{"path": "main.rue"}, {"offset": 3}],
         "set-visibility": [{"name": "m*.rue", "pub": True}],
         "definition": [{}],
     }
@@ -6217,6 +6217,15 @@ def argument_order_tests():
                 reason = result["refused"]
                 assert (reason in ("bad-arguments", "bad-name", "bad-snippet", "bad-rewrite")) == early, (tool, arguments, result)
                 assert early or reason == "does-not-parse", (tool, arguments, result)
+    # With a name, whether the program has the file is said first.
+    for path, reason in [("other.rue", "not-in-program"), ("main.rue", "bad-arguments")]:
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("main.rue", "other.rue"):
+                (pathlib.Path(directory) / name).write_text("fn main() -> i32 { 0 }\n")
+            for tool in ("definition", "references", "rename"):
+                extra = {"newName": "g"} if tool == "rename" else {}
+                result, _ = handle_call(process, tool, {"root": f"{directory}/main.rue", "name": "main", "path": f"{directory}/{path}", **extra})
+                assert result["refused"] == reason, (tool, path, result)
     # What the text is judged as is what it replaces or follows.
     for handle in ["f", "T.f"]:
         result, _ = run_on_tree(process, "edit", broken, {"ops": [{"op": "replace", "handle": handle, "source": "fn f( {}"}]})

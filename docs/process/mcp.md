@@ -662,11 +662,13 @@ Four things keep the calls short:
   snippet that does not parse, is refused before the program is read. A
   script checks all its steps so before it runs the first.
 - **`outline` only parses.** It needs no analysis, unless `references` or
-  `includeStd` is given, so it also lists a program that does not compile.
+  `includeStd` is given, so it also lists a program that has type errors,
+  and does not mention them; `check` does.
 - **The next call's analysis runs ahead.** After a call that names a root the
   server analyses that program in the background, if it has not yet. A call
   that comes before that is done waits for the rest of it. Nothing is assumed
-  of the files: every call looks at them again.
+  of the files: every call looks at them again. Each program has its own
+  lock, so one that takes long does not hold up a call on another.
 - **An edit is checked in the retained analysis.** The server analyses a
   private copy of the program, its mirror, which is removed when the server
   ends. The check writes the edited files there and analyses again, so what
