@@ -2853,7 +2853,7 @@ def agent_surface_tests():
     assert "resources" in discovered["capabilities"]
     send(process, tool_call("primer", "primer", {}))
     primer = receive_id(process, "primer")["result"]["content"][0]["text"]
-    assert primer.startswith("# Rue for agents") and "no `::`" in primer and len(primer) <= 4140
+    assert primer.startswith("# Rue for agents") and "no `::`" in primer and len(primer) <= 4200
     send(process, request("resources", "resources/list"))
     listed_result = receive_id(process, "resources")["result"]
     listed = listed_result["resources"]
@@ -7136,6 +7136,268 @@ fn main() -> i32 { mk().a + mk2().b }
             assert status == 1 and output["steps"][0]["refusal"]["refused"] == reason, (to, output)
         assert (base / "there.rue").read_text() == "mine"
 
+CODEMOD_MAIN = """const lib = @import("lib.rue");
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() -> i32 {
+    let p = Point { x: 1, y: 2 };
+    lib.one() + lib.two() + p.x + lib.unused_helper_count()
+}
+"""
+CODEMOD_LIB = """pub fn one() -> i32 { 1 }
+pub fn two() -> i32 { one() + 1 }
+pub fn unused_helper_count() -> i32 { 0 }
+pub fn dead_a() -> i32 { 7 }
+pub fn dead_b() -> i32 { 8 }
+"""
+
+# A codemod by hand: every use of lib.one, and its declaration, renamed by
+# splices computed in Rue, in one checked edit; optional failure after it.
+CODEMOD_RENAME = """const std = @import("std");
+const codemod = @import("codemod");
+const StrBuf = std.strbuf.StrBuf;
+const OptStr = std.option.Option(StrBuf);
+
+fn main() -> i32 {
+    let mut tool = codemod.Tool.open();
+    let sites = tool.references(borrow "lib.rue::one");
+    let mut edits = codemod.Edits.new();
+    let mut i: u64 = 0;
+    while i < sites.len() {
+        edits.replace(borrow sites.get_ref(i), borrow "uno");
+        i += 1;
+    }
+    codemod.report(borrow "sites", sites.len());
+    println("plain output");
+    tool.apply(edits).expect();
+    match std.env.arg(1) {
+        OptStr.Some(value) => if codemod.same(borrow value, borrow "fail") { return 3; },
+        OptStr.None => {},
+    }
+    0
+}
+"""
+
+# Calls whose answers the codemod checks itself: a refused edit is an
+# outcome, not the end; find gives whole holes; outline counts uses.
+CODEMOD_QUERIES = """const std = @import("std");
+const codemod = @import("codemod");
+
+fn main() -> i32 {
+    let mut tool = codemod.Tool.open();
+    let broken = tool.patch(borrow "lib.rue::two", borrow "one() + 1", borrow "missing() + 1");
+    if broken.ok || !codemod.same(borrow broken.refused, borrow "new-diagnostics") {
+        codemod.fail(borrow broken.json);
+    }
+    let found = tool.find(borrow "$left + lib.unused_helper_count()");
+    if found.len() != 1 {
+        codemod.fail(borrow "find");
+    }
+    let left = found.get_ref(0).hole(borrow "left");
+    if !codemod.same(borrow left, borrow "lib.one() + lib.two() + p.x") {
+        codemod.fail(borrow left);
+    }
+    let decls = tool.outline(borrow "dead_*", borrow "fn");
+    if decls.len() != 2 || decls.get_ref(0).uses != 0 {
+        codemod.fail(borrow "outline");
+    }
+    let source = tool.show(borrow "lib.rue::two");
+    if !codemod.contains(borrow source, borrow "one() + 1") {
+        codemod.fail(borrow source);
+    }
+    0
+}
+"""
+
+# Writes a program file itself, not through a tool.
+CODEMOD_DIRECT = """const std = @import("std");
+const codemod = @import("codemod");
+const StrBuf = std.strbuf.StrBuf;
+const FileRes = std.result.Result(std.fs.File, std.fs.FileError);
+const WriteRes = std.result.Result((), std.fs.FileError);
+const OptStr = std.option.Option(StrBuf);
+
+fn main() -> i32 {
+    let mut tool = codemod.Tool.open();
+    let mut text = StrBuf.from_str(borrow "pub fn one() -> i32 { 1 }\\npub fn two() -> i32 { one() + 1 }\\npub fn unused_helper_count() -> i32 { 0 }\\n");
+    match std.env.arg(1) {
+        OptStr.Some(value) => text.append_str(borrow value),
+        OptStr.None => {},
+    }
+    let path = StrBuf.from_str(borrow "direct/app/lib.rue");
+    let mut file = match std.fs.File.create(borrow path) {
+        FileRes.Ok(f) => f,
+        FileRes.Err(e) => codemod.fail(borrow "open"),
+    };
+    let bytes = text.to_bytes();
+    match file.write_all(borrow bytes) {
+        WriteRes.Ok(u) => {},
+        WriteRes.Err(e) => codemod.fail(borrow "write"),
+    }
+    let _ = file.close();
+    0
+}
+"""
+
+
+def splice_tests():
+    """edit's splice op: bytes a program computed, guarded by their old text."""
+    process = server()
+    program = {"main.rue": CODEMOD_MAIN, "lib.rue": CODEMOD_LIB}
+    start = CODEMOD_MAIN.index("lib.one()") + len("lib.")
+    op = {"op": "splice", "path": "lib.rue", "start": 0, "end": 0, "old": "", "new": ""}
+    with tempfile.TemporaryDirectory() as directory:
+        base = write_program(directory, "s", program)
+        root = str(base / "main.rue")
+        main_path = str(base / "main.rue")
+        lib_start = CODEMOD_LIB.index("fn one") + 3
+        ops = [dict(op, path=main_path, start=start, end=start + 3, old="one", new="uno"),
+               dict(op, path=str(base / "lib.rue"), start=lib_start, end=lib_start + 3, old="one", new="uno"),
+               dict(op, path=str(base / "lib.rue"), start=CODEMOD_LIB.index("one() + 1"), end=CODEMOD_LIB.index("one() + 1") + 3, old="one", new="uno")]
+        result, _ = handle_call(process, "edit", {"root": root, "ops": ops})
+        assert "refused" not in result and result["behaviour"] == "may-change", result
+        assert (base / "main.rue").read_text() == CODEMOD_MAIN, "a dry run wrote"
+        result, _ = handle_call(process, "edit", {"root": root, "ops": ops, "commit": True})
+        assert "refused" not in result, result
+        assert "lib.uno()" in (base / "main.rue").read_text() and "fn uno" in (base / "lib.rue").read_text()
+        # The offsets are stale now: refused, nothing written.
+        before = (base / "main.rue").read_text()
+        result, _ = handle_call(process, "edit", {"root": root, "ops": ops[:1], "commit": True})
+        assert result.get("refused") == "stale-splice", result
+        assert (base / "main.rue").read_text() == before
+        # Only an edit that compiles lands.
+        bad = dict(op, path=main_path, start=before.index("lib.uno") + 4, end=before.index("lib.uno") + 7, old="uno", new="nope")
+        result, _ = handle_call(process, "edit", {"root": root, "ops": [bad], "commit": True})
+        assert "refused" in result and (base / "main.rue").read_text() == before, result
+        # A file outside the program, a backwards range, an overlap.
+        (base / "notes.rue").write_text("x")
+        result, _ = handle_call(process, "edit", {"root": root, "ops": [dict(op, path=str(base / "notes.rue"))]})
+        assert result.get("refused") == "no-such-path", result
+        result, _ = handle_call(process, "edit", {"root": root, "ops": [dict(op, path=main_path, start=5, end=4)]})
+        assert result.get("refused") == "bad-arguments", result
+        at = before.index("lib.uno") + 4
+        twice = [dict(op, path=main_path, start=at, end=at + 3, old="uno", new="one"),
+                 dict(op, path=main_path, start=at + 1, end=at + 2, old="n", new="m")]
+        result, _ = handle_call(process, "edit", {"root": root, "ops": twice})
+        assert result.get("refused") == "overlap", result
+    close(process)
+
+
+def codemod_tests():
+    """rue-tool run: a codemod written in Rue, on a private copy, dry run
+    unless --commit and it exits 0."""
+    with tempfile.TemporaryDirectory(prefix="rue-codemod-") as directory:
+        base = pathlib.Path(directory)
+        scripts = base / "scripts"
+        scripts.mkdir()
+        for name, text in {"rename.rue": CODEMOD_RENAME, "queries.rue": CODEMOD_QUERIES,
+                           "direct.rue": CODEMOD_DIRECT,
+                           "broken.rue": "fn main() -> i32 { nope }\n"}.items():
+            (scripts / name).write_text(text)
+
+        def program(name):
+            write_program(directory, name, {"app/main.rue": CODEMOD_MAIN, "app/lib.rue": CODEMOD_LIB})
+            return name + "/app/main.rue"
+
+        def files(name):
+            return {path.name: path.read_text() for path in (base / name / "app").iterdir()}
+
+        def run(script, root, *extra, arguments=()):
+            command = ["run", "scripts/" + script, "--root", root] + list(extra)
+            if arguments:
+                command += ["--"] + list(arguments)
+            return cli(command, cwd=directory)
+
+        # A dry run: the codemod's edit is checked and reported, nothing written.
+        root = program("dry")
+        before = files("dry")
+        status, output, error = run("rename.rue", root)
+        assert status == 0 and output["ok"] and not output["committed"], (output, error)
+        assert output["files"]["count"] == 2 and files("dry") == before, output
+        assert "sites: 3" in error and "plain output" in error and "plain output" in output["output"], error
+        assert output["behaviourMayChange"] is True, output
+
+        # --commit writes once the codemod exits 0, and the program compiles.
+        root = program("commit")
+        status, output, error = run("rename.rue", root, "--commit")
+        assert status == 0 and output["committed"], (output, error)
+        now = files("commit")
+        assert "lib.uno()" in now["main.rue"] and "fn uno" in now["lib.rue"] and "uno() + 1" in now["lib.rue"], now
+        status, checked, _ = cli(["check", "--root", root], cwd=directory)
+        assert checked["success"], checked
+
+        # A codemod that exits non-zero writes nothing, even with --commit.
+        root = program("fails")
+        before = files("fails")
+        status, output, error = run("rename.rue", root, "--commit", arguments=["fail"])
+        assert status == 1 and not output["ok"] and output["exitCode"] == 3, output
+        assert files("fails") == before
+
+        # Answers the codemod judges itself; the refused edit changes nothing.
+        root = program("queries")
+        status, output, error = run("queries.rue", root, "--commit")
+        assert status == 0 and output["ok"] and output["refusedCalls"] == 1, (output, error)
+        assert output["files"]["count"] == 0
+
+        # Direct writes are checked at the end: a good one is reported, a
+        # broken one is refused.
+        root = program("direct")
+        status, output, error = run("direct.rue", root, "--commit")
+        assert status == 0 and output["committed"] and output["writtenDirectly"], (output, error)
+        root = program("direct-bad")
+        before = files("direct-bad")
+        (scripts / "direct_bad.rue").write_text(CODEMOD_DIRECT.replace("direct/app", "direct-bad/app"))
+        status, output, error = run("direct_bad.rue", root, "--commit", arguments=["fn broken( {"])
+        assert status == 1 and not output["ok"] and "check" in output, (output, error)
+        assert files("direct-bad") == before
+
+        # A codemod that does not compile never runs.
+        status, output, error = run("broken.rue", program("broken"))
+        assert status == 1 and output["refused"] == "codemod-does-not-compile", output
+        assert "nope" in output["diagnostics"] and "broken.rue:1" in output["diagnostics"], output
+
+        # Usage errors.
+        status, _, error = cli(["run", "scripts/rename.rue"], cwd=directory)
+        assert status == 2 and "--root" in error, error
+
+        # The shipped examples, written out by codemod-lib, run as documented.
+        status, _, _ = cli(["codemod-lib", str(base / "lib")], cwd=directory)
+        assert status == 0 and (base / "lib" / "codemod" / "_codemod.rue").exists()
+        examples = base / "lib" / "examples"
+        root = program("family")
+        status, output, error = cli(["run", str(examples / "rename_family.rue"), "--root", root, "--commit",
+                                     "--", "tw", "zw"], cwd=directory)
+        assert status == 0 and output["committed"], (output, error)
+        assert "fn zwo" in files("family")["lib.rue"] and "lib.zwo()" in files("family")["main.rue"], files("family")
+        root = program("dead")
+        status, output, error = cli(["run", str(examples / "remove_dead_code.rue"), "--root", root, "--commit",
+                                     "--", "dead_*"], cwd=directory)
+        assert status == 0 and output["committed"], (output, error)
+        assert "dead_a" not in files("dead")["lib.rue"] and "fn two" in files("dead")["lib.rue"], files("dead")
+        root = program("encapsulate")
+        (base / "encapsulate" / "app" / "use.rue").write_text("")
+        status, output, error = cli(["run", str(examples / "encapsulate_field.rue"), "--root", root,
+                                     "--", "Point.x", "x_value"], cwd=directory)
+        # Point is read only in its own module: the getter would have no caller.
+        assert status == 1 and not output["ok"], (output, error)
+        write_program(directory, "getter", {
+            "app/main.rue": 'const shapes = @import("shapes.rue");\n\nfn main() -> i32 {\n'
+                            '    let mut b = shapes.Box { n: 1 };\n    b.n = 2;\n    b.n + shapes.twice(borrow b)\n}\n',
+            "app/shapes.rue": "pub struct Box {\n    n: i32,\n}\n\npub fn twice(borrow b: Box) -> i32 { b.n * 2 }\n"})
+        status, output, error = cli(["run", str(examples / "encapsulate_field.rue"), "--root", "getter/app/main.rue",
+                                     "--commit", "--", "Box.n", "value"], cwd=directory)
+        assert status == 0 and output["committed"], (output, error)
+        main = (base / "getter" / "app" / "main.rue").read_text()
+        shapes = (base / "getter" / "app" / "shapes.rue").read_text()
+        # The read outside the module calls the getter; the write and the
+        # module's own read keep the field.
+        assert "b.value() + shapes" in main and "b.n = 2" in main and "b.n * 2" in shapes, (main, shapes)
+        assert "fn value(borrow self) -> i32 { self.n }" in shapes, shapes
+
 
 def main():
     protocol_and_real_producer_tests()
@@ -7167,6 +7429,8 @@ def main():
     cli_tests()
     script_tests()
     commit_tests()
+    splice_tests()
+    codemod_tests()
 
 
 if __name__ == "__main__":

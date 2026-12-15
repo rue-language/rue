@@ -1,0 +1,56 @@
+// Remove Dead Code: delete every function matching NAME (a glob such as
+// `*render*`) that nothing calls, in one checked edit.
+//
+//     rue-tool run remove_dead_code.rue --root main.rue -- '*render*'
+//
+// The classic Remove Dead Code, decided per function with the compiler's
+// own references, not a text search: a function counts as used if any
+// resolved use names it, from any module, including tests. `main` is never
+// deleted. Deleting one dead function can make another dead; run again until
+// it reports nothing to delete.
+//
+// The `edit` tool's delete op refuses a declaration that still has uses, so
+// a mistake in the decision below cannot delete live code: the whole batch
+// is refused and nothing is written.
+
+const std = @import("std");
+const codemod = @import("codemod");
+const StrBuf = std.strbuf.StrBuf;
+const OptStr = std.option.Option(StrBuf);
+
+fn main() -> i32 {
+    let pattern = match std.env.arg(1) {
+        OptStr.Some(value) => value,
+        OptStr.None => codemod.fail(borrow "usage: remove_dead_code NAME_GLOB"),
+    };
+    let mut tool = codemod.Tool.open();
+
+    // One query: the functions, each with the number of uses the compiler
+    // resolved to it.
+    let functions = tool.outline(borrow pattern, borrow "fn");
+    let mut edits = codemod.Edits.new();
+    let mut i: u64 = 0;
+    while i < functions.len() {
+        if is_dead(borrow functions.get_ref(i)) {
+            let mut op = codemod.Args.new();
+            op.string(borrow "op", borrow "delete");
+            op.string(borrow "handle", borrow functions.get_ref(i).handle);
+            edits.op(borrow op.finish());
+        }
+        i += 1;
+    }
+    codemod.report(borrow "functions matched", functions.len());
+    codemod.report(borrow "dead, to delete", edits.len());
+    if edits.len() == 0 {
+        codemod.note(borrow "nothing to delete");
+        return 0;
+    }
+    // One checked edit; delete refuses any function that still has a use.
+    tool.apply(edits).expect();
+    0
+}
+
+// Dead: nothing uses it, and it is not `main`.
+fn is_dead(borrow function: codemod.Decl) -> bool {
+    function.uses == 0 && !codemod.same(borrow codemod.last_name(borrow function.handle), borrow "main")
+}

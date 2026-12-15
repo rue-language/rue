@@ -114,6 +114,7 @@ test "larger picks the bigger value" {
 - **Integer kind constants to an enum:** `introduce-enum`.
 - **A primitive to its own type:** `introduce-newtype`.
 - **Errors:** read the dry run's `newDiagnostics`, not compile and fix.
-- **Many reads or edits:** one `script`.
+- **Many reads or edits:** one `script`; deciding per site: a Rue
+  codemod (`rue-tool run`).
 - **In a shell:** `rue-tool <tool> --flag v`; `rue-tool script s.jsonl
   --root main.rue` (`{"tool": ...}` lines).

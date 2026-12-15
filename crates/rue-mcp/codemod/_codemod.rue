@@ -1,0 +1,750 @@
+// codemod: write a codemod as a Rue program (unstable preview, RUE-2704).
+//
+// A codemod is an ordinary Rue program that imports this module:
+//
+//     const codemod = @import("codemod");
+//
+// and is run by `rue-tool run my_codemod.rue --root main.rue`, which stages
+// this module beside it, compiles it, and runs it against a private copy of
+// the program. Every call here is one of the tools agents use (`references`,
+// `find`, `outline`, `show`, `rename`, `rewrite`, `edit`, ...), answered by
+// the compiler's own analysis. Each editing call is checked before it lands
+// in the copy, so the next call sees it. Nothing reaches the real files
+// unless the codemod returns 0 from `main` and the run was given `--commit`;
+// a codemod that finds something wrong returns non-zero (or calls `fail`)
+// and nothing is written.
+//
+// The shape of a codemod is a query, a loop, and a batch of edits:
+//
+//     let sites = tool.references(borrow "Snapshot.checksum");
+//     let mut edits = codemod.Edits.new();
+//     let mut i: u64 = 0;
+//     while i < sites.len() {
+//         visit(borrow sites.get_ref(i), inout edits);   // decide per site
+//         i += 1;
+//     }
+//     tool.apply(edits).expect();                       // one checked edit
+//
+// Element access goes through `get_ref(i)`: a site owns its strings, so
+// it is read in place (`sites.get_ref(i).text`, or passed as `borrow`),
+// not copied out.
+//
+// The wire protocol (one request line on stdout, marked by byte 0x1E; rows
+// of tab-separated fields back on stdin) is internal and may change.
+
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+const Strings = std.arraybuf.ArrayBuf(StrBuf);
+const OptStr = std.option.Option(StrBuf);
+const OptInt = std.option.Option(i64);
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+/// An owned copy of `text`.
+pub fn text(borrow text: str) -> StrBuf {
+    StrBuf.from_str(borrow text)
+}
+
+/// `a` followed by `b`.
+pub fn cat(borrow a: str, borrow b: str) -> StrBuf {
+    let mut out = StrBuf.from_str(borrow a);
+    out.append_str(borrow b);
+    out
+}
+
+/// `a`, `b` and `c` in a row.
+pub fn cat3(borrow a: str, borrow b: str, borrow c: str) -> StrBuf {
+    let mut out = StrBuf.from_str(borrow a);
+    out.append_str(borrow b);
+    out.append_str(borrow c);
+    out
+}
+
+/// Whether `a` and `b` hold the same bytes.
+pub fn same(borrow a: str, borrow b: str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `value` starts with `prefix`.
+pub fn starts_with(borrow value: str, borrow prefix: str) -> bool {
+    if prefix.len() > value.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < prefix.len() {
+        if value[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `value` contains `needle`.
+pub fn contains(borrow value: str, borrow needle: str) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > value.len() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    while at + needle.len() <= value.len() {
+        let mut i: u64 = 0;
+        while i < needle.len() && value[at + i] == needle[i] {
+            i += 1;
+        }
+        if i == needle.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Bytes `start..start + count` of `value`; empty past its end.
+pub fn slice(borrow value: str, start: u64, count: u64) -> StrBuf {
+    let mut out = StrBuf.new();
+    let mut i = start;
+    while i < value.len() && i < start + count {
+        out.push(value[i]);
+        i += 1;
+    }
+    out
+}
+
+/// What follows the last `.` of a handle such as `Snapshot.checksum`, or
+/// after the last `::` of `file.rue::f`: the bare name.
+pub fn last_name(borrow handle: str) -> StrBuf {
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    while i < handle.len() {
+        if handle[i] == 46 || handle[i] == 58 {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    slice(borrow handle, start, handle.len() - start)
+}
+
+/// Write `message` to standard error.
+pub fn note(borrow message: str) {
+    eprintln(message);
+}
+
+/// Write `label: value` to standard error.
+pub fn report(borrow label: str, value: u64) {
+    let mut line = StrBuf.from_str(borrow label);
+    line.append_str(borrow ": ");
+    decimal(inout line, value);
+    eprintln(line);
+}
+
+/// Stop the codemod: nothing is written.
+pub fn fail(borrow message: str) -> ! {
+    eprint("codemod failed: ");
+    eprintln(message);
+    std.exit(1)
+}
+
+// Append `value` to `out` as a JSON string.
+fn quote(inout out: StrBuf, borrow value: str) {
+    out.push(34);
+    let mut i: u64 = 0;
+    while i < value.len() {
+        let b = value[i];
+        if b == 34 || b == 92 {
+            out.push(92);
+            out.push(b);
+        } else if b == 10 {
+            out.append_str(borrow "\\n");
+        } else if b == 9 {
+            out.append_str(borrow "\\t");
+        } else if b == 13 {
+            out.append_str(borrow "\\r");
+        } else if b < 32 {
+            out.append_str(borrow "\\u00");
+            out.push(hex(b / 16));
+            out.push(hex(b % 16));
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out.push(34);
+}
+
+fn hex(digit: u8) -> u8 {
+    if digit < 10 { 48 + digit } else { 87 + digit }
+}
+
+fn decimal(inout out: StrBuf, value: u64) {
+    if value >= 10 {
+        decimal(inout out, value / 10);
+    }
+    let digit: u8 = @intCast(value % 10);
+    out.push(48 + digit);
+}
+
+fn number_of(borrow value: StrBuf) -> u64 {
+    let mut n: u64 = 0;
+    let mut i: u64 = 0;
+    while i < value.len() {
+        let b = StrBuf.byte_at_borrowed(borrow value, i);
+        if b < 48 || b > 57 {
+            return n;
+        }
+        n = n * 10 + @intCast(b - 48);
+        i += 1;
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// A tool's arguments, built as JSON. `root` is filled in for you.
+pub struct Args {
+    json: StrBuf,
+    empty: bool,
+
+    fn new() -> Args {
+        Args { json: StrBuf.from_str(borrow "{"), empty: true }
+    }
+
+    fn key(inout self, borrow key: str) {
+        if !self.empty {
+            self.json.push(44);
+        }
+        self.empty = false;
+        quote(inout self.json, borrow key);
+        self.json.push(58);
+    }
+
+    /// `"key": "value"`.
+    fn string(inout self, borrow key: str, borrow value: str) {
+        self.key(borrow key);
+        quote(inout self.json, borrow value);
+    }
+
+    /// `"key": n`.
+    fn number(inout self, borrow key: str, value: u64) {
+        self.key(borrow key);
+        decimal(inout self.json, value);
+    }
+
+    /// `"key": true|false`.
+    fn flag(inout self, borrow key: str, value: bool) {
+        self.key(borrow key);
+        if value {
+            self.json.append_str(borrow "true");
+        } else {
+            self.json.append_str(borrow "false");
+        }
+    }
+
+    /// `"key": [...]` of strings.
+    fn strings(inout self, borrow key: str, borrow values: Strings) {
+        self.key(borrow key);
+        self.json.push(91);
+        let mut i: u64 = 0;
+        while i < values.len() {
+            if i > 0 {
+                self.json.push(44);
+            }
+            quote(inout self.json, borrow values.get_ref(i));
+            i += 1;
+        }
+        self.json.push(93);
+    }
+
+    /// `"key": <json>`, with `json` already encoded.
+    fn json(inout self, borrow key: str, borrow json: str) {
+        self.key(borrow key);
+        self.json.append_str(borrow json);
+    }
+
+    fn finish(self) -> StrBuf {
+        let mut out = self.json;
+        out.push(125);
+        out
+    }
+}
+
+/// One row of an answer: its fields, unescaped.
+pub struct Row {
+    fields: Strings,
+
+    fn count(borrow self) -> u64 { self.fields.len() }
+
+    /// Field `i`, or empty.
+    fn field(borrow self, i: u64) -> StrBuf {
+        if i < self.fields.len() {
+            self.fields.get_ref(i).clone()
+        } else {
+            StrBuf.new()
+        }
+    }
+
+    fn number(borrow self, i: u64) -> u64 {
+        if i < self.fields.len() {
+            number_of(borrow self.fields.get_ref(i))
+        } else {
+            0
+        }
+    }
+}
+
+pub const Rows = std.arraybuf.ArrayBuf(Row);
+
+/// A tool's answer: ok, or refused with a kind and a message.
+pub struct Reply {
+    ok: bool,
+    rows: Rows,
+
+    fn len(borrow self) -> u64 { self.rows.len() }
+}
+
+fn unescape_row(borrow line: StrBuf) -> Row {
+    let mut fields = Strings.new();
+    let mut field = StrBuf.new();
+    let mut i: u64 = 0;
+    while i < line.len() {
+        let b = StrBuf.byte_at_borrowed(borrow line, i);
+        if b == 9 {
+            fields.push(field);
+            field = StrBuf.new();
+        } else if b == 92 && i + 1 < line.len() {
+            i += 1;
+            let next = StrBuf.byte_at_borrowed(borrow line, i);
+            if next == 116 {
+                field.push(9);
+            } else if next == 110 {
+                field.push(10);
+            } else if next == 114 {
+                field.push(13);
+            } else {
+                field.push(next);
+            }
+        } else {
+            field.push(b);
+        }
+        i += 1;
+    }
+    fields.push(field);
+    Row { fields: fields }
+}
+
+fn read_answer_line() -> StrBuf {
+    match @read_line() {
+        OptStr.Some(line) => line,
+        OptStr.None => fail(borrow "rue-tool closed the connection (is this running under `rue-tool run`?)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+/// A place in the program: a use from `references`, or a match from `find`.
+/// `start..end` are byte offsets in `path`; `text` is what is there now.
+pub struct Site {
+    path: StrBuf,
+    line: u64,
+    column: u64,
+    start: u64,
+    end: u64,
+    text: StrBuf,
+    // references: how the site uses the name; find: holes, NUL-free pairs
+    // joined by 0x1F.
+    extra: StrBuf,
+
+    /// The text `find` matched to `$name`, or empty.
+    fn hole(borrow self, borrow name: str) -> StrBuf {
+        let mut parts = std.strings.split(borrow self.extra, 31);
+        let mut i: u64 = 0;
+        while i + 1 < parts.len() {
+            if same(borrow parts.get_ref(i), borrow name) {
+                return parts.get_ref(i + 1).clone();
+            }
+            i += 2;
+        }
+        StrBuf.new()
+    }
+
+    /// How `references` says the site uses its name (e.g. `call`, `read`,
+    /// `init`), or empty.
+    fn usage(borrow self) -> StrBuf {
+        self.extra.clone()
+    }
+}
+
+pub const Sites = std.arraybuf.ArrayBuf(Site);
+
+/// A declaration `outline` found: its handle (for every other call), kind
+/// (fn, method, struct, field, ...), module, one-line signature, and how
+/// many uses the compiler resolved to it (0: nothing uses it).
+pub struct Decl {
+    handle: StrBuf,
+    kind: StrBuf,
+    module: StrBuf,
+    signature: StrBuf,
+    uses: u64,
+}
+
+pub const Decls = std.arraybuf.ArrayBuf(Decl);
+
+/// What an editing call did. `ok` is false when the tool refused or the
+/// edit would add compile errors; then nothing changed.
+pub struct Outcome {
+    ok: bool,
+    // The refusal's kind, such as `new-diagnostics` or `stale-splice`.
+    refused: StrBuf,
+    message: StrBuf,
+    files: u64,
+    // The tool's whole result, as JSON.
+    json: StrBuf,
+
+    /// Stop the codemod, writing nothing, unless the call succeeded.
+    fn expect(self) {
+        if !self.ok {
+            eprintln(self.json);
+            fail(borrow self.message);
+        }
+    }
+}
+
+/// Edits to apply together, in one checked `edit` call.
+pub struct Edits {
+    ops: StrBuf,
+    count: u64,
+
+    fn new() -> Edits {
+        Edits { ops: StrBuf.from_str(borrow "["), count: 0 }
+    }
+
+    fn len(borrow self) -> u64 { self.count }
+
+    /// Replace bytes `start..end` of `path`, which must read `old`.
+    fn splice(inout self, borrow path: str, start: u64, end: u64, borrow old: str, borrow new: str) {
+        let mut op = Args.new();
+        op.string(borrow "op", borrow "splice");
+        op.string(borrow "path", borrow path);
+        op.number(borrow "start", start);
+        op.number(borrow "end", end);
+        op.string(borrow "old", borrow old);
+        op.string(borrow "new", borrow new);
+        if self.count > 0 {
+            self.ops.push(44);
+        }
+        self.ops.push_str(op.finish());
+        self.count += 1;
+    }
+
+    /// Replace what is at `site` with `new`.
+    fn replace(inout self, borrow site: Site, borrow new: str) {
+        self.splice(borrow site.path, site.start, site.end, borrow site.text, borrow new);
+    }
+
+    /// Put `new` just before `site`.
+    fn insert_before(inout self, borrow site: Site, borrow new: str) {
+        self.splice(borrow site.path, site.start, site.start, borrow "", borrow new);
+    }
+
+    /// Put `new` just after `site`.
+    fn insert_after(inout self, borrow site: Site, borrow new: str) {
+        self.splice(borrow site.path, site.end, site.end, borrow "", borrow new);
+    }
+
+    /// Any `edit` op, as JSON: patch, replace, replace-body, insert, delete.
+    fn op(inout self, borrow json: str) {
+        if self.count > 0 {
+            self.ops.push(44);
+        }
+        self.ops.append_str(borrow json);
+        self.count += 1;
+    }
+
+    fn finish(self) -> StrBuf {
+        let mut out = self.ops;
+        out.push(93);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The connection
+// ---------------------------------------------------------------------------
+
+/// The program being changed, through the tools.
+pub struct Tool {
+    root: StrBuf,
+    calls: u64,
+
+    /// Connect to `rue-tool run`.
+    fn open() -> Tool {
+        let name = StrBuf.from_str(borrow "RUE_TOOL_ROOT");
+        match std.env.var(borrow name) {
+            OptStr.Some(root) => Tool { root: root, calls: 0 },
+            OptStr.None => fail(borrow "run this program with `rue-tool run SCRIPT.rue --root ROOT`"),
+        }
+    }
+
+    /// Whether the run was given `--commit`: when the codemod succeeds, its
+    /// changes are written.
+    fn committing(borrow self) -> bool {
+        let name = StrBuf.from_str(borrow "RUE_TOOL_COMMIT");
+        match std.env.var(borrow name) {
+            OptStr.Some(value) => same(borrow value, borrow "1"),
+            OptStr.None => false,
+        }
+    }
+
+    /// Call `tool` with `args` and read its answer in `view`: `json` (one
+    /// row, the whole result), `sites`, `handles`, `text` or `outcome`.
+    fn call(inout self, borrow tool: str, args: Args, borrow view: str) -> Reply {
+        let mut args = args;
+        args.string(borrow "root", borrow self.root);
+        let mut request = StrBuf.new();
+        request.push(30);
+        request.append_str(borrow "{\"tool\":");
+        quote(inout request, borrow tool);
+        request.append_str(borrow ",\"view\":");
+        quote(inout request, borrow view);
+        request.append_str(borrow ",\"arguments\":");
+        request.push_str(args.finish());
+        request.push(125);
+        println(request);
+        self.calls += 1;
+        let status = read_answer_line();
+        let ok = starts_with(borrow status, borrow "ok ");
+        let mut count: u64 = 0;
+        if ok {
+            count = number_of(borrow slice(borrow status, 3, status.len()));
+        } else if starts_with(borrow status, borrow "refused ") {
+            count = number_of(borrow slice(borrow status, 8, status.len()));
+        } else {
+            fail(borrow cat(borrow "unexpected answer from rue-tool: ", borrow status));
+        }
+        let mut rows = Rows.new();
+        let mut i: u64 = 0;
+        while i < count {
+            let line = read_answer_line();
+            rows.push(unescape_row(borrow line));
+            i += 1;
+        }
+        Reply { ok: ok, rows: rows }
+    }
+
+    /// Call `tool` and return its whole result as JSON text; refused calls
+    /// stop the codemod.
+    fn json(inout self, borrow tool: str, args: Args) -> StrBuf {
+        let reply = self.call(borrow tool, args, borrow "json");
+        if !reply.ok {
+            refused_stop(borrow reply);
+        }
+        reply.rows.get_ref(0).field(0)
+    }
+
+    fn sites_of(inout self, borrow tool: str, args: Args) -> Sites {
+        let reply = self.call(borrow tool, args, borrow "sites");
+        if !reply.ok {
+            refused_stop(borrow reply);
+        }
+        let mut sites = Sites.new();
+        let mut i: u64 = 0;
+        while i < reply.rows.len() {
+            sites.push(site_of(borrow reply.rows.get_ref(i)));
+            i += 1;
+        }
+        sites
+    }
+
+    /// Every use of `name` (`f`, `T.method`, `T.field`, `E.Variant`,
+    /// `file.rue::f`), as the compiler resolves it: never a same-named
+    /// local, field of another type, string or comment.
+    fn references(inout self, borrow name: str) -> Sites {
+        let mut args = Args.new();
+        args.string(borrow "name", borrow name);
+        self.sites_of(borrow "references", args)
+    }
+
+    /// Every expression shaped like `pattern` (with `$holes`), ignoring
+    /// layout, comments and strings.
+    fn find(inout self, borrow pattern: str) -> Sites {
+        let mut args = Args.new();
+        args.json(borrow "rules", borrow rules(borrow pattern));
+        self.sites_of(borrow "find", args)
+    }
+
+    /// `find`, only inside `scope`: `f`, `T`, `T.method`, `file.rue`, or a
+    /// glob such as `system_*.rue::evaluate`.
+    fn find_in(inout self, borrow pattern: str, borrow scope: str) -> Sites {
+        let mut args = Args.new();
+        args.json(borrow "rules", borrow rules(borrow pattern));
+        args.string(borrow "in", borrow scope);
+        self.sites_of(borrow "find", args)
+    }
+
+    /// Declarations whose name contains `name` (or matches it whole, with
+    /// `*` or `?`), of `kind` (fn, method, type, struct, enum, const, field,
+    /// variant) unless it is empty.
+    fn outline(inout self, borrow name: str, borrow kind: str) -> Decls {
+        let mut args = Args.new();
+        args.string(borrow "name", borrow name);
+        if kind.len() > 0 {
+            args.string(borrow "kind", borrow kind);
+        }
+        let reply = self.call(borrow "outline", args, borrow "handles");
+        if !reply.ok {
+            refused_stop(borrow reply);
+        }
+        let mut decls = Decls.new();
+        let mut i: u64 = 0;
+        while i < reply.rows.len() {
+            decls.push(decl_of(borrow reply.rows.get_ref(i)));
+            i += 1;
+        }
+        decls
+    }
+
+    /// The source of the declaration `handle`.
+    fn show(inout self, borrow handle: str) -> StrBuf {
+        let mut args = Args.new();
+        let mut handles = Strings.new();
+        handles.push(StrBuf.from_str(borrow handle));
+        args.strings(borrow "handles", borrow handles);
+        let reply = self.call(borrow "show", args, borrow "text");
+        if !reply.ok {
+            refused_stop(borrow reply);
+        }
+        if reply.rows.len() == 0 {
+            return StrBuf.new();
+        }
+        reply.rows.get_ref(0).field(1)
+    }
+
+    /// Any editing tool with `args`, checked; it lands in the copy only if
+    /// it adds no compile errors.
+    fn change(inout self, borrow tool: str, args: Args) -> Outcome {
+        let reply = self.call(borrow tool, args, borrow "outcome");
+        outcome_of(reply.ok, borrow reply.rows.get_ref(0))
+    }
+
+    /// Rename `target` everywhere it is used.
+    fn rename(inout self, borrow target: str, borrow new_name: str) -> Outcome {
+        let mut args = Args.new();
+        args.string(borrow "name", borrow target);
+        args.string(borrow "newName", borrow new_name);
+        self.change(borrow "rename", args)
+    }
+
+    /// Replace every match of `pattern` with `template` (same `$holes`).
+    fn rewrite(inout self, borrow pattern: str, borrow template: str) -> Outcome {
+        let mut rule = Args.new();
+        rule.string(borrow "pattern", borrow pattern);
+        rule.string(borrow "template", borrow template);
+        let mut list = StrBuf.from_str(borrow "[");
+        list.push_str(rule.finish());
+        list.push(93);
+        let mut args = Args.new();
+        args.json(borrow "rules", borrow list);
+        self.change(borrow "rewrite", args)
+    }
+
+    /// In declaration `handle`, replace the snippet `old` with `new`.
+    fn patch(inout self, borrow handle: str, borrow old: str, borrow new: str) -> Outcome {
+        let mut op = Args.new();
+        op.string(borrow "op", borrow "patch");
+        op.string(borrow "handle", borrow handle);
+        op.string(borrow "old", borrow old);
+        op.string(borrow "new", borrow new);
+        let mut edits = Edits.new();
+        edits.op(borrow op.finish());
+        self.apply(edits)
+    }
+
+    /// Put the declarations in `source` after `handle` (a method stays in
+    /// its type).
+    fn insert_after(inout self, borrow handle: str, borrow source: str) -> Outcome {
+        let mut op = Args.new();
+        op.string(borrow "op", borrow "insert");
+        op.string(borrow "after", borrow handle);
+        op.string(borrow "source", borrow source);
+        let mut edits = Edits.new();
+        edits.op(borrow op.finish());
+        self.apply(edits)
+    }
+
+    /// Apply `edits` as one checked `edit` call. No edits is a success that
+    /// changes nothing.
+    fn apply(inout self, edits: Edits) -> Outcome {
+        if edits.len() == 0 {
+            return Outcome { ok: true, refused: StrBuf.new(), message: StrBuf.from_str(borrow "no edits"), files: 0, json: StrBuf.from_str(borrow "{}") };
+        }
+        let mut args = Args.new();
+        args.json(borrow "ops", borrow edits.finish());
+        self.change(borrow "edit", args)
+    }
+
+    /// Whether the program, as the codemod has changed it so far, compiles.
+    fn compiles(inout self) -> bool {
+        let result = self.json(borrow "check", Args.new());
+        contains(borrow result, borrow "\"success\":true")
+    }
+}
+
+fn rules(borrow pattern: str) -> StrBuf {
+    let mut rule = Args.new();
+    rule.string(borrow "pattern", borrow pattern);
+    let mut list = StrBuf.from_str(borrow "[");
+    list.push_str(rule.finish());
+    list.push(93);
+    list
+}
+
+fn decl_of(borrow row: Row) -> Decl {
+    Decl { handle: row.field(0), kind: row.field(1), module: row.field(2), signature: row.field(3), uses: row.number(4) }
+}
+
+fn outcome_of(ok: bool, borrow row: Row) -> Outcome {
+    if ok {
+        Outcome { ok: true, refused: StrBuf.new(), message: row.field(0), files: row.number(1), json: row.field(2) }
+    } else {
+        Outcome { ok: false, refused: row.field(0), message: row.field(1), files: 0, json: row.field(2) }
+    }
+}
+
+fn site_of(borrow row: Row) -> Site {
+    Site {
+        path: row.field(0),
+        line: row.number(1),
+        column: row.number(2),
+        start: row.number(3),
+        end: row.number(4),
+        text: row.field(5),
+        extra: row.field(6),
+    }
+}
+
+fn refused_stop(borrow reply: Reply) -> ! {
+    stop_on(borrow reply.rows.get_ref(0))
+}
+
+fn stop_on(borrow row: Row) -> ! {
+    eprintln(row.field(2));
+    fail(borrow cat3(borrow row.field(0), borrow ": ", borrow row.field(1)))
+}

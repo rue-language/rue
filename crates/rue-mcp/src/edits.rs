@@ -175,6 +175,27 @@ pub(crate) fn created_in_place() -> Vec<PathBuf> {
         .clone()
 }
 
+/// Set by a Rue codemod's runner for one read-only call when no file of the
+/// private copy changed since the last call: the retained analysis is
+/// current, and re-observing hundreds of files is skipped.
+static SETTLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn settled(on: bool) {
+    SETTLED.store(on, Ordering::SeqCst);
+}
+
+pub(crate) fn is_settled() -> bool {
+    in_place() && SETTLED.load(Ordering::SeqCst)
+}
+
+/// A file a refused check in place created, removed again.
+pub(crate) fn forget_created(path: &Path) {
+    CREATED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|created| created != path);
+}
+
 /// Where a script's private copy of the program is, and what it copies.
 static COPIED: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 

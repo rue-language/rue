@@ -592,7 +592,7 @@ pub(crate) fn with_program<T>(
     let program = program.as_mut().expect("present");
     let reused = match &sources {
         Some(sources) if matches!(program.engine, Engine::Mirror(_)) => program.follow(sources)?,
-        _ => program.follow_in_place(fits, sources.as_deref())?,
+        _ => program.follow_in_place(fits && !crate::edits::is_settled(), sources.as_deref())?,
     };
     let analysis = program.analysis.clone().expect("analysed");
     let timing = Timing {

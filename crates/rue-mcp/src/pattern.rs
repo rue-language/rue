@@ -819,7 +819,18 @@ fn keep_in_scope(
     Ok(())
 }
 
+/// Set while a Rue codemod runs: `find` gives each hole's whole text, which
+/// a program reads, rather than the short form a person or a model skims.
+static FULL_HOLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn full_holes(on: bool) {
+    FULL_HOLES.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn short(text: &str) -> String {
+    if FULL_HOLES.load(std::sync::atomic::Ordering::SeqCst) {
+        return text.to_owned();
+    }
     let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if squashed.chars().count() > 60 {
         format!("{}…", squashed.chars().take(57).collect::<String>())

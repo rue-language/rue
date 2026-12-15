@@ -1,0 +1,96 @@
+// Rename a family: every function whose name starts with OLD gets NEW in
+// its place, across every module, in one checked edit.
+//
+//     rue-tool run rename_family.rue --root main.rue -- observe_ measure_
+//     rue-tool run rename_family.rue --root main.rue --commit -- observe_ measure_
+//
+// The classic Rename, scaled to a naming convention instead of one name.
+// For ONE name prefer `tool.rename`, which also proves that no other name is
+// captured; this codemod trades that per-name proof for one check of the
+// whole batch, because a family can be hundreds of functions and each
+// `rename` is a full check.
+//
+// The steps every batch codemod shares:
+//   1. Query: `outline` lists the family; `references` lists each member's
+//      declaration and every use the compiler resolved to it (never a
+//      same-named local, field, string or comment).
+//   2. Decide in Rue: here, refuse if a new name is already taken.
+//   3. Collect the edits, then apply them in ONE `edit` call, which checks
+//      that the program still compiles before anything lands.
+//   4. Return 0 to keep the change (written only with --commit); any
+//      `fail` writes nothing.
+
+const std = @import("std");
+const codemod = @import("codemod");
+const StrBuf = std.strbuf.StrBuf;
+const OptStr = std.option.Option(StrBuf);
+
+fn argument(i: u64, borrow what: str) -> StrBuf {
+    match std.env.arg(i) {
+        OptStr.Some(value) => value,
+        OptStr.None => codemod.fail(borrow codemod.cat(borrow "usage: rename_family OLD_PREFIX NEW_PREFIX; missing ", borrow what)),
+    }
+}
+
+// The name a member gets: NEW followed by what came after OLD.
+fn renamed(borrow name: str, borrow old: str, borrow new: str) -> StrBuf {
+    codemod.cat(borrow new, borrow codemod.slice(borrow name, old.len(), name.len() - old.len()))
+}
+
+// Queue the edits for one site: its text is the member's old name.
+fn rename_site(borrow site: codemod.Site, borrow old: str, borrow new: str, inout edits: codemod.Edits) {
+    if !codemod.starts_with(borrow site.text, borrow old) {
+        // A qualified use spells `module.observe_x`; the site is the name.
+        return;
+    }
+    edits.replace(borrow site, borrow renamed(borrow site.text, borrow old, borrow new));
+}
+
+fn main() -> i32 {
+    let old = argument(1, borrow "OLD_PREFIX");
+    let new = argument(2, borrow "NEW_PREFIX");
+    let mut tool = codemod.Tool.open();
+
+    // 1. The family: functions and methods whose name starts with OLD.
+    let family = tool.outline(borrow codemod.cat(borrow old, borrow "*"), borrow "fn");
+    if family.len() == 0 {
+        codemod.fail(borrow codemod.cat(borrow "no function starts with ", borrow old));
+    }
+
+    // 2. Refuse a collision: a declaration that already has a new name.
+    let taken = tool.outline(borrow codemod.cat(borrow new, borrow "*"), borrow "");
+    let mut i: u64 = 0;
+    while i < family.len() {
+        let wanted = renamed(borrow codemod.last_name(borrow family.get_ref(i).handle), borrow old, borrow new);
+        let mut j: u64 = 0;
+        while j < taken.len() {
+            if codemod.same(borrow codemod.last_name(borrow taken.get_ref(j).handle), borrow wanted) {
+                codemod.fail(borrow codemod.cat3(borrow "`", borrow wanted, borrow "` is already declared"));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    // 3. Each member's declaration and uses, as edits.
+    let mut edits = codemod.Edits.new();
+    let mut uses: u64 = 0;
+    i = 0;
+    while i < family.len() {
+        let sites = tool.references(borrow family.get_ref(i).handle);
+        let mut j: u64 = 0;
+        while j < sites.len() {
+            rename_site(borrow sites.get_ref(j), borrow old, borrow new, inout edits);
+            j += 1;
+        }
+        uses += sites.len();
+        i += 1;
+    }
+    codemod.report(borrow "functions to rename", family.len());
+    codemod.report(borrow "declarations and uses", uses);
+
+    // 4. One checked edit. `expect` stops the codemod, writing nothing, if
+    //    the program would not compile.
+    tool.apply(edits).expect();
+    0
+}
