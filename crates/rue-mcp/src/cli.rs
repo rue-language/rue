@@ -519,7 +519,7 @@ fn new_diagnostics(value: &Value) -> Vec<Value> {
 }
 
 /// Arguments that name files, at any depth (`ops[].module` included).
-const PATH_ARGUMENTS: &[&str] = &["path", "paths", "exclude", "module"];
+const PATH_ARGUMENTS: &[&str] = &["path", "paths", "exclude", "module", "to"];
 
 /// The program copied into a private directory. Its files sit where they
 /// sit around the working directory, and the script runs inside the copy,
@@ -536,6 +536,18 @@ struct Copy {
     working: PathBuf,
     /// Each source: its real path, its copy's path, and its bytes as copied.
     files: Vec<(PathBuf, PathBuf, Vec<u8>)>,
+}
+
+/// The real path of `path`, or where it would be created.
+fn canonical(path: &Path) -> PathBuf {
+    let beside = || {
+        let parent = std::fs::canonicalize(path.parent()?).ok()?;
+        Some(parent.join(path.file_name()?))
+    };
+    std::fs::canonicalize(path)
+        .ok()
+        .or_else(beside)
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn io_refusal(error: impl std::fmt::Display) -> Value {
@@ -593,8 +605,7 @@ impl Copy {
                 if key.is_some_and(|key| PATH_ARGUMENTS.contains(&key))
                     && Path::new(text.as_str()).is_absolute() =>
             {
-                let path =
-                    std::fs::canonicalize(text.as_str()).unwrap_or_else(|_| PathBuf::from(&*text));
+                let path = canonical(Path::new(text.as_str()));
                 if let Ok(relative) = path.strip_prefix(&self.anchor) {
                     *text = self.mirror.join(relative).to_string_lossy().into_owned();
                 }
@@ -635,22 +646,37 @@ impl Copy {
                 .collect::<std::collections::BTreeMap<_, _>>())
         })
         .unwrap_or_default();
+        let created = self.created();
         self.files
             .iter()
-            .filter_map(|(real, copied, _)| {
-                Some((real.clone(), self.outward(by_copy.get(copied)?)))
+            .map(|(real, copied, _)| (real, copied))
+            .chain(created.iter().map(|(real, copied)| (real, copied)))
+            .filter_map(|(real, copied)| Some((real.clone(), self.outward(by_copy.get(copied)?))))
+            .collect()
+    }
+
+    /// The files the script created: where each goes, and where its copy is.
+    fn created(&self) -> Vec<(PathBuf, PathBuf)> {
+        crate::edits::created_in_place()
+            .into_iter()
+            .filter_map(|copied| {
+                let relative = copied.strip_prefix(&self.mirror).ok()?;
+                Some((self.anchor.join(relative), copied))
             })
             .collect()
     }
 
     /// The real files the script changed, with their new bytes.
-    fn changed(&self) -> Result<Vec<(&Path, Vec<u8>)>, Value> {
+    fn changed(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, Value> {
         let mut changed = Vec::new();
         for (real, copied, before) in &self.files {
             let now = std::fs::read(copied).map_err(io_refusal)?;
             if now != *before {
-                changed.push((real.as_path(), now));
+                changed.push((real.clone(), now));
             }
+        }
+        for (real, copied) in self.created() {
+            changed.push((real, std::fs::read(copied).map_err(io_refusal)?));
         }
         Ok(changed)
     }
@@ -678,7 +704,7 @@ impl Copy {
         }
         let changed = changed
             .iter()
-            .map(|(real, bytes)| (*real, bytes.as_slice()))
+            .map(|(real, bytes)| (real.as_path(), bytes.as_slice()))
             .collect::<Vec<_>>();
         let sources = self
             .files
@@ -837,6 +863,7 @@ fn script(flags: &[String]) -> i32 {
         return report(&io_refusal(error));
     }
     crate::edits::check_in_place(true);
+    crate::edits::copied(&copy.mirror, &copy.anchor);
 
     // Each editing step commits to the copy, so the next one sees its
     // edits; its own check compares the errors with the state before it,
@@ -920,7 +947,7 @@ fn script(flags: &[String]) -> i32 {
                             crate::semantic::display_path(&parent.join(relative))
                         });
                     given
-                        .or_else(|| spelled.get(*real).cloned())
+                        .or_else(|| spelled.get(real).cloned())
                         .unwrap_or_else(|| crate::semantic::display_path(real))
                 })
                 .collect::<Vec<_>>();

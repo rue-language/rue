@@ -35,12 +35,12 @@ For agents:
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
 - **Compact tool list.** `tools/list` is kept small: the `tools` array is
-  under 10.1 KB (the response around it adds about 200 bytes), because a client
+  about 11 KB (the response around it adds about 200 bytes), because a client
   re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
-  (`offset`, `allowUnchecked`, `unverified`, `verbose`, `limit`, `full`, `sourceManifest`,
-  `preview`, `target`, `optimization`) are accepted but not listed.
+  (`offset`, `allowUnchecked`, `unverified`, `bindings`, `with`, `verbose`, `limit`,
+  `full`, `sourceManifest`, `preview`, `target`, `optimization`) are accepted but not listed.
 - **Full docs.** `help {tool}` returns a tool's full description and
   documented schema, which the server validates every call against,
   including each alternative form (`anyOf`) and unknown keys in closed objects. `help`
@@ -217,6 +217,41 @@ The tools are:
   whose pattern names it. It is refused as `still-built` while anything uses
   the variant as a value, a comparison included; a script can change those
   first. The removed arms, which could not run, are listed under `review`.
+- `set-visibility {root, name, pub}`: make functions, types and constants `pub`
+  or private. `name` is a handle, a list, or a glob such as
+  `geometry/*.rue::clip_*`. Visibility in Rue is per directory, not per file
+  (spec 10.3), so `pub: false` is refused as `still-used-outside`, with the
+  places, only while a file of another directory uses the declaration. Methods,
+  fields and variants go with their type and cannot be changed on their own.
+  `already` lists what was as asked.
+- `move {root, name, to}`: move functions, types and constants to another file
+  of the program, or to a new one in an existing directory of the project. A
+  type takes its methods and its `drop fn` along, and everything its comments.
+  - **Uses** are written for the new place everywhere: a bare name in the old
+    file becomes `routing.route_cost`, another module's path changes its
+    module, and a path in the target becomes bare. What moves gets the same
+    treatment for what it leaves behind. The imports and aliases this needs are
+    added (`imports.added`). None is removed: `imports.nowUnused` lists the
+    ones the move left without a use.
+  - **An import is named** after its file, or as `bindings: {"routing.rue":
+    "r"}` says. When a local, a parameter or another declaration has the name,
+    the call is refused as `needs-decision`. So is a use that can take no path:
+    an array's length.
+  - **`pub`**: a moved declaration becomes `pub` when a file of another
+    directory uses it, as `madePub` lists. When it uses something that is
+    private to a directory it leaves, the call is refused as `needs-pub`;
+    `makePub: true` makes those `pub`, and `with: [..]` takes them along. The
+    refusal suggests in `with` the ones nothing else uses.
+  - **Place**: after the last item that is not a test, or `after` / `before`
+    another.
+  - **Refused** as well: an import or `main` (`not-movable`), a name that the
+    target has (`name-taken`), a file that is there but not in the program
+    (`file-exists`), and a path outside the project (`outside-project`).
+  - Modules may import each other in Rue (spec 10.2:4); `behaviour` says when
+    the move makes two do so.
+  - Moving back restores the text of the declarations and their uses. It leaves
+    the added imports and the `pub`s, an emptied new file, a spelled-out
+    `S { x: x }`, and one name for a module that was reached in several ways.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
   `paths` and `exclude` choose files; `in` limits the matches to code inside
   some declarations, named as in `sites` above
@@ -476,8 +511,8 @@ behaves like `rue-tool <mode> ...`.
   panic can leave it in the temporary directory.
 
   With `--commit`, after every step succeeds, the files the script changed
-  are written once, as "Commits" below describes. Files the script did not
-  change are never written.
+  are written once, as "Commits" below describes, the ones a step created
+  included. Files the script did not change are never written.
 
   A script runs every tool except `compile`, which writes a binary outside
   the program, and refuses the arguments `sourceManifest` and `output`.
@@ -580,7 +615,10 @@ commit first verifies that this is still the program on disk:
    written. So of two overlapping commits to one program the later is
    refused even when they edit different files; run it again. The standard
    library is not compared.
+   A file the edit creates must still not exist.
 4. It renames the prepared files into place, doing nothing else in between.
+   Files the edit creates go first, and never replace one that appeared there
+   since: that is refused as `stale` too.
 
 Two commits to programs rooted in one directory therefore never interleave.
 The lock does not bind editors or other programs, nor a commit to a program
@@ -601,8 +639,8 @@ whose process no longer runs and that are over a minute old.
 ## Program-aware tools
 
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
-`remove-field`, `add-variant`, `remove-variant`, `find`, `rewrite`, `outline`,
-`show` and `edit` (ADR-0099) take the program's `root` and work on the module
+`remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
+`find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module
 closure the driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
@@ -636,10 +674,11 @@ as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse as `unverified-sites` when any
 unverified site exists. `rename` accepts `unverified: "include"` (rename
 them too) or `"skip"` (leave them). `change-signature`, `add-field`,
-`remove-field`, `add-variant` and `remove-variant` accept both as well, for
-calls, literals or matches in code the compiler did not check: they are found by
+`remove-field`, `add-variant`, `remove-variant` and `move` accept both as well, for
+calls, literals, matches or paths in code the compiler did not check: they are found by
 following the written path through the modules' declarations, and what is left
-alone is listed under `possiblyAffected`. There, `ambiguous` counts the ones
+alone is listed under `possiblyAffected` (`unverified` for `move`, and for
+`set-visibility`, which accepts only `"skip"`). There, `ambiguous` counts the ones
 left whatever the choice, because a local or parameter hides the first name of
 the path. `unverified` concerns only these tokens of
 the old name, never tokens of the new one. A token that reaches the declaration under another

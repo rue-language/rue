@@ -11,8 +11,8 @@ use rue_compiler::unstable::ResolvedUseTarget;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// One file's edits: its physical path, display path, the text the edits were
@@ -45,8 +45,8 @@ pub(crate) fn apply(text: &str, edits: &[TextEdit]) -> Result<String, Refusal> {
     Ok(out)
 }
 
-/// A zero-context unified diff of one file.
-fn diff(path: &str, old: &str, edits: &[TextEdit]) -> String {
+/// A zero-context unified diff of one file, which the edits may create.
+fn diff(path: &str, old: &str, edits: &[TextEdit], new: bool) -> String {
     let line_starts = std::iter::once(0)
         .chain(old.match_indices('\n').map(|(index, _)| index + 1))
         .collect::<Vec<_>>();
@@ -64,7 +64,8 @@ fn diff(path: &str, old: &str, edits: &[TextEdit]) -> String {
             _ => hunks.push((first, last, vec![edit])),
         }
     }
-    let mut out = format!("--- {path}\n+++ {path}\n");
+    let before = if new { "/dev/null" } else { path };
+    let mut out = format!("--- {before}\n+++ {path}\n");
     let mut delta: isize = 0;
     for (first, last, members) in hunks {
         let begin = line_starts[first];
@@ -157,6 +158,57 @@ static IN_PLACE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn check_in_place(on: bool) {
     IN_PLACE.store(on, Ordering::SeqCst);
+}
+
+/// The files created by checks in place, which a script's commit adds to the
+/// real tree.
+static CREATED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(crate) fn created_in_place() -> Vec<PathBuf> {
+    CREATED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Where a script's private copy of the program is, and what it copies.
+static COPIED: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+
+pub(crate) fn copied(mirror: &Path, anchor: &Path) {
+    *COPIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((mirror.to_path_buf(), anchor.to_path_buf()));
+}
+
+/// The caller's own path for `path`, which in a script may be in the private
+/// copy: the copy holds only the program's files, so what else exists is
+/// asked of the real tree.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    let copied = COPIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    copied
+        .as_ref()
+        .and_then(|(mirror, anchor)| Some(anchor.join(path.strip_prefix(mirror).ok()?)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Whether `physical`, which must not exist, may be created: its directory
+/// exists under `project` and is not the standard library's.
+fn may_create(physical: &Path, project: &Path) -> bool {
+    let std_root =
+        std::env::var_os("RUE_STD_PATH").and_then(|path| std::fs::canonicalize(path).ok());
+    let free = |path: &Path| path.symlink_metadata().is_err();
+    free(physical)
+        && free(&real_path(physical))
+        && physical
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .is_some_and(|parent| {
+                parent.starts_with(project)
+                    && std_root.is_none_or(|std| !real_path(&parent).starts_with(std))
+            })
 }
 
 /// Where `offset` in the original text lands after `edits`, or the edit it
@@ -273,6 +325,7 @@ fn resolution_change(
     overlay_dir: &Path,
     edits_by_path: &BTreeMap<PathBuf, Vec<TextEdit>>,
     kept: &[Kept],
+    relocated: &[Relocated],
 ) -> Option<Value> {
     // Where each edit that says so put the source text it kept.
     let mut moved: std::collections::HashMap<(u32, u32), BTreeMap<u32, &Kept>> =
@@ -309,8 +362,32 @@ fn resolution_change(
             Some((info.file, (info, after_file, edits)))
         })
         .collect::<std::collections::HashMap<_, _>>();
+    // Text moved to another file, by where it was.
+    let pieces = relocated
+        .iter()
+        .map(|piece| ((piece.file, piece.from), piece))
+        .collect::<BTreeMap<_, _>>();
+    let carried = |file: u32, offset: u32| -> Option<(u32, u32)> {
+        let (_, piece) = pieces.range((file, 0)..=(file, offset)).next_back()?;
+        let within = offset - piece.from;
+        if within >= piece.len {
+            return None;
+        }
+        let after_file = *after_files.get(&relative(&piece.path, base)?)?;
+        let start = edits_by_path
+            .get(&piece.path)?
+            .iter()
+            .take_while(|edit| edit.start < piece.edit_start)
+            .fold(piece.edit_start as i64, |at, edit| {
+                at + edit.text.len() as i64 - (edit.end - edit.start) as i64
+            });
+        Some((after_file, start as u32 + piece.offset + within))
+    };
     // Map a position of the unedited program to its key in the edited one.
     let locate = |file: u32, offset: u32| -> Option<(u32, u32)> {
+        if let Some(key) = carried(file, offset) {
+            return Some(key);
+        }
         let &(info, after_file, edits) = files.get(&file)?;
         match map_offset(edits, offset) {
             Mapped::At(offset) => Some((after_file, offset)),
@@ -335,11 +412,23 @@ fn resolution_change(
             }
         }
     };
+    // A shorthand initializer an edit spelled out (`S { x }` to
+    // `S { x: m.x }`): the field's name is the edit's first word.
+    let spelled_out = |file: u32, offset: u32| -> Option<(u32, u32)> {
+        let &(_, after_file, edits) = files.get(&file)?;
+        let Mapped::Inside(start, index) = map_offset(edits, offset) else {
+            return None;
+        };
+        let (name, _) = edits[index].text.split_once(": ")?;
+        is_identifier(name).then_some((after_file, start))
+    };
     // Every target's positions in the unedited program, as edited-program keys.
     let mut groups: BTreeMap<&ResolvedUseTarget, BTreeSet<(u32, u32)>> = BTreeMap::new();
     let mut origin: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
-    let mut add = |target, file: u32, offset: u32| {
-        if let Some(key) = locate(file, offset) {
+    let mut add = |target, file: u32, offset: u32, shorthand: bool| {
+        let label = shorthand && matches!(target, &ResolvedUseTarget::Field { .. });
+        let spelled = label.then(|| spelled_out(file, offset)).flatten();
+        if let Some(key) = spelled.or_else(|| locate(file, offset)) {
             groups.entry(target).or_default().insert(key);
             origin.entry(key).or_insert((file, offset));
         }
@@ -347,10 +436,10 @@ fn resolution_change(
     // A use under another name (an alias) resolves through that alias,
     // whose own uses are compared; its token never spells the target.
     for site in before.sites.iter().filter(|site| site.exact && site.named) {
-        add(&site.target, site.file, site.start);
+        add(&site.target, site.file, site.start, site.shorthand);
     }
     for (target, (file, start, _)) in &before.declaration_names {
-        add(target, *file, *start);
+        add(target, *file, *start, false);
     }
     let preexisting = origin.keys().copied().collect::<BTreeSet<_>>();
     // The same in the edited program, keyed both ways.
@@ -456,6 +545,7 @@ fn check_in_overlay(
     captures: &[Value],
     probes: &[Probe],
     kept: &[Kept],
+    relocated: &[Relocated],
     touched: &[Touched],
 ) -> Result<Checked, Refusal> {
     let user_files = analysis
@@ -484,8 +574,15 @@ fn check_in_overlay(
         // A script's private copy: edit it where it is and re-analyse the
         // retained program, which reuses everything the edit leaves alone.
         for (physical, _, text) in edited {
+            let new = !physical.exists();
             std::fs::write(physical, text)
                 .map_err(|error| Refusal::new("io", error.to_string()))?;
+            if new {
+                CREATED
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(physical.clone());
+            }
         }
         let check = match crate::semantic::reanalyse(program) {
             Ok(after) => Ok(after),
@@ -523,6 +620,18 @@ fn check_in_overlay(
             let current = std::fs::read_to_string(&target).ok();
             if current.as_deref() != Some(text) {
                 std::fs::write(&target, text)
+                    .map_err(|error| Refusal::new("io", error.to_string()))?;
+            }
+        }
+        // Files the edit creates.
+        for (canonical, text) in &edited_by_path {
+            if !user_files.contains(canonical) {
+                let target = overlay
+                    .path()
+                    .join(canonical.strip_prefix(&base).unwrap_or(canonical));
+                let directory = target.parent().unwrap_or(overlay.path());
+                std::fs::create_dir_all(directory)
+                    .and_then(|()| std::fs::write(&target, text))
                     .map_err(|error| Refusal::new("io", error.to_string()))?;
             }
         }
@@ -574,6 +683,11 @@ fn check_in_overlay(
         .filter(|info| !info.is_std)
         .zip(&user_files)
         .map(|(info, canonical)| (canonical.clone(), info.path.clone()))
+        .chain(
+            changes
+                .iter()
+                .map(|(physical, path, ..)| (physical.clone(), path.clone())),
+        )
         .collect::<BTreeMap<_, _>>();
     let root_dir = root
         .parent()
@@ -689,9 +803,15 @@ fn check_in_overlay(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    if let Some(problem) =
-        resolution_change(analysis, after, &base, &overlay_dir, &edits_by_path, kept)
-    {
+    if let Some(problem) = resolution_change(
+        analysis,
+        after,
+        &base,
+        &overlay_dir,
+        &edits_by_path,
+        kept,
+        relocated,
+    ) {
         return Err(Refusal::new(
             "capture",
             "the edit changes what an existing name refers to; nothing was written",
@@ -708,6 +828,19 @@ pub(crate) struct Kept {
     pub(crate) file: u32,
     pub(crate) from: u32,
     pub(crate) len: u32,
+    pub(crate) edit_start: u32,
+    pub(crate) offset: u32,
+}
+
+/// Source text an edit moves to another file: `len` bytes at `from` in the
+/// unedited `file` are at `offset` of the text of the one edit of `path`
+/// that starts at `edit_start`.
+pub(crate) struct Relocated {
+    pub(crate) file: u32,
+    pub(crate) from: u32,
+    pub(crate) len: u32,
+    /// The destination's real path.
+    pub(crate) path: PathBuf,
     pub(crate) edit_start: u32,
     pub(crate) offset: u32,
 }
@@ -1152,6 +1285,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) probes: Vec<Probe>,
     /// Where edits that rewrite a list put the source text they keep.
     pub(crate) kept: Vec<Kept>,
+    /// Source text the edits move to another file.
+    pub(crate) relocated: Vec<Relocated>,
     /// Functions the edit writes. After the check, those the edited program's
     /// roots do not reach are reported as `unchecked`, and block a commit
     /// unless `allow_unreached`.
@@ -1178,6 +1313,7 @@ impl ApplyOptions {
             introduced: Vec::new(),
             probes: Vec::new(),
             kept: Vec::new(),
+            relocated: Vec::new(),
             touched: Vec::new(),
         }
     }
@@ -1201,6 +1337,7 @@ pub(crate) fn check_and_apply(
         introduced,
         probes,
         kept,
+        relocated,
         touched,
     } = options;
     let started = Instant::now();
@@ -1212,8 +1349,20 @@ pub(crate) fn check_and_apply(
         .filter(|info| info.editable)
         .filter_map(|info| std::fs::canonicalize(&info.physical).ok())
         .collect::<BTreeSet<_>>();
-    for (physical, path, _, _) in &changes {
-        if !std::fs::canonicalize(physical).is_ok_and(|canonical| editable.contains(&canonical)) {
+    let project = std::fs::canonicalize(program.host.root_path())
+        .ok()
+        .and_then(|root| Some(root.parent()?.to_path_buf()));
+    for (physical, path, original, _) in &changes {
+        let allowed = match std::fs::canonicalize(physical) {
+            Ok(canonical) => editable.contains(&canonical),
+            Err(_) => {
+                original.is_empty()
+                    && project
+                        .as_ref()
+                        .is_some_and(|project| may_create(physical, project))
+            }
+        };
+        if !allowed {
             return Err(Refusal::new(
                 "outside-project",
                 "the edit would change a file outside the root's directory or in the standard library; nothing was written",
@@ -1230,7 +1379,7 @@ pub(crate) fn check_and_apply(
         edits.sort_by_key(|edit| (edit.start, edit.end));
         let new_text = apply(original, &edits)?;
         edit_count += edits.len();
-        diffs.push(diff(path, original, &edits));
+        diffs.push(diff(path, original, &edits, !physical.exists()));
         let mut lines = edits
             .iter()
             .map(|edit| original[..edit.start as usize].matches('\n').count() + 1)
@@ -1339,6 +1488,7 @@ pub(crate) fn check_and_apply(
             &unknowable.captures,
             &probes,
             &kept,
+            &relocated,
             &touched,
         )?
     };
@@ -1486,6 +1636,25 @@ pub(crate) fn check_and_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_created_only_in_a_directory_of_the_project() {
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let project = base.join("project");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::write(project.join("there.rue"), "").unwrap();
+        for (path, allowed) in [
+            ("project/new.rue", true),
+            ("project/sub/new.rue", true),
+            ("project/there.rue", false),
+            ("project/none/new.rue", false),
+            ("project/../new.rue", false),
+            ("new.rue", false),
+        ] {
+            assert_eq!(may_create(&base.join(path), &project), allowed, "{path}");
+        }
+    }
 
     #[test]
     fn change_summary_names_a_bounded_number_of_further_files() {

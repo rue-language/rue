@@ -36,7 +36,10 @@ const LEFTOVER_AGE: Duration = Duration::from_secs(60);
 const SHOWN_FILES: usize = 50;
 
 /// Replace `changes`, files under `root_dir`, with their new bytes.
-/// `sources` is every file of the analysed program as it was analysed.
+/// `sources` is every file of the analysed program as it was analysed; a
+/// change to a file that is not one of them creates it, and is refused as
+/// `stale` when something is there by now. New files go first, so that
+/// no file names one that is not there yet.
 ///
 /// The order is what makes it safe. Under the lock, every new file is
 /// prepared beside its target; then every source is compared with the
@@ -73,9 +76,15 @@ pub(crate) fn commit_files(
             format!("{}: {error}; {written} written", display_path(path)),
         )
     };
+    let known = sources
+        .iter()
+        .map(|(path, _)| *path)
+        .collect::<BTreeSet<_>>();
+    let (created, replacing): (Vec<_>, Vec<_>) =
+        changes.iter().partition(|(path, _)| !known.contains(path));
     // Dropping a prepared file removes it.
     let mut prepared = Vec::new();
-    for (path, contents) in changes {
+    for (path, contents) in created.iter().chain(&replacing) {
         if interrupted() {
             return Err(abandoned());
         }
@@ -102,7 +111,14 @@ pub(crate) fn commit_files(
         .iter()
         .chain(&last)
         .filter(|(path, analysed)| std::fs::read(path).ok().as_deref() != Some(*analysed))
-        .map(|(path, _)| display_path(path))
+        .map(|(path, _)| *path)
+        .chain(
+            created
+                .iter()
+                .map(|(path, _)| *path)
+                .filter(|path| path.symlink_metadata().is_ok()),
+        )
+        .map(display_path)
         .collect::<Vec<_>>();
     if !stale.is_empty() {
         return Err(Refusal::new(
@@ -117,7 +133,12 @@ pub(crate) fn commit_files(
     let total = prepared.len();
     let mut written = Vec::new();
     for (path, file) in prepared {
-        if let Err(error) = file.persist(path) {
+        let persisted = if known.contains(path) {
+            file.persist(path)
+        } else {
+            file.persist_noclobber(path)
+        };
+        if let Err(error) = persisted {
             let count = written.len();
             return Err(io(
                 path,
@@ -136,11 +157,19 @@ pub(crate) fn commit_files(
 /// over `path` replaces the file without changing its metadata.
 fn prepare(path: &Path, contents: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     let directory = path.parent().unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(&format!("{TEMPORARY_PREFIX}{}-", std::process::id()))
+    let name = format!("{TEMPORARY_PREFIX}{}-", std::process::id());
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(&name)
         .suffix(TEMPORARY_SUFFIX)
-        .rand_bytes(TEMPORARY_RANDOM)
-        .tempfile_in(directory)?;
+        .rand_bytes(TEMPORARY_RANDOM);
+    // A new file gets the mode any program gives one, less the umask.
+    #[cfg(unix)]
+    if !path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(directory)?;
     temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
     if let Ok(metadata) = std::fs::metadata(path) {
