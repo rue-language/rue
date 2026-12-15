@@ -2782,7 +2782,9 @@ def program_tool_tests():
 
 
 def deep_nesting_test():
-    """Source nested as deep as the compiler accepts does not end the server."""
+    """Source nested as deep as the compiler accepts does not end the server.
+
+    An unoptimised build needs more than a thread's usual 2 MiB for it."""
     process = server()
     deep = "fn f(a: i32) -> i32 { a }\nfn main() -> i32 { " + "f(" * 240 + "0" + ")" * 240 + " }\n"
     result, text = edit_case(process, {"main.rue": deep}, [{"op": "patch", "handle": "f", "old": "a }", "new": "a + 1 }"}], commit=True)
@@ -2802,7 +2804,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "includeStd", "unverified", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):
@@ -3164,26 +3166,33 @@ test "a car" {
 """
 
 
+def run_on_files(process, tool, files, arguments, commit=True):
+    """Run an editing tool on a program of its own: the result, and the files after it.
+
+    A refusal or a dry run must leave them alone, and a commit must be clean."""
+    files = files if isinstance(files, dict) else {"main.rue": files}
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        for name, text in files.items():
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_bytes(text.encode())
+        root = str(base / "main.rue")
+        result, _ = handle_call(process, tool, dict({"root": root}, **({} if tool == "find" else {"commit": commit}), **arguments))
+        after = {name: (base / name).read_bytes().decode() for name in files}
+        if not commit or "refused" in result:
+            assert after == files, (arguments, result)
+        else:
+            assert result["committed"] is True and result["checked"] == "full", result
+            assert result["newDiagnostics"] == [], result
+        return result, after if len(files) > 1 else after["main.rue"]
+
+
 def field_tests():
     """add-field and remove-field: the struct and every place that builds or takes apart one."""
     process = server()
 
     def run(tool, files, arguments, commit=True):
-        files = files if isinstance(files, dict) else {"main.rue": files}
-        with tempfile.TemporaryDirectory() as directory:
-            base = pathlib.Path(directory)
-            for name, text in files.items():
-                (base / name).parent.mkdir(parents=True, exist_ok=True)
-                (base / name).write_text(text)
-            root = str(base / "main.rue")
-            result, _ = handle_call(process, tool, dict({"root": root, "commit": commit}, **arguments))
-            after = {name: (base / name).read_text() for name in files}
-            if not commit or "refused" in result:
-                assert after == files, (arguments, result)
-            else:
-                assert result["committed"] is True and result["checked"] == "full", result
-                assert result["newDiagnostics"] == [], result
-            return result, after if len(files) > 1 else after["main.rue"]
+        return run_on_files(process, tool, files, arguments, commit)
 
     def add(files, type_name="S", field="b", field_type="i32", default="0", commit=True, **extra):
         return run("add-field", files, dict(
@@ -3245,7 +3254,7 @@ def field_tests():
     assert any("differ between literals" in line for line in result["behaviour"]), result
 
     # sites: by function, method, type, test name, module or glob; later wins.
-    for where, changed in [("main", 3), ("main.rue::main", 3), ("a car", 1), ("model.rue::Car.new", 1), ("model.rue::Car", 0),
+    for where, changed in [("main", 3), ("main.rue::main", 3), ("test a car", 1), ("test a*", 1), ("test *", 1), ("model.rue::Car.new", 1), ("model.rue::Car", 0),
                            ("Car.*", 2), ("model.rue::*", 2), ("*.rue::*", 6), ("*", 6)]:
         result, after = add(program, "model.rue::Car", "trips", "u64", "0", sites=[{"in": where, "value": "9"}])
         count = after["model.rue"].count("trips: 9") + after["main.rue"].count("trips: 9")
@@ -3456,6 +3465,228 @@ fn main() -> i32 { let mut s = S { a: 0, b: 1 }; s.b = 2; s.a }
                             ("remove-field", {"root": "x", "field": "S.b", "type": "S"})]:
         assert "error" in raw_call(process, tool, arguments), tool
     close(process)
+
+
+DESTRUCTOR = """struct D { n: i32 }
+
+drop fn D(self) { println("drop"); }
+
+struct P { a: i32, c: D }
+
+fn eat(p: P) -> i32 { p.a }
+
+fn main() -> i32 {
+    let p = P { a: 1, c: D { n: 1 } };
+    let r = eat(p);
+    println("mid");
+    r
+}
+"""
+
+
+def field_effect_tests():
+    """What add-field and remove-field say of destructors and comparisons, and how they write."""
+    process = server()
+
+    def add(files, commit=True, **extra):
+        arguments = dict({"type": "P", "field": "b", "fieldType": "i32", "default": "0"}, **extra)
+        return run_on_files(process, "add-field", files, arguments, commit)
+
+    def remove(files, field="P.c", commit=True, **extra):
+        return run_on_files(process, "remove-field", files, dict({"field": field}, **extra), commit)
+
+    def refused(outcome, reason):
+        assert outcome[0].get("refused") == reason, outcome[0]
+        return outcome[0]
+
+    def prints(source):
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory)
+            (base / "main.rue").write_text(source)
+            subprocess.run([os.environ["RUE_BINARY"], str(base / "main.rue"), str(base / "out")], check=True, capture_output=True)
+            return subprocess.run([str(base / "out")], capture_output=True, text=True).stdout.split()
+
+    # Removing a field that has a destructor changes what the program does:
+    # the value is not built, or is dropped by its old owner later.
+    moved = DESTRUCTOR.replace("    let p = P { a: 1, c: D { n: 1 } };", "    let d = D { n: 1 };\n    let p = P { a: 1, c: d };")
+    for source, printed in [(DESTRUCTOR, ["mid"]), (moved, ["mid", "drop"])]:
+        assert prints(source) == ["drop", "mid"]
+        result = refused(remove(source), "needs-decision")
+        assert "`D` has a destructor" in result["message"] and "allowDropChange" in result["message"], result
+        assert result["detail"]["literals"]["count"] == 1, result
+        result, after = remove(source, allowDropChange=True)
+        assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): `D`") and result["behaviourChanged"] is True, result
+        assert "c:" not in after and prints(after) == printed, after
+        # Adding it back is allowed, and says the same.
+        result, after = add(after, field="c", fieldType="D", default="D { n: 1 }")
+        assert result["behaviour"][0].startswith("BEHAVIOUR CHANGE (requested): `D`") and result["behaviourChanged"] is True, result
+        assert "other results stay the same" in result["behaviour"][1], result
+        assert prints(after).count("drop") == printed.count("drop") + 1, after
+
+    # Through whatever holds it; a type the tool cannot see into may hold one.
+    holders = """const std = @import("std");
+const Alias = D;
+const List = std.arraybuf.ArrayBuf(D);
+struct D { n: i32 }
+drop fn D(self) { println("drop"); }
+struct Within { inner: Deeper }
+struct Deeper { d: D }
+enum Either { Some(i32, D), None }
+struct Refers { n: i32, to: ptr const D, call: i32 }
+struct Plain { n: i32, next: [i32; 2] }
+fn Holds(comptime T: type) -> type { struct { v: T } }
+struct P { a: i32, c: TYPE }
+fn take(c: TYPE) -> i32 { let p = P { a: 1, c: c }; p.a }
+fn main() -> i32 { 0 }
+"""
+    for written, why in [("D", "`D` has"), ("Alias", "`D` has"), ("List", "`D` has"), ("Within", "`D` has"), ("Either", "`D` has"),
+                         ("[D; 2]", "`D` has"), ("std.option.Option(D)", "`D` has"), ("std.arraybuf.ArrayBuf([D; 2])", "`D` has"),
+                         ("std.fs.File", "`File` has"), ("Holds(i32)", "`Holds(i32)` may"),
+                         ("i32", None), ("Plain", None), ("Refers", None), ("ptr const D", None), ("std.strbuf.StrBuf", None),
+                         ("std.arraybuf.ArrayBuf(i32)", None), ("[std.option.Option(Plain); 2]", None)]:
+        source = holders.replace("TYPE", written)
+        outcome = remove(source, unverified="include", commit=False)
+        if why:
+            assert why in refused(outcome, "needs-decision")["message"], (written, outcome)
+        else:
+            assert "refused" not in outcome[0] and outcome[0]["behaviourChanged"] is False, (written, outcome)
+        bare = source.replace(f", c: {written} }}", " }", 1).replace("a: 1, c: c", "a: 1")
+        result, _ = add(bare, field="c", fieldType=written, default="c", sites=[{"in": "take", "value": "c"}], unverified="include", commit=False)
+        assert result.get("behaviourChanged") is bool(why) and (why or "no existing") in result["behaviour"][0], (written, result)
+
+    # Its size changes as well.
+    sized = "struct P { a: i32, c: i32 }\nfn main() -> i32 { let p = P { a: 1, c: 1 }; if @size_of(P) > 4 { p.a } else { 0 } }\n"
+    result, _ = remove(sized)
+    assert result["review"]["count"] == 1 and "@size_of" in result["review"]["sites"][0], result
+
+    # Comparing whole values sees every field.
+    compared = """struct P { a: i32, c: i32 }
+struct Q { p: P, n: i32 }
+struct R { c: i32 }
+fn make(c: i32) -> P { P { a: 1, c: c } }
+fn same(borrow p: P, borrow q: P) -> bool { p == q }
+fn main() -> i32 {
+    let p = P { a: 1, c: 1 };
+    let q = Q { p: P { a: 1, c: 2 }, n: 0 };
+    let r = R { c: 3 };
+    let mut n = 0;
+    if p == make(2) { n = n + 1; }
+    if q.p != p { n = n + 1; }
+    if q == (Q { p: make(1), n: 0 }) { n = n + 1; }
+    if r == (R { c: 3 }) && p.a == 1 { n = n + 1; }
+    @assert_eq(same(borrow p, borrow p), true);
+    @assert_ne(p, make(5));
+    n
+}
+"""
+    result, after = remove(compared)
+    lines = [site.split(" ")[0].rsplit(":", 1)[1] for site in result["review"]["sites"]]
+    assert lines == ["5", "11", "12", "13", "16"] and "c:" in after, result
+    assert any("5 comparisons" in line and "become equal" in line for line in result["behaviour"]), result
+    # An added field changes them only where its values differ.
+    result, _ = add(compared)
+    assert "review" not in result and not any("comparison" in line for line in result["behaviour"]), result
+    result, _ = add(compared, sites=[{"in": "main", "value": "2"}])
+    assert result["review"]["count"] == 5 and any("5 comparisons to check" in line for line in result["behaviour"]), result
+
+    # In code not checked, a local hides a module: not this tool's to guess.
+    hidden = {"main.rue": """const model = @import("model.rue");
+const other = @import("other.rue");
+fn unused() -> i32 { let model = other; let p = model.P { a: 1, c: 2 }; p.a }
+fn plain() -> i32 { let p = model.P { a: 1, c: 2 }; p.a }
+fn main() -> i32 { let p = model.P { a: 1, c: 2 }; let q = other.P { a: 1, c: 2 }; p.a + q.a }
+""", "model.rue": "pub struct P { a: i32, c: i32 }\n", "other.rue": "pub struct P { a: i32, c: i32 }\n"}
+    result, after = add(hidden, type="model.rue::P", unverified="include")
+    assert "let p = model.P { a: 1, c: 2 }; p.a }\nfn plain" in after["main.rue"] and after["main.rue"].count("b: 0") == 2, after
+    assert result["possiblyAffected"]["ambiguous"] == 1 and "unused" in result["possiblyAffected"]["sites"][0], result
+    assert any("other programs importing" in line and "model.rue" in line for line in result["behaviour"]), result
+    result, _ = add("struct P { a: i32 }\nfn main() -> i32 { let p = P { a: 1 }; p.a }\n")
+    assert len(result["behaviour"]) == 1, result
+
+    # `main` is the function, `test main` the test.
+    both = """struct P { a: i32 }
+fn main() -> i32 { let p = P { a: 1 }; p.a }
+test "main" { let p = P { a: 2 }; @assert(p.a == 2); }
+"""
+    assert "P { a: 1, b: 9 }" in add(both, sites=[{"in": "main", "value": "9"}])[1]
+    result, after = add(both, sites=[{"in": "test main", "value": "9"}])
+    assert "P { a: 1, b: 0 }" in after and "P { a: 2, b: 9 }" in after, after
+
+    # The layout comes back as it was, whatever ended the list.
+    for source in ["struct P {\n    a: i32,\n    c: i32\n}\n\nfn main() -> i32 {\n    let p = P {\n        a: 1,\n        c: 2 // two\n    };\n    p.a\n}\n",
+                   "struct P { fn n() -> i32 { 1 } }\n\nfn main() -> i32 { let p = P {}; P.n() }\n"]:
+        for text in [source, source.replace("\n", "\r\n")]:
+            result, after = add(text)
+            assert "\r\n" in text or "\r" not in after, after
+            assert after.count("\n") == after.count("\r\n") or "\r" not in text, after
+            assert remove(after, field="P.b")[1] == text, after
+    # So does a value of several lines, in the file's own line endings.
+    lines = "struct P {\n    a: i32,\n}\n\nstruct V { x: i32, y: i32 }\n\nfn zero() -> i32 { 0 }\n\nfn main() -> i32 {\n    let p = P {\n        a: 1,\n    };\n    p.a\n}\n"
+    value = "V {\n    x: 1,\n    y: zero(),\n}"
+    want = "        a: 1,\n        b: V {\n            x: 1,\n            y: zero(),\n        },\n    };"
+    for end in ["\n", "\r\n"]:
+        for default in [value, value.replace("\n", "\r\n")]:
+            result, after = add(lines.replace("\n", end), fieldType="V", default=default)
+            assert want.replace("\n", end) in after, after
+
+    # A name on a later line is looked for where it lands: not at `wrap`,
+    # which is as far before `zero` as the two lines were indented.
+    wrapped = lines.replace("fn main", "fn wrap(n: i32) -> i32 { n }\n\nfn main")
+    result, after = add(wrapped, fieldType="V", default="V {\n    x: 1,\n    y: wrap(" + " " * 11 + "zero()),\n}")
+    assert "zero())," in after, result
+    # A pattern's struct name binds nothing, its fields do (a preview, so in
+    # a function nothing reaches).
+    taken = "struct P { a: i32 }\nstruct V { x: i32, y: i32 }\nfn y() -> i32 { 4 }\nfn unused() -> i32 { let V { x, y } = V { x: 1, y: 2 }; let p = P { a: x + y }; p.a }\nfn main() -> i32 { let p = P { a: 1 }; p.a }\n"
+    result, after = add(taken, fieldType="V", default="V { x: 1, y: 2 }", unverified="include")
+    assert after.count(", b: V { x: 1, y: 2 }") == 2, (result, after)
+    result = refused(add(taken, fieldType="V", default="V { x: 1, y: y() }", unverified="include"), "needs-decision")
+    assert "`y` is the local" in result["detail"]["sites"][0]["reason"], result
+
+    # A name inside a longer value is checked where it lands.
+    made = """struct Item {
+    a: i32,
+    fn new() -> Item { Item { a: 3 } }
+}
+struct P { a: i32 }
+fn main() -> i32 { let p = P { a: 1 }; p.a }
+"""
+    assert "P { a: 1, b: Item.new().a }" in add(made, default="Item.new().a")[1]
+
+    # Why a name does not reach a file.
+    reach = {"main.rue": "const make = @import(\"make.rue\");\nconst model = @import(\"model.rue\");\nfn main() -> i32 { let p = model.P { a: make.one() }; p.a }\n",
+             "make.rue": "const P = @import(\"model.rue\").P;\npub fn one() -> i32 { let p = P { a: 1 }; p.a }\n",
+             "model.rue": "pub struct P { a: i32 }\nconst HIDDEN: i32 = 1;\npub const SHOWN: i32 = 2;\n"}
+    reasons = [site["reason"] for site in refused(add(reach, type="model.rue::P", default="HIDDEN"), "needs-decision")["detail"]["sites"]]
+    assert any(reason.startswith("`HIDDEN` is private to ") for reason in reasons), reasons
+    reasons = [site["reason"] for site in refused(add(reach, type="model.rue::P", default="SHOWN"), "needs-decision")["detail"]["sites"]]
+    assert len(reasons) == 1 and "which this file does not import" in reasons[0], reasons
+    # Two structs of that name.
+    result = refused(add({"main.rue": "const a = @import(\"a.rue\");\nconst b = @import(\"b.rue\");\nfn main() -> i32 { let p = a.P { a: 1 }; let q = b.P { a: 1 }; p.a + q.a }\n",
+                          "a.rue": "pub struct P { a: i32 }\n", "b.rue": "pub struct P { a: i32 }\n"}), "ambiguous")
+    assert "a.rue" in json.dumps(result) and "b.rue" in json.dumps(result), result
+
+    # A result quotes only part of a long line.
+    filler = ", ".join(["1"] * 4000)
+    for body in [f"let p = P {{ a: 1 }}; let x = [{filler}]; x[0] + p.a", f"let x = [{filler}]; let p = P {{ a: 1 }}; x[0] + p.a"]:
+        result, _ = add(f"struct P {{ a: i32 }}\nfn main() -> i32 {{ {body} }}\n", default="true", commit=False)
+        assert result["newDiagnostics"] and len(json.dumps(result)) < 2000 and "P { a: 1, b: true }" in result["newDiagnostics"][0], len(json.dumps(result))
+    close(process)
+
+    with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+        base = pathlib.Path(directory)
+        (base / "main.rue").write_text(DESTRUCTOR)
+        # A dry run that a commit would refuse says so in its status.
+        flags = ["add-field", "--root", "main.rue", "--type", "P", "--field", "b", "--field-type", "i32", "--default"]
+        assert [cli(flags + [value], cwd=directory)[0] for value in ("0", "true")] == [0, 1]
+        assert cli(flags + ["true", "--commit"], cwd=directory)[0] == 1
+        # Both tools as steps of a script, whose result repeats the change.
+        steps = [{"tool": "add-field", "type": "P", "field": "b", "fieldType": "i32", "default": "0"},
+                 {"tool": "remove-field", "field": "P.c", "allowDropChange": True},
+                 {"tool": "remove-field", "field": "P.b"}]
+        (base / "steps.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps))
+        status, output, error = cli(["script", "steps.jsonl", "--root", "main.rue", "--commit"], cwd=directory)
+        assert status == 0 and output["behaviourChanged"] is True and output["behaviour"][0].startswith("BEHAVIOUR CHANGE"), (output, error)
+        assert (base / "main.rue").read_text() == DESTRUCTOR.replace(", c: D }", " }").replace(", c: D { n: 1 } }", " }")
 
 
 def outline_show_tests():
@@ -4486,6 +4717,7 @@ def main():
     edit_robustness_tests()
     patch_tests()
     field_tests()
+    field_effect_tests()
     outline_show_tests()
     cancellation_and_cleanup_tests()
     output_limit_test()

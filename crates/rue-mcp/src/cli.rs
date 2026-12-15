@@ -301,6 +301,12 @@ fn refused(value: &Value) -> bool {
     value.get("refused").is_some() || value.get("isError") == Some(&json!(true))
 }
 
+/// Whether a dry run shows that the commit would be refused: the edited
+/// program does not compile.
+fn would_be_refused(value: &Value) -> bool {
+    value.get("committed") == Some(&json!(false)) && !new_diagnostics(value).is_empty()
+}
+
 fn call(tool: &str, flags: &[String]) -> i32 {
     if matches!(flags, [flag] if flag == "--help" || flag == "-h") {
         return help(tool);
@@ -312,7 +318,11 @@ fn call(tool: &str, flags: &[String]) -> i32 {
     crate::commit::handle_signals();
     match dispatch(tool, arguments) {
         Ok(mut value) => {
-            let status = if refused(&value) { REFUSED } else { OK };
+            let status = if refused(&value) || would_be_refused(&value) {
+                REFUSED
+            } else {
+                OK
+            };
             if let Some(object) = value.as_object_mut() {
                 object.remove("isError");
             }

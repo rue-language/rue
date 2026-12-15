@@ -961,6 +961,7 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "query",
     "allowUnchecked",
     "allowUnreached",
+    "allowDropChange",
     "includeStd",
     "unverified",
     "verbose",
@@ -1093,7 +1094,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "changes"],
             "additionalProperties": false
         })),
-        tool("add-field", "Add a field to a struct and give every literal of it a value, in one call: each literal the compiler resolves to the struct, by its name, an alias or Self, in functions, methods and tests, gets field: default, in declaration order when the literal follows it. default is one Rue expression, written as in the struct's own module; other modules reach its names through their import of that module. It is evaluated at each literal, so use a literal or a call of a named constant. sites gives some literals another value by where they are written: {in: \"Vehicle.new\" or \"tests.rue::*\", value}. Where a literal copies another value field by field, copies: \"carry\" copies the new field too; by default it is reported in review. Functions that read every field (equality, hashing, printing) are in review as well: they compile but may need the new field. Refused: needs-decision (a name that does not reach a site, or means something else there), not-copy, name-taken, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Fields have no visibility of their own. Example: {root, type: \"Vehicle\", field: \"fuel\", fieldType: \"u64\", default: \"0\", commit: true}.", json!({
+        tool("add-field", "Add a field to a struct and give every literal of it a value, in one call: each literal the compiler resolves to the struct, by its name, an alias or Self, in functions, methods and tests, gets field: default, in declaration order when the literal follows it. default is one Rue expression, written as in the struct's own module; other modules reach its names through their import of that module. It is evaluated at each literal, so use a literal or a call of a named constant. sites gives some literals another value by where they are written: {in: \"Vehicle.new\" or \"tests.rue::*\", value}. Where a literal copies another value field by field, copies: \"carry\" copies the new field too; by default it is reported in review. Functions that read every field (equality, hashing, printing) are in review as well: they compile but may need the new field. A type with a destructor (drop fn) is reported first in behaviour as a BEHAVIOUR CHANGE. Refused: needs-decision (a name that does not reach a site, or means something else there), not-copy, name-taken, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Fields have no visibility of their own. Example: {root, type: \"Vehicle\", field: \"fuel\", fieldType: \"u64\", default: \"0\", commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1104,7 +1105,7 @@ fn detailed_tools() -> Value {
                 "after": {"type": "string", "description": "The field to put it after. Default last."},
                 "before": {"type": "string", "description": "Or the field to put it before."},
                 "sites": {"type": "array", "items": {"type": "object", "properties": {
-                    "in": {"type": "string", "description": "What the literals are written in: f, T, T.method, a test's name, file.rue, or a glob such as *_tests.rue::*."},
+                    "in": {"type": "string", "description": "What the literals are written in: f, T, T.method, test NAME, file.rue, or a glob such as *_tests.rue::*."},
                     "value": {"type": "string", "description": "Their value, written as at that site."}
                 }, "required": ["in", "value"], "additionalProperties": false}, "description": "Other values for some literals; a later entry wins."},
                 "copies": {"enum": ["default", "carry"], "description": "For a literal that copies another value field by field: carry copies the new field from it too. Default default."},
@@ -1116,13 +1117,14 @@ fn detailed_tools() -> Value {
             "required": ["root", "type", "field", "fieldType", "default"],
             "additionalProperties": false
         })),
-        tool("remove-field", "Remove a struct's field and its initializer in every literal. Refused with still-read while anything reads or writes the field, listing where, and with needs-decision when an initializer does more than give a value (a call, arithmetic that can panic). Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, field: \"Vehicle.fuel\", commit: true}.", json!({
+        tool("remove-field", "Remove a struct's field and its initializer in every literal. Refused with still-read while anything reads or writes the field, listing where, and with needs-decision when an initializer does more than give a value (a call, arithmetic that can panic) or the field's type has or holds a destructor (drop fn), which would no longer run or run at another time: allowDropChange: true accepts that. Comparisons of whole values are listed in review. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, field: \"Vehicle.fuel\", commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "field": {"type": "string", "description": "T.field or file.rue::T.field."},
                 "commit": {"type": "boolean"},
                 "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals and uses of the name in functions no root reaches. Default refuse; include removes the initializers there; skip leaves that code alone, where it no longer compiles."},
+                "allowDropChange": {"type": "boolean", "description": "Remove a field whose type has or holds a destructor (drop fn), although that changes whether or when it runs."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },

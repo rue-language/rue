@@ -36,6 +36,7 @@ use std::time::Instant;
 mod fields;
 mod introduce;
 mod list_text;
+mod owned;
 mod patch;
 mod selector;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
@@ -161,10 +162,34 @@ impl FileInfo {
         }
         (column as usize == rest.lines().next().unwrap_or("").chars().count() + 1).then_some(offset)
     }
-    pub(crate) fn line_text(&self, line: u32) -> &str {
+    /// A line as a result quotes it: see [`quoted`].
+    pub(crate) fn line_text(&self, line: u32, column: u32) -> String {
         let start = self.line_starts[line as usize - 1] as usize;
-        self.text()[start..].lines().next().unwrap_or("")
+        quoted(
+            self.text()[start..].lines().next().unwrap_or(""),
+            column as usize,
+        )
     }
+}
+
+/// Characters of a source line a result quotes.
+const QUOTED: usize = 200;
+
+/// `line` without the space around it, and where it is long only what is
+/// around `column` (from 1), so that one line cannot fill a result.
+pub(crate) fn quoted(line: &str, column: usize) -> String {
+    let trimmed = line.trim();
+    let length = trimmed.chars().count();
+    if length <= QUOTED {
+        return trimmed.to_owned();
+    }
+    let indent = line.chars().take_while(|ch| ch.is_whitespace()).count();
+    let at = column.saturating_sub(1 + indent).min(length);
+    let start = at.saturating_sub(QUOTED / 2).min(length - QUOTED);
+    let part = trimmed.chars().skip(start).take(QUOTED).collect::<String>();
+    let before = if start > 0 { ".." } else { "" };
+    let after = if start + QUOTED < length { ".." } else { "" };
+    format!("{before}{part}{after}")
 }
 
 /// One use narrowed to its name token.
@@ -1811,7 +1836,7 @@ fn collect_references<'a>(analysis: &'a Analysis, target: ResolvedUseTarget) -> 
 fn site_row(info: &FileInfo, start: u32, end: u32, role: &str, verbose: bool) -> Value {
     let (line, column) = info.line_col(start);
     if verbose {
-        json!([line, column, start, end, role, info.line_text(line).trim()])
+        json!([line, column, start, end, role, info.line_text(line, column)])
     } else {
         json!([line, column, start, end, role])
     }
@@ -1848,7 +1873,7 @@ fn location(analysis: &Analysis, (file, start, end): (u32, u32, u32)) -> Value {
         return Value::Null;
     };
     let (line, column) = info.line_col(start);
-    json!({"path": info.path, "line": line, "column": column, "start": start, "end": end, "text": info.line_text(line).trim()})
+    json!({"path": info.path, "line": line, "column": column, "start": start, "end": end, "text": info.line_text(line, column)})
 }
 
 fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
