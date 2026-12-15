@@ -69,6 +69,27 @@ enum RequestPhase {
 
 type Requests = Arc<Mutex<HashMap<String, Arc<RequestControl>>>>;
 
+/// A request's entry in the registry, which holds its id.
+struct Registered {
+    requests: Requests,
+    key: String,
+    control: Arc<RequestControl>,
+}
+
+impl Registered {
+    /// Free the id, if this request still has it: once it is free, a later
+    /// request may have the same one.
+    fn release(&self) {
+        let mut active = self.requests.lock().expect("request registry poisoned");
+        if active
+            .get(&self.key)
+            .is_some_and(|control| Arc::ptr_eq(control, &self.control))
+        {
+            active.remove(&self.key);
+        }
+    }
+}
+
 thread_local! {
     /// The id of the request this worker thread is handling.
     static CURRENT_REQUEST: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
@@ -235,23 +256,22 @@ fn main() {
                 phase: RequestPhase::Open,
             }),
         });
-        {
+        // The registry is never locked while writing: a worker frees its id
+        // with the output locked.
+        let refused = {
             let mut active = requests.lock().expect("request registry poisoned");
             if active.contains_key(&key) {
-                write_response(
-                    &output,
-                    rpc_error(id, INVALID_REQUEST, "duplicate in-flight request id"),
-                );
-                continue;
+                Some((INVALID_REQUEST, "duplicate in-flight request id"))
+            } else if active.len() >= MAX_IN_FLIGHT {
+                Some((SERVER_BUSY, "too many in-flight requests"))
+            } else {
+                active.insert(key.clone(), Arc::clone(&control));
+                None
             }
-            if active.len() >= MAX_IN_FLIGHT {
-                write_response(
-                    &output,
-                    rpc_error(id, SERVER_BUSY, "too many in-flight requests"),
-                );
-                continue;
-            }
-            active.insert(key.clone(), Arc::clone(&control));
+        };
+        if let Some((code, message)) = refused {
+            write_response(&output, rpc_error(id, code, message));
+            continue;
         }
 
         let output = Arc::clone(&output);
@@ -263,11 +283,20 @@ fn main() {
             CURRENT_REQUEST.with(|current| *current.borrow_mut() = Some(id));
             CURRENT_CONTROL.with(|current| *current.borrow_mut() = Some(Arc::clone(&control)));
             let root = named_root(&message).map(str::to_owned);
-            dispatch(message, output, control, Arc::clone(&shutting_down));
-            requests
-                .lock()
-                .expect("request registry poisoned")
-                .remove(&key);
+            let registered = Registered {
+                requests,
+                key,
+                control: Arc::clone(&control),
+            };
+            dispatch(
+                message,
+                output,
+                control,
+                Arc::clone(&shutting_down),
+                &registered,
+            );
+            // One that was cancelled has no response.
+            registered.release();
             // Analyse the program this call is about, unless the call has, so
             // that the next one finds the analysis ready.
             if let Some(root) = root.filter(|_| !shutting_down.load(Ordering::Relaxed)) {
@@ -346,6 +375,7 @@ fn dispatch(
     output: Output,
     control: Arc<RequestControl>,
     shutting_down: Arc<AtomicBool>,
+    registered: &Registered,
 ) {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let response = match validate_request(&request) {
@@ -393,7 +423,9 @@ fn dispatch(
         },
     };
     if claim_response_for_dispatch(&control) {
-        write_response(&output, response);
+        // A client may use the id again as soon as it has read the response,
+        // so it is free before there is any of that to read.
+        write_response_after(&output, response, || registered.release());
     }
     // A signal that arrived during a commit ends the server now that the
     // commit has been reported.
@@ -2962,7 +2994,13 @@ fn id_key(id: &Value) -> String {
 }
 
 fn write_response(output: &Output, response: Value) {
+    write_response_after(output, response, || {});
+}
+
+/// Write `response` once `first` has run, with no other response in between.
+fn write_response_after(output: &Output, response: Value, first: impl FnOnce()) {
     let mut output = output.lock().expect("stdout lock poisoned");
+    first();
     let _ = serde_json::to_writer(&mut *output, &response);
     let _ = output.write_all(b"\n");
     let _ = output.flush();
@@ -3045,6 +3083,88 @@ mod tests {
             listed.len()
         );
         assert!(!listed.contains("\"description\":\"Rename a function"));
+    }
+
+    /// Output that notes whether an id was still taken when some of a
+    /// response could be read.
+    struct Watched {
+        requests: Requests,
+        taken: Arc<AtomicBool>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Watched {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if !self.requests.lock().unwrap().is_empty() {
+                self.taken.store(true, Ordering::Relaxed);
+            }
+            self.written.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_id_is_free_before_any_of_its_response_can_be_read() {
+        let call = |name: &str, arguments: Value| {
+            request("tools/call", json!({"name": name, "arguments": arguments}))
+        };
+        let mut no_version = request("tools/list", json!({}));
+        no_version["params"]["_meta"] = json!({});
+        let root = "/nowhere/main.rue";
+        for (message, expected) in [
+            (request("server/discover", json!({})), "supportedVersions"),
+            (request("tools/list", json!({})), "\"tools\""),
+            (
+                request("resources/read", json!({"uri": "x"})),
+                "unknown resource",
+            ),
+            (request("nothing", json!({})), "method not found"),
+            (no_version, "must be a string"),
+            (call("help", json!({"tool": "show"})), "\"result\""),
+            (call("nothing", json!({})), "unknown tool"),
+            (call("show", json!({"root": root})), "\"error\""),
+            (
+                call("show", json!({"root": root, "handles": ["f"]})),
+                "\"result\"",
+            ),
+            (
+                call("add-variant", json!({"root": root, "value": 0})),
+                "\"error\"",
+            ),
+        ] {
+            let requests: Requests = Arc::new(Mutex::new(HashMap::new()));
+            let control = Arc::new(control());
+            let key = id_key(&message["id"]);
+            requests
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Arc::clone(&control));
+            let registered = Registered {
+                requests: Arc::clone(&requests),
+                key: key.clone(),
+                control: Arc::clone(&control),
+            };
+            let (taken, written) = (Arc::default(), Arc::default());
+            let output: Output = Arc::new(Mutex::new(Box::new(Watched {
+                requests: Arc::clone(&requests),
+                taken: Arc::clone(&taken),
+                written: Arc::clone(&written),
+            })));
+            dispatch(message, output, control, Arc::default(), &registered);
+            let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            assert!(written.contains(expected), "{expected}: {written}");
+            assert!(!taken.load(Ordering::Relaxed), "{written}");
+
+            // What ends the first leaves a second with its id alone.
+            let second = Arc::new(super::tests::control());
+            requests.lock().unwrap().insert(key, second);
+            registered.release();
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]
