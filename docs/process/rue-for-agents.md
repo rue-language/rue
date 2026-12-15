@@ -105,15 +105,15 @@ test "larger picks the bigger value" {
 ## Working with rue-mcp
 
 - **Renames, signatures, struct fields:** `rename`, `change-signature`,
-  `add-field`, not text edits. Targets: `f`, `Type.method`,
-  `Enum.Variant` or `file.rue::f`.
-- **Finding a declaration:** `outline` by `name` or `kind` (`terse`: handles
-  only), then `show`, not file reads.
-- **Changing one:** `edit`; for a few lines its `patch` op (`old`, `new`).
-- **Many similar sites:** `find`, then `rewrite`, with `$holes`.
-- **Integer kind constants to an enum:** `introduce-enum`.
-- **A primitive to its own type:** `introduce-newtype`.
-- **Errors:** read the dry run's `newDiagnostics`, not compile and fix.
+  `add-field`, not text edits. Targets: `f`, `T.method`,
+  `E.Variant` or `file.rue::f`.
+- **Before a change:** `impact` (source, uses, tests of names), not grep.
+- **Finding a declaration:** `outline` by `name` or `kind`, then `show`.
+- **Changing one:** `edit`; for few lines its `patch` (`old`, `new`).
+- **Similar sites:** `find`, then `rewrite`, with `$holes`.
+- **Integer constants to an enum:** `introduce-enum`.
+- **A primitive to a type:** `introduce-newtype`.
+- **Errors:** the dry run's `newDiagnostics`, not compile and fix.
 - **Many reads or edits:** one `script`.
 - **In a shell:** `rue-tool <tool> --flag v`; `rue-tool script s.jsonl
   --root main.rue` (`{"tool": ...}` lines).

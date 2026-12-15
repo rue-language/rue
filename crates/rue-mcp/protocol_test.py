@@ -159,10 +159,10 @@ def protocol_and_real_producer_tests():
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
-        elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
+        elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8240
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 8550
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -2883,7 +2883,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def listed_schema_tests(process):
@@ -7281,6 +7281,165 @@ fn peek(borrow g: G) -> i32 { g.x }
 """
 
 
+IMPACT = {"main.rue":"""const m = @import("m.rue");
+const Car = m.Car;
+const other = m.cost;
+
+fn total(borrow c: Car, n: i32) -> i32 { m.cost(borrow c) * n + c.fuel }
+fn refuel(inout c: m.Car) { c.fuel = m.LIMIT; }
+fn unused(borrow c: Car) -> i32 { m.cost(borrow c) }
+fn name(s: m.Shape) -> i32 {
+    match s { m.Shape.Round(r) => r, m.Shape.Flat => 0 }
+}
+fn kind(s: m.Shape) -> i32 { match s { m.Shape.Flat => 1, _ => 2 } }
+fn main() -> i32 {
+    let l = @import("m.rue");
+    let mut c = Car { fuel: 1, id: 2 };
+    refuel(inout c);
+    let d = m.Car { fuel: c.fuel, id: c.id };
+    name(m.Shape.Flat) + kind(l.Shape.Round(1)) + total(borrow d, 2) + other(borrow c) + d.twice() + m.Car.new(3).id
+}
+
+test "totals" { let c = Car.new(1); @assert_eq(total(borrow c, 1), 0); }
+test "shape" { @assert_eq(name(m.Shape.Flat), 0); }
+""","m.rue":"""pub const LIMIT: i32 = 9;
+// A car.
+pub struct Car {
+    fuel: i32,
+    id: i32,
+
+    fn new(id: i32) -> Self { Self { fuel: 0, id: id } }
+    fn twice(borrow self) -> i32 { cost(borrow self) * 2 }
+}
+pub struct Garage { first: Car }
+pub enum Shape { Round(i32), Flat }
+pub fn cost(borrow c: Car) -> i32 { c.id + LIMIT }
+"""}
+
+
+def impact_tests():
+    """impact: a declaration's source, uses by role and tests, in one call."""
+    process = server()
+
+    def ask(files, name, **extra):
+        files = files if isinstance(files, dict) else {"main.rue": files}
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory).resolve()
+            for path, text in files.items():
+                (base / path).write_text(text)
+            result, _ = handle_call(process, "impact", {"root": str(base / "main.rue"), "name": name, **extra})
+            return json.loads(json.dumps(result).replace(f"{base}/", ""))
+
+    def one(name, **extra):
+        (entry,) = ask(IMPACT, name, **extra)["names"]
+        return entry
+
+    def places(entry, role):
+        group = entry.get(role, {"rows": [], "count": 0})
+        assert group["count"] >= len(group["rows"]), group
+        return [row.split(": ")[0] for row in group["rows"]]
+
+    # A struct: literals by Self, its name and another name for it, and what
+    # one copies; who takes and holds it; its fields.
+    car = one("m.rue::Car")
+    assert car["kind"] == "struct" and car["at"] == "m.rue:3" and car["source"].startswith("// A car.\npub struct Car {"), car
+    assert places(car, "literals") == ["m.rue:7 Car.new", "main.rue:14 main", "main.rue:16 main"], car
+    assert [("[copies 2 fields of c]" in row) for row in car["literals"]["rows"]] == [False, False, True], car
+    assert places(car, "takes") == ["m.rue:12 cost", "main.rue:5 total", "main.rue:6 refuel", "main.rue:7 unused"], car
+    assert places(car, "holds") == ["m.rue:10 Garage"] and car["methods"] == ["new", "twice"], car
+    assert places(car, "members") == ["main.rue:17 main", "main.rue:20 test totals"], car
+    assert car["fields"] == {"fuel": "2 reads, 1 write", "id": "3 reads"} and car["alsoNamed"] == ["main.rue::Car"], car
+    assert car["tests"] == {"count": 1, "nearest": ["main.rue::test totals"]}, car
+    # Another name for a type beside it says nothing new.
+    assert [entry["name"] for entry in ask(IMPACT, ["Car"])["names"]] == ["m.rue::Car"]
+    assert places(one("main.rue::Car"), "uses") == ["main.rue:5 total", "main.rue:7 unused", "main.rue:14 main", "main.rue:20 test totals"]
+
+    # A function: callers by a module, another name and its own file, and in
+    # code no root reaches; a method, an associated function.
+    cost = one("cost")
+    assert places(cost, "callers") == ["m.rue:8 Car.twice", "main.rue:5 total", "main.rue:7 unused", "main.rue:17 main"], cost
+    assert [row.endswith("[not checked]") for row in cost["callers"]["rows"]] == [False, False, True, False], cost
+    assert cost["alsoNamed"] == ["other"] and cost["tests"]["nearest"] == ["main.rue::test totals"] and "calls" not in cost, cost
+    twice = one("Car.twice")
+    assert places(twice, "callers") == ["main.rue:17 main"] and twice["calls"] == ["cost"] and "tests" not in twice, twice
+    assert places(one("Car.new"), "callers") == ["main.rue:17 main", "main.rue:20 test totals"]
+    assert "unused" not in one("main") and one("unused")["unused"] is True
+    value = "fn f() -> i32 { 1 }\nfn run(g: fn() -> i32) -> i32 { g() }\nfn main() -> i32 { run(f) }\n"
+    assert places(ask(value, "f")["names"][0], "values") == ["main.rue:3 main"]
+
+    # A field, a constant, an enum, a variant and a module.
+    fuel = one("Car.fuel")
+    assert (places(fuel, "writes"), places(fuel, "reads")) == (["main.rue:6 refuel"], ["main.rue:5 total", "main.rue:16 main"]), fuel
+    assert places(fuel, "inits") == places(car, "literals"), fuel
+    limit = one("LIMIT")
+    assert places(limit, "uses") == ["m.rue:12 cost", "main.rue:6 refuel"] and limit["tests"]["count"] == 1, limit
+    shape = one("Shape")
+    assert places(shape, "matches") == ["main.rue:9 name", "main.rue:11 kind"] and shape["builds"] == {"count": 3}, shape
+    assert [row.endswith("[has an arm for the rest]") for row in shape["matches"]["rows"]] == [False, True], shape
+    assert shape["variants"] == {"Round": "1 build, 1 arm", "Flat": "2 builds, 2 arms"} and "mentions" not in shape, shape
+    assert places(one("Shape.Flat"), "builds") == ["main.rue:17 main", "main.rue:21 test shape"]
+    assert places(one("Shape", role="builds"), "builds") == ["main.rue:17 main"] * 2 + ["main.rue:21 test shape"]
+    assert one("m")["uses"]["count"] > 8
+
+    # Several names, one of them not there, one that means two things.
+    result = ask(IMPACT, ["refuel", "nowhere", "total", "refuel"])
+    assert [entry["name"] for entry in result["names"]] == ["refuel", "total"], result
+    assert [(row["name"], row["refused"]) for row in result["notShown"]] == [("nowhere", "not-found")], result
+    assert ask(IMPACT, "nowhere")["refused"] == "not-found"
+    # A name that means a few things is answered for each, one that means
+    # many is to be qualified.
+    for count in [4, 5]:
+        files = {f"m{n}.rue": f"pub fn f() -> i32 {{ {n} }}\n" for n in range(count)}
+        files["main.rue"] = "".join(f'const m{n} = @import("m{n}.rue");\n' for n in range(count)) + "fn main() -> i32 { " + " + ".join(f"m{n}.f()" for n in range(count)) + " }\n"
+        result = ask(files, "f")
+        if count == 4:
+            assert [entry["name"] for entry in result["names"]] == [f"m{n}.rue::f" for n in range(4)], result
+        else:
+            assert result["refused"] == "ambiguous" and len(result["detail"]) == 5, result
+    for bad in [{"name": "c*"}, {"name": "cost", "offset": 2}, {"name": ["cost"] * 21}]:
+        assert ask(IMPACT, **bad)["refused"] == "bad-arguments", bad
+
+    # Many uses: the same line once, the rest counted, and a group by pages.
+    many = "fn f(n: i32) -> i32 { n }\n"
+    many += "".join(f"fn a{n}() -> i32 {{\n    f(1)\n}}\nfn b{n}() -> i32 {{\n    f({n + 2})\n}}\n" for n in range(30))
+    many += "fn main() -> i32 { " + " + ".join(f"a{n}() + b{n}()" for n in range(30)) + " }\n"
+    result = ask(many, "f")
+    callers = result["names"][0]["callers"]
+    assert callers["count"] == 60 and len(callers["rows"]) == 8 and callers["more"] == 23, callers
+    assert callers["rows"][0] == "main.rue:3 a0: f(1) (+29 alike)" and "next" not in callers and "role" in result["hint"], result
+    seen, at = [], 0
+    while at is not None:
+        page = ask(many, "f", role="callers", offset=at, limit=25)["names"][0]
+        assert set(page) == {"name", "callers"}, page
+        seen += places(page, "callers")
+        at = page["callers"].get("next")
+    assert len(seen) == 60 and len(set(seen)) == 60, seen
+    # Bounded whatever is asked for.
+    wide = "fn f(n: i32) -> i32 { n }\n" + "".join(f"fn {'long' * 12}{n}() -> i32 {{\n    f({n}) // {'x' * 300}\n}}\n" for n in range(400)) + "fn main() -> i32 { f(1) }\n"
+    result = ask(wide, "f", role="callers", limit=200)
+    assert len(json.dumps(result)) < 24_000 and result["names"][0]["callers"]["next"] < 200, len(json.dumps(result))
+    long = "fn f() -> i32 {\n" + "    // filler\n" * 400 + "    0\n}\nfn main() -> i32 { f() }\n"
+    entry = ask(long, "f")["names"][0]
+    assert len(entry["source"]) <= 1200 and entry["source"].endswith("\n") and entry["sourceMore"].startswith("lines "), entry
+    # A program with errors is still answered, and says so.
+    broken = ask({**IMPACT, "main.rue": IMPACT["main.rue"].replace("c.fuel = m.LIMIT", "c.fuel = nothing")}, "cost")
+    assert "compile errors" in broken["warning"] and broken["names"][0]["callers"]["count"] == 4, broken
+    process.stdin.close()
+    assert process.wait(timeout=30) == 0
+
+    # A step of a script that only reads, and a command.
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        for path, text in IMPACT.items():
+            (base / path).write_text(text)
+        binary = os.environ["RUE_MCP_BINARY"]
+        done = subprocess.run([binary, "script", "-", "--root", "main.rue"], input='{"tool": "impact", "name": ["cost", "LIMIT"]}', cwd=base, capture_output=True, text=True)
+        step = json.loads(done.stdout)["steps"][0]
+        assert done.returncode == 0 and len((step.get("result") or step)["names"]) == 2, done
+        done = subprocess.run([binary, "impact", "--root", "main.rue", "--name", "cost"], cwd=base, capture_output=True, text=True)
+        assert json.loads(done.stdout)["names"][0]["callers"]["count"] == 4, done
+
+
 BUILT = """fn Box(comptime T: type) -> type {
     struct {
         v: T,
@@ -7870,6 +8029,7 @@ def main():
     cancellation_and_cleanup_tests()
     id_reuse_tests()
     output_limit_test()
+    impact_tests()
 
 
 if __name__ == "__main__":

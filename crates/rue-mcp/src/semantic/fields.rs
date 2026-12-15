@@ -296,15 +296,15 @@ fn element_names<'t>(node: SyntaxNode<'t>, kind: SyntaxKind) -> Vec<&'t str> {
 
 /// A struct literal or struct pattern of the struct.
 #[derive(Clone, Copy)]
-struct Place<'a> {
-    info: &'a FileInfo,
-    node: SyntaxNode<'a>,
+pub(super) struct Place<'a> {
+    pub(super) info: &'a FileInfo,
+    pub(super) node: SyntaxNode<'a>,
     /// The compiler resolved it, or its code is type-checked with the rest.
-    analysed: bool,
+    pub(super) analysed: bool,
 }
 
 impl<'a> Place<'a> {
-    fn start(&self) -> u32 {
+    pub(super) fn start(&self) -> u32 {
         self.node.text_range().start
     }
 
@@ -324,15 +324,15 @@ pub(super) fn label(info: &FileInfo, node: SyntaxNode<'_>) -> String {
 
 /// The struct a tool changes and everywhere its values are built or taken
 /// apart.
-struct Structure<'a> {
+pub(super) struct Structure<'a> {
     analysis: &'a Analysis,
     items: Items<'a>,
     id: ResolvedDefinitionId,
     info: &'a FileInfo,
     node: SyntaxNode<'a>,
     fields: Vec<&'a str>,
-    literals: Vec<Place<'a>>,
-    patterns: Vec<Place<'a>>,
+    pub(super) literals: Vec<Place<'a>>,
+    pub(super) patterns: Vec<Place<'a>>,
     /// Literals and patterns written with the struct's name that may mean
     /// another type: a comptime parameter, or a path the tool cannot follow.
     unknown: Vec<Place<'a>>,
@@ -392,10 +392,15 @@ impl<'a> Structure<'a> {
                 format!("`{name}` is a {}, not a struct{why}", id.kind),
             ));
         }
-        let id = id.clone();
+        Self::of(analysis, id.clone())
+    }
+
+    /// The struct `id`, which is the program's own.
+    pub(super) fn of(analysis: &'a Analysis, id: ResolvedDefinitionId) -> Result<Self, Refusal> {
+        let items = Items::new(analysis);
         refuse_foreign_target(&ResolvedUseTarget::Definition(id.clone()), analysis)?;
         let declaration = items.declaration(&id);
-        let gone = || Refusal::new("no-declaration-site", format!("`{name}` has no text"));
+        let gone = || Refusal::new("no-declaration-site", format!("`{}` has no text", id.name));
         let node = declaration
             .and_then(|declaration| items.node(declaration))
             .filter(|node| node.kind() == SyntaxKind::Struct)
@@ -597,7 +602,7 @@ impl<'a> Structure<'a> {
     /// The other value a literal copies field by field (`id: entity.id,
     /// kind: entity.kind, ..`), when at least half of its fields do, and
     /// whether all do but for one at most.
-    fn copied(
+    pub(super) fn copied(
         &self,
         sites: &HashMap<(u32, u32), Vec<&Site>>,
         place: &Place<'a>,

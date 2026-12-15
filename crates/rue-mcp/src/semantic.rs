@@ -38,6 +38,7 @@ use std::time::Instant;
 mod bodies;
 mod extract;
 mod fields;
+mod impact;
 mod inline;
 mod introduce;
 mod list_text;
@@ -52,6 +53,7 @@ mod variants;
 mod visibility;
 pub(crate) use extract::extract_function_tool;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
+pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
 pub(crate) use inline::inline_function_tool;
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
@@ -170,10 +172,16 @@ impl FileInfo {
     }
     /// A line as a result quotes it: see [`quoted`].
     pub(crate) fn line_text(&self, line: u32, column: u32) -> String {
+        self.line_quoted(line, column, QUOTED)
+    }
+
+    /// [`Self::line_text`], with at most `width` characters of the line.
+    fn line_quoted(&self, line: u32, column: u32, width: usize) -> String {
         let start = self.line_starts[line as usize - 1] as usize;
-        quoted(
+        quoted_in(
             self.text()[start..].lines().next().unwrap_or(""),
             column as usize,
+            width,
         )
     }
 }
@@ -184,17 +192,22 @@ const QUOTED: usize = 200;
 /// `line` without the space around it, and where it is long only what is
 /// around `column` (from 1), so that one line cannot fill a result.
 pub(crate) fn quoted(line: &str, column: usize) -> String {
+    quoted_in(line, column, QUOTED)
+}
+
+/// [`quoted`], with at most `width` characters.
+fn quoted_in(line: &str, column: usize, width: usize) -> String {
     let trimmed = line.trim();
     let length = trimmed.chars().count();
-    if length <= QUOTED {
+    if length <= width {
         return trimmed.to_owned();
     }
     let indent = line.chars().take_while(|ch| ch.is_whitespace()).count();
     let at = column.saturating_sub(1 + indent).min(length);
-    let start = at.saturating_sub(QUOTED / 2).min(length - QUOTED);
-    let part = trimmed.chars().skip(start).take(QUOTED).collect::<String>();
+    let start = at.saturating_sub(width / 2).min(length - width);
+    let part = trimmed.chars().skip(start).take(width).collect::<String>();
     let before = if start > 0 { ".." } else { "" };
-    let after = if start + QUOTED < length { ".." } else { "" };
+    let after = if start + width < length { ".." } else { "" };
     format!("{before}{part}{after}")
 }
 
