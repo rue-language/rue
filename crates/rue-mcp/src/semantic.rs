@@ -35,7 +35,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+mod bodies;
+mod extract;
 mod fields;
+mod inline;
 mod introduce;
 mod list_text;
 mod moves;
@@ -47,7 +50,9 @@ mod selector;
 mod signature;
 mod variants;
 mod visibility;
+pub(crate) use extract::extract_function_tool;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
+pub(crate) use inline::inline_function_tool;
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
 pub(crate) use program::{
@@ -525,7 +530,8 @@ fn node_at<'t>(tree: &'t SyntaxTree, start: u32, end: u32) -> Option<SyntaxNode<
         return None;
     }
     while let Some(parent) = node.parent() {
-        if parent.text_range() != (start..end) {
+        // A file may be one item and nothing else.
+        if parent.text_range() != (start..end) || parent.kind() == SyntaxKind::Root {
             break;
         }
         node = parent;

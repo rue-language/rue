@@ -290,7 +290,7 @@ fn item_name(id: &ResolvedDefinitionId) -> String {
 
 /// The functions `written` names: one, or with a `*` or `?` every one whose
 /// handle matches.
-fn functions_named<'a>(
+pub(super) fn functions_named<'a>(
     analysis: &'a Analysis,
     items: &Items<'a>,
     written: &str,
@@ -460,9 +460,9 @@ impl<'a> Target<'a> {
 
 /// A call of a target.
 #[derive(Clone, Copy)]
-struct Call<'a> {
-    info: &'a FileInfo,
-    node: SyntaxNode<'a>,
+pub(super) struct Call<'a> {
+    pub(super) info: &'a FileInfo,
+    pub(super) node: SyntaxNode<'a>,
     target: usize,
 }
 
@@ -472,6 +472,19 @@ fn call_of(tree: &SyntaxTree, start: u32) -> Option<SyntaxNode<'_>> {
     std::iter::successors(Some(token.parent()), |node| node.parent())
         .take_while(|node| node.kind() != SyntaxKind::Block)
         .find(|node| callee(*node).is_some_and(|(at, _)| at == token.text_range().start))
+}
+
+/// The call of `name` that starts where `range` does and is in it.
+fn call_within<'t>(tree: &'t SyntaxTree, range: (u32, u32), name: &str) -> Option<SyntaxNode<'t>> {
+    let token = tree.token_at_offset(range.0)?;
+    std::iter::successors(Some(token.parent()), |node| node.parent())
+        .take_while(|node| node.text_range().start == range.0 && node.text_range().end <= range.1)
+        .filter(|node| {
+            callee(*node).is_some_and(|(start, end)| {
+                &code(*node)[(start - range.0) as usize..(end - range.0) as usize] == name
+            })
+        })
+        .last()
 }
 
 /// The name a call calls, also where an array's length or a type is written as
@@ -488,7 +501,7 @@ fn callee(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
 }
 
 /// A call's arguments.
-fn arguments_of(call: SyntaxNode<'_>) -> Option<(u32, u32, Vec<Element>)> {
+pub(super) fn arguments_of(call: SyntaxNode<'_>) -> Option<(u32, u32, Vec<Element>)> {
     parenthesised(
         child_nodes(call)
             .find(|child| child.kind() == SyntaxKind::ArgList)
@@ -507,9 +520,9 @@ enum Meaning<'a> {
 }
 
 /// The targets, as written paths reach them.
-struct Paths<'a> {
-    items: &'a Items<'a>,
-    targets: HashMap<&'a ResolvedDefinitionId, usize>,
+pub(super) struct Paths<'a> {
+    pub(super) items: &'a Items<'a>,
+    pub(super) targets: HashMap<&'a ResolvedDefinitionId, usize>,
 }
 
 impl<'a> Paths<'a> {
@@ -545,7 +558,7 @@ impl<'a> Paths<'a> {
     }
 
     /// Every name a target goes by in some module.
-    fn names(&self, analysis: &'a Analysis) -> BTreeSet<&'a str> {
+    pub(super) fn names(&self, analysis: &'a Analysis) -> BTreeSet<&'a str> {
         let aliases = analysis
             .resolved
             .declarations
@@ -659,20 +672,21 @@ impl<'a> Paths<'a> {
 }
 
 /// The calls of the targets, and what may be one.
-struct Calls<'a> {
+pub(super) struct Calls<'a> {
     /// The compiler resolved these.
-    resolved: Vec<Call<'a>>,
+    pub(super) resolved: Vec<Call<'a>>,
     /// It did not resolve these, whose written path leads to a target.
-    written: Vec<Call<'a>>,
+    pub(super) written: Vec<Call<'a>>,
     /// Names with neither, as file, start, end and why.
-    unknown: Vec<(u32, u32, u32, &'static str)>,
+    pub(super) unknown: Vec<(u32, u32, u32, &'static str)>,
 }
 
 impl<'a> Calls<'a> {
-    fn find(
+    /// The calls of the targets, whose `handles` refusals name.
+    pub(super) fn find(
         analysis: &'a Analysis,
         paths: &Paths<'a>,
-        targets: &[Target<'a>],
+        handles: &[&str],
     ) -> Result<Self, Refusal> {
         let mut calls = Self {
             resolved: Vec::new(),
@@ -703,7 +717,7 @@ impl<'a> Calls<'a> {
                 });
                 Refusal::new(reason, message).with(json!(row))
             };
-            let handle = &targets[target].handle;
+            let handle = handles[target];
             if site.role != "call" {
                 return Err(refuse(
                     "function-reference",
@@ -712,10 +726,16 @@ impl<'a> Calls<'a> {
                     ),
                 ));
             }
-            let call = analysis
-                .file(site.file)
-                .filter(|_| site.exact)
-                .and_then(|info| Some((info, call_of(info.tree()?, site.start)?)));
+            let call = analysis.file(site.file).and_then(|info| {
+                let tree = info.tree()?;
+                let node = if site.exact {
+                    call_of(tree, site.start)?
+                } else {
+                    // The site may be more than the call: `if f(x) { .. }`.
+                    call_within(tree, (site.start, site.end), &id.name)?
+                };
+                Some((info, node))
+            });
             let Some((info, node)) = call else {
                 return Err(refuse(
                     "inexact-site",
@@ -724,6 +744,9 @@ impl<'a> Calls<'a> {
                     ),
                 ));
             };
+            if !site.exact {
+                known.extend(callee(node).map(|(start, _)| (info.file, start)));
+            }
             calls.resolved.push(Call { info, node, target });
         }
         let names = paths.names(analysis);
@@ -755,7 +778,11 @@ impl<'a> Calls<'a> {
 
 /// Why the compiler records nothing at `offset`: no root reaches the code, or
 /// the code around it was analysed without it.
-fn unresolved_because(analysis: &Analysis, info: &FileInfo, offset: u32) -> &'static str {
+pub(super) fn unresolved_because(
+    analysis: &Analysis,
+    info: &FileInfo,
+    offset: u32,
+) -> &'static str {
     let analysed = analysis
         .resolved
         .bodies
@@ -1204,7 +1231,7 @@ fn gives_place(items: &Items<'_>, info: Option<&FileInfo>, call: SyntaxNode<'_>)
 }
 
 /// The expression of the argument `element` of `call`, without its mode.
-fn argument_node<'t>(call: SyntaxNode<'t>, element: &Element) -> Option<SyntaxNode<'t>> {
+pub(super) fn argument_node<'t>(call: SyntaxNode<'t>, element: &Element) -> Option<SyntaxNode<'t>> {
     let list = child_nodes(call)
         .find(|child| child.kind() == SyntaxKind::ArgList)
         .unwrap_or(call);
@@ -1571,7 +1598,8 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
             }
         }
 
-        let calls = Calls::find(analysis, &paths, &targets)?;
+        let handles = targets.iter().map(|target| target.handle.as_str());
+        let calls = Calls::find(analysis, &paths, &handles.collect::<Vec<_>>())?;
         let mut left = calls.unknown.clone();
         let token = |call: &Call<'_>| {
             let (start, end) = callee(call.node).unwrap_or_default();

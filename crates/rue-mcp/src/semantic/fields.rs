@@ -183,7 +183,11 @@ impl<'a> Items<'a> {
 
     /// Whether `name` means the same thing in both modules: one declaration
     /// written twice, as `const std = @import("std");` is.
-    fn same_meaning(&self, one: &ResolvedDeclaration, other: &ResolvedDeclaration) -> bool {
+    pub(super) fn same_meaning(
+        &self,
+        one: &ResolvedDeclaration,
+        other: &ResolvedDeclaration,
+    ) -> bool {
         if one.id.kind == "module" || other.id.kind == "module" {
             return one.imports.is_some() && one.imports == other.imports;
         }

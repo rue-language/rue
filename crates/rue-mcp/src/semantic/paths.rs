@@ -112,7 +112,7 @@ pub(super) fn local_at<'t>(node: SyntaxNode<'t>, name: &str) -> Option<Binder<'t
 
 /// Whether `token` is a name written to say what something means, not to
 /// declare, bind or label it.
-fn is_use(tree: &SyntaxTree, token: SyntaxToken<'_>) -> bool {
+pub(super) fn is_use(tree: &SyntaxTree, token: SyntaxToken<'_>) -> bool {
     if !matches!(token.kind(), TokenKind::Ident(_))
         || previous_token(tree, token).is_some_and(|before| before.kind() == TokenKind::Dot)
     {
