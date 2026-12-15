@@ -517,9 +517,11 @@ refuse unknown arguments like the other tools.
 A whole program's outline is large (about 120 KB for examples/harbor), so
 narrow it. `name` keeps the declarations whose name, `Type.method` included,
 contains it, ignoring case; with `*` (any text) or `?` (one character) the
-name must match it whole, as in `Router.*`. `kind` is one of `fn` (methods
-included), `type` (structs and enums), `const`, `field`, `variant` and `mod`
-(an import). `terse: true` returns handles alone, `{module: {kind: [handle,
+name must match it whole, as in `Router.*`. A module in front, as in
+`pool.rue::Pool.*`, looks only in the modules whose path ends so. `kind` is a
+kind the rows name: `fn` (methods and associated functions included),
+`method`, `assoc`, `struct`, `enum`, `type` (structs and enums), `const`,
+`field`, `variant` or `mod` (an import). `terse: true` returns handles alone, `{module: {kind: [handle,
 ...]}}`; without `name` or `kind` it leaves out fields, variants and imports
 and counts them in `omitted`. `limit` caps the rows (2000 by default) and
 `more` counts the rest.
@@ -527,9 +529,11 @@ and counts them in `omitted`. `limit` caps the rows (2000 by default) and
 `show` takes several `handles` in one call. `form: "signature"` gives headers
 alone; `lines: [first, last]` gives part of one declaration, by the line
 numbers of its file, which `at` and diagnostics use. One call returns at most
-24,000 characters of declarations, whole lines only: a declaration cut short
-has `truncated`, which says the `lines` to ask for next, and the handles after
-it are in `more`.
+24,000 bytes of declarations, whole lines only: a declaration cut short has
+`truncated`, which says the `lines` to ask for next, and the handles after it
+are in `more`. Text is exactly the file's, so the pages join to the whole
+declaration. A single line longer than that is shown in part: `truncated` says
+which file has the rest of it and the `lines` that follow it.
 
 `edit` takes `ops`, applied as one transaction through the same checked path
 as `rename`: a dry run by default, new diagnostics only, `commit: true` writes
@@ -545,7 +549,10 @@ tools do.
   comment or string. `new` is moved to the indentation of its place. An empty
   `new` removes the snippet, with its line when nothing else is on it.
   `after` or `before` in place of `old` puts `new` next to a snippet instead,
-  on lines of its own when the snippet reaches that end of its line. A
+  on lines of its own when the snippet reaches that end of its line, else
+  exactly there, with only the spaces `new` has. `new` cannot go behind the
+  declaration's end. A `count` patch that changed code as well as words of
+  comments or strings reports how many of each in `matched`. A
   snippet that is not there is `no-match`, with the `nearest` line and the
   snippet line that differs from it; one that occurs too often is
   `ambiguous`, with up to ten of the lines. All snippets of a transaction are

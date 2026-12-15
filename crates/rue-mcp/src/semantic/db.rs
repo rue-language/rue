@@ -23,7 +23,7 @@ const SIGNATURE_LIMIT: usize = 200;
 const OUTLINE_LIMIT: usize = 2000;
 /// Full rows from which `outline` suggests narrowing the request.
 const OUTLINE_HINT: usize = 200;
-/// Characters of declaration text one `show` returns; the rest is named.
+/// Bytes of declaration text one `show` returns; the rest is named.
 const SHOW_LIMIT: usize = 24_000;
 /// Handles `show` names when they no longer fit.
 const SHOW_MORE: usize = 50;
@@ -688,9 +688,43 @@ fn kind_selects(wanted: &str, kind: &str) -> bool {
 /// `*` (any text) or `?` (one character). Case is ignored.
 fn name_matches(wanted: &str, name: &str) -> bool {
     let (wanted, name) = (wanted.to_lowercase(), name.to_lowercase());
-    if !wanted.contains(['*', '?']) {
-        return name.contains(&wanted);
+    if wanted.contains(['*', '?']) {
+        glob(&wanted, &name)
+    } else {
+        name.contains(&wanted)
     }
+}
+
+/// Whether an outline `name` selects `decl`. One with a module in front,
+/// `pool.rue::Pool.*`, selects in the modules whose path ends so.
+fn selects_name(catalog: &Catalog, info: &FileInfo, decl: &Decl, wanted: &str) -> bool {
+    let plain = catalog.plain(decl);
+    if let Some((module, name)) = wanted.rsplit_once(".rue::") {
+        let module = format!("{module}.rue").to_lowercase();
+        return [&info.path, &info.logical]
+            .iter()
+            .any(|path| module_selects(&module, &path.to_lowercase()))
+            && name_matches(name, &plain);
+    }
+    // `Type::method` is another spelling of `Type.method`.
+    name_matches(&wanted.replace("::", "."), &plain)
+        || (wanted.contains("::") && name_matches(wanted, &catalog.handle(decl)))
+}
+
+/// Whether `path` ends with `wanted`, by whole components, which may have
+/// `*` and `?`.
+pub(super) fn module_selects(wanted: &str, path: &str) -> bool {
+    if !wanted.contains(['*', '?']) {
+        return path_ends_with(path, wanted);
+    }
+    let components = path.split('/').collect::<Vec<_>>();
+    let depth = wanted.split('/').count();
+    components.len() >= depth && glob(wanted, &components[components.len() - depth..].join("/"))
+}
+
+/// Whether `name` is `wanted`, in which `*` stands for any text and `?` for
+/// one character.
+pub(super) fn glob(wanted: &str, name: &str) -> bool {
     let (wanted, name) = (
         wanted.chars().collect::<Vec<_>>(),
         name.chars().collect::<Vec<_>>(),
@@ -781,12 +815,7 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
             let handle = catalog.handle(decl);
             if kind.is_some_and(|wanted| !kind_selects(wanted, decl.kind))
-                || name.is_some_and(|wanted| {
-                    // A handle's module prefix counts only for a name that
-                    // has one, or `routing` would select all of routing.rue.
-                    let whole = wanted.contains("::") && name_matches(wanted, &handle);
-                    !whole && !name_matches(wanted, &catalog.plain(decl))
-                })
+                || name.is_some_and(|wanted| !selects_name(&catalog, info, decl, wanted))
             {
                 continue;
             }
@@ -865,29 +894,44 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 // --- show ---------------------------------------------------------------------------
 
-/// How much of `text` fits in `room`: whole lines, or part of a first line
-/// that alone does not fit.
+/// How many bytes of `text` fit in `room`: whole lines, so 0 when the first
+/// line alone does not.
 fn whole_lines(text: &str, room: usize) -> usize {
     if text.len() <= room {
         return text.len();
     }
-    let mut cut = room;
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
+    let cut = floor_boundary(text, room);
+    // A `\r\n` cut in half ends no line.
+    let cut = if text[cut..].starts_with('\n') && text[..cut].ends_with('\r') {
+        cut.saturating_sub(1)
+    } else {
+        cut
+    };
+    text[..cut].rfind(is_break).map_or(0, |at| at + 1)
+}
+
+/// The last character boundary at or before `at`.
+fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
     }
-    text[..cut].rfind(is_break).map_or(cut, |at| at + 1)
+    at
 }
 
 /// Put a declaration's source in `entry`: the file lines `lines` names, or
-/// all of it, as far as `room` goes. `first` is the line it starts on.
-/// Whatever is left out is named by line.
+/// all of it, as far as `room` goes, exactly as written, so that successive
+/// pages join to the whole. `first` is the line it starts on. Whatever is
+/// left out is named by line. False when not even its first line fits in what
+/// earlier declarations left.
 fn show_source(
     entry: &mut Value,
     source: &str,
+    path: &str,
     first: usize,
     lines: Option<(usize, usize)>,
     room: &mut usize,
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
     let mut starts = vec![0];
     let mut at = 0;
     while let Some(found) = source[at..].find(is_break) {
@@ -910,31 +954,42 @@ fn show_source(
     let start = starts[from - first];
     let end = starts.get(to - first + 1).copied().unwrap_or(source.len());
     let wanted = &source[start..end];
-    let kept = whole_lines(wanted, *room);
+    let mut kept = whole_lines(wanted, *room);
+    if kept == 0 && !wanted.is_empty() && *room < SHOW_LIMIT {
+        return Ok(false);
+    }
     if lines.is_some() {
         entry["lines"] = json!([from, to]);
     }
-    if kept < wanted.len() {
+    if kept == wanted.len() {
+        *room -= kept;
+    } else if kept > 0 {
         let next = first + starts.partition_point(|line| *line <= start + kept) - 1;
-        entry["truncated"] = json!(if next > from {
-            format!(
-                "lines {from} to {} of {from} to {to}; for more pass lines: [{next}, {to}]",
-                next - 1
-            )
-        } else {
-            format!("the first {kept} characters of line {from}, which is too long to show whole")
-        });
+        entry["truncated"] = json!(format!(
+            "lines {from} to {} of {from} to {to}; for more pass lines: [{next}, {to}]",
+            next - 1
+        ));
         *room = 0;
     } else {
-        *room -= kept;
+        // One line is more than a call returns.
+        kept = floor_boundary(wanted, *room);
+        let length = starts
+            .get(from - first + 1)
+            .copied()
+            .unwrap_or(source.len())
+            - start;
+        let after = if from < to {
+            format!("; for the lines after it pass lines: [{}, {to}]", from + 1)
+        } else {
+            String::new()
+        };
+        entry["truncated"] = json!(format!(
+            "the first {kept} of the {length} bytes of line {from}; read the rest of that line in {path}{after}"
+        ));
+        *room = 0;
     }
-    let text = &wanted[..kept];
-    entry["source"] = json!(if to < last {
-        text.trim_end_matches(is_break)
-    } else {
-        text
-    });
-    Ok(())
+    entry["source"] = json!(&wanted[..kept]);
+    Ok(true)
 }
 
 pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -1030,17 +1085,29 @@ pub(crate) fn show_tool(arguments: &Map<String, Value>) -> ToolResult {
             if form == "source" {
                 let source = &info.text()[decl.extent as usize..decl.end as usize];
                 let first = info.line_col(decl.extent).0 as usize;
-                show_source(&mut entry, source, first, lines, &mut room)?;
+                if !show_source(&mut entry, source, &info.path, first, lines, &mut room)? {
+                    room = 0;
+                    more.push(catalog.handle(decl));
+                    continue;
+                }
             } else {
                 let text = if form == "dense" {
                     dense(node.tokens())
                 } else {
                     signature(node)
                 };
-                let kept = whole_lines(&text, room);
+                let mut kept = whole_lines(&text, room);
+                if kept == 0 && !text.is_empty() {
+                    if room < SHOW_LIMIT {
+                        room = 0;
+                        more.push(catalog.handle(decl));
+                        continue;
+                    }
+                    kept = floor_boundary(&text, room);
+                }
                 if kept < text.len() {
                     entry["truncated"] = json!(format!(
-                        "{kept} of {} characters; read the rest with form source and lines",
+                        "{kept} of {} bytes; read the rest with form source and lines",
                         text.len()
                     ));
                 }
@@ -1119,6 +1186,9 @@ struct Plan {
     /// Patched declarations: catalog index, the ops that patch them, and the
     /// handle the first gives.
     patched: Vec<(usize, Vec<usize>, String)>,
+    /// How many matches were code, strings and comments, for each patch that
+    /// changed more than one of them.
+    mixed: Vec<Value>,
 }
 
 fn string_field<'a>(
@@ -1403,12 +1473,20 @@ fn plan_patch(
         start: decl.extent as usize,
         end: decl.end as usize,
     };
-    let splices = scope
+    let (splices, matched) = scope
         .patch(snippet, new, *place, count)
         .map_err(|mut refusal| {
             refusal.message = format!("ops[{index}] (`{handle}`): {}", refusal.message);
             refusal
         })?;
+    if matched.code > 0 && matched.strings + matched.comments > 0 {
+        plan.mixed.push(json!({
+            "op": index,
+            "code": matched.code,
+            "strings": matched.strings,
+            "comments": matched.comments,
+        }));
+    }
     for (start, end, text) in splices {
         plan.edits.push(Planned {
             file: decl.file,
@@ -1446,8 +1524,8 @@ fn check_patches(catalog: &Catalog, analysis: &Analysis, plan: &mut Plan) -> Res
                         || (decl.extent <= planned.edit.start && planned.edit.start < decl.end))
             })
             .map(|planned| TextEdit {
-                start: planned.edit.start - decl.extent,
-                end: planned.edit.end.min(decl.end) - decl.extent,
+                start: planned.edit.start.clamp(decl.extent, decl.end) - decl.extent,
+                end: planned.edit.end.clamp(decl.extent, decl.end) - decl.extent,
                 text: planned.edit.text.clone(),
             })
             .collect::<Vec<_>>();
@@ -1459,6 +1537,21 @@ fn check_patches(catalog: &Catalog, analysis: &Analysis, plan: &mut Plan) -> Res
                 refusal.message = format!("ops[{}]: {}", ops[0], refusal.message);
                 refusal
             })?;
+        // A type whose methods change too still has a row for a patch of its
+        // own comments or layout.
+        let own = plan.edits.iter().any(|planned| {
+            ops.contains(&planned.op)
+                && !catalog.decls.iter().any(|member| {
+                    member.syntax == SyntaxKind::Method
+                        && member.file == decl.file
+                        && member.parent == Some((decl.start, decl.end))
+                        && member.extent <= planned.edit.start
+                        && planned.edit.end <= member.end
+                })
+        });
+        if change == "body" && own && matches!(decl.syntax, SyntaxKind::Struct | SyntaxKind::Enum) {
+            plan.changes.push((catalog.handle(decl), "layout-only"));
+        }
         record_rewritten(catalog, plan, decl, change);
     }
     Ok(())
@@ -2025,6 +2118,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             appends: Vec::new(),
             touched: Vec::new(),
             patched: Vec::new(),
+            mixed: Vec::new(),
         };
         for (index, op) in ops.iter().enumerate() {
             let op = op.as_object().ok_or_else(|| {
@@ -2093,6 +2187,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
         // touched file before and after, so a token lost or merged anywhere
         // (a neighbour swallowed by a comment, say) cannot pass as layout.
         let mut changes = plan.changes;
+        let mixed = plan.mixed;
         let mut touched = plan.touched;
         let mut tokens_equal = true;
         let mut file_changes = Vec::new();
@@ -2182,6 +2277,9 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
         };
         // `behaviour` and `changes` sort first among the result's keys.
         let mut result = json!({"behaviour": behaviour, "changes": receipt});
+        if !mixed.is_empty() {
+            result["matched"] = json!(mixed);
+        }
         for (key, value) in outcome {
             result[key] = value;
         }
