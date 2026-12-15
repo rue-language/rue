@@ -35,7 +35,7 @@ pub struct ResolvedDefinitionId {
 }
 
 impl ResolvedDefinitionId {
-    fn from_key(key: &crate::StableDefinitionKey) -> Self {
+    pub(super) fn from_key(key: &crate::StableDefinitionKey) -> Self {
         Self {
             module: Arc::from(key.module().logical_path()),
             kind: match key.kind() {
@@ -313,22 +313,9 @@ impl CompilerSession {
         options: &CompileOptions,
         selections: &[crate::RootSelection],
     ) -> Result<ResolvedUses, CompileErrors> {
-        use crate::RootSelection::{Executable, Tests};
         let mut collector = Collector::default();
-        let both = selections.contains(&Executable) && selections.contains(&Tests);
-        for selection in selections {
-            if both && *selection == Tests {
-                continue;
-            }
-            let mut options = options.clone();
-            options.root_selection = *selection;
-            let cancellation = rue_query::CancellationToken::new();
-            self.test_roots_too = both && *selection == Executable;
-            let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
-            self.test_roots_too = false;
-            let graph = graph.map_err(|control| {
-                super::rooted_projections::semantic_control_errors("resolved uses", control)
-            })?;
+        let cancellation = rue_query::CancellationToken::new();
+        for graph in self.rooted_body_graphs(options, selections, &cancellation)? {
             self.collect_resolved_uses(&graph, &cancellation, &mut collector)?;
         }
         let mut bodies = vec![None; collector.bodies.len()];
@@ -348,6 +335,57 @@ impl CompilerSession {
                 .into_iter()
                 .map(|((file, start, end), shape)| (file, start, end, shape))
                 .collect(),
+        })
+    }
+
+    /// The body graph of each of `selections`, or one of the executable and
+    /// the tests together.
+    pub(super) fn rooted_body_graphs(
+        &mut self,
+        options: &CompileOptions,
+        selections: &[crate::RootSelection],
+        cancellation: &rue_query::CancellationToken,
+    ) -> Result<Vec<RootedBodyGraph>, CompileErrors> {
+        use crate::RootSelection::{Executable, Tests};
+        let both = selections.contains(&Executable) && selections.contains(&Tests);
+        let mut graphs = Vec::new();
+        for selection in selections {
+            if both && *selection == Tests {
+                continue;
+            }
+            let mut options = options.clone();
+            options.root_selection = *selection;
+            self.test_roots_too = both && *selection == Executable;
+            let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
+            self.test_roots_too = false;
+            graphs.push(graph.map_err(|control| {
+                super::rooted_projections::semantic_control_errors("resolved uses", control)
+            })?);
+        }
+        Ok(graphs)
+    }
+
+    /// Where the body `key` is written.
+    pub(super) fn body_locator(
+        &self,
+        graph: &RootedBodyGraph,
+        key: &crate::body_query::BodyQueryKey,
+        cancellation: &rue_query::CancellationToken,
+    ) -> Result<Option<crate::body_query::BodySourceLocator>, CompileErrors> {
+        let locator = self
+            .queries
+            .revisioned
+            .body_source_basis_projection(graph.revision, key.clone(), cancellation.clone())
+            .map_err(|abort| {
+                CompileErrors::from(crate::CompileError::without_span(
+                    crate::ErrorKind::InternalError(format!(
+                        "resolved uses: body locator query aborted: {abort:?}"
+                    )),
+                ))
+            })?;
+        Ok(match locator.outcome() {
+            rue_query::QueryOutcome::Success(locator) => locator.as_ref().cloned(),
+            _ => None,
         })
     }
 
@@ -417,34 +455,15 @@ impl CompilerSession {
             if crate::skolem::instance_is_skolem_check(&closure_body.key.instance) {
                 continue;
             }
-            let locator = self
-                .queries
-                .revisioned
-                .body_source_basis_projection(
-                    graph.revision,
-                    closure_body.key.clone(),
-                    cancellation.clone(),
-                )
-                .map_err(|abort| {
-                    CompileErrors::from(crate::CompileError::without_span(
-                        crate::ErrorKind::InternalError(format!(
-                            "resolved uses: body locator query aborted: {abort:?}"
-                        )),
-                    ))
-                })?;
-            let rue_query::QueryOutcome::Success(locator) = locator.outcome() else {
+            let Some(locator) = self.body_locator(graph, &closure_body.key, cancellation)? else {
                 continue;
             };
-            let Some(locator) = locator.as_ref() else {
-                continue;
-            };
-            let (semantic, owner) = match body.as_ref() {
-                crate::body_query::CanonicalBody::Ordinary { owner, body, .. } => {
-                    (body, Some(owner.clone()))
-                }
-                crate::body_query::CanonicalBody::Anonymous { body, .. } => (body, None),
-                crate::body_query::CanonicalBody::Specialization { identity, body, .. } => {
-                    (body, Some(identity.base.clone()))
+            let semantic = body.semantic();
+            let owner = match body.as_ref() {
+                crate::body_query::CanonicalBody::Ordinary { owner, .. } => Some(owner.clone()),
+                crate::body_query::CanonicalBody::Anonymous { .. } => None,
+                crate::body_query::CanonicalBody::Specialization { identity, .. } => {
+                    Some(identity.base.clone())
                 }
             };
             if let Some(owner) = &owner
@@ -454,17 +473,12 @@ impl CompilerSession {
             {
                 declaration.analysed = true;
             }
-            let base = body.anchor_base(locator);
+            let (base, end) = body.source_range(&locator);
             let resolved_body = ResolvedBody {
                 owner: owner.as_ref().map(ResolvedDefinitionId::from_key),
                 file: locator.file_id.0,
                 start: base,
-                end: match body.as_ref() {
-                    crate::body_query::CanonicalBody::Anonymous { body_anchor, .. } => {
-                        locator.body_start + body_anchor.end
-                    }
-                    _ => locator.body_end,
-                },
+                end,
             };
             let next = out.bodies.len() as u32;
             let body_index = *out.bodies.entry(resolved_body).or_insert(next);

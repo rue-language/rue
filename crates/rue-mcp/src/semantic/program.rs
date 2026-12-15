@@ -15,7 +15,7 @@
 //! is a script's program, which is a private copy already.
 
 use super::*;
-use rue_compiler::unstable::{import_target, module_declarations};
+use rue_compiler::unstable::{BodyFacts, import_target, module_declarations};
 use rue_driver::{WatchInput, watch_inputs_changed};
 use std::path::Component;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -661,6 +661,69 @@ impl Program {
         let outcome = self.analyse_mirrored(&now.files, edited);
         self.edited = outcome.as_ref().ok().cloned();
         Some(outcome)
+    }
+
+    /// The compiler's facts about the analysed bodies around `places`, each a
+    /// file of `analysis` and an offset. `analysis` is the program's own.
+    pub(crate) fn body_facts(
+        &mut self,
+        analysis: &Analysis,
+        places: &[(u32, u32)],
+    ) -> Result<Vec<BodyFacts>, Refusal> {
+        // A dry run leaves the mirror with the edit it checked.
+        if let Engine::Mirror(mirror) = &mut self.engine {
+            let base = mirror.layout.base.clone();
+            mirror.hold(&wanted(&analysis.files, &[], &base))?;
+            self.edited = None;
+        }
+        let host = match &mut self.engine {
+            Engine::InPlace(host) => host.as_mut(),
+            Engine::Mirror(mirror) => mirror.host.as_mut().expect("opened"),
+        };
+        host.reobserve().map_err(load_refusal)?;
+        let ids = |host: &FilesystemCompilerHost| {
+            let modules = host.syntax().map(|syntax| {
+                let modules = syntax.modules();
+                modules
+                    .map(|module| (module.path().to_owned(), module.file_id().0))
+                    .collect::<HashMap<_, _>>()
+            });
+            modules.unwrap_or_default()
+        };
+        // Files are known by their paths: their numbers are the revision's.
+        let now = ids(host);
+        let places = places
+            .iter()
+            .filter_map(|(file, at)| Some((*now.get(analysis.file(*file)?.module.path())?, *at)))
+            .collect::<Vec<_>>();
+        let options = CompileOptions::default();
+        let both = [RootSelection::Executable, RootSelection::Tests];
+        let mut facts = match host.unstable_body_facts(&options, &both, &places) {
+            Ok(facts) => facts,
+            Err(_) => {
+                let mut facts: Vec<BodyFacts> = Vec::new();
+                for selection in both {
+                    let found = host.unstable_body_facts(&options, &[selection], &places);
+                    for found in found.unwrap_or_default() {
+                        if !facts.contains(&found) {
+                            facts.push(found);
+                        }
+                    }
+                }
+                facts
+            }
+        };
+        let was = now.iter().filter_map(|(path, id)| {
+            let info = analysis.files.iter();
+            let mut info = info.filter(|info| info.module.path() == path);
+            Some((*id, info.next()?.file))
+        });
+        let was = was.collect::<HashMap<_, _>>();
+        facts.retain(|facts| was.contains_key(&facts.file));
+        for facts in &mut facts {
+            facts.file = was[&facts.file];
+        }
+        Ok(facts)
     }
 
     /// [`Self::follow`] for a program analysed where it is. `open` is false
