@@ -7582,14 +7582,22 @@ fn resolved_uses_reports_modules_declarations_and_analysed_bodies() {
     // A module binding reports the module it imports.
     let binding = declaration(&definition_id("main.rue", "module", None, "util"));
     assert_eq!(binding.imports.as_deref(), Some("util.rue"));
-    // Only types that name a declaration are reported.
+    // A slot of a compiler type says that it holds nothing.
     let p = definition_id("main.rue", "struct", None, "P");
     let wrapper = declaration(&definition_id("main.rue", "struct", None, "W"));
     assert_eq!(
         wrapper.types,
         [(ResolvedTypeSlot::Field(0), ResolvedTypeShape::Named(p))]
     );
-    assert!(pick.types.is_empty());
+    assert_eq!(
+        pick.types,
+        [
+            ResolvedTypeSlot::Parameter(0),
+            ResolvedTypeSlot::Parameter(1),
+            ResolvedTypeSlot::Result
+        ]
+        .map(|slot| (slot, ResolvedTypeShape::Builtin))
+    );
 }
 
 #[test]

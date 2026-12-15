@@ -164,6 +164,7 @@ pub use sema::{
 };
 // The two comptime-recursion diagnostics: one limit, one wording each, chosen
 // where a concrete diagnostic kind may be named (RUE-1975).
+pub use builtin_universe::is_builtin_type_name;
 pub use semantic_body::{
     SEMANTIC_BODY_INST_KINDS, SemanticAnonymousBodyExport, SemanticBody, SemanticBodyAnchor,
     SemanticBodyCallArg, SemanticBodyCandidate, SemanticBodyCandidateInstallWork,

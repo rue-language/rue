@@ -23,7 +23,7 @@ use super::list_text::{Element, List, comma_after, line_end};
 use super::owned::{Owned, discarded};
 use super::*;
 use crate::edits::{Expectation, Introduced, Kept, Probe};
-use rue_compiler::unstable::ResolvedDeclaration;
+use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeSlot};
 use rue_lexer::TokenKind;
 use rue_parser::syntax::SyntaxToken;
 use std::collections::btree_map::Entry;
@@ -236,7 +236,10 @@ impl Target<'_> {
         let wanted = lent.then_some(TokenKind::Borrow);
         let written = child_nodes(parameter).find(|child| child.kind() == SyntaxKind::Type)?;
         (mode == wanted)
-            .then(|| Owned::of(items, &self.info.logical, written).destructor(items))
+            .then(|| {
+                let slot = ResolvedTypeSlot::Parameter(index as u32);
+                Owned::declared(items, self.declaration, slot, written).destructor(items)
+            })
             .flatten()
     }
 

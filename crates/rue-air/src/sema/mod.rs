@@ -126,6 +126,7 @@ pub use provider::{
     ProviderDefinitionKind, ProviderNamespace,
 };
 pub(crate) use semantic_body_export::SemanticBodyExportHost;
+pub(crate) use typeck::is_builtin_type_constructor;
 pub use typeck::shadowed_const_array_length_reason;
 // The spec 3.12:10 float-literal rule, shared with the durable host.
 pub use analyze_ops::finite_float_literal;

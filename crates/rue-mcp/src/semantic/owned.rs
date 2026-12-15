@@ -4,7 +4,9 @@
 use super::fields::Items;
 use super::introduce::{block_tail, descendants};
 use super::*;
-use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
+use rue_compiler::unstable::{
+    ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot, is_builtin_type_name,
+};
 use rue_lexer::TokenKind;
 
 /// The types a value of some type holds, itself included.
@@ -49,6 +51,19 @@ impl<'a> Owned<'a> {
         owned
     }
 
+    /// What the part `slot` of `declaration` owns, which is written as
+    /// `written`: as the compiler resolved it, where it did.
+    pub(super) fn declared(
+        items: &Items<'a>,
+        declaration: &'a ResolvedDeclaration,
+        slot: ResolvedTypeSlot,
+        written: SyntaxNode<'_>,
+    ) -> Self {
+        let mut owned = Self::default();
+        owned.add_slot(items, declaration, slot, written);
+        owned
+    }
+
     pub(super) fn holds(&self, id: &ResolvedDefinitionId) -> bool {
         self.types.contains(id)
     }
@@ -87,6 +102,24 @@ impl<'a> Owned<'a> {
                 .opaque
                 .first()
                 .map(|written| format!("`{written}` may hold a type with a destructor")),
+        }
+    }
+
+    fn add_slot(
+        &mut self,
+        items: &Items<'a>,
+        declaration: &'a ResolvedDeclaration,
+        slot: ResolvedTypeSlot,
+        written: SyntaxNode<'_>,
+    ) {
+        let resolved = declaration
+            .types
+            .iter()
+            .find(|(known, _)| *known == slot)
+            .and_then(|(_, shape)| held_by(items, shape));
+        match resolved {
+            Some(held) => held.into_iter().for_each(|id| self.add_type(items, id)),
+            None => self.add(items, &declaration.id.module, &tokens_of(written)),
         }
     }
 
@@ -154,10 +187,10 @@ impl<'a> Owned<'a> {
         }
         match items.path(module, &path) {
             Some((declaration, [])) => self.add_named(items, declaration, written),
-            // A name no module declares is the compiler's own: `StrBuf`,
-            // which std declares, or one that has no destructor. Any other is
-            // a type parameter.
-            None if path.len() == 1 && matches!(*text, "Str" | "Arch" | "Os") => {}
+            // A name no module declares is the compiler's own (`usize`,
+            // `str`), or `StrBuf`, which std declares. Any other is a type
+            // parameter.
+            None if path.len() == 1 && is_builtin_type_name(text) => {}
             None if path.len() == 1 && items.std_type(text).is_some() => {
                 let declaration = items.std_type(text).expect("found above");
                 self.add_type(items, declaration);
@@ -277,13 +310,40 @@ impl<'a> Owned<'a> {
             self.opaque.insert(declaration.id.name.to_string());
             return;
         };
-        for member in child_nodes(node)
-            .filter(|child| matches!(child.kind(), SyntaxKind::Field | SyntaxKind::Variant))
-        {
-            for written in child_nodes(member).filter(|child| child.kind() == SyntaxKind::Type) {
-                self.add(items, &declaration.id.module, &tokens_of(written));
+        let members = child_nodes(node)
+            .filter(|child| matches!(child.kind(), SyntaxKind::Field | SyntaxKind::Variant));
+        for (index, member) in members.enumerate() {
+            let types = child_nodes(member).filter(|child| child.kind() == SyntaxKind::Type);
+            for (position, written) in types.enumerate() {
+                let slot = match member.kind() {
+                    SyntaxKind::Field => ResolvedTypeSlot::Field(index as u32),
+                    _ => ResolvedTypeSlot::VariantPayload {
+                        variant: index as u32,
+                        position: position as u32,
+                    },
+                };
+                self.add_slot(items, declaration, slot, written);
             }
         }
+    }
+}
+
+/// The declared types a value of a type of `shape` holds directly; `None` where
+/// the shape does not say.
+fn held_by<'a>(
+    items: &Items<'a>,
+    shape: &ResolvedTypeShape,
+) -> Option<Vec<&'a ResolvedDeclaration>> {
+    match shape {
+        ResolvedTypeShape::Named(id) => Some(vec![items.declaration(id)?]),
+        ResolvedTypeShape::Array(element) => held_by(items, element),
+        // What it points to is not its own.
+        ResolvedTypeShape::Pointer(_)
+        | ResolvedTypeShape::Slice(_)
+        | ResolvedTypeShape::Function(..)
+        | ResolvedTypeShape::Builtin => Some(Vec::new()),
+        // Which generic built it is in the source only.
+        ResolvedTypeShape::Generic(_) | ResolvedTypeShape::Other => None,
     }
 }
 

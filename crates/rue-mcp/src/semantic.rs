@@ -1033,7 +1033,7 @@ fn add_type_sites(analysis: &mut Analysis) {
                     }
                 }
             }
-            ResolvedTypeShape::Other => {}
+            ResolvedTypeShape::Builtin | ResolvedTypeShape::Other => {}
         }
     }
     /// A type written in expression position, as in `const Ids =
@@ -1091,7 +1091,11 @@ fn add_type_sites(analysis: &mut Analysis) {
         let Some((file, start, end)) = declaration.location else {
             continue;
         };
-        if declaration.types.is_empty() {
+        if !declaration
+            .types
+            .iter()
+            .any(|(_, shape)| shape.names_anything())
+        {
             continue;
         }
         let Some(info) = analysis.file(file) else {
@@ -1103,7 +1107,11 @@ fn add_type_sites(analysis: &mut Analysis) {
             continue;
         };
         let of_kind = |kind| child_nodes(node).filter(move |child| child.kind() == kind);
-        for (slot, shape) in &declaration.types {
+        for (slot, shape) in declaration
+            .types
+            .iter()
+            .filter(|(_, shape)| shape.names_anything())
+        {
             if matches!(slot, ResolvedTypeSlot::ConstValue) {
                 if let Some(value) = child_nodes(node)
                     .filter(|child| child.kind() != SyntaxKind::Type)

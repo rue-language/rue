@@ -113,7 +113,9 @@ The tools are:
     reordering two, therefore starts `behaviour` with a
     `BEHAVIOUR CHANGE (requested):` line and sets `behaviourChanged`. Removing
     one is refused as `needs-decision` unless `allowDropChange: true`, as for
-    `remove-field`.
+    `remove-field`. A destructor that runs inside an argument, as in
+    `make().n` or `{ let d = D { n: 1 }; d.n }`, is not looked for: such an
+    argument is counted with those that are not a literal, name or field path.
   - **`unverified`** is about calls in code the compiler did not resolve, such
     as functions no root reaches: `refuse` them (the default), `include` those
     whose written name leads to the function, or `skip` them, where they no
