@@ -34,33 +34,33 @@ const CALLEE_LIMIT: usize = 30;
 // --- The declaration catalog --------------------------------------------------
 
 /// One declaration, field or variant of the program and where it is written.
-struct Decl {
-    target: ResolvedUseTarget,
+pub(super) struct Decl {
+    pub(super) target: ResolvedUseTarget,
     /// Short kind label: `fn`, `method`, `assoc`, `struct`, `enum`, `const`,
     /// `mod`, `field` or `variant`.
-    kind: &'static str,
+    pub(super) kind: &'static str,
     syntax: SyntaxKind,
-    file: u32,
+    pub(super) file: u32,
     /// The declaration's logical module path.
-    module: Arc<str>,
+    pub(super) module: Arc<str>,
     /// The owning type's name, for methods, fields and variants.
-    owner: Option<String>,
-    name: String,
+    pub(super) owner: Option<String>,
+    pub(super) name: String,
     /// The node's own text range (directives included, leading trivia not).
-    start: u32,
-    end: u32,
+    pub(super) start: u32,
+    pub(super) end: u32,
     /// Start of the leading comments directly attached to the declaration.
-    extent: u32,
+    pub(super) extent: u32,
     /// The node range of the enclosing type, for members.
     parent: Option<(u32, u32)>,
     /// Not editable: the standard library or outside the root's directory.
-    std: bool,
+    pub(super) std: bool,
     /// In the standard library itself.
     standard: bool,
 }
 
-struct Catalog {
-    decls: Vec<Decl>,
+pub(super) struct Catalog {
+    pub(super) decls: Vec<Decl>,
     by_target: HashMap<ResolvedUseTarget, usize>,
     /// How many user declarations share an (owner, name), for handle length.
     counts: HashMap<(Option<String>, String, bool), usize>,
@@ -122,7 +122,7 @@ pub(super) fn comments_before(first: SyntaxToken<'_>) -> u32 {
 }
 
 impl Catalog {
-    fn build(analysis: &Analysis) -> Self {
+    pub(super) fn build(analysis: &Analysis) -> Self {
         let declarations = analysis.resolved.declarations.iter();
         Self::of(declarations.filter_map(|declaration| {
             let (file, start, end) = declaration.location?;
@@ -263,7 +263,7 @@ impl Catalog {
     }
 
     /// The shortest name that resolves to `decl` alone.
-    fn handle(&self, decl: &Decl) -> String {
+    pub(super) fn handle(&self, decl: &Decl) -> String {
         let plain = self.plain(decl);
         let shared = self
             .counts
@@ -311,7 +311,7 @@ impl Catalog {
             })
     }
 
-    fn of_target(&self, target: &ResolvedUseTarget) -> Option<&Decl> {
+    pub(super) fn of_target(&self, target: &ResolvedUseTarget) -> Option<&Decl> {
         self.by_target.get(target).map(|index| &self.decls[*index])
     }
 
@@ -939,7 +939,7 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
 
 /// How many bytes of `text` fit in `room`: whole lines, so 0 when the first
 /// line alone does not.
-fn whole_lines(text: &str, room: usize) -> usize {
+pub(super) fn whole_lines(text: &str, room: usize) -> usize {
     if text.len() <= room {
         return text.len();
     }

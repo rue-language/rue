@@ -844,7 +844,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Read declarations with outline and show, not files; change them with edit, op patch if small. Tools only check unless commit: true; use newDiagnostics, not compile-and-fix. Use find or references, not scripted search. Batch in one `script`. help {tool}: full docs.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Before a change: impact (source, uses, tests), not grep. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Read declarations with outline and show, not files; change them with edit, op patch if small. Tools only check unless commit: true; use newDiagnostics, not compile-and-fix. Batch in one `script`. help {tool}: full docs.";
 
 fn discover_result() -> Value {
     json!({
@@ -909,6 +909,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "The declaration of a name, or of path+line+column.",
     ),
     ("references", "Every use of a name, or of path+line+column."),
+    (
+        "impact",
+        "Before a change: names' source and uses by role, and tests.",
+    ),
     ("rename", "Rename everywhere (name, or path+line+column)."),
     (
         "change-signature",
@@ -1052,6 +1056,7 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "before",
     "bind",
     "copies",
+    "role",
     "path",
     "line",
     "column",
@@ -1176,6 +1181,18 @@ fn detailed_tools() -> Value {
             ("limit", json!({"type": "integer", "description": "Default 200."})),
             ("verbose", json!({"type": "boolean", "description": "Include source lines."})),
         ])),
+        tool("impact", "What a change to a declaration would touch, in one call instead of searches and reads: for each name its source, its uses by role, each with the line it is on, and the tests that reach it. A struct: literals (with the value one copies its fields from), functions that take, return or hold it, and reads and writes per field. An enum: matches (and whether one has an arm for the rest), builds and arms per variant. A function or method: callers, calls, and where it is a value. A field: writes, reads, inits. A constant: uses. Each group has count, files and its first rows (8 by default); role with offset and limit pages one group. Rows marked not checked are in code no root reaches; unverified lists names the compiler could not resolve. Read-only. Example: {root, name: [\"Entity\", \"physics.rue::step\", \"World.tick\"]}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": one_or_more("f, T, T.method, T.field, E.Variant, a constant or file.rue::f, or a list of up to 20."),
+                "role": {"enum": semantic::IMPACT_ROLES, "description": "Only this group of uses."},
+                "offset": {"type": "integer", "minimum": 0, "description": "With role: the row to start at, as next says."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Rows of each group. Default 8, or 40 with role."}
+            },
+            "required": ["root", "name"],
+            "additionalProperties": false
+        })),
         tool("rename", "Rename a function, method, field, struct, enum, variant, local, parameter or module binding everywhere in one call. Covers type names, enum variants and match arms; use before changing a type or enum. Named constants and match-pattern bindings are refused. A field, method or variant rename reports same-named member-position tokens the compiler records no resolution for under possibleCaptures, with a behaviour note. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"old\", newName: \"new\", commit: true}.", program_schema(&[
             ("newName", json!({"type": "string"})),
             ("commit", json!({"type": "boolean"})),
@@ -1747,6 +1764,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
     Some(match name {
         "definition" => semantic::definition_tool,
         "references" => semantic::references_tool,
+        "impact" => semantic::impact_tool,
         "rename" => semantic::rename_tool,
         "change-signature" => semantic::change_signature_tool,
         "add-field" => semantic::add_field_tool,
@@ -3051,6 +3069,7 @@ mod tests {
                 "explain-error",
                 "definition",
                 "references",
+                "impact",
                 "rename",
                 "change-signature",
                 "add-field",
@@ -3078,7 +3097,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 8_240,
+            listed.len() <= 8_550,
             "tools/list is {} bytes",
             listed.len()
         );

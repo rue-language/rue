@@ -497,6 +497,37 @@ The tools are:
   it saves is eleven turns.
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.
+- `impact {root, name}`: what a change to a declaration would touch, for one name
+  or a list of up to 20, in one call instead of searches and file reads. A
+  name is written as for `references`; one that means up to four declarations
+  is answered for each.
+  - **Each name** has `at`, its `source` (cut after 1,200 bytes, or 500 when
+    several names share the call, with the lines left out in `sourceMore`),
+    and its uses in groups. A row is `file:line` of the use, the declaration
+    it is in, and the line of source. Code comes before tests.
+  - **A struct**: `literals`, with the value that one copies its fields from,
+    `patterns`, the functions that take it (`takes`) or return it (`returns`),
+    the types that hold it (`holds`), `members` (`T.new(..)`), its `methods`,
+    and in `fields` how often each field is read and written. **An enum**:
+    `matches`, which say whether they have an arm for the rest, and in
+    `variants` how often each one is built and has an arm. **A function or
+    method**: `callers`, what it `calls`, and where it is used as a value
+    (`values`). **A field**: `writes`, `reads` and `inits`. **A variant**:
+    `builds` and `matches`. **A constant**: `uses`.
+  - **`tests`** counts the tests that reach it through calls the compiler
+    resolved, the nearest first, as names that `in` takes. A call of a method
+    of a type that a function builds, and a destructor, are not followed.
+  - **Size**: a group gives its `count`, the number of `files` and 8 rows
+    (`limit`). Rows on the same line of source are shown once with how many are
+    `alike`; `more` counts the uses not shown. `role: "takes"` gives one group
+    one by one, 40 at a time, from `offset`. A result holds about 20 KB; the
+    names that did not fit are in `more`.
+  - **What is not certain** is marked: `not checked` is in a function that no
+    root reaches, and `unverified` lists names of a member that the compiler
+    did not resolve. Constants that are other names for the declaration are in
+    `alsoNamed`, and uses through them are included.
+  - A name that cannot be answered is in `notShown` with its reason, and the
+    others are still answered.
 - `outline`: the program as a map of handle, kind and one-line signature per
   declaration, grouped by module; filtered by `name`, `kind` or `module`, or
   `terse` for handles alone. Use it instead of reading files.
