@@ -25,16 +25,26 @@ pub(crate) const RESULT_BYTES: usize = 24 * 1024;
 /// Steps a script result lists; the rest are counted.
 pub(crate) const SHOWN_STEPS: usize = 50;
 
-/// What a step's result is cut to at least, so that a refusal's reason
-/// survives long results beside it.
+/// The steps that failed past those, whose reasons are listed too.
+const SHOWN_FAILURES: usize = 10;
+
+/// The least a cut result, or part of a list's item, is worth giving.
 const LEAST_BYTES: usize = 160;
 
-/// Left out of a cut result: places named, and the length of each.
-const SHOWN_OMITTED: usize = 3;
-const OMITTED_BYTES: usize = 60;
+/// Starts what stands for a part left out, where it was.
+const CUT: &str = "…cut: ";
+/// Room for it, with the numbers after it.
+const CUT_BYTES: usize = 48;
 
-/// Room for a cut step's `truncated` field.
-const MARKER_BYTES: usize = 240;
+/// How long a script that edits may run, in seconds, unless
+/// `RUE_SCRIPT_TIMEOUT` says.
+const TIMEOUT_SECONDS: u64 = 900;
+
+/// How long a script process told to end may take before it is killed.
+const END_GRACE: Duration = Duration::from_secs(3);
+
+/// How long the files may take to be written once the server has agreed.
+const WRITE_GRACE: Duration = Duration::from_secs(60);
 
 /// The line a script process prints before it writes, and the answer that
 /// lets it.
@@ -44,6 +54,7 @@ const GO: &str = "go";
 /// Run a script that only reads. None once the request is cancelled.
 pub(crate) fn read(
     steps: &[Step],
+    commit: bool,
     control: &Arc<RequestControl>,
     shutting_down: &AtomicBool,
 ) -> Option<Value> {
@@ -59,21 +70,30 @@ pub(crate) fn read(
         if !ok {
             failed.push(position);
         }
-        if reports.len() < SHOWN_STEPS {
+        if position < SHOWN_STEPS || (!ok && reports.len() < SHOWN_STEPS + SHOWN_FAILURES) {
             reports.push(report(position, step, ok, outcome));
         }
     }
-    let mut result = json!({"ok": failed.is_empty(), "steps": reports});
+    let shown = reports.len();
+    let mut result = json!({"ok": failed.is_empty(), "committed": false, "steps": reports});
     if !failed.is_empty() {
-        let shown = failed.iter().take(SHOWN_STEPS).collect::<Vec<_>>();
-        result["failed"] = json!({"count": failed.len(), "steps": shown});
+        result["failed"] = failures(&failed);
     }
-    if steps.len() > SHOWN_STEPS {
-        result["moreSteps"] = json!(steps.len() - SHOWN_STEPS);
+    if steps.len() > shown {
+        result["moreSteps"] = json!(steps.len() - shown);
+    }
+    if commit {
+        result["message"] = json!("no step edits, so there was nothing to commit");
     }
     result["time"] = json!({"ms": started.elapsed().as_millis()});
     fit_steps(&mut result);
     Some(result)
+}
+
+/// The steps that failed, as every script reports them.
+pub(crate) fn failures(steps: &[usize]) -> Value {
+    let shown = steps.iter().take(SHOWN_STEPS).collect::<Vec<_>>();
+    json!({"count": steps.len(), "steps": shown})
 }
 
 /// One step's entry: the result its tool gives when called alone.
@@ -122,69 +142,61 @@ fn shares(sizes: &[usize], budget: usize) -> usize {
 }
 
 /// Cut the steps' results so that the whole result keeps to
-/// [`RESULT_BYTES`]. A cut step says what is missing under `truncated`.
+/// [`RESULT_BYTES`], filling it as far as it can: what is cut leaves gaps,
+/// so a larger share is tried until the result no longer fits.
 pub(crate) fn fit_steps(result: &mut Value) {
-    let total = size(result);
-    if total <= RESULT_BYTES {
+    if size(result) <= RESULT_BYTES {
         return;
     }
-    let note = "some results are cut (truncated): run those steps alone, or narrow them";
-    result["more"] = json!(note);
-    let total = size(result);
+    result["more"] = json!(
+        "some results are cut, where it says \u{2026}cut: run those steps alone, or narrow them"
+    );
+    let (mut low, mut high) = (RESULT_BYTES, 3 * RESULT_BYTES);
+    let mut best = cut_to(result, low);
+    for _ in 0..6 {
+        let middle = (low + high) / 2;
+        let tried = cut_to(result, middle);
+        if size(&tried) <= RESULT_BYTES {
+            (low, best) = (middle, tried);
+        } else {
+            high = middle;
+        }
+    }
+    *result = best;
+}
+
+/// `result` with its longest steps cut to an equal share of `budget`.
+fn cut_to(result: &Value, budget: usize) -> Value {
+    let mut result = result.clone();
+    let total = size(&result);
     let Some(steps) = result["steps"].as_array_mut() else {
-        return;
+        return result;
     };
     let sizes = steps
         .iter()
         .map(|step| size(&step["result"]))
         .collect::<Vec<_>>();
     let around = total - sizes.iter().sum::<usize>();
-    let share = shares(&sizes, RESULT_BYTES.saturating_sub(around));
+    let share = shares(&sizes, budget.saturating_sub(around));
     for (step, bytes) in steps.iter_mut().zip(sizes) {
         if bytes <= share {
             continue;
         }
-        let mut omitted = Vec::new();
-        let budget = share.saturating_sub(MARKER_BYTES).max(LEAST_BYTES);
-        step["result"] = fit(&step["result"], budget, "", &mut omitted);
-        let shown = omitted
-            .iter()
-            .take(SHOWN_OMITTED)
-            .map(|place| clipped(place))
-            .collect::<Vec<_>>();
-        let mut truncated = json!({"bytes": bytes, "omitted": shown});
-        if omitted.len() > SHOWN_OMITTED {
-            truncated["moreOmitted"] = json!(omitted.len() - SHOWN_OMITTED);
-        }
-        step["truncated"] = truncated;
+        step["truncated"] = json!({"bytes": bytes});
+        step["result"] = fit(&step["result"], share.saturating_sub(CUT_BYTES));
     }
+    result
 }
 
-/// The end of a long place, which says what is missing.
-fn clipped(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= OMITTED_BYTES {
-        return text.to_owned();
-    }
-    let end = text.chars().skip(count - OMITTED_BYTES).collect::<String>();
-    format!("…{end}")
-}
-
-/// `value` in at most `budget` bytes of JSON: an object keeps every short
-/// field, a list its first items and a text its first lines. What is left
-/// out is named in `omitted`.
-fn fit(value: &Value, budget: usize, at: &str, omitted: &mut Vec<String>) -> Value {
+/// `value` in about `budget` bytes of JSON: an object keeps every short
+/// field, a list its first items and a text its first lines. Where a part is
+/// left out stands [`CUT`] and how much, so that nothing cut reads as empty
+/// or as complete.
+fn fit(value: &Value, budget: usize) -> Value {
     if size(value) <= budget {
         return value.clone();
     }
-    let place = |key: &str| {
-        if at.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{at}.{key}")
-        }
-    };
-    let here = if at.is_empty() { "the result" } else { at };
+    let room = budget.saturating_sub(CUT_BYTES);
     match value {
         Value::Object(object) => {
             let frame = |key: &str| size(&json!(key)) + 2;
@@ -192,49 +204,54 @@ fn fit(value: &Value, budget: usize, at: &str, omitted: &mut Vec<String>) -> Val
                 .iter()
                 .map(|(key, field)| frame(key) + size(field))
                 .collect::<Vec<_>>();
-            let share = shares(&sizes, budget.saturating_sub(2));
+            let even = shares(&sizes, room);
+            let short = sizes.iter().filter(|bytes| **bytes <= even);
+            let mut left = room - short.sum::<usize>();
+            // Where an even share is too small to hold anything, the first
+            // fields get enough and the others none.
+            let share = even.max(LEAST_BYTES);
             let mut out = Map::new();
-            let mut dropped = 0;
             for ((key, field), bytes) in object.iter().zip(sizes) {
-                if bytes <= share {
+                if bytes <= even {
                     out.insert(key.clone(), field.clone());
-                } else if share < frame(key) + 24 || !holds_parts(field) {
-                    dropped += 1;
-                } else {
-                    let cut = fit(field, share - frame(key), &place(key), omitted);
-                    out.insert(key.clone(), cut);
+                } else if bytes <= share && bytes <= left {
+                    left -= bytes;
+                    out.insert(key.clone(), field.clone());
+                } else if share <= left && share >= frame(key) + CUT_BYTES && holds_parts(field) {
+                    left -= share;
+                    out.insert(key.clone(), fit(field, share - frame(key)));
                 }
             }
-            if dropped > 0 {
-                omitted.push(format!("{here}: {dropped} of {} fields", object.len()));
+            let left_out = object.len() - out.len();
+            if left_out > 0 {
+                let what = format!("{left_out} of {} fields", object.len());
+                out.insert(CUT.trim_end_matches(": ").to_owned(), json!(what));
             }
             Value::Object(out)
         }
         Value::Array(items) => {
             let mut out = Vec::new();
-            let mut left = budget.saturating_sub(2);
-            for (index, item) in items.iter().enumerate() {
+            let mut left = room;
+            for item in items {
                 let bytes = size(item) + 1;
                 if bytes <= left {
                     left -= bytes;
                     out.push(item.clone());
                     continue;
                 }
-                let mut missing = items.len() - index;
-                // Part of the first item, or of one that fills the list.
                 if holds_parts(item) && left >= LEAST_BYTES {
-                    out.push(fit(item, left - 1, &format!("{at}[{index}]"), omitted));
-                    missing -= 1;
-                }
-                if missing > 0 {
-                    omitted.push(format!("{here}: {missing} of {} items", items.len()));
+                    out.push(fit(item, left - 1));
                 }
                 break;
+            }
+            let left_out = items.len() - out.len();
+            if left_out > 0 {
+                out.push(json!(format!("{CUT}{left_out} of {} items", items.len())));
             }
             Value::Array(out)
         }
         Value::String(text) => {
-            let mut left = budget.saturating_sub(2);
+            let mut left = room;
             let mut end = 0;
             for (start, c) in text.char_indices() {
                 let bytes = size(&json!(c.to_string())) - 2;
@@ -246,12 +263,12 @@ fn fit(value: &Value, budget: usize, at: &str, omitted: &mut Vec<String>) -> Val
             }
             // Whole lines, when there are any.
             let end = text[..end].rfind('\n').map_or(end, |line| line + 1);
-            omitted.push(format!(
-                "{here}: {} of {} bytes",
-                text.len() - end,
+            let left_out = text.len() - end;
+            json!(format!(
+                "{}{CUT}{left_out} of {} bytes",
+                &text[..end],
                 text.len()
-            ));
-            json!(&text[..end])
+            ))
         }
         other => other.clone(),
     }
@@ -280,14 +297,26 @@ fn steps(arguments: &Map<String, Value>) -> Result<Vec<Step>, String> {
     if steps.is_empty() {
         return Err("steps must hold at least one step".to_owned());
     }
-    if let Some(index) = steps.iter().position(|step| {
-        step.arguments
-            .get("root")
-            .is_some_and(|other| other.as_str() != root)
-    }) {
-        return Err(format!("steps[{index}]: every step uses the script's root"));
+    let mut steps = steps;
+    for (index, step) in steps.iter_mut().enumerate() {
+        let (Some(other), Some(root)) = (step.arguments.get("root"), root) else {
+            continue;
+        };
+        if !other.as_str().is_some_and(|other| same_file(other, root)) {
+            return Err(format!("steps[{index}]: every step uses the script's root"));
+        }
+        step.arguments.insert("root".to_owned(), json!(root));
     }
     Ok(steps)
+}
+
+/// Whether two paths, however they are written, name one file.
+pub(crate) fn same_file(one: &str, other: &str) -> bool {
+    one == other
+        || matches!(
+            (std::fs::canonicalize(one), std::fs::canonicalize(other)),
+            (Ok(one), Ok(other)) if one == other
+        )
 }
 
 pub(crate) fn script_tool(
@@ -302,7 +331,9 @@ pub(crate) fn script_tool(
         Err(message) => return rpc_error(id.clone(), INVALID_PARAMS, message),
     };
     if !steps.iter().any(Step::edits) {
-        return read(&steps, control, shutting_down).map_or(Value::Null, crate::tool_success);
+        let commit = arguments.get("commit") == Some(&json!(true));
+        return read(&steps, commit, control, shutting_down)
+            .map_or(Value::Null, crate::tool_success);
     }
     match run(&steps, arguments, control, shutting_down) {
         Ok(Some(value)) => crate::tool_success(value),
@@ -328,7 +359,13 @@ fn run(
     shutting_down: &AtomicBool,
 ) -> Result<Option<Value>, String> {
     let failed = |error: std::io::Error| format!("running the script: {error}");
-    let directory = tempfile::tempdir().map_err(failed)?;
+    let limit = std::env::var("RUE_SCRIPT_TIMEOUT")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(TIMEOUT_SECONDS);
+    // The steps and the script's private copy: for this user only, and gone
+    // when this returns or a signal ends the server.
+    let directory = private_directory().map_err(failed)?;
     let (script, errors) = (
         directory.path().join("steps.jsonl"),
         directory.path().join("stderr"),
@@ -341,13 +378,15 @@ fn run(
         lines.push('\n');
     }
     std::fs::write(&script, lines).map_err(failed)?;
-    let mut command = Command::new(std::env::current_exe().map_err(failed)?);
+    let program = std::env::current_exe().map_err(failed)?;
+    let mut command = Command::new(&program);
     let root = arguments.get("root").and_then(Value::as_str);
     command
         .arg("script")
         .arg(&script)
         .arg(format!("--root={}", root.unwrap_or_default()))
         .arg("--results")
+        .env("TMPDIR", directory.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(std::fs::File::create(&errors).map_err(failed)?);
@@ -355,9 +394,19 @@ fn run(
         command.args(["--commit", "--confirm"]);
     }
     // A signal meant for the server does not reach the script: the server
-    // ends it, or it finds its input closed.
+    // passes it on.
     crate::configure_process_group(&mut command);
-    let mut child = command.spawn().map_err(failed)?;
+    let mut child = command.spawn().map_err(|error| {
+        if program.exists() {
+            failed(error)
+        } else {
+            format!(
+                "a script that edits runs {} again, and that file is gone; restart the server. Single calls and scripts that only read still work",
+                program.display()
+            )
+        }
+    })?;
+    let running = crate::commit::end_on_signal(child.id(), directory.path());
     let mut answer = child.stdin.take();
     let (sender, receiver) = mpsc::channel();
     let output = child.stdout.take().expect("piped script stdout missing");
@@ -370,24 +419,35 @@ fn run(
         }
     });
     let mut last = String::new();
-    let mut ended = false;
+    let mut deadline = Instant::now() + Duration::from_secs(limit);
+    let mut state = Run::Steps;
+    // Held while the files are written: a signal waits for the result.
+    let mut writing = None;
     loop {
-        if !ended && stopped(control, shutting_down) {
-            // The script removes its copy on this signal, or finishes what
-            // it was about to ask.
-            ended = true;
+        if state == Run::Steps && stopped(control, shutting_down) {
+            state = Run::Cancelled;
+        } else if state == Run::Steps && Instant::now() >= deadline {
+            state = Run::TimedOut;
+        } else if state != Run::Steps && Instant::now() >= deadline {
+            crate::terminate_child(&mut child);
+            break;
+        }
+        if answer.is_some() && matches!(state, Run::Cancelled | Run::TimedOut) {
+            // It stops at once, or finds that it may not write.
             answer = None;
             crate::commit::interrupt(child.id());
+            deadline = Instant::now() + END_GRACE;
         }
         match receiver.recv_timeout(Duration::from_millis(20)) {
             // From here on the request is answered, not cancelled.
             Ok(line) if line == READY => {
-                if !ended && claim_response_for_dispatch(control) {
+                if state == Run::Steps && claim_response_for_dispatch(control) {
+                    writing = Some(crate::commit::defer_signals());
+                    state = Run::Writing;
+                    deadline = Instant::now() + WRITE_GRACE;
                     if let Some(answer) = &mut answer {
                         let _ = writeln!(answer, "{GO}");
                     }
-                } else {
-                    answer = None;
                 }
             }
             Ok(line) => last = line,
@@ -395,15 +455,49 @@ fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    child.wait().map_err(failed)?;
-    if ended {
-        return Ok(None);
+    let _ = child.wait();
+    drop(running);
+    drop(writing);
+    match state {
+        Run::Cancelled => return Ok(None),
+        Run::TimedOut => {
+            return Err(format!(
+                "the script ran for {limit} seconds and was stopped; nothing was written. Split it, or set RUE_SCRIPT_TIMEOUT (seconds) for the server"
+            ));
+        }
+        Run::Steps | Run::Writing => {}
     }
     serde_json::from_str(&last).map(Some).map_err(|_| {
+        if state == Run::Writing {
+            return "the script ended while it was writing the files; some may be changed: check them"
+                .to_owned();
+        }
         let reason = std::fs::read_to_string(&errors).unwrap_or_default();
         let reason = reason.lines().next().unwrap_or("it ended early");
-        format!("the script gave no result: {}", clipped(reason))
+        let reason = reason.chars().take(200).collect::<String>();
+        format!("the script gave no result: {reason}")
     })
+}
+
+/// How far a script process has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Steps,
+    Writing,
+    Cancelled,
+    TimedOut,
+}
+
+/// A temporary directory that only this user can open.
+fn private_directory() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rue-script-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
 }
 
 /// In the script process, before it writes: whether the server still wants

@@ -2,6 +2,7 @@
 //! so whether dropping it runs a destructor or it must be consumed.
 
 use super::fields::Items;
+use super::introduce::{block_tail, descendants};
 use super::*;
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
 use rue_lexer::TokenKind;
@@ -12,6 +13,11 @@ pub(super) struct Owned<'a> {
     types: BTreeSet<&'a ResolvedDefinitionId>,
     /// Types as written whose contents the tool cannot tell.
     opaque: BTreeSet<String>,
+    /// The program's type functions looked through so far.
+    seen: BTreeSet<&'a ResolvedDefinitionId>,
+    /// The parameters of those being looked through now: each stands for an
+    /// argument, which counts where it is written.
+    parameters: Vec<&'a str>,
 }
 
 type Tokens<'t> = [(TokenKind, &'t str)];
@@ -131,6 +137,9 @@ impl<'a> Owned<'a> {
                 start = end + 1;
             }
         }
+        if matches!(path.as_slice(), [name] if self.parameters.contains(name)) {
+            return;
+        }
         match items.path(module, &path) {
             Some((declaration, [])) => self.add_named(items, declaration, written),
             // A name no module declares is the compiler's own: `StrBuf`,
@@ -194,10 +203,58 @@ impl<'a> Owned<'a> {
             // The structs std's type functions build release their memory and
             // drop what they hold, which the arguments name.
             "function" if in_std => {}
+            "function" if self.looked_through(items, declaration) => {}
             _ => {
                 self.opaque.insert(spelled(written));
             }
         }
+    }
+
+    /// Add what the struct or enum that a type function of the program ends
+    /// in holds, as in `fn Box(comptime T: type) -> type { struct { v: T } }`.
+    /// False when its body ends in anything else, or the type has a `drop fn`.
+    fn looked_through(&mut self, items: &Items<'a>, declaration: &'a ResolvedDeclaration) -> bool {
+        let Some(node) = items
+            .node(declaration)
+            .filter(|node| node.kind() == SyntaxKind::Function)
+        else {
+            return false;
+        };
+        let Some(built) = child_nodes(node)
+            .find(|child| child.kind() == SyntaxKind::Block)
+            .and_then(block_tail)
+        else {
+            return false;
+        };
+        let tokens = tokens_of(built);
+        if !matches!(
+            tokens.first(),
+            Some((TokenKind::Struct | TokenKind::Enum, _))
+        ) || tokens
+            .windows(2)
+            .any(|pair| pair[0].1 == "drop" && pair[1].0 == TokenKind::Fn)
+        {
+            return false;
+        }
+        if !self.seen.insert(&declaration.id) {
+            return true;
+        }
+        let outer = std::mem::take(&mut self.parameters);
+        self.parameters = child_nodes(node)
+            .filter(|child| child.kind() == SyntaxKind::Param)
+            .filter_map(|param| param.tokens().find(is_ident))
+            .map(|name| name.text())
+            .collect();
+        for member in descendants(built)
+            .into_iter()
+            .filter(|node| matches!(node.kind(), SyntaxKind::Field | SyntaxKind::Variant))
+        {
+            for written in child_nodes(member).filter(|child| child.kind() == SyntaxKind::Type) {
+                self.add(items, &declaration.id.module, &tokens_of(written));
+            }
+        }
+        self.parameters = outer;
+        true
     }
 
     fn add_type(&mut self, items: &Items<'a>, declaration: &'a ResolvedDeclaration) {

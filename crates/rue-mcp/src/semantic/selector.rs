@@ -8,6 +8,9 @@
 use super::db::{glob, module_selects};
 use super::*;
 
+/// What a test's name is written after.
+const TEST: &str = "test ";
+
 /// One `in` selector.
 pub(crate) struct SiteSelector {
     written: String,
@@ -84,6 +87,8 @@ impl SiteSelector {
                 item == "*"
                     || items
                         .iter()
+                        // A test is selected as one: `t*` is not every test.
+                        .filter(|name| !name.starts_with(TEST) || item.starts_with(TEST))
                         .any(|name| glob(item, &name.replace("::", ".")))
             })
     }
@@ -118,7 +123,7 @@ fn declared_name(node: SyntaxNode<'_>) -> Option<String> {
             .map(|token| token.text().to_owned()),
         SyntaxKind::Test => direct_tokens(node)
             .find(|token| token.text().starts_with('"'))
-            .map(|token| format!("test {}", token.text().trim_matches('"'))),
+            .map(|token| format!("{TEST}{}", token.text().trim_matches('"'))),
         _ => None,
     }
 }
@@ -135,6 +140,9 @@ mod tests {
         assert!(!glob("Vehicle", "Vehicle.new"));
         assert!(!glob("new", "Vehicle.new"));
         assert!(!glob("vehicle.*", "Vehicle.new"));
+        assert!(glob(r"a\*b", "a*b") && !glob(r"a\*b", "axb"));
+        assert!(glob(r"a\?*", "a?b") && !glob(r"a\?*", "axb"));
+        assert!(glob(r"a\\*", r"a\b") && glob(r"a\b", r"a\b"));
     }
 
     #[test]

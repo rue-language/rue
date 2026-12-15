@@ -259,13 +259,16 @@ fn sweep_leftovers<'a>(directories: impl IntoIterator<Item = &'a Path>, age: Dur
 struct Signals {
     /// Commits in progress: a signal waits for them.
     committing: usize,
-    /// A script's private copy, removed before the process ends.
-    copy: Option<PathBuf>,
+    /// Directories removed before the process ends: a script's private copy.
+    copies: Vec<PathBuf>,
+    /// The script processes a server runs, which end before it does.
+    scripts: Vec<u32>,
 }
 
 static SIGNALS: Mutex<Signals> = Mutex::new(Signals {
     committing: 0,
-    copy: None,
+    copies: Vec::new(),
+    scripts: Vec::new(),
 });
 
 /// How long a process that was signalled during a commit may take to report
@@ -367,9 +370,7 @@ pub(crate) fn handle_signals() {
                 continue;
             }
             // Holding the state: no commit can begin.
-            if let Some(copy) = &state.copy {
-                let _ = std::fs::remove_dir_all(copy);
-            }
+            state.clean();
             die(i32::from(byte));
         }
     });
@@ -385,7 +386,50 @@ pub(crate) fn handle_signals() {
 
 /// Remove `copy` when a signal ends the process.
 pub(crate) fn remove_on_signal(copy: &Path) {
-    signals().copy = Some(copy.to_path_buf());
+    signals().copies.push(copy.to_path_buf());
+}
+
+/// End the script process `id` and remove `directory` when a signal ends
+/// this process, until it is dropped.
+pub(crate) fn end_on_signal(id: u32, directory: &Path) -> Script {
+    let mut state = signals();
+    state.scripts.push(id);
+    state.copies.push(directory.to_path_buf());
+    Script {
+        id,
+        directory: directory.to_path_buf(),
+    }
+}
+
+pub(crate) struct Script {
+    id: u32,
+    directory: PathBuf,
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        let mut state = signals();
+        state.scripts.retain(|id| *id != self.id);
+        state.copies.retain(|copy| *copy != self.directory);
+    }
+}
+
+impl Signals {
+    /// Leave nothing behind as the process ends.
+    fn clean(&self) {
+        for id in &self.scripts {
+            interrupt(*id);
+        }
+        for copy in &self.copies {
+            // A script that is ending may still write there.
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(copy).is_ok() || !copy.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
 }
 
 /// Ask the process `id`, a script this server started, to end.
@@ -407,17 +451,15 @@ pub(crate) fn end_if_signalled() {
     let state = signals();
     let signal = PENDING.load(Ordering::SeqCst);
     if signal != 0 && state.committing == 0 {
-        if let Some(copy) = &state.copy {
-            let _ = std::fs::remove_dir_all(copy);
-        }
+        state.clean();
         die(signal);
     }
 }
 
 /// Makes signals wait until it is dropped.
-struct Deferred;
+pub(crate) struct Deferred;
 
-fn defer_signals() -> Deferred {
+pub(crate) fn defer_signals() -> Deferred {
     signals().committing += 1;
     Deferred
 }

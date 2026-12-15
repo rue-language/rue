@@ -1276,6 +1276,7 @@ impl Localised {
     /// ended as they are there.
     pub(super) fn laid_out(mut self, text: &str, offset: u32) -> Self {
         let end = format!("{}{}", line_ending(text, offset), line_indent(text, offset));
+        let tabs = super::db::uses_tabs(text);
         let mut at = 0;
         while let Some(found) = self.text[at..].find('\n') {
             let start = at + found;
@@ -1287,6 +1288,17 @@ impl Localised {
                 }
             }
             at = from + end.len();
+            // The value's own depth, four spaces to a tab.
+            let spaces = self.text[at..].len() - self.text[at..].trim_start_matches(' ').len();
+            if tabs && spaces >= 4 {
+                let depth = format!("{}{}", "\t".repeat(spaces / 4), " ".repeat(spaces % 4));
+                self.text.replace_range(at..at + spaces, &depth);
+                for (name, ..) in &mut self.names {
+                    if *name >= at + spaces {
+                        *name -= spaces - depth.len();
+                    }
+                }
+            }
         }
         self
     }
@@ -1664,6 +1676,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             "field": format!("{name}.{field}"),
             "behaviour": behaviour,
             "behaviourChanged": destructor.is_some(),
+            "behaviourMayChange": varies && comparisons > 0,
             "sites": sites,
         });
         finish(&mut result, review, &left, &structure, outcome);
@@ -1943,6 +1956,7 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             "field": format!("{name}.{field}"),
             "behaviour": behaviour,
             "behaviourChanged": destructor.is_some(),
+            "behaviourMayChange": comparisons > 0,
             "sites": {"literals": counts.0, "patterns": counts.1, "review": review.len()},
         });
         if !unverified.is_empty() {

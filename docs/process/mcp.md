@@ -34,7 +34,7 @@ For agents:
   knows Rust. It is served by the `primer` tool and as the resource
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
-- **Compact tool list.** `tools/list` is kept small, under 9 KB, because a
+- **Compact tool list.** `tools/list` is kept small, under 9.1 KB, because a
   client re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
@@ -134,7 +134,9 @@ The tools are:
   - **`sites: [{in, value}]`** gives some literals another value, written as at
     that literal. `in` is what they are written in: a function, `T.method`, a
     type, a module, a test written `test NAME` (`test main` is the test, `main`
-    the function), or a glob over those (`*_tests.rue::*`, `test add*`).
+    the function), or a glob over those (`*_tests.rue::*`, `test add*`). A
+    glob selects tests only when it starts with `test ` or is `*` alone;
+    `\*` and `\?` stand for the characters themselves.
     The last entry that matches wins; one that matches nothing is refused as
     `no-such-site`.
   - **`copies: "carry"`** copies the new field too in a literal that copies
@@ -152,9 +154,10 @@ The tools are:
   - A type that has a destructor (`drop fn`), or holds one in a field, an
     array, a variant or a generic's argument, changes what runs: `behaviour`
     then starts with a `BEHAVIOUR CHANGE (requested):` line and
-    `behaviourChanged` is true. A type the tool cannot see into, such as one
-    built by the program's own type function, counts as having one. std's
-    collections only release memory, so only what they hold counts.
+    `behaviourChanged` is true. A type function of the program is looked
+    through when its body ends in the struct or enum it builds; a type the
+    tool cannot see into counts as having one. std's collections only release
+    memory, so only what they hold counts.
 - `remove-field {root, field: "T.field"}`: remove a field and its initializer
   in every literal. It is refused as `still-read` while anything reads or
   writes the field, and as `needs-decision` where an initializer does more
@@ -167,6 +170,7 @@ The tools are:
   - `review` lists the comparisons (`==`, `!=`, `@assert_eq`, `@assert_ne`) of
     values that are, or hold, the struct. Two values that differ only in the
     removed field become equal. `add-field` lists them when its values differ.
+    Where there are any, `behaviourMayChange` is true.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
   `paths` and `exclude` choose files; `in` limits the matches to code inside
   some declarations, named as in `sites` above
@@ -302,18 +306,27 @@ The tools are:
     written: the steps run in the server, on its retained analysis, with no
     private copy. Each step reports `{step, tool, ok, result}`, where
     `result` is what the tool returns when called alone. A step that fails
-    does not stop the others; `failed` counts and lists them.
+    does not stop the others. `commit: true` has nothing to write, and the
+    result says so.
   - **With an editing step**, dry run or not, it is
     [`rue-tool script`](#command-line-and-scripts) with `--results`, run as
     its own process: a private copy, each step sees the edits before it, a
     failed step ends it, and the files are written once, only with
     `commit: true`. A request cancelled before the files are written writes
-    nothing.
-  - **Bounds.** The whole result keeps to about 24 KB. If the steps' results
-    do not fit, the longest are cut to an equal share: a list keeps its first
-    items, a text its first lines, and the step gets
-    `truncated: {bytes, omitted}`, the full size and what is missing. The
-    first fifty steps are listed, then `moreSteps`.
+    nothing. So does one that runs longer than fifteen minutes, or than
+    `RUE_SCRIPT_TIMEOUT` seconds in the server's environment. A process that
+    does not end when told to is killed after three seconds. Its private
+    directory is readable by its user only and is removed with it, also when
+    a signal ends the server.
+  - **Failures.** `failed: {count, steps}` gives the positions of the steps
+    that failed, the same for both kinds.
+  - **Bounds.** The whole result keeps to 24 KB. If the steps' results do not
+    fit, the longest are cut to an equal share: a list keeps its first items,
+    a text its first lines. Where something is left out, the result says
+    `…cut: 12 of 40 items` in its place, so a cut list never reads as an
+    empty or a complete one, and the step gets `truncated: {bytes}`, its full
+    size. The first fifty steps are listed and up to ten later ones that
+    failed, then `moreSteps`.
 
   Six outlines, four shows and two references on examples/harbor: 12 calls
   took 3.4 KB in, 37 KB out and 0.95 s from a cold start (0.50 s warm); one
@@ -426,11 +439,11 @@ behaves like `rue-tool <mode> ...`.
   The result lists each step (`{step, line, tool, ok, ms, summary |
   refusal}`, the first fifty and one that failed, then `moreSteps`; with
   `--results`, each step's whole `result` instead, bounded as for the
-  `script` tool), `failedStep`, the files
-  the script changes (fifty named, then a count; none when a step failed),
-  the failing step's `newDiagnostics` (twenty, then a count), every step's
-  `behaviour` notes with any behaviour change first and
-  `behaviourChanged`, a refused commit's reason under `commit`, and
+  `script` tool), `failed` as for that tool, the files the script changes
+  (fifty named, then a count; none when a step failed), the failing step's
+  `newDiagnostics` (twenty, then a count), every step's `behaviour` notes
+  with any behaviour change first and `behaviourChanged` or
+  `behaviourMayChange`, a refused commit's reason under `commit`, and
   `time`. Exit status 0 when it succeeded (a dry run included), 1 when a
   step failed or the commit was refused.
 - `rue-tool tools`, `rue-tool help <tool>` (or `rue-tool <tool> --help`)
@@ -497,9 +510,9 @@ Three things in the second step carry the change:
 and says so.
 
 The script is 1,037 bytes and its result 2.7 KB. It makes 1,346 edits in 194
-files and takes 22 s in a release build on an Apple silicon Mac: 8 s for the
-first step, which analyses the program, then 6.5 s and 5.4 s. The dry run
-takes 21 s. The changed program's `demo`, `selftest`, `stress1` and
+files and takes 23 s in a release build on an Apple silicon Mac: 8 s for the
+first step, which analyses the program, then 6.5 s and 5.6 s. The dry run
+takes 22 s. The changed program's `demo`, `selftest`, `stress1` and
 `benchmark` output is the same as before.
 
 ### Commits

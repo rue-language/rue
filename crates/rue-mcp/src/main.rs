@@ -1246,7 +1246,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "seeds"],
             "additionalProperties": false
         })),
-        tool("script", "Run many tool calls on one program in one call: several outline filters, shows, references and finds together, or reads and edits in order. Example: {root, steps: [{tool: \"outline\", name: \"Route\"}, {tool: \"references\", name: \"Scenario.demands\"}]}. Each step's own result comes back under steps. If no step edits, a failed step does not stop the others. With an editing step the script is all or nothing: steps run in order on a private copy, each sees the edits before it, a failed step ends the script, and the files are written once, only with commit: true. Results over 24 KB together are cut, longest first; a cut step has `truncated`. Not for compile.", json!({
+        tool("script", "Run many tool calls on one program in one call: several outline filters, shows, references and finds together, or reads and edits in order. Example: {root, steps: [{tool: \"outline\", name: \"Route\"}, {tool: \"references\", name: \"Scenario.demands\"}]}. Each step's own result comes back under steps. If no step edits, a failed step does not stop the others. With an editing step the script is all or nothing: steps run in order on a private copy, each sees the edits before it, a failed step ends the script, and the files are written once, only with commit: true. Results over 24 KB together are cut, longest first; a cut step has `truncated`, and …cut marks what is left out. Not for compile.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file, for every step."},
@@ -2834,7 +2834,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 9_100,
+            listed.len() <= 9_090,
             "tools/list is {} bytes",
             listed.len()
         );

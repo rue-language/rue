@@ -726,23 +726,42 @@ pub(super) fn module_selects(wanted: &str, path: &str) -> bool {
     components.len() >= depth && glob(wanted, &components[components.len() - depth..].join("/"))
 }
 
-/// Whether `name` is `wanted`, in which `*` stands for any text and `?` for
-/// one character.
+/// Whether `name` is `wanted`, in which `*` stands for any text, `?` for one
+/// character, and a backslash before either, or before another, for itself.
 pub(super) fn glob(wanted: &str, name: &str) -> bool {
-    let (wanted, name) = (
-        wanted.chars().collect::<Vec<_>>(),
-        name.chars().collect::<Vec<_>>(),
-    );
+    #[derive(PartialEq)]
+    enum Part {
+        Text,
+        One,
+        Exactly(char),
+    }
+    let mut parts = Vec::new();
+    let mut written = wanted.chars().peekable();
+    while let Some(c) = written.next() {
+        parts.push(match c {
+            '*' => Part::Text,
+            '?' => Part::One,
+            '\\' => Part::Exactly(
+                written
+                    .next_if(|next| matches!(next, '*' | '?' | '\\'))
+                    .unwrap_or(c),
+            ),
+            c => Part::Exactly(c),
+        });
+    }
+    let (wanted, name) = (parts, name.chars().collect::<Vec<_>>());
     let (mut w, mut n) = (0, 0);
     // The last `*`, and where in `name` its text ends so far.
     let mut star = None;
     while n < name.len() {
         match wanted.get(w) {
-            Some('*') => {
+            Some(Part::Text) => {
                 star = Some((w, n));
                 w += 1;
             }
-            Some(c) if *c == '?' || *c == name[n] => (w, n) = (w + 1, n + 1),
+            Some(part) if *part == Part::One || *part == Part::Exactly(name[n]) => {
+                (w, n) = (w + 1, n + 1);
+            }
             _ => match star {
                 Some((at, taken)) => {
                     star = Some((at, taken + 1));
@@ -752,7 +771,7 @@ pub(super) fn glob(wanted: &str, name: &str) -> bool {
             },
         }
     }
-    wanted[w..].iter().all(|c| *c == '*')
+    wanted[w..].iter().all(|part| *part == Part::Text)
 }
 
 pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {

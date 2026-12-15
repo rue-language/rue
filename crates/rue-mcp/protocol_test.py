@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import pathlib
+import re
 import select
 import shutil
 import signal
@@ -160,7 +161,7 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9100
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9090
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -3875,13 +3876,20 @@ enum Either { Some(i32, D), None }
 struct Refers { n: i32, to: ptr const D, call: i32 }
 struct Plain { n: i32, next: [i32; 2] }
 fn Holds(comptime T: type) -> type { struct { v: T } }
+fn Twice(comptime T: type) -> type { struct { one: Holds(T), n: i32, fn get(borrow self) -> i32 { self.n } } }
+fn Maybe(comptime T: type) -> type { enum { Some(T), None } }
+fn Inner(comptime T: type) -> type { struct { v: T, d: D } }
+fn Dropped(comptime T: type) -> type { struct { v: T, drop fn(self) { } } }
+fn Chosen(comptime T: type) -> type { if true { struct { v: T } } else { struct { v: D } } }
 struct P { a: i32, c: TYPE }
 fn take(c: TYPE) -> i32 { let p = P { a: 1, c: c }; p.a }
 fn main() -> i32 { 0 }
 """
     for written, why in [("D", "`D` has"), ("Alias", "`D` has"), ("List", "`D` has"), ("Within", "`D` has"), ("Either", "`D` has"),
                          ("[D; 2]", "`D` has"), ("std.option.Option(D)", "`D` has"), ("std.arraybuf.ArrayBuf([D; 2])", "`D` has"),
-                         ("std.fs.File", "`File` has"), ("Holds(i32)", "`Holds(i32)` may"),
+                         ("std.fs.File", "`File` has"), ("Holds(D)", "`D` has"), ("Twice(D)", "`D` has"), ("Maybe(D)", "`D` has"),
+                         ("Inner(i32)", "`D` has"), ("Dropped(i32)", "`Dropped(i32)` may"), ("Chosen(i32)", "`Chosen(i32)` may"),
+                         ("Holds(i32)", None), ("Twice(Holds(i32))", None), ("Maybe(Plain)", None),
                          ("i32", None), ("Plain", None), ("Refers", None), ("ptr const D", None), ("std.strbuf.StrBuf", None),
                          ("std.arraybuf.ArrayBuf(i32)", None), ("[std.option.Option(Plain); 2]", None)]:
         source = holders.replace("TYPE", written)
@@ -3923,11 +3931,14 @@ fn main() -> i32 {
     lines = [site.split(" ")[0].rsplit(":", 1)[1] for site in result["review"]["sites"]]
     assert lines == ["5", "11", "12", "13", "16"] and "c:" in after, result
     assert any("5 comparisons" in line and "become equal" in line for line in result["behaviour"]), result
+    assert result["behaviourChanged"] is False and result["behaviourMayChange"] is True, result
     # An added field changes them only where its values differ.
     result, _ = add(compared)
     assert "review" not in result and not any("comparison" in line for line in result["behaviour"]), result
+    assert result["behaviourMayChange"] is False, result
     result, _ = add(compared, sites=[{"in": "main", "value": "2"}])
     assert result["review"]["count"] == 5 and any("5 comparisons to check" in line for line in result["behaviour"]), result
+    assert result["behaviourMayChange"] is True, result
 
     # In code not checked, a local hides a module: not this tool's to guess.
     hidden = {"main.rue": """const model = @import("model.rue");
@@ -3952,6 +3963,18 @@ test "main" { let p = P { a: 2 }; @assert(p.a == 2); }
     result, after = add(both, sites=[{"in": "test main", "value": "9"}])
     assert "P { a: 1, b: 0 }" in after and "P { a: 2, b: 9 }" in after, after
 
+    # A glob selects tests only when it is written as one; a `*` in a name is
+    # itself after a backslash.
+    several = """struct P { a: i32 }
+fn take() -> i32 { let p = P { a: 1 }; p.a }
+test "a*b" { let p = P { a: 2 }; @assert(p.a == 2); }
+test "axb" { let p = P { a: 3 }; @assert(p.a == 3); }
+fn main() -> i32 { take() }
+"""
+    for written, values in [("t*", "900"), ("test *", "099"), ("*", "999"), ("test a\\*b", "090"), ("test a*b", "099")]:
+        result, after = add(several, sites=[{"in": written, "value": "9"}])
+        assert re.findall(r"P { a: \d, b: (\d) }", after) == list(values), (written, after)
+
     # The layout comes back as it was, whatever ended the list.
     for source in ["struct P {\n    a: i32,\n    c: i32\n}\n\nfn main() -> i32 {\n    let p = P {\n        a: 1,\n        c: 2 // two\n    };\n    p.a\n}\n",
                    "struct P { fn n() -> i32 { 1 } }\n\nfn main() -> i32 { let p = P {}; P.n() }\n"]:
@@ -3969,11 +3992,23 @@ test "main" { let p = P { a: 2 }; @assert(p.a == 2); }
             result, after = add(lines.replace("\n", end), fieldType="V", default=default)
             assert want.replace("\n", end) in after, after
 
+    # In a file indented with tabs, so is the value's own depth.
+    tabbed = lines.replace("    ", "\t")
+    result, after = add(tabbed, fieldType="V", default="V {\n    x: 1,\n    y: (\n        zero()\n    ),\n}")
+    assert "\t\tb: V {\n\t\t\tx: 1,\n\t\t\ty: (\n\t\t\t\tzero()\n\t\t\t),\n\t\t},\n" in after, after
     # A name on a later line is looked for where it lands: not at `wrap`,
     # which is as far before `zero` as the two lines were indented.
     wrapped = lines.replace("fn main", "fn wrap(n: i32) -> i32 { n }\n\nfn main")
     result, after = add(wrapped, fieldType="V", default="V {\n    x: 1,\n    y: wrap(" + " " * 11 + "zero()),\n}")
     assert "zero())," in after, result
+    # Nor, with tabs, at `two`, as far after `one` as the lines lost.
+    wrapped = wrapped.replace("    ", "\t").replace("fn wrap", "fn one() -> i32 { 1 }\n\nfn two() -> i32 { 2 }\n\nfn wrap")
+    result, after = add(wrapped, fieldType="V", default="V {\n    x: 1,\n    y: one()+two(),\n}")
+    assert "\t\t\ty: one()+two(),\n" in after, result
+    # A type function that builds itself is told, not followed for ever.
+    endless = "fn Loop(comptime T: type) -> type { struct { n: i32, next: Loop(T) } }\nstruct P { a: i32 }\nfn take(c: i32) -> i32 { let p = P { a: 1 }; p.a }\nfn main() -> i32 { 0 }\n"
+    result, _ = add(endless, fieldType="Loop(i32)", default="c", sites=[{"in": "take", "value": "c"}], unverified="include", commit=False)
+    assert "cycle" in result["newDiagnostics"][0], result
     # A pattern's struct name binds nothing, its fields do (a preview, so in
     # a function nothing reaches).
     taken = "struct P { a: i32 }\nstruct V { x: i32, y: i32 }\nfn y() -> i32 { 4 }\nfn unused() -> i32 { let V { x, y } = V { x: 1, y: 2 }; let p = P { a: x + y }; p.a }\nfn main() -> i32 { let p = P { a: 1 }; p.a }\n"
@@ -4917,14 +4952,14 @@ def cli_tests():
             {"tool": "rename", "name": "lib.rue::three", "newName": "tres"},
         ]
         status, output, error = script("atomic", steps, "--commit")
-        assert status == 1 and output["failedStep"] == 2 and output["committed"] is False, output
+        assert status == 1 and output["failed"] == {"count": 1, "steps": [2]} and output["committed"] is False, output
         assert output["steps"][2]["refusal"]["refused"] == "not-found" and len(output["steps"]) == 3, output
         assert output["files"]["count"] == 0, output
         assert files("atomic") == before and modes("atomic") == before_modes, "a failed script must write nothing"
         # A step that breaks the program is refused with its diagnostics.
         status, output, error = script("atomic", [steps[0], {"tool": "edit", "ops": [
             {"op": "replace-body", "handle": "lib.rue::uno", "body": "{ true }"}]}], "--commit")
-        assert status == 1 and output["failedStep"] == 1 and output["newDiagnostics"], output
+        assert status == 1 and output["failed"]["steps"] == [1] and output["newDiagnostics"], output
         assert files("atomic") == before, "edits that break the program must not be written"
         # The commit keeps a read-only file read-only.
         status, output, error = script("atomic", steps[:2], "--commit")
@@ -5043,7 +5078,7 @@ def cli_tests():
         edit = {"tool": "rename", "name": "lib.rue::two", "newName": "deux"}
         status, output, error = script("many", [edit] + [read] * 54 + [{"tool": "references", "name": "nope"}, read])
         assert status == 1 and [step["step"] for step in output["steps"]] == list(range(50)) + [55], (status, error)
-        assert output["moreSteps"] == 5 and output["failedStep"] == 55, output
+        assert output["moreSteps"] == 5 and output["failed"]["steps"] == [55], output
 
         # A step cannot commit; compile and its output are not for scripts;
         # a script needs one root.
@@ -5053,6 +5088,17 @@ def cli_tests():
                              ({"tool": "check", "sourceManifest": "m.toml"}, "cannot pass `sourceManifest`")]:
             status, output, error = script("many", [step])
             assert status == 2 and needle in error, (step, error)
+        # What a step may change, the script may.
+        (base / "compare.rue").write_text("struct P { a: i32, b: i32 }\nfn main() -> i32 { let p = P { a: 1, b: 2 }; if p == (P { a: 1, b: 2 }) { p.a } else { 0 } }\n")
+        for step, expected in [({"tool": "remove-field", "field": "P.b"}, True), ({"tool": "rename", "name": "P.b", "newName": "c"}, False)]:
+            status, output, error = cli(["script", "-", "--root", "compare.rue"], cwd=directory, stdin=json.dumps(step))
+            assert status == 0 and output.get("behaviourMayChange", False) is expected, (output, error)
+
+        # The steps' own roots may spell one file in two ways, not name two.
+        for other, expected in [(str(base / "many/app/main.rue"), 0), ("many/app/../app/main.rue", 0), ("linked/app/main.rue", 2)]:
+            asked = [{"tool": "outline", "terse": True, "root": root} for root in ("many/app/main.rue", other)]
+            status, output, error = cli(["script", "-"], cwd=directory, stdin="".join(json.dumps(step) + "\n" for step in asked))
+            assert status == expected and ("same root" in error) is (expected == 2), (other, output, error)
         status, output, error = cli(["script", "-"], cwd=directory, stdin=json.dumps({"tool": "references", "name": "x"}))
         assert status == 2 and "root" in error, error
         for bad in ["{", "[]", json.dumps({"name": "x"}), json.dumps({"tool": "nope"}), "", "\ufeff"]:
@@ -5069,7 +5115,7 @@ def script_tests():
     """Many calls in one: the `script` tool, and what rue-tool shares with it."""
     with tempfile.TemporaryDirectory(prefix="rue-script-") as directory:
         base = pathlib.Path(directory)
-        wide = "pub struct Wide {\n" + "".join(f"    field_{index}: i32,\n" for index in range(1200)) + "}\n"
+        wide = "pub struct Wide {\n" + "".join(f"    field_{index}: i32,\n" for index in range(1100)) + "}\n"
         main = CLI_MAIN.replace("\n\nfn", "\nconst wide = @import(\"wide.rue\");\n\nfn")
 
         def program(name):
@@ -5100,7 +5146,7 @@ def script_tests():
         result, _ = handle_call(process, "script", {"root": root, "steps": steps})
         # Each step's result is the tool's own; one that fails stops nothing.
         assert [step["ok"] for step in result["steps"]] == [True, False, True, False, True, True], result
-        assert result["ok"] is False and result["failed"] == {"count": 2, "steps": [1, 3]}, result
+        assert result["ok"] is False and result["failed"] == {"count": 2, "steps": [1, 3]} and "message" not in result, result
         assert [(step["step"], step["tool"]) for step in result["steps"]] == [(index, step["tool"]) for index, step in enumerate(steps)], result
         for index in [0, 1, 2, 4, 5]:
             alone = {key: value for key, value in steps[index].items() if key != "tool"}
@@ -5113,43 +5159,65 @@ def script_tests():
         assert "truncated" not in json.dumps(result) and "more" not in result, result
         result, _ = handle_call(process, "script", {"root": root, "steps": [steps[0]], "commit": True})
         assert result["ok"] is True and "failed" not in result, result
-        # Only the first fifty are listed, and every failure is counted.
-        result, _ = handle_call(process, "script", {"root": root, "steps": [steps[0]] * 52 + [steps[1]]})
-        assert len(result["steps"]) == 50 and result["moreSteps"] == 3, result
-        assert result["ok"] is False and result["failed"] == {"count": 1, "steps": [52]}, result
+        assert result["committed"] is False and "nothing to commit" in result["message"], result
+        # The first fifty are listed, and the first failures past them; all
+        # are counted.
+        result, _ = handle_call(process, "script", {"root": root, "steps": [steps[0]] * 52 + [steps[1]] * 12})
+        assert [step["step"] for step in result["steps"]] == list(range(50)) + list(range(52, 62)) and result["moreSteps"] == 4, result
+        assert result["steps"][-1]["result"]["refused"] == "not-found", result
+        assert result["ok"] is False and result["failed"] == {"count": 12, "steps": list(range(52, 64))}, result
+        # The root may be spelled another way in a step.
+        result, _ = handle_call(process, "script", {"root": root, "steps": [dict(steps[0], root=str(base / root))]})
+        assert result["ok"] is True, result
 
-        # Together they keep to 24 KB: the longest are cut and say so, the
-        # short ones and the refusals stay whole.
+        # Together they keep to 24 KB and use nearly all of it: the longest
+        # are cut and say so, the short ones and the refusals stay whole.
+        def length(result):
+            return len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode())
+
+        def emptied(value):
+            """Whether a list or object in it is empty."""
+            if isinstance(value, dict):
+                return not value or any(map(emptied, value.values()))
+            return isinstance(value, list) and (not value or any(map(emptied, value)))
+
         everything = {"tool": "show", "handles": ["Wide"]}
         fields = {"tool": "outline", "kind": "field"}
         result, _ = handle_call(process, "script", {"root": root, "steps": [everything, steps[1], fields, steps[2]]})
-        assert 20000 < len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()) <= 24 * 1024, len(json.dumps(result))
+        assert 23000 < length(result) <= 24 * 1024, length(result)
         assert [bool(step.get("truncated")) for step in result["steps"]] == [True, False, True, False], result
-        assert "truncated" in result["more"] and result["steps"][1]["result"]["message"], result
+        assert "\u2026cut" in result["more"] and result["steps"][1]["result"]["message"], result
         shown = json.dumps(result["steps"][0]["result"])
-        assert "field_0: i32," in shown and "field_1199" not in shown, shown
+        assert "field_0: i32," in shown and "field_1099" not in shown, shown
         source = next(value for value in result["steps"][0]["result"]["declarations"][0].values() if isinstance(value, str) and "field_0" in value)
-        assert source.endswith(",\n") and wide.startswith(source), source[-80:]
-        cut = result["steps"][0]["truncated"]
-        assert cut["bytes"] > 20000 and any(place.endswith(" bytes") and " of " in place for place in cut["omitted"]), cut
-        assert any(" of 1200 items" in place for place in result["steps"][2]["truncated"]["omitted"]), result["steps"][2]["truncated"]
-        result, _ = handle_call(process, "script", {"root": root, "steps": [everything, steps[1]] * 25})
-        assert len(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode()) <= 24 * 1024, len(json.dumps(result))
-        assert all(step["result"]["refused"] == "not-found" and "truncated" not in step for step in result["steps"][1::2]), result
-        assert all(step["truncated"]["bytes"] > 20000 for step in result["steps"][0::2]), result
-
-        # Of a result in many parts, the first few places cut are named and
-        # the rest counted; what has no room at all is counted too.
+        kept, cut = source.split("\u2026cut: ")
+        assert kept.endswith(",\n") and wide.startswith(kept), (kept[:80], kept[-80:], wide[:80])
+        assert cut == f"{len(wide) - 1 - len(kept)} of {len(wide) - 1} bytes", (cut, len(kept), len(wide))
+        assert result["steps"][0]["truncated"]["bytes"] > 20000, result
+        rows = next(iter(result["steps"][2]["result"]["modules"].values()))
+        assert rows[-1] == f"\u2026cut: {1100 - len(rows) + 1} of 1100 items", rows[-2:]
+        # However little room a step has, what is cut never reads as empty.
+        for wanted in [everything, fields]:
+            result, _ = handle_call(process, "script", {"root": root, "steps": [wanted, steps[1]] * 25})
+            assert 20000 < length(result) <= 24 * 1024, length(result)
+            assert all(step["result"]["refused"] == "not-found" and "truncated" not in step for step in result["steps"][1::2]), result
+            for step in result["steps"][0::2]:
+                assert step["truncated"]["bytes"] > 20000 and not emptied(step["result"]) and "\u2026cut" in json.dumps(step["result"], ensure_ascii=False), step
         many = base / "parts/app"
-        write_program(directory, "parts", {"app/main.rue": "".join(f"const m{index} = @import(\"m{index}.rue\");\n" for index in range(8)) + "fn main() -> i32 { 0 }\n"})
-        for index in range(8):
-            (many / f"m{index}.rue").write_text("".join(f"pub const C{index}_{at}: i32 = {at};\n" for at in range(200)))
+        write_program(directory, "parts", {"app/main.rue": "".join(f"const m{index} = @import(\"m{index}.rue\");\n" for index in range(40)) + "fn main() -> i32 { 0 }\n"})
+        for index in range(40):
+            (many / f"m{index}.rue").write_text("".join(f"pub const C{index}_{at}{'_long' * 30 * (index % 2)}: i32 = {at};\n" for at in range(60)))
         consts = {"tool": "outline", "kind": "const"}
-        result, _ = handle_call(process, "script", {"root": "parts/app/main.rue", "steps": [consts, steps[4]]})
-        cut = result["steps"][0]["truncated"]
-        assert len(cut["omitted"]) == 3 and cut["moreOmitted"] >= 5 and "truncated" not in result["steps"][1], cut
-        result, _ = handle_call(process, "script", {"root": "parts/app/main.rue", "steps": [consts] * 50})
-        assert any(" fields" in place for place in result["steps"][0]["truncated"]["omitted"]), result["steps"][0]
+        whole = len(handle_call(process, "outline", {"root": "parts/app/main.rue", "kind": "const"})[0]["modules"])
+        for count in [1, 4, 20, 50]:
+            result, _ = handle_call(process, "script", {"root": "parts/app/main.rue", "steps": [consts] * count})
+            assert 20000 < length(result) <= 24 * 1024, (count, length(result))
+            for step in result["steps"]:
+                modules = step["result"]["modules"]
+                left_out = whole - sum(name != "\u2026cut" for name in modules)
+                assert left_out == 0 or modules.get("\u2026cut") == f"{left_out} of {whole} fields", (count, whole, list(modules))
+                assert not emptied(step["result"]) and all(isinstance(modules, str) or isinstance(rows, str) or "\u2026cut" in rows[-1] or len(rows) == 60 for rows in (modules.values() if isinstance(modules, dict) else [])), (count, step)
+        assert "\u2026cut" in json.dumps(result["steps"][0]["result"], ensure_ascii=False), result["steps"][0]
         # A tool's error reads like any other failure.
         result, _ = handle_call(process, "script", {"root": root, "steps": [{"tool": "spec"}]})
         assert result["ok"] is False and result["steps"][0]["ok"] is False and list(result["steps"][0]["result"]) == ["error"], result
@@ -5199,7 +5267,7 @@ def script_tests():
         # A step that fails ends it, with its whole refusal.
         breaking = {"tool": "edit", "ops": [{"op": "replace-body", "handle": "lib.rue::deux", "body": "{ true }"}]}
         result, _ = handle_call(process, "script", {"root": root, "steps": [rename, breaking, edits[1]], "commit": True})
-        assert result["ok"] is False and result["failedStep"] == 1 and len(result["steps"]) == 2, result
+        assert result["ok"] is False and result["failed"] == {"count": 1, "steps": [1]} and len(result["steps"]) == 2, result
         assert result["steps"][1]["result"]["detail"]["newDiagnostics"] and files("edits") == before, result
         # Bounded as well.
         result, _ = handle_call(process, "script", {"root": root, "steps": [rename, everything, fields]})
@@ -5248,29 +5316,71 @@ def script_tests():
             assert result["ok"] is True and len(result["steps"]) == len(wanted), result
         close(process)
 
+        # The server runs itself again for a script that edits.
+        root = program("rebuilt")
+        own = base / "own-rue-mcp"
+        shutil.copy(os.environ["RUE_MCP_BINARY"], own)
+        process = server({"RUE_MCP_BINARY": str(own)}, cwd=directory)
+        assert handle_call(process, "script", {"root": root, "steps": steps[:1]})[0]["ok"] is True
+        own.unlink()
+        send(process, tool_call("gone", "script", {"root": root, "steps": edits}))
+        refused = receive_id(process, "gone", timeout=60)["result"]
+        assert refused["isError"] is True and "restart the server" in refused["content"][0]["text"], refused
+        assert handle_call(process, "script", {"root": root, "steps": steps[:1]})[0]["ok"] is True
+        close(process)
+
+        def children(process):
+            listed = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+            return [int(line.split()[0]) for line in listed.splitlines() if int(line.split()[1]) == process.pid]
+
         # A cancelled script ends, writes nothing and leaves no copy.
-        for ending in ["cancel", "close"]:
+        # One that does not react, here stopped, is killed.
+        for ending in ["cancel", "close", "timeout", "stopped", "stopped-close", "terminate"]:
             root = program(ending)
             before = files(ending)
             marker = base / (ending + "-started")
             slow = base / (ending + ".sh")
-            slow.write_text(f"#!/bin/sh\ntouch {marker}\nsleep 4\nexec \"$REAL_RUE_BINARY\" \"$@\"\n")
+            slow.write_text(f"#!/bin/sh\ntouch {marker}\nsleep 12\nexec \"$REAL_RUE_BINARY\" \"$@\"\n")
             slow.chmod(0o755)
-            process = server({"TMPDIR": str(scratch), "RUE_BINARY": str(slow), "REAL_RUE_BINARY": os.environ["RUE_BINARY"]}, cwd=directory)
+            limit = {"timeout": "4"}.get(ending, "900")
+            process = server({"TMPDIR": str(scratch), "RUE_BINARY": str(slow), "REAL_RUE_BINARY": os.environ["RUE_BINARY"], "RUE_SCRIPT_TIMEOUT": limit}, cwd=directory)
             send(process, tool_call("slow", "script", {"root": root, "steps": [rename, {"tool": "check"}], "commit": True}))
             deadline = time.time() + 60
             while not marker.exists() and time.time() < deadline:
+                if limit == "4" and select.select([process.stdout], [], [], 0)[0]:
+                    break
                 time.sleep(0.02)
-            assert marker.exists(), "the check step never started"
+            [private] = scratch.iterdir() if ending != "timeout" else [scratch]
+            assert ending == "timeout" or (marker.exists() and stat.S_IMODE(private.stat().st_mode) == 0o700), (ending, oct(private.stat().st_mode))
             started = time.monotonic()
-            if ending == "cancel":
+            if ending.startswith("stopped"):
+                for child in children(process):
+                    os.kill(child, signal.SIGSTOP)
+            if ending == "timeout":
+                refused = receive_id(process, "slow", timeout=60)["result"]
+                assert refused["isError"] is True and "ran for 4 seconds" in refused["content"][0]["text"], refused
+            elif ending in ("cancel", "stopped"):
                 send(process, {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow"}})
                 # The next response is the next request's.
                 send(process, request("after", "tools/list"))
                 assert receive_id(process, "after")["result"]["tools"]
-            close(process)
-            assert time.monotonic() - started < 3, "the script must not run on"
-            assert files(ending) == before and list(scratch.iterdir()) == [], (files(ending), list(scratch.iterdir()))
+            if ending == "terminate":
+                scripts = children(process)
+                process.terminate()
+                assert process.wait(timeout=10) == -signal.SIGTERM
+                # The script ends with the server.
+                while scripts and time.monotonic() - started < 6:
+                    running = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, scripts))], capture_output=True, text=True).stdout
+                    scripts = [line for line in running.splitlines() if "Z" not in line.split()[1]] and scripts
+                    time.sleep(0.05)
+                assert not scripts, scripts
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+            else:
+                close(process)
+            # One that reacts ends when asked, before it would be killed.
+            assert time.monotonic() - started < (2.9 if ending == "cancel" else 8), (ending, "the script must not run on")
+            assert files(ending) == before and list(scratch.iterdir()) == [], (ending, files(ending), list(scratch.iterdir()))
 
 
 def main():
