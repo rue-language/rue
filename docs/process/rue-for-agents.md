@@ -114,6 +114,6 @@ test "larger picks the bigger value" {
 - **Integer kind constants to an enum:** `introduce-enum`.
 - **A primitive to its own type:** `introduce-newtype`.
 - **Errors:** read the dry run's `newDiagnostics`, not compile and fix.
-- **Scripts:** `rue-tool <tool> --flag v` runs one tool; `rue-tool script
-  s.jsonl --root main.rue --commit` runs `{"tool": ...}` lines, all or
-  none.
+- **Many reads or edits:** one `script`.
+- **In a shell:** `rue-tool <tool> --flag v`; `rue-tool script s.jsonl
+  --root main.rue` (`{"tool": ...}` lines).

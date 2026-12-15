@@ -6,6 +6,7 @@
 //! queries execute `rue-spec --machine-index`; and explanations project the
 //! compiler-owned `rue-error` records directly.
 
+mod batch;
 mod cli;
 mod commit;
 mod edits;
@@ -787,7 +788,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Many similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Find declarations with outline (by name or kind) and show, not file reads. Change them with edit, op patch if small. Use a dry run's newDiagnostics, not compile-and-fix. Use find or references, not scripted search; batch with rue-tool script. help {tool}: full docs.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Find declarations with outline (by name or kind) and show, not file reads. Change them with edit, op patch if small. Use a dry run's newDiagnostics, not compile-and-fix. Use find or references, not scripted search. Batch reads or edits in one `script`. help {tool}: full docs.";
 
 fn discover_result() -> Value {
     json!({
@@ -877,6 +878,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "introduce-newtype",
         "Wrap a primitive in a named type from seed slots; checked dry run unless commit.",
+    ),
+    (
+        "script",
+        "Run many tool calls, reads or edits, as one; edits are all or nothing, a dry run unless commit.",
     ),
     ("error-metadata", "All error codes (large)."),
     (
@@ -1239,6 +1244,16 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "seeds"],
             "additionalProperties": false
         })),
+        tool("script", "Run many tool calls on one program in one call: several outline filters, shows, references and finds together, or reads and edits in order. Example: {root, steps: [{tool: \"outline\", name: \"Route\"}, {tool: \"references\", name: \"Scenario.demands\"}]}. Each step's own result comes back under steps. If no step edits, a failed step does not stop the others. With an editing step the script is all or nothing: steps run in order on a private copy, each sees the edits before it, a failed step ends the script, and the files are written once, only with commit: true. Results over 24 KB together are cut, longest first; a cut step has `truncated`. Not for compile.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file, for every step."},
+                "steps": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"tool": {"type": "string"}}, "required": ["tool"]}, "description": "Each {tool, ...that tool's arguments}, without root or commit."},
+                "commit": {"type": "boolean"}
+            },
+            "required": ["root", "steps"],
+            "additionalProperties": false
+        })),
         tool("error-metadata", "Return the compiler-owned public error-code inventory.", json!({"type": "object", "properties": {}, "additionalProperties": false})),
         tool("spec", "Look up Rue specification rules and error codes. With no arguments returns a short index of sections and error codes; filter by section, specId, errorCode or query (words in a title) for detail; filters intersect.", json!({
             "type": "object",
@@ -1331,13 +1346,14 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "introduce-newtype"
             | "rue"
             | "edit"
+            | "script"
     );
     json!({
         "name": name,
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1497,6 +1513,7 @@ fn dispatch_tool(
         "outline" => program_tool(&id, name, arguments, semantic::outline_tool),
         "show" => program_tool(&id, name, arguments, semantic::show_tool),
         "edit" => program_tool(&id, name, arguments, semantic::edit_tool),
+        "script" => batch::script_tool(&id, &arguments, control, shutting_down),
         "error-metadata" => error_metadata_tool(&id, arguments),
         "spec" => spec_index_tool(&id, arguments, control, shutting_down),
         _ => rpc_error(id, INVALID_PARAMS, format!("unknown tool: {name}")),
@@ -2784,6 +2801,7 @@ mod tests {
                 "rewrite",
                 "introduce-enum",
                 "introduce-newtype",
+                "script",
                 "error-metadata",
                 "spec",
                 "primer",
@@ -2794,7 +2812,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 8_400,
+            listed.len() <= 8_760,
             "tools/list is {} bytes",
             listed.len()
         );
