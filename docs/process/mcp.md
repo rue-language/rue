@@ -273,7 +273,10 @@ behaves like `rue-tool <mode> ...`.
   The output is the compact JSON the MCP tool returns. The exit status is
   0 when the tool ran, 1 when it refused (the refusal is still on stdout)
   and 2 for a usage error or an invalid argument, with the message on
-  stderr, the same message an MCP client gets.
+  stderr, the same message an MCP client gets. A reader that closes the
+  pipe early (`| head -1`) changes none of these; a result that cannot be
+  written for another reason, such as a full disk, is status 3, and the
+  message on stderr gives the status the tool itself had.
 - `rue-tool script [FILE|-] [--root R] [--commit]` runs a JSON Lines
   script, one `{"tool": ..., ...arguments}` per line (blank lines, `#`
   lines and a leading byte-order mark are skipped), in one process. Every
@@ -298,29 +301,8 @@ behaves like `rue-tool <mode> ...`.
   panic can leave it in the temporary directory.
 
   With `--commit`, after every step succeeds, the files the script changed
-  are written once, under an exclusive advisory lock (`flock`) on the
-  directory of the program's root. Single calls with `commit` and the MCP
-  server take the same lock, so two commits to programs rooted in one
-  directory cannot interleave; a commit that cannot have the lock within
-  ten seconds is refused as `locked`. The lock does not bind editors or
-  other programs, nor a program rooted in a different directory that
-  shares files. Under the lock the commit is refused as `stale`, writing
-  nothing, if any source differs on disk from what the script copied. That
-  covers every source of the program, changed by the script or not, so of
-  two overlapping scripts on one program the later commit is usually
-  refused even when they edit different files; run it again. Otherwise
-  each new file is prepared beside its target as `.rue-tool-<pid>-...`,
-  with the target's mode and, where the process may set them, owner and
-  group, and then all are renamed into place. Files the script did not
+  are written once, as "Commits" below describes. Files the script did not
   change are never written.
-
-  Each file is replaced whole, but the set is not atomic. A signal while
-  the files are prepared removes them and writes nothing (`interrupted`);
-  once the renames have begun they finish first. SIGKILL or a power loss
-  at that point can leave some files replaced and others not, and prepared
-  `.rue-tool-<pid>-...` files beside the sources. They have no `.rue`
-  extension, so nothing reads them as sources, and the next commit that
-  writes in the same directory removes those whose process is gone.
 
   A script runs every tool except `compile`, which writes a binary outside
   the program, and refuses the arguments `sourceManifest` and `output`.
@@ -365,6 +347,42 @@ The script form is the faster one for many edits (one retained
 analysis, one process; three renames on examples/caldera take 21 s as a
 script against 28 s as three calls) and the only one that writes nothing
 when a later edit fails.
+
+### Commits
+
+Scripts, single calls with `commit` and the MCP server write the real tree
+the same way. An edit is checked against the program as it was read, so a
+commit first verifies that this is still the program on disk:
+
+1. It takes an exclusive advisory lock (`flock`) on the directory of the
+   program's root. A commit that cannot have the lock within ten seconds is
+   refused as `locked`.
+2. It prepares every new file beside its target, as
+   `.rue-tool-<pid>-<six letters or digits>.rue-tool-tmp`, with the target's
+   mode and, where the process may set them, owner and group.
+3. It compares every source of the program, edited or only read, with what
+   was analysed (for a script, what it copied). If any differs or is gone,
+   the commit is refused as `stale`, naming the files, and nothing is
+   written. So of two overlapping commits to one program the later is
+   refused even when they edit different files; run it again. The standard
+   library is not compared.
+4. It renames the prepared files into place, doing nothing else in between.
+
+Two commits to programs rooted in one directory therefore never interleave.
+The lock does not bind editors or other programs, nor a commit to a program
+rooted in a different directory that shares files: a save by one of those is
+noticed up to step 3, but one that lands while step 4 is renaming can be
+overwritten.
+
+Each file is replaced whole, but the set is not atomic. SIGINT, SIGTERM or
+SIGHUP before step 4 removes the prepared files and writes nothing
+(`interrupted`); once the renames have begun, they finish first. Either way
+the result is still printed, or sent to the MCP client, and the process then
+ends by the signal. SIGKILL or a power loss can leave some files replaced and
+others not, and prepared files beside the sources. Those have no `.rue`
+extension, so nothing reads them as sources, and the next commit that writes
+in the same directory removes the ones that have exactly the name in step 2,
+whose process no longer runs and that are over a minute old.
 
 ## Program-aware tools
 
@@ -547,8 +565,8 @@ are in `detail.unchecked`). A `baseline-errors` refusal names the unreached
 handles too, so unreached code is never committed without `allowUnreached`.
 Declarations in files outside the root's directory are never edited
 (`outside-project`, and a name prefers the program's own declarations over
-them); the standard library is `standard-library`. A file that changed since
-the analysis is `stale`, and declarations the locator cannot place are
+them); the standard library is `standard-library`. A source that
+changed since the analysis is `stale`, and declarations the locator cannot place are
 `no-declaration-site`. A type whose only change is inside its methods has no
 row of its own in `changes`. Inserted text keeps the file's line ending and tab
 indentation, and a snippet ending in a `//` comment is put on its own line.

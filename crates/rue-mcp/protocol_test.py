@@ -8,6 +8,7 @@ import os
 import pathlib
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -3193,6 +3194,19 @@ CLI_MAIN = """const lib = @import("lib.rue");
 
 fn main() -> i32 { lib.one() + lib.two() + lib.three() }
 """
+COMMIT_MAIN = """const lib = @import("lib.rue");
+const other = @import("other.rue");
+
+fn main() -> i32 { lib.one() + lib.two() + other.three() }
+"""
+COMMIT_LIB = """const other = @import("other.rue");
+
+pub fn one() -> i32 { other.four() - 3 }
+pub fn two() -> i32 { 2 }
+"""
+COMMIT_OTHER = """pub fn three() -> i32 { 3 }
+pub fn four() -> i32 { 4 }
+"""
 CLI_LIB = """pub fn one() -> i32 { 1 }
 pub fn two() -> i32 { 2 }
 pub fn three() -> i32 { 3 }
@@ -3209,6 +3223,267 @@ def cli(arguments, cwd=None, stdin=None, extra_env=None):
     except ValueError:
         output = done.stdout
     return done.returncode, output, done.stderr
+
+
+class Committer:
+    """One committing edit as a script, a single call or an MCP request:
+    started first, given its input by `feed`, read by `result`."""
+
+    def __init__(self, kind, root, cwd, **options):
+        self.kind, self.root = kind, root
+        arguments = {"script": ["script", "-", "--root", root, "--commit"],
+                     "call": None, "mcp": []}[kind]
+        self.arguments, self.options = arguments, dict(options, cwd=cwd)
+        self.process = None if arguments is None else self.start(arguments)
+
+    def start(self, arguments):
+        return subprocess.Popen([os.environ["RUE_MCP_BINARY"]] + arguments, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **self.options)
+
+    def write(self, tool, arguments):
+        """Hand over the edit, all but the newline or end that starts it."""
+        self.process = self.process or self.start([tool, "--json", "-"])
+        if self.kind == "script":
+            text = json.dumps(dict(arguments, tool=tool))
+        else:
+            arguments = dict(arguments, root=self.root, commit=True)
+            text = json.dumps(arguments if self.kind == "call" else tool_call("commit", tool, arguments))
+        self.process.stdin.write(text)
+        self.process.stdin.flush()
+
+    def go(self):
+        self.process.stdin.write("\n")
+        self.process.stdin.flush()
+        if self.kind != "mcp":
+            self.process.stdin.close()
+
+    def wait_for_lock(self):
+        """Return once the edit is analysed and checked and waits to commit."""
+        line = self.process.stderr.readline()
+        assert "waiting for another commit" in line, (self.kind, line)
+
+    def result(self):
+        """(committed, the refusal or None), leaving the process ended."""
+        if self.kind == "mcp":
+            output = assert_tool_views(receive_id(self.process, "commit", timeout=60))
+        else:
+            output = json.loads(self.process.stdout.read())
+        refusal = output.get("commit") if self.kind == "script" else output if "refused" in output else None
+        return output.get("committed", False), refusal
+
+    def end(self):
+        """The exit status, every pipe closed."""
+        if not self.process.stdin.closed:
+            self.process.stdin.close()
+        status = self.process.wait(timeout=60)
+        self.process.stdout.close()
+        self.process.stderr.close()
+        return status
+
+
+class CommitLock:
+    """Holds the commit lock of a directory, as another commit would."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def __enter__(self):
+        self.held = os.open(self.directory, os.O_RDONLY)
+        fcntl.flock(self.held, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        if self.held is not None:
+            os.close(self.held)
+            self.held = None
+
+    release = __exit__
+
+
+def commit_tests():
+    """Every commit, a script's, a single call's and the MCP server's,
+    verifies the whole program it analysed and handles signals alike."""
+    with tempfile.TemporaryDirectory(prefix="rue-commit-") as directory:
+        base = pathlib.Path(directory)
+        renames = [("rename", {"name": "lib.rue::one", "newName": "uno"}),
+                   ("rename", {"name": "lib.rue::two", "newName": "dos"})]
+        # The second edit only reads what the first changes: it makes lib.rue
+        # call a function of other.rue that the first renames. They write no
+        # common file, so only a check of every source notices.
+        dependent = [("rename", {"name": "other.rue::three", "newName": "tres"}),
+                     ("edit", {"ops": [{"op": "replace-body", "handle": "lib.rue::two", "body": "{ other.three() }"}]})]
+
+        def program(name):
+            write_program(directory, name, {"app/main.rue": COMMIT_MAIN, "app/lib.rue": COMMIT_LIB,
+                                            "app/other.rue": COMMIT_OTHER})
+            return name + "/app/main.rue"
+
+        def files(name):
+            return {path.name: path.read_bytes() for path in (base / name / "app").iterdir()}
+
+        def compiles(root):
+            status, output, error = cli(["check", "--root", root], cwd=directory)
+            return status == 0 and output.get("success", output.get("ok")) is True, output, error
+
+        pairings = [("script", "call"), ("call", "call"), ("mcp", "call"), ("call", "script"), ("call", "mcp")]
+        # Both edits are analysed and checked before either commits: the test
+        # holds the lock until both wait for it. Whichever commits first, the
+        # other is refused as stale and writes nothing.
+        for index, kinds in enumerate(pairings):
+            name = f"dependent{index}"
+            root = program(name)
+            with CommitLock(base / name / "app") as lock:
+                committers = [Committer(kind, root, directory) for kind in kinds]
+                for committer, edit in zip(committers, dependent):
+                    committer.write(*edit)
+                    committer.go()
+                for committer in committers:
+                    committer.wait_for_lock()
+                lock.release()
+                results = [committer.result() for committer in committers]
+                for committer in committers:
+                    committer.end()
+            assert sorted(committed for committed, _ in results) == [False, True], (kinds, results)
+            refusal = next(refusal for committed, refusal in results if not committed)
+            assert refusal["refused"] == "stale", (kinds, refusal)
+            now = files(name)
+            assert (b"tres" in now["other.rue"]) == results[0][0] and (b"other.three()" in now["lib.rue"]) == results[1][0], (kinds, now)
+            ok, output, error = compiles(root)
+            assert ok, (kinds, output, error, now)
+
+        # The same for an unedited source that only an editor touched, or that
+        # is gone, named in the refusal.
+        for kind in ["script", "call", "mcp"]:
+            for change in ["saved", "deleted"]:
+                name = f"unedited-{kind}-{change}"
+                root = program(name)
+                other = base / name / "app/other.rue"
+                with CommitLock(base / name / "app") as lock:
+                    committer = Committer(kind, root, directory)
+                    committer.write(*renames[0])
+                    committer.go()
+                    committer.wait_for_lock()
+                    if change == "saved":
+                        other.write_text(COMMIT_OTHER + "// saved\n")
+                    else:
+                        other.unlink()
+                    before = files(name)
+                    lock.release()
+                    committed, refusal = committer.result()
+                    committer.end()
+                assert not committed and refusal["refused"] == "stale", (kind, change, refusal)
+                assert refusal["detail"] == {"count": 1, "files": [f"{name}/app/other.rue"]}, (kind, change, refusal)
+                assert files(name) == before, (kind, change)
+
+        # A source the edit only reads is compared byte for byte, however it
+        # is written.
+        root = program("crlf")
+        (base / "crlf/app/other.rue").write_bytes(COMMIT_OTHER.replace("\n", "\r\n").encode())
+        status, output, error = cli(["rename", "--root", root, "--name", "lib.rue::one", "--new-name", "uno", "--commit"], cwd=directory)
+        assert status == 0 and output["committed"] is True, (output, error)
+
+        # A signal while a commit waits: the edit is reported as interrupted,
+        # nothing is written or left behind, and the process, the server
+        # included, ends by that signal. A second signal changes nothing.
+        for kind in ["script", "call", "mcp"]:
+            for signals in [[signal.SIGTERM], [signal.SIGINT, signal.SIGTERM, signal.SIGINT]]:
+                name = f"signal-{kind}-{len(signals)}"
+                root = program(name)
+                before = files(name)
+                with CommitLock(base / name / "app"):
+                    committer = Committer(kind, root, directory)
+                    committer.write(*renames[0])
+                    committer.go()
+                    committer.wait_for_lock()
+                    for number in signals:
+                        committer.process.send_signal(number)
+                    committed, refusal = committer.result()
+                    committer.process.wait(timeout=60)
+                    status = committer.end()
+                assert not committed and refusal["refused"] == "interrupted", (kind, refusal)
+                assert -status in signals, (kind, status)
+                assert files(name) == before, (kind, files(name).keys())
+        # An idle server ends at once, and a signal ignored from the start
+        # (`nohup`) stays ignored.
+        process = server()
+        send(process, request("idle", "tools/list"))
+        receive_id(process, "idle")
+        process.terminate()
+        assert process.wait(timeout=10) == -signal.SIGTERM
+        for pipe in [process.stdin, process.stdout, process.stderr]:
+            pipe.close()
+        root = program("nohup")
+        with CommitLock(base / "nohup/app") as lock:
+            committer = Committer("call", root, directory, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+            committer.write(*renames[0])
+            committer.go()
+            committer.wait_for_lock()
+            committer.process.send_signal(signal.SIGHUP)
+            time.sleep(0.2)
+            lock.release()
+            assert committer.result() == (True, None)
+            assert committer.end() == 0
+
+        # A reader that has gone away: the commit stands and the exit status
+        # says so, with no panic. A full disk is another status.
+        for kind, arguments in [("call", ["rename", "--json", json.dumps(renames[0][1])]), ("script", ["script", "-"])]:
+            for target in ["closed", "/dev/full"]:
+                if target != "closed" and not os.path.exists(target):
+                    continue
+                name = f"unread-{kind}-{target.strip('/').replace('/', '-')}"
+                root = program(name)
+                if target == "closed":
+                    read_end, write_end = os.pipe()
+                    os.close(read_end)
+                else:
+                    write_end = os.open(target, os.O_WRONLY)
+                done = subprocess.run([os.environ["RUE_MCP_BINARY"], *arguments, "--root", root, "--commit"], cwd=directory,
+                                      input=json.dumps(dict(renames[0][1], tool="rename")), stdout=write_end,
+                                      stderr=subprocess.PIPE, text=True, timeout=120)
+                os.close(write_end)
+                assert "panicked" not in done.stderr, done.stderr
+                assert done.returncode == (0 if target == "closed" else 3), (name, done)
+                assert b"fn uno" in files(name)["lib.rue"], name
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        done = subprocess.run([os.environ["RUE_MCP_BINARY"], "no-such-tool"], stdout=write_end, stderr=write_end, timeout=60)
+        os.close(write_end)
+        assert done.returncode == 2, done.returncode
+
+        # Concurrent commits never both win while one's edits are lost, nor
+        # leave a program that neither checked: every process is started
+        # first and then given its input together, so that they race. Without
+        # the lock, pairs of renames started this way lost an update 377 to
+        # 400 times in 400 on macOS, where syncing the new files is slow;
+        # looser starts on Linux lost 15 in 300. Even at that 5%, all 120 such
+        # pairs pass with probability 0.95 ** 120, about 0.2%.
+        races = ([("renames", pair) for pair in [("script", "script"), ("script", "call")]] * RACE_PAIRS
+                 + [("dependent", pair) for pair in pairings[:3]] * (RACE_PAIRS // 3))
+        for index, (shape, kinds) in enumerate(races):
+            name = f"race{index}"
+            root = program(name)
+            edits = renames if shape == "renames" else dependent
+            committers = [Committer(kind, root, directory) for kind in kinds]
+            for committer, edit in zip(committers, edits):
+                committer.write(*edit)
+            for committer in committers:
+                committer.go()
+            results = [committer.result() for committer in committers]
+            for committer in committers:
+                committer.end()
+            committed = [won for won, _ in results]
+            assert any(committed), (index, kinds, results)
+            now = {name: text.decode() for name, text in files(name).items()}
+            assert sorted(now) == ["lib.rue", "main.rue", "other.rue"], (index, kinds, sorted(now))
+            if shape == "renames":
+                for won, (_, rename) in zip(committed, edits):
+                    old, new = rename["name"].split("::")[1], rename["newName"]
+                    assert (f"fn {new}" in now["lib.rue"]) == won and (f"lib.{new}()" in now["main.rue"]) == won, (index, results, now)
+                    assert (f"fn {old}" in now["lib.rue"]) != won and (f"lib.{old}()" in now["main.rue"]) != won, (index, results, now)
+            else:
+                assert ("fn tres" in now["other.rue"]) == committed[0] == ("other.tres()" in now["main.rue"]), (index, results, now)
+                assert ("other.three()" in now["lib.rue"]) == committed[1], (index, results, now)
+                assert committed != [True, True], (index, kinds, results, now)
 
 
 def cli_tests():
@@ -3509,46 +3784,6 @@ def cli_tests():
         assert sorted(path.name for path in app.iterdir()) == ["lib.rue", "main.rue"], list(app.iterdir())
         assert list(scratch.iterdir()) == [], list(scratch.iterdir())
 
-        # Concurrent commits never both win while one's edits are lost: the
-        # commit lock makes the later one see the earlier one's files and
-        # refuse as stale. Both processes are started first and then given
-        # their input together, so that they race. Without the lock, pairs
-        # started this way lost an update 377 to 400 times in 400 on macOS,
-        # where syncing the new files is slow; looser starts on Linux lost
-        # 15 in 300. Even at that 5%, all 120 pairs pass with probability
-        # 0.95 ** 120, about 0.2%.
-        renames = [{"name": "lib.rue::one", "newName": "uno"}, {"name": "lib.rue::two", "newName": "dos"}]
-        for index in range(RACE_PAIRS * 2):
-            name = f"race{index}"
-            program(name)
-            path = f"{name}/app/main.rue"
-            # Half the pairs are two scripts, half a script and a single call.
-            kinds = ["script", "script" if index % 2 else "call"]
-            racers = [subprocess.Popen([binary] + (["script", "-", "--root", path, "--commit"] if kind == "script"
-                                                   else ["rename", "--root", path, "--commit", "--json", "-"]),
-                                       cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.DEVNULL, text=True) for kind in kinds]
-            for racer, kind, rename in zip(racers, kinds, renames):
-                racer.stdin.write(json.dumps(dict(rename, tool="rename") if kind == "script" else rename) + "\n")
-            for racer in racers:
-                racer.stdin.close()
-            results = []
-            for racer in racers:
-                results.append(json.loads(racer.stdout.read()))
-                racer.stdout.close()
-                racer.wait(timeout=120)
-            committed = [result.get("committed", False) for result in results]
-            assert any(committed), results
-            # The loser is refused, at its commit or, when it read the tree
-            # between the winner's renames, before it.
-            for result, won in zip(results, committed):
-                assert won or "refused" in result or "commit" in result or result["failedStep"] is not None, result
-            lib, main = (files(name)[file].decode() for file in ["lib.rue", "main.rue"])
-            for won, rename in zip(committed, renames):
-                old, new = rename["name"].split("::")[1], rename["newName"]
-                assert (f"fn {new}" in lib) == won and (f"lib.{new}()" in main) == won, (index, results, lib, main)
-                assert (f"fn {old}" in lib) != won and (f"lib.{old}()" in main) != won, (index, results, lib, main)
-
         # Output stays bounded however many steps run.
         program("many")
         status, output, error = script("many", [{"tool": "references", "name": "lib.rue::one"}] * 55)
@@ -3577,6 +3812,7 @@ def main():
     cancellation_and_cleanup_tests()
     output_limit_test()
     cli_tests()
+    commit_tests()
 
 
 if __name__ == "__main__":
