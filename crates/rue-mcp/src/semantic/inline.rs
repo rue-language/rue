@@ -80,7 +80,7 @@ struct Callee<'a> {
 
 /// How much an expression holds together beside an operator.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
+pub(super) enum Shape {
     Atom,
     /// A literal, which cannot stand before a `.`.
     Literal,
@@ -105,7 +105,7 @@ fn has_operator(node: SyntaxNode<'_>, operators: &[&str]) -> bool {
         && direct_tokens(node).any(|token| operators.contains(&token.text()))
 }
 
-fn shape(node: SyntaxNode<'_>) -> Shape {
+pub(super) fn shape(node: SyntaxNode<'_>) -> Shape {
     match node.kind() {
         SyntaxKind::Path
         | SyntaxKind::Call
@@ -171,6 +171,29 @@ fn needs_parens(node: SyntaxNode<'_>, shape: Shape) -> bool {
         SyntaxKind::Binary | SyntaxKind::Unary => !matches!(shape, Shape::Literal | Shape::Struct),
         _ => true,
     }
+}
+
+/// Whether the expression `text`, of `shape`, would end early where a
+/// statement starts: `{ .. } + 1` is a block and then `+ 1`.
+pub(super) fn ends_early(text: &str, shape: Shape) -> bool {
+    let word = text
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("");
+    shape != Shape::Block
+        && (text.starts_with('{')
+            || matches!(word, "if" | "match" | "while" | "for" | "loop" | "checked"))
+}
+
+/// Whether `node` is what a statement, or the value of a block, starts with.
+fn starts_statement(node: SyntaxNode<'_>) -> bool {
+    let start = node.text_range().start;
+    std::iter::successors(Some(node), |node| node.parent())
+        .take_while(|node| node.text_range().start == start)
+        .any(|node| {
+            let parent = node.parent().map(|parent| parent.kind());
+            parent == Some(SyntaxKind::Block)
+        })
 }
 
 fn parenthesised(node: SyntaxNode<'_>, text: &str, shape: Shape) -> String {
@@ -297,6 +320,20 @@ impl<'a> Callee<'a> {
         written: &str,
     ) -> Result<(Self, &'a ResolvedDeclaration), Refusal> {
         let analysis = items.analysis;
+        let (module, name) = match written.rsplit_once(".rue::") {
+            Some((module, name)) => (Some(format!("{module}.rue")), name),
+            None => (None, written),
+        };
+        if let Some((owner, method)) = name.rsplit_once('.')
+            && super::extract::built_method(analysis, module.as_deref(), owner, method)?.is_some()
+        {
+            return Err(Refusal::new(
+                "not-supported",
+                format!(
+                    "`{owner}` is a function that returns a type, and the compiler does not say which calls reach `{method}` of the types it builds"
+                ),
+            ));
+        }
         let found = functions_named(analysis, items, written)?;
         let [declaration] = found.as_slice() else {
             return Err(Refusal::new(
@@ -523,7 +560,7 @@ impl<'a> Callee<'a> {
 }
 
 /// Types whose values are copied.
-const PLAIN: &[&str] = &[
+pub(super) const PLAIN: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool",
     "()",
 ];
@@ -750,6 +787,36 @@ impl<'a> Inlining<'a, '_> {
                     }
                     true
                 }
+                // What an accessor lends has no name to give it.
+                Mode::Borrow if !parameter.copy && self.lends(node).is_some() => {
+                    let (receiver, list) = (child_nodes(node).next(), child_nodes(node).last());
+                    let steady = |node: SyntaxNode<'a>| {
+                        constant(node)
+                            || named(node)
+                                && root_of(node).is_some_and(|root| !changed.contains(root.text()))
+                    };
+                    let again = self.lends(node) == Some(true)
+                        && receiver.is_some_and(steady)
+                        && list.is_some_and(|list| child_nodes(list).all(steady))
+                        && !others.iter().any(|one| *one != index && mentioned(one));
+                    if !again {
+                        return Err(self.refuse(
+                            "not-supported",
+                            call,
+                            format!("`{}` is lent by an accessor for this call only, so it cannot be kept in a variable, and evaluating it again for each use may not give the same", first_line(code(node))),
+                        ));
+                    }
+                    let first = parameter
+                        .uses
+                        .iter()
+                        .find(|used| body.text_range().start < used.start());
+                    if !first.is_some_and(|used| {
+                        always_runs(used.token.parent(), &[body]) && first_thing(body, used.start())
+                    }) {
+                        self.notes.insert(format!("MAY CHANGE: `{}` is looked up where the body uses it, so an index out of bounds traps there, no longer before the body runs", first_line(code(node))));
+                    }
+                    true
+                }
                 // Its address is that of a copy.
                 _ if parameter.addressed => false,
                 _ if constant(node) && as_place() => false,
@@ -806,6 +873,41 @@ impl<'a> Inlining<'a, '_> {
             }
         }
         Ok(arguments)
+    }
+
+    /// Whether `node` calls an accessor (`-> borrow T`), as far as its name
+    /// says, and whether only std's, which does nothing else, has that name.
+    fn lends(&self, node: SyntaxNode<'a>) -> Option<bool> {
+        if !matches!(node.kind(), SyntaxKind::Call | SyntaxKind::MethodCall) {
+            return None;
+        }
+        let list = child_nodes(node)
+            .last()
+            .filter(|list| list.kind() == SyntaxKind::ArgList)?;
+        let until = list.text_range().start;
+        let name = node
+            .tokens()
+            .take_while(|token| token.text_range().start < until)
+            .filter(is_ident)
+            .last()?;
+        let mut std_only = None;
+        for info in &self.items.analysis.files {
+            let Some(tree) = info.tree() else { continue };
+            for (one, two) in tree.root().tokens().zip(tree.root().tokens().skip(1)) {
+                if one.kind() != TokenKind::Fn || two.text() != name.text() {
+                    continue;
+                }
+                let accessor = written_type(two.parent()).is_some_and(|ty| {
+                    previous_token(tree, ty.first_token()).is_some_and(|token| {
+                        matches!(token.kind(), TokenKind::Borrow | TokenKind::Inout)
+                    })
+                });
+                if accessor {
+                    std_only = Some(std_only.unwrap_or(true) && info.is_std);
+                }
+            }
+        }
+        std_only
     }
 
     /// A name like `name` that nothing around the call or in the body has.
@@ -1354,7 +1456,10 @@ impl<'a> Inlining<'a, '_> {
                 (range.start, range.end)
             };
             let value_range = value.text_range();
-            let parens = needs_parens(call.node, given_shape);
+            let mut given = Moved::default();
+            given.add(source, (value_range.start, value_range.end), "", &changes);
+            let parens = needs_parens(call.node, given_shape)
+                || ends_early(&given.text, given_shape) && starts_statement(call.node);
             if parens {
                 out.text.push('(');
             }
@@ -1542,7 +1647,7 @@ pub(crate) fn inline_function_tool(arguments: &Map<String, Value>) -> ToolResult
     let written = string_arg(arguments, "name")?;
     let policy = policy_argument(arguments)?;
     let selectors = selectors(arguments)?;
-    let keep = arguments.get("keep") == Some(&json!(true));
+    let keep = arguments.get("keep").and_then(Value::as_bool);
     if written.contains(['*', '?']) {
         return Err(Refusal::new(
             "bad-arguments",
@@ -1651,10 +1756,36 @@ pub(crate) fn inline_function_tool(arguments: &Map<String, Value>) -> ToolResult
                 ),
             ));
         }
-        let names = paths.names(analysis);
-        let aliased = names.len() > 1;
+        let named = !calls.named.is_empty();
+        if named && keep == Some(false) {
+            let (rows, count, _) = grouped(
+                analysis,
+                calls.named.iter().map(|(file, start)| {
+                    let end = start + declaration.id.name.len() as u32;
+                    (*file, *start, end, "another name".to_owned())
+                }),
+                50,
+                false,
+            );
+            return Err(Refusal::new(
+                "function-reference",
+                format!("a constant is another name for `{shown}`, so it cannot be removed; leave keep out to inline its calls and keep it"),
+            )
+            .with(json!({"count": count, "sites": rows})));
+        }
         let left = all.len() - chosen.len() + calls.unknown.len();
-        let removed = !keep && left == 0 && !aliased;
+        let kept_because = if keep == Some(true) {
+            None
+        } else if named {
+            Some("a constant is another name for it")
+        } else if left > 0 {
+            Some("calls of it are left")
+        } else if declaration.is_public && keep.is_none() {
+            Some("it is pub, so another program may call it; keep: false removes it")
+        } else {
+            None
+        };
+        let removed = keep != Some(true) && kept_because.is_none();
 
         let included = chosen
             .keys()
@@ -1774,6 +1905,7 @@ pub(crate) fn inline_function_tool(arguments: &Map<String, Value>) -> ToolResult
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
         options.kept = kept;
         options.probes = probes;
+        options.clean = true;
         let changes = file_changes(analysis, edits);
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({
@@ -1787,8 +1919,8 @@ pub(crate) fn inline_function_tool(arguments: &Map<String, Value>) -> ToolResult
         if left > 0 {
             result["left"] = json!(left);
         }
-        if aliased && !keep {
-            result["keptBecause"] = json!("a constant is another name for it");
+        if let Some(why) = kept_because {
+            result["keptBecause"] = json!(why);
         }
         if included > 0 {
             result["includedUnverified"] = json!(included);

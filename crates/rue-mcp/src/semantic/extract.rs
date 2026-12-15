@@ -14,6 +14,7 @@ use super::bodies::{
 };
 use super::db::{code_follows, end_of_line, eol_of, extent_start, uses_tabs};
 use super::fields::{Items, SHOWN_SITES, code, counted, file_changes, first_line, parse_type};
+use super::inline::{ends_early, shape};
 use super::introduce::{bound_names, line_indent, shadowing_binding};
 use super::signature::functions_named;
 use super::*;
@@ -662,12 +663,58 @@ fn item_named<'a>(
             )),
         };
     }
+    // `Stack.push`, where `Stack` is a function that returns a type.
+    if let Some((owner, method)) = name.rsplit_once('.')
+        && let Some(found) = built_method(analysis, module.as_deref(), owner, method)?
+    {
+        return Ok(found);
+    }
     let declaration = functions_named(analysis, items, written)?[0];
     let info = declaration
         .location
         .and_then(|(file, ..)| analysis.file(file));
     info.zip(items.node(declaration))
         .ok_or_else(|| Refusal::new("no-declaration-site", format!("`{written}` has no text")))
+}
+
+/// The method `method` of the type that the function `owner` builds.
+pub(super) fn built_method<'a>(
+    analysis: &'a Analysis,
+    module: Option<&str>,
+    owner: &str,
+    method: &str,
+) -> Result<Option<(&'a FileInfo, SyntaxNode<'a>)>, Refusal> {
+    let named = |node: &SyntaxNode<'a>, name: &str| {
+        direct_tokens(*node)
+            .find(is_ident)
+            .is_some_and(|token| token.text() == name)
+    };
+    let mut found = Vec::new();
+    for info in analysis.files.iter().filter(|info| info.editable) {
+        let here = module
+            .is_none_or(|module| path_ends_with(&info.logical, module) || info.path == module);
+        let Some(tree) = info.tree().filter(|_| here) else {
+            continue;
+        };
+        let functions = child_nodes(tree.root())
+            .filter(|node| node.kind() == SyntaxKind::Function && named(node, owner));
+        found.extend(
+            functions
+                .flat_map(super::introduce::descendants)
+                .filter(|node| node.kind() == SyntaxKind::Method && named(node, method))
+                .map(|node| (info, node)),
+        );
+    }
+    if found.len() > 1 {
+        return Err(Refusal::new(
+            "ambiguous",
+            format!(
+                "{} methods are named `{owner}.{method}`; write file.rue::{owner}.{method}, or name the function and give lines",
+                found.len()
+            ),
+        ));
+    }
+    Ok(found.pop())
 }
 
 pub(crate) fn extract_function_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -1105,10 +1152,21 @@ impl<'a> Extraction<'a, '_> {
                     moved.add(text, before, &inner, &Changes::new());
                     moved.text.push_str(&format!("{eol}{inner}"));
                 }
+                let whole = (last.kind() == SyntaxKind::Let)
+                    .then(|| child_nodes(last).last())
+                    .flatten()
+                    .unwrap_or(last);
+                let parens = ends_early(slice(info, value), shape(whole));
+                moved.text.push_str(if parens { "(" } else { "" });
                 moved.add(text, value, &inner, &Changes::new());
+                moved.text.push_str(if parens { ")" } else { "" });
             }
             None => {
+                let parens = self.selection.block.is_none()
+                    && ends_early(slice(info, replaced), shape(last));
+                moved.text.push_str(if parens { "(" } else { "" });
                 moved.add(text, replaced, &inner, &Changes::new());
+                moved.text.push_str(if parens { ")" } else { "" });
                 if let Outcome::Local(binder) = &outcome {
                     moved
                         .text
@@ -1190,6 +1248,7 @@ impl<'a> Extraction<'a, '_> {
             },
         ]);
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
+        options.clean = true;
         options.kept = vec![Kept {
             file,
             from: replaced.0,

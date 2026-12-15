@@ -266,7 +266,10 @@ The tools are:
 - `extract-function {root, in, name}` with `snippet`, `from` and `to`, or
   `lines: [first, last]`: move statements, or one expression, of a function,
   method or test (`in: "test NAME"`) into a new function, and call that. The
-  text moves as it is, comments included.
+  text moves as it is, comments included. A method of a type that a function
+  builds is named by that function: `in: "Stack.push"` for
+  `fn Stack(comptime T: type) -> type`. Comments and strings do not count when
+  a snippet is looked for, unless it is in one.
   - **Parameters** are the locals the code uses, passed by what the compiler
     recorded of each use: by value when the code moves the local or it is a
     plain number or `bool`, `borrow` when it is only read, `inout` when it is
@@ -291,9 +294,12 @@ The tools are:
     or the function has (`name-taken`), the address of a local
     (`not-supported`), and code no root reaches (`not-analysed`).
 - `inline-function {root, name}`: put a function's or method's body where it is
-  called and remove the function when no call is left, unless `keep: true`.
-  `sites` limits it to the calls inside some declarations, named as for
-  `add-field`.
+  called and remove the function when no call is left. `sites` limits it to the
+  calls inside some declarations, named as for `add-field`.
+  - **A function that stays**: one that is `pub`, since a program with another
+    root may call it, or that a constant gives another name (`const f = lib.f;`).
+    `keptBecause` says which. `keep: false` removes a `pub` one, and is refused
+    as `function-reference` while a constant names it. `keep: true` keeps any.
   - **Arguments** are evaluated once and in the order they are written. A name
     or a constant goes where the parameter was, in parentheses where they are
     needed. Any other argument becomes a `let`, unless the body starts by using
@@ -311,7 +317,13 @@ The tools are:
   - **Refused** as well: a function that calls itself (`recursive`) or is used
     as a value (`function-reference`), and as `not-supported` what has no
     text with the same effect, such as an `inout` argument whose index is
-    computed (`a[i + 1]`).
+    computed (`a[i + 1]`), and a method of a type that a function builds.
+  - **What an accessor lends** (`borrow xs.get_ref(i)`) cannot be kept in a
+    variable, so the body looks it up at each use. That needs an argument that
+    gives the same each time, and `behaviour` says when an index out of bounds
+    would trap later than it did.
+  - A dry run whose check finds new errors is refused as `new-diagnostics`, as a
+    commit is. `extract-function` does the same.
   - Calls in code that no root reaches are `unverified-sites`, as for
     `change-signature`.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
