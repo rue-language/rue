@@ -18,8 +18,9 @@ use super::*;
 use rue_compiler::unstable::{import_target, module_declarations};
 use rue_driver::{WatchInput, watch_inputs_changed};
 use std::path::Component;
-use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{MutexGuard, TryLockError};
+use std::time::Duration;
 
 /// Retained programs, one per root path. A request holds the lock for its
 /// whole run: the compiler session is not shareable between threads.
@@ -28,10 +29,25 @@ fn programs() -> MutexGuard<'static, HashMap<PathBuf, Program>> {
     lock(PROGRAMS.get_or_init(Mutex::default))
 }
 
+/// Set when the background analysis panicked, in which case it holds its
+/// locks for good.
+static CRASHED: AtomicBool = AtomicBool::new(false);
+
+/// Lock `mutex`. Panics when the background analysis did while it held it:
+/// the request would meet the same panic in its own analysis.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        assert!(
+            !CRASHED.load(Ordering::SeqCst),
+            "the analysis of the program panicked"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 pub(crate) struct Program {
@@ -657,6 +673,45 @@ pub(crate) fn analyse_once(root: &str) -> Result<Analysis, Refusal> {
     analyse(&mut open_host(root)?, None)
 }
 
+thread_local! {
+    static IN_BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread analyses in the background.
+pub(crate) fn in_background() -> bool {
+    IN_BACKGROUND.get()
+}
+
+/// Keep the process from ending with a panic of the background analysis,
+/// which no request has asked for yet: the thread stays in its panic, with
+/// its locks, and the first request that needs them panics.
+pub(crate) fn outlive_background_panic() -> ! {
+    CRASHED.store(true, Ordering::SeqCst);
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Analyse the program at `root` in the background, if nothing else is at
+/// work on one, so that the next call which needs the analysis finds it.
+pub(crate) fn warm(root: &str) {
+    static WARMING: AtomicBool = AtomicBool::new(false);
+    if WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let root = root.to_owned();
+    let thread = std::thread::Builder::new().stack_size(crate::WORKER_STACK);
+    let started = thread.spawn(move || {
+        IN_BACKGROUND.set(true);
+        // What is wrong with the program is for the call that asks for it.
+        let _ = with_program(&root, |_, _, _| Ok(()));
+        WARMING.store(false, Ordering::SeqCst);
+    });
+    if started.is_err() {
+        WARMING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The files the program at `root` reads, the root included, as absolute
 /// paths: found by loading its sources, without analysing them. The
 /// standard library is acquired only by analysis, so it is not listed. A
@@ -738,5 +793,24 @@ impl Timing {
 
     fn with(&self, analysis_ms: u128) -> Value {
         json!({"ms": self.started.elapsed().as_millis(), "analysisMs": analysis_ms, "cold": self.cold, "reusedAnalysis": self.reused})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "the analysis of the program panicked")]
+    fn a_background_panic_is_the_next_requests() {
+        static HELD: Mutex<()> = Mutex::new(());
+        let (held, waits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _guard = lock(&HELD);
+            held.send(()).unwrap();
+            outlive_background_panic();
+        });
+        waits.recv().unwrap();
+        drop(lock(&HELD));
     }
 }

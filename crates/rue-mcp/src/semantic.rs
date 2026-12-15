@@ -51,7 +51,8 @@ pub(crate) use fields::{add_field_tool, remove_field_tool};
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
 pub(crate) use program::{
-    Program, analyse_once, bad_arguments, end, program_sources, with_program, with_sources,
+    Program, analyse_once, bad_arguments, end, in_background, outlive_background_panic,
+    program_sources, warm, with_program, with_sources,
 };
 pub(crate) use selector::{SiteSelector, enclosing_items};
 pub(crate) use signature::change_signature_tool;

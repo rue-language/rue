@@ -6354,6 +6354,42 @@ def retained_program_tests():
         close(process)
 
 
+def background_analysis_tests():
+    """The first call that names a program, or the server's own option, has
+    it analysed for the next."""
+    def analysed(process, directory, before=None, root="main.rue"):
+        if before:
+            handle_call(process, *before)
+        # The copy is made with the program locked, for as long as it takes.
+        deadline = time.monotonic() + 10
+        while not list((directory / "tmp").iterdir()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        result, _ = handle_call(process, "show", {"root": root, "handles": ["main"]})
+        assert result["declarations"][0]["calls"] == ["f"], result
+        return result["time"]["reusedAnalysis"]
+
+    cases = [
+        (["--root", "main.rue"], {}, None),
+        ([], {"RUE_MCP_ROOT": "main.rue"}, None),
+        ([], {}, ("outline", {"root": "main.rue"})),
+        ([], {}, ("check", {"root": "main.rue"})),
+        ([], {}, ("rename", {"root": "main.rue", "name": "f", "newName": "not one"})),
+    ]
+    for arguments, environment, before in cases:
+        with tempfile.TemporaryDirectory() as directory:
+            directory = pathlib.Path(directory)
+            (directory / "tmp").mkdir()
+            (directory / "main.rue").write_text("fn f() -> i32 { 1 }\nfn main() -> i32 { f() }\n")
+            process = server({"TMPDIR": str(directory / "tmp"), **environment}, cwd=directory, extra_args=arguments)
+            assert analysed(process, directory, before), (arguments, environment, before)
+            close(process)
+            assert list((directory / "tmp").iterdir()) == []
+    # A root that is not there is for the call that names it.
+    process = server(extra_args=["--root", "nowhere/main.rue"])
+    assert "refused" in handle_call(process, "outline", {"root": "nowhere/main.rue"})[0]
+    close(process)
+
+
 def add_field_first_tests():
     """add-field, with a value that names what is still to be added: the
     refusal is the script that adds both."""
@@ -6918,6 +6954,7 @@ def main():
     variant_tests()
     argument_order_tests()
     retained_program_tests()
+    background_analysis_tests()
     add_field_first_tests()
     visibility_tests()
     move_tests()
