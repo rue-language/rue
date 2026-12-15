@@ -1518,6 +1518,65 @@ pub fn syntax_tree(module: &crate::SyntaxModuleView) -> Option<&rue_parser::synt
     module.owner().ast().syntax.tree()
 }
 
+/// The logical path of one published module, as resolved uses name it, and
+/// whether it is the trusted standard library's. Unstable, like the tree's
+/// read API.
+pub fn module_identity(module: &crate::SyntaxModuleView) -> (&str, bool) {
+    let id = module.owner().module_id();
+    (id.logical_path(), id.is_trusted_standard_library())
+}
+
+/// The declarations one published module's parse found, in source order,
+/// each with its source range: what [`ResolvedUses::declarations`] lists of
+/// the module, without an analysis. Of declarations that share an identity,
+/// which is an error, the first stands. A `const` is always a `const`
+/// here: only an analysis knows that one binds a module. Unstable, like the
+/// tree's read API.
+pub fn module_declarations(
+    module: &crate::SyntaxModuleView,
+) -> Vec<(ResolvedDefinitionId, (u32, u32))> {
+    use crate::declaration_candidate::DeclarationCandidateCategory as C;
+    let definitions = module.owner().definitions();
+    definitions
+        .declaration_spans()
+        .filter(|(key, _)| key.duplicate_discriminator == 0)
+        .map(|(key, span)| {
+            let id = ResolvedDefinitionId {
+                module: std::sync::Arc::from(key.module.logical_path()),
+                kind: match key.category {
+                    C::Function | C::ExternFunction => "function",
+                    C::Struct => "struct",
+                    C::Enum => "enum",
+                    C::ConstCandidate => "const",
+                    C::Destructor => "destructor",
+                    C::Method => "method",
+                    C::AssociatedFunction => "associated-function",
+                    C::Test => "test",
+                },
+                owner: key.owner.as_ref().map(|owner| owner.name.clone()),
+                name: key.name.clone(),
+            };
+            (id, (span.start, span.end))
+        })
+        .collect()
+}
+
+/// The logical path of the module that `@import("specifier")` in `importer`
+/// resolves to, as import discovery found it. Unstable.
+pub fn import_target<'a>(
+    discovery: &'a crate::ImportDiscoveryView,
+    importer: &crate::SyntaxModuleView,
+    specifier: &str,
+) -> Option<&'a str> {
+    let graph = discovery.inner.graph()?.graph();
+    let specifier = normalize_module_path(specifier);
+    let record = graph.record_for_key(importer.owner().module_id(), &specifier)?;
+    match record.resolution() {
+        crate::CanonicalImportResolution::Resolved(target) => Some(target.logical_path()),
+        crate::CanonicalImportResolution::Missing => None,
+    }
+}
+
 /// Query the canonical reached-body/CFG artifact used by codegen.
 pub fn rooted_cfg(
     session: &mut crate::CompilerSession,

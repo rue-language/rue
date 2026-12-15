@@ -370,6 +370,15 @@ impl ParsedDefinitionIndex {
             .load(Ordering::Relaxed)
     }
 
+    /// Every declaration of the module with its source range, in source order.
+    pub(crate) fn declaration_spans(
+        &self,
+    ) -> impl Iterator<Item = (&DeclarationCandidateKey, crate::Span)> {
+        self.declarations
+            .iter()
+            .map(|candidate| (&candidate.fact.key, candidate.declaration_span))
+    }
+
     pub(crate) fn declaration_locator(
         &self,
         key: &DeclarationCandidateKey,

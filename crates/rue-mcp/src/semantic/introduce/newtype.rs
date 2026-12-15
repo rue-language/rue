@@ -649,7 +649,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         }
         // Declaring the type in the program's root would make the other
         // files that need it import the root.
-        let root_is_home = std::fs::canonicalize(program.host.root_path()).ok()
+        let root_is_home = std::fs::canonicalize(program.root_path()).ok()
             == std::fs::canonicalize(&home_info.physical).ok();
         if root_is_home
             && let Some((file, offset, ..)) = inserted.iter().find(|(file, ..)| *file != home)
