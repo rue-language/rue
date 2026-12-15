@@ -677,13 +677,14 @@ fn item_named<'a>(
         .ok_or_else(|| Refusal::new("no-declaration-site", format!("`{written}` has no text")))
 }
 
-/// The method `method` of the type that the function `owner` builds.
-pub(super) fn built_method<'a>(
+/// The methods and fields called `member` of the types that the functions
+/// called `owner` build.
+pub(super) fn built_members<'a>(
     analysis: &'a Analysis,
     module: Option<&str>,
     owner: &str,
-    method: &str,
-) -> Result<Option<(&'a FileInfo, SyntaxNode<'a>)>, Refusal> {
+    member: &str,
+) -> Vec<(&'a FileInfo, SyntaxNode<'a>)> {
     let named = |node: &SyntaxNode<'a>, name: &str| {
         direct_tokens(*node)
             .find(is_ident)
@@ -698,13 +699,26 @@ pub(super) fn built_method<'a>(
         };
         let functions = child_nodes(tree.root())
             .filter(|node| node.kind() == SyntaxKind::Function && named(node, owner));
+        let inner = functions.flat_map(super::introduce::descendants);
         found.extend(
-            functions
-                .flat_map(super::introduce::descendants)
-                .filter(|node| node.kind() == SyntaxKind::Method && named(node, method))
+            inner
+                .filter(|node| matches!(node.kind(), SyntaxKind::Method | SyntaxKind::Field))
+                .filter(|node| named(node, member))
                 .map(|node| (info, node)),
         );
     }
+    found
+}
+
+/// The method `method` of the type that the function `owner` builds.
+pub(super) fn built_method<'a>(
+    analysis: &'a Analysis,
+    module: Option<&str>,
+    owner: &str,
+    method: &str,
+) -> Result<Option<(&'a FileInfo, SyntaxNode<'a>)>, Refusal> {
+    let mut found = built_members(analysis, module, owner, method);
+    found.retain(|(_, node)| node.kind() == SyntaxKind::Method);
     if found.len() > 1 {
         return Err(Refusal::new(
             "ambiguous",

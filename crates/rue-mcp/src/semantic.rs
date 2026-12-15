@@ -29,7 +29,7 @@ use rue_compiler::{CompileErrors, CompileOptions, CompilerSessionConfig, RootSel
 use rue_driver::{FilesystemCompilerHost, HostOpenRequest, HostPathContext};
 use rue_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTree};
 use serde_json::{Map, Value, json};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -51,6 +51,7 @@ mod selector;
 mod signature;
 mod variants;
 mod visibility;
+mod writes;
 pub(crate) use extract::extract_function_tool;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
 pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
@@ -686,10 +687,12 @@ fn narrow(
     end: u32,
     role: ResolvedUseRole,
 ) -> Option<(u32, u32, bool)> {
-    // A field write is reported with the whole assignment's range, which
-    // need not be a node of its own (the statement owns the `;`).
-    if let ResolvedUseRole::FieldWrite { position } = role
+    // A field write, and what is read on the way to it, is reported with the
+    // whole assignment's range, which need not be a node of its own (the
+    // statement owns the `;`).
+    if let ResolvedUseRole::FieldWrite { position } | ResolvedUseRole::FieldRead { position } = role
         && let Some(place) = assignment_place(tree, start, end)
+        && place.text_range().end < end
     {
         return field_names(place)
             .get(position as usize)
@@ -2064,12 +2067,13 @@ pub(crate) fn references_tool(arguments: &Map<String, Value>) -> ToolResult {
     with_program(root, |_, analysis, timing| {
         let target = select_target(arguments, analysis)?;
         let references = collect_references(analysis, target);
+        let writes = writes::Writes::new(analysis);
         let (sites, count, more) = grouped(
             analysis,
-            references
-                .sites
-                .iter()
-                .map(|site| (site.file, site.start, site.end, site.role.to_owned())),
+            references.sites.iter().map(|site| {
+                let role = writes.of(site).map_or(site.role, writes::Written::role);
+                (site.file, site.start, site.end, role.to_owned())
+            }),
             limit,
             verbose,
         );

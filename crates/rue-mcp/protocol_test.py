@@ -7326,17 +7326,50 @@ pub fn cost(borrow c: Car) -> i32 { c.id + LIMIT }
 """}
 
 
+CHANGED = """struct Pos { x: i32, y: i32,
+    fn bump(inout self) { self.x += 1; }
+    fn look(borrow self) -> i32 { self.y }
+}
+fn Box(comptime T: type) -> type {
+    struct { v: T, fn set(inout self, v: T) { self.v = v; } fn get(borrow self) -> i32 { 1 } }
+}
+const Ints = Box(i32);
+struct E { n: i32, pos: Pos, cells: [i32; 2], box: Ints,
+    fn touch(inout self) { self.n += 1; }
+}
+fn put(inout x: i32) { x = 5; }
+fn main() -> i32 {
+    let p = Pos { x: 1, y: 2 };
+    let mut e = E { n: 1, pos: p, cells: [1, 2], box: Ints { v: 1 } };
+    e.touch();
+    e.n <<= 1;
+    e.n = 3;
+    put(inout e.n);
+    e.pos.x = 4;
+    e.pos.x -= 1;
+    e.pos.bump();
+    e.pos.look();
+    put(inout (e.pos.x));
+    e.cells[0] = 4;
+    e.cells[1] *= 4;
+    checked { let q = @raw_mut(e.n); };
+    e.box.set(4);
+    e.n + e.pos.y + e.box.get()
+}
+"""
+
+
 def impact_tests():
     """impact: a declaration's source, uses by role and tests, in one call."""
     process = server()
 
-    def ask(files, name, **extra):
+    def ask(files, name, tool="impact", **extra):
         files = files if isinstance(files, dict) else {"main.rue": files}
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory).resolve()
             for path, text in files.items():
                 (base / path).write_text(text)
-            result, _ = handle_call(process, "impact", {"root": str(base / "main.rue"), "name": name, **extra})
+            result, _ = handle_call(process, tool, {"root": str(base / "main.rue"), "name": name, **extra})
             return json.loads(json.dumps(result).replace(f"{base}/", ""))
 
     def one(name, **extra):
@@ -7359,8 +7392,18 @@ def impact_tests():
     assert places(car, "members") == ["main.rue:17 main", "main.rue:20 test totals"], car
     assert car["fields"] == {"fuel": "2 reads, 1 write", "id": "3 reads"} and car["alsoNamed"] == ["main.rue::Car"], car
     assert car["tests"] == {"count": 1, "nearest": ["main.rue::test totals"]}, car
-    # Another name for a type beside it says nothing new.
-    assert [entry["name"] for entry in ask(IMPACT, ["Car"])["names"]] == ["m.rue::Car"]
+    # `Self` in a signature: what `new` returns, not what `twice` borrows.
+    assert places(car, "returns") == ["m.rue:7 Car.new"], car
+    written = "struct S { n: i32,\n  fn a(borrow self, o: Self) -> Self { o }\n  fn b() -> i32 { let s: Self = Self { n: 1 }; s.n }\n  fn c() -> Option(Self) { Option(Self).None }\n}\nconst Option = @import(\"std\").option.Option;\nfn main() -> i32 { S.b() }\n"
+    own = ask(written, "S")["names"][0]
+    assert (places(own, "takes"), places(own, "returns")) == (["main.rue:2 S.a"], ["main.rue:2 S.a", "main.rue:4 S.c"]), own
+    assert places(own, "mentions")[0] == "main.rue:3 S.b" and own["mentions"]["rows"][0].endswith("}") and own["mentions"]["rows"][1].endswith("[not checked]"), own
+    # `Self` in a type written inside another is not the outer one.
+    nested = "struct S { n: i32,\n  fn mk(comptime T: type) -> type { struct { v: T, fn b(v: T) -> Self { Self { v: v } } } }\n  fn c() -> Self { Self { n: 1 } }\n}\nfn main() -> i32 { S.c().n }\n"
+    assert places(ask(nested, "S")["names"][0], "returns") == ["main.rue:3 S.c"]
+    # Another name for a type beside it only points at it.
+    assert ask(IMPACT, ["Car"])["names"][-1] == {"name": "main.rue::Car", "at": "main.rue:2", "sameAs": "m.rue::Car"}
+    assert [entry["name"] for entry in ask(IMPACT, ["main.rue::Car", "m.rue::Car"], role="takes")["names"]] == ["main.rue::Car", "m.rue::Car"]
     assert places(one("main.rue::Car"), "uses") == ["main.rue:5 total", "main.rue:7 unused", "main.rue:14 main", "main.rue:20 test totals"]
 
     # A function: callers by a module, another name and its own file, and in
@@ -7375,6 +7418,32 @@ def impact_tests():
     assert "unused" not in one("main") and one("unused")["unused"] is True
     value = "fn f() -> i32 { 1 }\nfn run(g: fn() -> i32) -> i32 { g() }\nfn main() -> i32 { run(f) }\n"
     assert places(ask(value, "f")["names"][0], "values") == ["main.rue:3 main"]
+
+    # What writes a field: `+=`, which reads it too, a part of it, and what
+    # it is lent to. `references` says the same.
+    def used(name):
+        entry = ask(CHANGED, name, limit=30)["names"][0]
+        rows = {role: [(row.split(" ")[0].split(":")[1], row.partition(" [")[2]) for row in entry.get(role, {"rows": []})["rows"]] for role in ("writes", "reads")}
+        result = ask(CHANGED, name, tool="references")
+        assert "inexact" not in result["coverage"], result
+        return rows["writes"], [line for line, _ in rows["reads"]], [(str(row[0]), row[4]) for found in result["sites"].values() for row in found if row[4] not in ("init", "read")]
+
+    part, lent = "a part of it]", "lent inout: may write]"
+    assert used("E.n") == (
+        [("10", ""), ("17", ""), ("18", ""), ("19", lent), ("27", lent)],
+        ["10", "17", "29"],
+        [("10", "update"), ("17", "update"), ("18", "write"), ("19", "inout"), ("27", "inout")],
+    ), used("E.n")
+    assert used("E.pos") == (
+        [("20", part), ("21", part), ("22", lent), ("24", lent)],
+        ["21", "23", "29"],
+        [("20", "part"), ("21", "part"), ("22", "inout"), ("24", "inout")],
+    ), used("E.pos")
+    assert used("Pos.x")[0] == [("2", ""), ("20", ""), ("21", ""), ("24", lent)], used("Pos.x")
+    assert used("E.cells") == ([("25", part), ("26", part)], ["26"], [("25", "part"), ("26", "part")]), used("E.cells")
+    # A method of a type that a function builds.
+    assert used("E.box")[0] == [("28", lent)], used("E.box")
+    assert ask(CHANGED, "E")["names"][0]["fields"] == {"n": "3 reads, 5 writes", "pos": "3 reads, 4 writes", "cells": "1 read, 2 writes", "box": "1 read, 1 write"}
 
     # A field, a constant, an enum, a variant and a module.
     fuel = one("Car.fuel")
@@ -7415,7 +7484,11 @@ def impact_tests():
     result = ask(many, "f")
     callers = result["names"][0]["callers"]
     assert callers["count"] == 60 and len(callers["rows"]) == 8 and callers["more"] == 23, callers
-    assert callers["rows"][0] == "main.rue:3 a0: f(1) (+29 alike)" and "next" not in callers and "role" in result["hint"], result
+    # The same line somewhere else says where.
+    assert callers["rows"][0] == "main.rue:3 a0: f(1) (also :9 a1, :15 a2, :21 a3 and 26 more)" and "next" not in callers and "role" in result["hint"], result
+    far = {"m.rue": "pub fn g() -> i32 { 1 }\npub fn h() -> i32 {\n    g()\n}\n", "main.rue": 'const m = @import("m.rue");\nconst g = m.g;\nfn main() -> i32 {\n    let a = m.h();\n    g()\n}\nfn other() -> i32 {\n    g();\n    g();\n    g()\n}\n'}
+    result = ask(far, "m.rue::g")
+    assert result["names"][0]["callers"]["rows"] == ["m.rue:3 h: g() (also main.rue:5 main)", "main.rue:8 other: g(); [not checked] (also :9)", "main.rue:10 other: g() [not checked]"] and "hint" not in result, result
     seen, at = [], 0
     while at is not None:
         page = ask(many, "f", role="callers", offset=at, limit=25)["names"][0]
@@ -7423,6 +7496,30 @@ def impact_tests():
         seen += places(page, "callers")
         at = page["callers"].get("next")
     assert len(seen) == 60 and len(set(seen)) == 60, seen
+    twice = ask("fn f() -> i32 { 1 }\nfn main() -> i32 { f() + f() }\n", "f")["names"][0]
+    assert twice["callers"]["rows"] == ["main.rue:2 main: fn main() -> i32 { f() + f() } (2 times)"] and "more" not in twice["callers"], twice
+    # So do the tests.
+    tested = "fn f() -> i32 { 1 }\nfn main() -> i32 { f() }\n" + "".join(f'test "t{n}" {{ f(); }}\n' for n in range(30))
+    result = ask(tested, "f")
+    assert result["names"][0]["tests"]["more"] == 22 and "next" not in result["names"][0]["tests"] and "role" in result["hint"], result
+    seen, at = [], 0
+    while at is not None:
+        (page,) = ask(tested, "f", role="tests", offset=at, limit=13)["names"]
+        assert set(page) == {"name", "tests"} and page["tests"]["count"] == 30, page
+        seen += page["tests"]["nearest"]
+        at = page["tests"].get("next")
+    assert len(set(seen)) == len(seen) == 30, seen
+    # A member of a type that a function builds: found, and its uses are those
+    # of its name that the compiler did not resolve.
+    inner = ask(BUILT, "Box.get")["names"][0]
+    assert inner["name"] == "Box.get" and inner["at"] == "main.rue:4" and inner["kind"] == "method" and inner["source"].startswith("fn get("), inner
+    assert places(inner, "unverified") == ["main.rue:7 main"] and "a function builds" in inner["note"] and "tests" not in inner and "unused" not in inner, inner
+    assert places(ask(BUILT, "main.rue::Box.v", role="unverified")["names"][0], "unverified") == ["main.rue:7 main"]
+    assert ask(BUILT, "Box.nothing")["refused"] == "not-found"
+    # Not those that are another type's.
+    other = BUILT.replace("fn main", "struct O { v: i32, fn get(borrow self, k: i32) -> i32 { self.v } }\nfn also() -> i32 { let o = O { v: 1 }; o.get(1) }\nfn main").replace("b.get(3) }", "b.get(3) + also() }")
+    assert places(ask(other, "Box.get")["names"][0], "unverified") == ["main.rue:9 main"]
+    assert places(ask(other, "Box.v")["names"][0], "unverified") == ["main.rue:9 main"]
     # Bounded whatever is asked for.
     wide = "fn f(n: i32) -> i32 { n }\n" + "".join(f"fn {'long' * 12}{n}() -> i32 {{\n    f({n}) // {'x' * 300}\n}}\n" for n in range(400)) + "fn main() -> i32 { f(1) }\n"
     result = ask(wide, "f", role="callers", limit=200)
