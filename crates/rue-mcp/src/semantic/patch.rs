@@ -139,6 +139,15 @@ pub(super) struct Scope<'a> {
 /// A change to the file: the range it replaces and the new text.
 pub(super) type Splice = (usize, usize, String);
 
+/// How many of a patch's matches are code, and how many are words of a string
+/// or comment.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Matched {
+    pub(super) code: usize,
+    pub(super) strings: usize,
+    pub(super) comments: usize,
+}
+
 /// What to do where the snippet is found.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Place {
@@ -201,17 +210,30 @@ impl Scope<'_> {
         new: &str,
         place: Place,
         count: Option<usize>,
-    ) -> Result<Vec<Splice>, Refusal> {
+    ) -> Result<(Vec<Splice>, Matched), Refusal> {
         let (snippet, new) = (super::db::normalised(snippet), super::db::normalised(new));
         let all = self.elements();
         let (matches, verbatim) = self.locate(&all, &snippet, count)?;
-        Ok(matches
+        let mut matched = Matched::default();
+        for (start, end) in &matches {
+            let around = all
+                .iter()
+                .find(|element| element.start <= *start && *end <= element.end);
+            match around.map(|element| (element.kind, (element.start, element.end))) {
+                Some((Kind::Comment, _)) => matched.comments += 1,
+                // A whole literal is code; some of its words are not.
+                Some((Kind::Text, whole)) if whole != (*start, *end) => matched.strings += 1,
+                _ => matched.code += 1,
+            }
+        }
+        let splices = matches
             .into_iter()
             .map(|(start, end)| match place {
-                Place::Replace => self.replaced(&all, start, end, &snippet, &new, verbatim),
+                Place::Replace => Ok(self.replaced(&all, start, end, &snippet, &new, verbatim)),
                 _ => self.inserted(&all, start, end, &new, place),
             })
-            .collect())
+            .collect::<Result<_, _>>()?;
+        Ok((splices, matched))
     }
 
     /// The matches in the file, and whether they are as written.
@@ -342,23 +364,35 @@ impl Scope<'_> {
     }
 
     /// Take a match out, with its line when nothing else is on it.
-    fn removed(&self, all: &[Element], mut start: usize, mut end: usize) -> Splice {
+    fn removed(&self, all: &[Element], start: usize, end: usize) -> Splice {
         let file = self.file;
         let line = line_start(file, start as u32);
         let leads = file[line..start].trim().is_empty();
         let rest = end + blanks_at(file, end);
-        if leads && end > start && line_start(file, end as u32) == end {
-            start = line;
-        } else if leads && (rest == file.len() || break_len(file, rest) > 0) {
-            start = line;
-            end = rest + break_len(file, rest);
-        } else if rest == file.len() || break_len(file, rest) > 0 {
+        let ends = rest == file.len() || break_len(file, rest) > 0;
+        // Where the line after the match starts, when the match ends its own.
+        let next = if leads && end > start && line_start(file, end as u32) == end {
+            Some(end)
+        } else if leads && ends {
+            Some(rest + break_len(file, rest))
+        } else {
+            None
+        };
+        let (start, end) = match next {
+            // The declaration begins on this line, after an indentation that
+            // is not its own: the next line takes that indentation over.
+            Some(next) if line < self.start => (start, next + blanks_at(file, next)),
+            Some(next) => (line, next),
             // It ended its line: the blanks before it go too.
-            start = line + file[line..start].trim_end().len();
-        } else if inside(all, start).is_none() && inside(all, end).is_none() {
-            return self.joined(all, start, end, String::new());
-        }
-        (start, end, String::new())
+            None if ends => (line + file[line..start].trim_end().len(), end),
+            None if inside(all, start).is_none() && inside(all, end).is_none() => {
+                return self.joined(all, start, end, String::new());
+            }
+            None => (start, end),
+        };
+        // Never past the declaration's own text.
+        let start = start.max(self.start);
+        (start, end.clamp(start, self.end.max(start)), String::new())
     }
 
     /// `piece` in place of `start..end`, kept apart from the tokens on either
@@ -379,8 +413,9 @@ impl Scope<'_> {
             if space_wanted(before, after) {
                 piece.push(' ');
             } else if before.ends_with([' ', '\t']) {
-                // One of the two spaces goes with it.
-                end += blanks_at(file, end);
+                // One of the two spaces goes with it, if the second is the
+                // declaration's.
+                end += blanks_at(file, end).min(self.end.saturating_sub(end));
             }
             return (start, end, piece);
         }
@@ -414,7 +449,7 @@ impl Scope<'_> {
         end: usize,
         new: &str,
         place: Place,
-    ) -> Splice {
+    ) -> Result<Splice, Refusal> {
         let file = self.file;
         let tabs = super::db::uses_tabs(file);
         // Beside a string or comment, never inside it, and beside the text
@@ -424,6 +459,7 @@ impl Scope<'_> {
             start + matched.len() - matched.trim_start().len(),
             start + matched.trim_end().len(),
         );
+        let (first, last) = (start, end);
         let start = inside(all, from).map_or(from, |element| element.start);
         let end = inside(all, to).map_or(to, |element| element.end);
         let at = if place == Place::After { end } else { start };
@@ -435,6 +471,7 @@ impl Scope<'_> {
         if opens || closes {
             indent.push_str(if tabs { "\t" } else { "    " });
         }
+        let written = new;
         let new = if tabs { tabbed(new) } else { new.to_owned() };
         let new = new.trim_matches('\n').trim_end();
         let lead = width(new);
@@ -442,19 +479,34 @@ impl Scope<'_> {
         let own_line = file[line_start(file, start as u32)..start]
             .trim()
             .is_empty();
+        // What follows the declaration's end, or shares a line with its start,
+        // belongs to its neighbours.
+        if (place == Place::After && end >= self.end)
+            || (place == Place::Before && start <= self.start && !own_line)
+        {
+            return Err(Refusal::new(
+                "bad-rewrite",
+                "the new text would be outside the declaration; add a declaration with insert",
+            ));
+        }
         if place == Place::After && !code_follows(file, end as u32) {
             let at = end_of_line(file, end as u32).min(self.end);
-            (
-                at,
-                at,
-                format!("\n{indent}{body}").replace('\n', eol_of(file)),
-            )
+            let text = format!("\n{indent}{body}").replace('\n', eol_of(file));
+            Ok((at, at, text))
         } else if place == Place::Before && own_line {
             // The match's own line already has its indentation.
             let outer = &line[..width(line)];
             let deeper = &indent[outer.len()..];
             let text = format!("{deeper}{body}\n{outer}");
-            (at, at, text.replace('\n', eol_of(file)))
+            Ok((at, at, text.replace('\n', eol_of(file))))
+        } else if !written.contains('\n') {
+            // Within a line, exactly the text given, where the snippet ends
+            // or starts: the caller writes the spaces.
+            let at = match place {
+                Place::After => last.max(end),
+                _ => first.min(start),
+            };
+            Ok(self.joined(all, at, at, written.to_owned()))
         } else {
             let tight =
                 |c: Option<char>, set: &str| c.is_none_or(|c| c.is_whitespace() || set.contains(c));
@@ -465,7 +517,7 @@ impl Scope<'_> {
             if !tight(file[at..].chars().next(), ")],;.") {
                 piece.push(' ');
             }
-            self.joined(all, at, at, piece)
+            Ok(self.joined(all, at, at, piece))
         }
     }
 
@@ -595,7 +647,7 @@ mod tests {
         };
         match scope.patch(old, new, place, count) {
             Err(refusal) => refusal.reason.to_owned(),
-            Ok(splices) => {
+            Ok((splices, _)) => {
                 let edits = splices
                     .into_iter()
                     .map(|(start, end, text)| TextEdit {
@@ -730,9 +782,111 @@ mod tests {
             FILE.replace("    if x", "    let y = 2;\n    let z = y;\n    if x")
         );
         // Beside the snippet when its line goes on, outside strings and comments.
-        assert!(at("f(", "a: i32,", Place::After).contains("fn f(a: i32, max: i32)"));
-        assert!(at("say", "+ a", Place::After).contains("to x\" + a);"));
+        assert!(at("f(", "a: i32, ", Place::After).contains("fn f(a: i32, max: i32)"));
+        assert!(at("say", " + a", Place::After).contains("to x\" + a);"));
+        // Exactly what is given, unless two words would run together.
+        assert!(at("max: i32", ", b: i32", Place::After).contains("fn f(max: i32, b: i32)"));
+        assert!(at("max: i32", "b: i32, ", Place::Before).contains("fn f(b: i32, max: i32)"));
+        assert!(at("return", "max +", Place::After).contains("return max + x;"));
         assert!(at("the sum", "let y = 1;", Place::After).contains("// the sum\n    let y = 1;\n"));
+    }
+
+    /// Patch the method `m` of `file`, whose text starts at `first` and ends
+    /// at `last`.
+    fn method(file: &str, first: &str, last: &str, old: &str, new: &str, place: Place) -> String {
+        let scope = Scope {
+            file,
+            start: file.find(first).unwrap(),
+            end: file.find(last).unwrap() + last.len(),
+        };
+        match scope.patch(old, new, place, None) {
+            Err(refusal) => refusal.reason.to_owned(),
+            Ok((splices, _)) => {
+                for (start, end, _) in &splices {
+                    assert!(scope.start <= *start && start <= end && *end <= scope.end);
+                }
+                let edits = splices
+                    .into_iter()
+                    .map(|(start, end, text)| TextEdit {
+                        start: start as u32,
+                        end: end as u32,
+                        text,
+                    })
+                    .collect::<Vec<_>>();
+                crate::edits::apply(file, &edits).unwrap()
+            }
+        }
+    }
+
+    #[test]
+    fn a_patch_stays_inside_an_indented_declaration() {
+        let file =
+            "struct S {\n    // lead\n    // more\n    fn m() {\n        a();\n    } // tail\n}\n";
+        let at = |old, new, place| method(file, "// lead", "a();\n    }", old, new, place);
+        // Its first line goes, and the next one keeps the indentation.
+        for old in ["// lead", "// lead\n", "    // lead\n"] {
+            assert_eq!(
+                at(old, "", Place::Replace),
+                file.replace("    // lead\n", ""),
+                "{old:?}"
+            );
+        }
+        assert_eq!(
+            at("a();", "", Place::Replace),
+            file.replace("        a();\n", "")
+        );
+        // Its last line; whether a declaration is left is checked later.
+        assert_eq!(
+            at("a();\n    }", "", Place::Replace),
+            file.replace("        a();\n    }", "        ")
+        );
+        assert_eq!(
+            at("}", "", Place::Replace),
+            file.replace("    } // tail", "     // tail")
+        );
+        let windows = file.replace('\n', "\r\n");
+        assert_eq!(
+            method(
+                &windows,
+                "// lead",
+                "a();\r\n    }",
+                "// lead",
+                "",
+                Place::Replace
+            ),
+            windows.replace("    // lead\r\n", "")
+        );
+        // Nothing goes behind its end, nor in front of it on its line.
+        assert_eq!(at("}", "// after", Place::After), "bad-rewrite");
+        assert_eq!(
+            at("// lead", "// first", Place::Before),
+            file.replace("// lead", "// first\n    // lead")
+        );
+        let beside = "const A = 1; const B = 2;\n";
+        assert_eq!(
+            method(beside, "const B", "2;", "const B", "// b", Place::Before),
+            "bad-rewrite"
+        );
+        assert_eq!(
+            method(beside, "const B", "2;", "const B", "", Place::Replace),
+            "const A = 1; = 2;\n"
+        );
+    }
+
+    #[test]
+    fn matches_in_strings_and_comments_are_counted_apart() {
+        let file = "fn f() { a(1); b(\"a 1\", \"1\"); } // 1\n";
+        let scope = Scope {
+            file,
+            start: 0,
+            end: file.trim_end().len(),
+        };
+        let count = |old: &str, count| {
+            let (_, matched) = scope.patch(old, "2", Place::Replace, Some(count)).unwrap();
+            (matched.code, matched.strings, matched.comments)
+        };
+        assert_eq!(count("1", 4), (1, 2, 1));
+        assert_eq!(count("\"1\"", 1), (1, 0, 0));
     }
 
     #[test]

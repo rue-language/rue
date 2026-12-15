@@ -2984,7 +2984,7 @@ def patch_tests():
     # After and before a snippet.
     result, text = patch({"handle": "S.add", "after": "let sum = self.n + max;", "new": "let more = sum + 1;"},
                          {"handle": "S.add", "before": "if sum == 3", "new": "let most = more + 1;"},
-                         {"handle": "main", "after": "s.add(", "new": "1 +"})
+                         {"handle": "main", "after": "s.add(", "new": "1 + "})
     assert "// the sum\n        let more = sum + 1;\n        let most = more + 1;\n        if sum" in text, (result, text)
     assert "s.add(1 + 2)" in text, text
 
@@ -3053,6 +3053,37 @@ def patch_tests():
                          {"op": "insert", "module": "main.rue", "source": "fn z() -> i32 { 1 }"}, allowUnreached=True)
     assert result["committed"] is True and text.endswith("s.add(2) + A + B\n}\n\nfn z() -> i32 { 1 }\n"), (result, text)
 
+    # The first line of an indented declaration goes, and the rest stays put;
+    # so does the only statement of a body, or a line at its end.
+    result, text = patch({"handle": "S.add", "old": "// Adds.", "new": ""})
+    assert result["behaviour"] == "unchanged" and text == PATCH_MAIN.replace("    // Adds.\n", ""), (result, text)
+    lines = {"main.rue": "struct S {\n    // One.\n    // Two.\n    fn m() -> i32 {\n        let _ = 1;\n    // End.\n        2\n    }\n\n    fn u() {\n        S.m();\n    }\n}\nfn main() -> i32 { S.u(); S.m() }\n"}
+    for handle, old, gone in [("S.m", "// One.", "    // One.\n"), ("S.m", "// One.\n// Two.", "    // One.\n    // Two.\n"),
+                              ("S.m", "// End.", "    // End.\n"), ("S.u", "S.m();", "        S.m();\n")]:
+        result, text = patch({"handle": handle, "old": old, "new": ""}, files=lines)
+        assert result["committed"] is True and text == lines["main.rue"].replace(gone, ""), (old, result, text)
+    result, text = patch({"handle": "S.m", "old": "2\n    }", "new": ""}, files=lines)
+    assert result["refused"] == "bad-rewrite" and text == lines["main.rue"], result
+    # Text within a line goes in as given; none goes outside the declaration.
+    result, text = patch({"handle": "S.add", "after": "max: i32", "new": ", by: i32"}, {"handle": "main", "after": "s.add(2", "new": ", 3"})
+    assert "max: i32, by: i32)" in text and "s.add(2, 3)" in text, (result, text)
+    for op in [{"handle": "S.add", "after": "sum\n    }", "new": "// after"}, {"handle": "B", "before": "const B", "new": "// b"}]:
+        result, text = patch(op)
+        assert result["refused"] == "bad-rewrite" and "outside the declaration" in result["message"] and text == PATCH_MAIN, (op, result)
+    # A type's own patch is in the receipt beside its method's.
+    noted = {"main.rue": PATCH_MAIN.replace("    n: i32,\n", "    n: i32, // count\n"), "other.rue": PATCH_OTHER}
+    result, text = patch({"handle": "S", "old": "// count", "new": "// the count"}, {"handle": "S.add", "old": "self.n + max", "new": "max"}, files=noted)
+    assert {"handle": "S", "change": "layout-only"} in result["changes"] and {"handle": "S.add", "change": "body"} in result["changes"], result
+    result, text = patch({"handle": "S", "old": "self.n + max", "new": "max"})
+    assert result["changes"] == [{"handle": "S.add", "change": "body"}], result
+    # One snippet that changed code and words of comments or strings says so.
+    result, text = patch({"handle": "S.add", "old": "sum", "new": "total", "count": 5})
+    assert result["matched"] == [{"op": 0, "code": 4, "strings": 0, "comments": 1}], result
+    result, text = patch({"handle": "S.add", "old": "self.n", "new": "0"})
+    assert "matched" not in result, result
+    response = raw_call(process, "edit", {"root": "main.rue", "ops": [{"op": "patch", "handle": "main", "old": "A", "new": "B", "count": 0}]})
+    assert "must be at least 1" in response["error"]["message"], response
+
     # Never the standard library.
     with tempfile.TemporaryDirectory() as directory:
         root = str(write_program(directory, "p", {
@@ -3102,6 +3133,7 @@ fn main() -> i32 { let r = Router { route_count: 1 }; r.route(1) + r.cost() + fi
         assert handles(name="*route", kind="fn") == ["Router.route", "find_route", "reroute"]
         assert handles(name="?eroute") == ["reroute"] and handles(name="route?") == ["Router"]
         assert handles(name="Router.*") == ["Router.cost", "Router.route", "Router.route_count"]
+        assert handles(name="Router::cost") == handles(name="main.rue::Router.cost") == ["Router.cost"]
         assert handles(name="*o*t*e", kind="type") == ["Route"] and handles(name="nothing") == []
         assert handles(kind="type") == ["Route", "Router"] and handles(kind="const") == ["LIMIT"]
         assert handles(kind="variant") == ["Route.Direct", "Route.Indirect"] and handles(kind="field") == ["Router.route_count"]
@@ -3120,13 +3152,16 @@ fn main() -> i32 { let r = Router { route_count: 1 }; r.route(1) + r.cost() + fi
         assert terse["count"] == 9 and terse["more"] == 6 and sum(len(names) for kinds in terse["modules"].values() for names in kinds.values()) == 3, terse
         assert outline(terse=True, references=True)["refused"] == "bad-arguments"
         assert outline(name="")["refused"] == "bad-arguments"
-        for bad in [{"kind": "method"}, {"kind": ["fn"]}, {"terse": "yes"}, {"names": "x"}]:
+        assert handles(kind="method") == ["Router.cost", "Router.route"] and handles(kind="struct") == ["Router"]
+        assert handles(kind="enum") == ["Route"] and handles(kind="assoc") == []
+        for bad in [{"kind": "methods"}, {"kind": ["fn"]}, {"terse": "yes"}, {"names": "x"}]:
             assert_rpc_error(raw_call(process, "outline", dict(bad, root=root)), -32602)
 
         # A handle's module prefix is searched only for a name that has one.
         write_program(directory, "twice", {"main.rue": "const lib = @import(\"lib.rue\");\nfn f() -> i32 { 1 }\nfn main() -> i32 { f() + lib.f() }\n",
                                            "lib.rue": "pub fn f() -> i32 { 2 }\n"})
-        for name, wanted in [("lib", []), ("lib.rue::f", ["lib.rue::f"]), ("*.rue::f", ["lib.rue::f", "main.rue::f"])]:
+        for name, wanted in [("lib", []), ("lib.rue::f", ["lib.rue::f"]), ("*.rue::f", ["lib.rue::f", "main.rue::f"]), ("lib.rue::*", ["lib.rue::f"]),
+                           ("main.rue::*", ["main.rue::f", "main"]), ("ib.rue::f", []), ("other.rue::*", [])]:
             result, _ = handle_call(process, "outline", {"root": str(base / "twice/main.rue"), "name": name, "kind": "fn"})
             assert [row[0] for rows in result["modules"].values() for row in rows] == wanted, (name, result)
 
@@ -3138,9 +3173,9 @@ fn main() -> i32 { let r = Router { route_count: 1 }; r.route(1) + r.cost() + fi
         assert [entry["signature"] for entry in result["declarations"]] == ["fn route(borrow self, to: i32) -> i32", "enum Route"], result
         assert "source" not in result["declarations"][0] and "calls" not in result["declarations"][0], result
         entry = show("long", lines=[4, 6])["declarations"][0]
-        assert entry["source"] == "    let mut x = 0;\n    x += 0;\n    x += 1;" and entry["lines"] == [4, 6], entry
+        assert entry["source"] == "    let mut x = 0;\n    x += 0;\n    x += 1;\n" and entry["lines"] == [4, 6], entry
         entry = show("long", lines=[1, 3])["declarations"][0]
-        assert entry["source"] == "pub fn long() -> i32 {" and entry["lines"] == [3, 3], entry
+        assert entry["source"] == "pub fn long() -> i32 {\n" and entry["lines"] == [3, 3], entry
         entry = show("long", lines=[3004, 9999])["declarations"][0]
         assert entry["source"] == "    x += 2999;\n    x\n}" and entry["lines"] == [3004, 3006], entry
         result = show("long", lines=[1, 2])
@@ -3163,8 +3198,41 @@ fn main() -> i32 { let r = Router { route_count: 1 }; r.route(1) + r.cost() + fi
             following = json.loads(entry["truncated"].split("lines: ")[1])
             entry = show("long", lines=following)["declarations"][0]
         assert read + entry["source"] == source
+        # Pages the caller chooses join to the whole too.
+        assert "".join(show("long", lines=page)["declarations"][0]["source"] for page in ([3, 999], [1000, 1999], [2000, 3006])) == source
         entry = show("long", form="dense")["declarations"][0]
         assert len(entry["dense"]) <= 24000 and "lines" in entry["truncated"], entry.keys()
+
+        # A declaration that starts in the last of the room is left for the
+        # next call whole, never cut inside a line; one long line is shown in
+        # part, with what comes after it still within reach.
+        big = "fn big() -> i32 {\n" + "    // filler filler filler\n" * 10
+        big += "    // " + "x" * (23988 - len(big) - len("    // \n    1\n}")) + "\n    1\n}"
+        wide = "fn wide() -> i32 {\n    // " + "é" * 13000 + "\n    1\n}"
+        assert len(big) == 23988
+        room = write_program(directory, "room", {"main.rue": big + "\nfn tiny() -> i32 { 2 }\nfn tiny2() -> i32 { 3 }\n" + wide
+                             + "\nfn main() -> i32 { big() + tiny() + tiny2() + wide() }\n"}) / "main.rue"
+        for form in ["source", "dense"]:
+            names = ["big", "tiny", "main"] if form == "source" else ["wide", "tiny", "main"]
+            result, _ = handle_call(process, "show", {"root": str(room), "handles": names, "form": form})
+            if form == "source":
+                assert [entry["source"] for entry in result["declarations"]] == [big], result["declarations"][1:]
+                assert "truncated" not in result["declarations"][0] and result["more"] == {"count": 2, "handles": ["tiny", "main"]}, result["more"]
+            else:
+                assert len(result["declarations"]) == 3, result
+        first = wide.index("é") and (big + "\n\n\n").count("\n") + 1
+        result, _ = handle_call(process, "show", {"root": str(room), "handles": ["wide"]})
+        entry = result["declarations"][0]
+        assert entry["source"] == "fn wide() -> i32 {\n", entry["source"][:80]
+        following = json.loads(entry["truncated"].split("lines: ")[1])
+        assert following == [first + 1, first + 3], (entry["truncated"], first)
+        result, _ = handle_call(process, "show", {"root": str(room), "handles": ["wide"], "lines": following})
+        entry = result["declarations"][0]
+        assert len(entry["source"].encode()) in (23999, 24000) and wide.split("\n")[1].startswith(entry["source"]), len(entry["source"])
+        assert "of the 26008 bytes of line {}".format(first + 1) in entry["truncated"] and "main.rue" in entry["truncated"], entry["truncated"]
+        following = json.loads(entry["truncated"].split("lines: ")[1])
+        result, _ = handle_call(process, "show", {"root": str(room), "handles": ["wide"], "lines": following})
+        assert result["declarations"][0]["source"] == "    1\n}", result
     close(process)
 
 

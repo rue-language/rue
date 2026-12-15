@@ -828,7 +828,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("explain-error", "Explain an E-code."),
     (
         "definition",
-        "Declaration of a name (name, or path+line+column).",
+        "Declaration of a name, or of path+line+column.",
     ),
     (
         "references",
@@ -844,7 +844,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "outline",
-        "Program map by handle; filter by name, kind, module; terse: handles only.",
+        "Program map by handle; filter by name, kind, module.",
     ),
     ("show", "Read declarations by handle."),
     (
@@ -1079,8 +1079,8 @@ fn detailed_tools() -> Value {
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "module": {"type": "string", "description": "Only this module: a path or path suffix."},
-                "name": {"type": "string", "description": "Only names (Type.method included) that contain this, case ignored; with * or ?, that match it whole."},
-                "kind": {"enum": ["fn", "type", "const", "field", "variant", "mod"], "description": "Only this kind; fn covers methods too, type is a struct or enum, mod an import."},
+                "name": {"type": "string", "description": "Only names (Type.method included) that contain this, case ignored; with * or ?, that match it whole. A module in front, pool.rue::Pool.*, looks only there."},
+                "kind": {"enum": ["fn", "method", "assoc", "type", "struct", "enum", "const", "field", "variant", "mod"], "description": "Only this kind, as the rows name it; fn covers method and assoc too, type struct and enum; mod is an import."},
                 "terse": {"type": "boolean", "description": "Handles only, grouped by module and kind."},
                 "references": {"type": "boolean", "description": "Add a use count per row."},
                 "includeStd": {"type": "boolean", "description": "Include standard-library declarations."},
@@ -2469,7 +2469,12 @@ fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String>
             if bound("minimum").is_some_and(|minimum| number < minimum)
                 || bound("maximum").is_some_and(|maximum| number > maximum)
             {
-                return Err(format!("{at} is out of range"));
+                let range = match (bound("minimum"), bound("maximum")) {
+                    (Some(minimum), Some(maximum)) => format!("from {minimum} to {maximum}"),
+                    (Some(minimum), None) => format!("at least {minimum}"),
+                    (_, maximum) => format!("at most {}", maximum.unwrap_or_default()),
+                };
+                return Err(format!("{at} must be {range}"));
             }
             Ok(())
         }
