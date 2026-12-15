@@ -844,6 +844,12 @@ mod tests {
             at("}", "", Place::Replace),
             file.replace("    } // tail", "     // tail")
         );
+        // The line break after it is not part of it.
+        let plain = file.replace(" // tail", "");
+        assert_eq!(
+            method(&plain, "// lead", "a();\n    }", "}", "", Place::Replace),
+            plain.replace("    }\n", "\n")
+        );
         let windows = file.replace('\n', "\r\n");
         assert_eq!(
             method(
