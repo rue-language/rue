@@ -487,6 +487,7 @@ fn summary(value: &Value) -> Value {
         "count",
         "moreFiles",
         "behaviourChanged",
+        "behaviourMayChange",
         "error",
     ];
     let mut out = Map::new();
@@ -750,7 +751,9 @@ fn script(flags: &[String]) -> i32 {
         .filter_map(|step| step.arguments.get("root").and_then(Value::as_str))
         .collect::<std::collections::BTreeSet<_>>();
     let root = match roots.into_iter().collect::<Vec<_>>().as_slice() {
-        [root] => (*root).to_owned(),
+        [root, others @ ..] if others.iter().all(|other| batch::same_file(root, other)) => {
+            (*root).to_owned()
+        }
         [] => return usage("give the program's root with --root or in the steps"),
         _ => return usage("every step must use the same root"),
     };
@@ -763,7 +766,7 @@ fn script(flags: &[String]) -> i32 {
     if !steps.iter().any(Step::edits) {
         // Nothing can be written, so the steps read the program where it is.
         crate::commit::handle_signals();
-        let result = batch::read(&steps, &open_control(), &AtomicBool::new(false));
+        let result = batch::read(&steps, commit, &open_control(), &AtomicBool::new(false));
         let result = result.unwrap_or_default();
         let status = if result["ok"] == json!(true) {
             OK
@@ -843,6 +846,7 @@ fn script(flags: &[String]) -> i32 {
     let mut failed_diagnostics = Vec::new();
     let mut behaviour: Vec<String> = Vec::new();
     let mut changed_behaviour = false;
+    let mut may_change = false;
     for (position, step) in steps.iter().enumerate() {
         let mut arguments = step.arguments.clone();
         if step.edits() {
@@ -873,6 +877,7 @@ fn script(flags: &[String]) -> i32 {
                 }
             }
             changed_behaviour |= value["behaviourChanged"] == json!(true);
+            may_change |= value["behaviourMayChange"] == json!(true);
         }
         let mut entry = json!({"step": position, "line": step.line, "tool": step.tool, "ok": ok, "ms": step_ms});
         if let (Some(entry), Some(report)) = (entry.as_object_mut(), report.as_object()) {
@@ -942,7 +947,6 @@ fn script(flags: &[String]) -> i32 {
         "ok": committed || (succeeded && !commit),
         "committed": committed,
         "steps": reports,
-        "failedStep": failed,
         "files": {
             "count": changed.len(),
             "names": changed.iter().take(SHOWN_FILES).collect::<Vec<_>>(),
@@ -950,8 +954,14 @@ fn script(flags: &[String]) -> i32 {
         "newDiagnostics": failed_diagnostics.iter().take(SHOWN_DIAGNOSTICS).collect::<Vec<_>>(),
         "time": {"ms": started.elapsed().as_millis()},
     });
+    if let Some(failed) = failed {
+        result["failed"] = batch::failures(&[failed]);
+    }
     if changed_behaviour {
         result["behaviourChanged"] = json!(true);
+    }
+    if may_change {
+        result["behaviourMayChange"] = json!(true);
     }
     if !behaviour.is_empty() {
         result["behaviour"] = json!(behaviour);
