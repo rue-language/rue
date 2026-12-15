@@ -675,6 +675,21 @@ fn check_in_overlay(
         let overlay_dir = overlay.path().to_path_buf();
         (Some(overlay), overlay_dir, check)
     };
+    // A retained program answers for the edit only if it has read it.
+    let check = check.and_then(|after| {
+        let read = |(physical, _, text): &(PathBuf, String, String)| {
+            let mut files = after.files.iter();
+            let file = files.find(|info| info.physical == *physical);
+            file.is_none_or(|info| info.text() == text)
+        };
+        match edited.iter().find(|edited| !read(edited)) {
+            Some((_, path, _)) => Err(Refusal::new(
+                "not-checked",
+                format!("the edited {path} was not analysed"),
+            )),
+            None => Ok(after),
+        }
+    });
     // A program the edit leaves unparseable is the edit's fault: report the
     // syntax errors of the edited files, with their locations.
     if check.is_err() {

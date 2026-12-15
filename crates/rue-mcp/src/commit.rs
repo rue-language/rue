@@ -446,6 +446,7 @@ impl Drop for Script {
 impl Signals {
     /// Leave nothing behind as the process ends.
     fn clean(&self) {
+        crate::semantic::end();
         for id in &self.scripts {
             interrupt(*id);
         }

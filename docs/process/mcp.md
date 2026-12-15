@@ -673,6 +673,9 @@ Four things keep the calls short:
   analysed where it is and each edit is checked in a fresh copy, which takes
   about as long as the first analysis; so is every program when no temporary
   directory can be made.
+  The copy holds only the program's own files, so an edit that imports a file
+  which is on disk but not yet in the program is refused
+  (`imports-unresolved`).
 
 Every fact comes from the compiler:
 
