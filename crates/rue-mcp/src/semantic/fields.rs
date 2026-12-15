@@ -1,0 +1,1674 @@
+//! `add-field` and `remove-field`: change a struct's fields and every place
+//! that builds or takes apart one of its values (ADR-0099 named
+//! refactorings).
+//!
+//! The literals are the ones the compiler resolved to the struct, under
+//! whatever name they reach it: plain, `module.Name`, an alias or `Self`.
+//! Code the compiler did not analyse records nothing, so a literal there is
+//! found by following its written path through the modules' own declarations,
+//! which Rue makes exact: an import binds a module, and a module-level name
+//! has one declaration. Such a site is changed only when the caller asks
+//! (`unverified`).
+
+use super::db::{Snippet, extent_start, parse_snippet};
+use super::introduce::{block_tail, descendants, exact_sites, import_binding, shadowing_binding};
+use super::list_text::{Element, List};
+use super::selector::{SiteSelector, enclosing_items};
+use super::*;
+use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
+use rue_lexer::TokenKind;
+
+/// Rows listed for each kind of site before the rest are counted.
+const SHOWN_SITES: usize = 20;
+
+// --- Names written in a program ------------------------------------------------
+
+/// The module-level declarations, by module and name.
+struct Items<'a> {
+    analysis: &'a Analysis,
+    by_name: HashMap<(&'a str, &'a str), &'a ResolvedDeclaration>,
+}
+
+impl<'a> Items<'a> {
+    fn new(analysis: &'a Analysis) -> Self {
+        let by_name = analysis
+            .resolved
+            .declarations
+            .iter()
+            .filter(|declaration| {
+                declaration.id.owner.is_none()
+                    && matches!(
+                        declaration.id.kind,
+                        "function" | "struct" | "enum" | "const" | "module"
+                    )
+            })
+            .map(|declaration| {
+                (
+                    (&*declaration.id.module, &*declaration.id.name),
+                    declaration,
+                )
+            })
+            .collect();
+        Self { analysis, by_name }
+    }
+
+    fn get(&self, module: &str, name: &str) -> Option<&'a ResolvedDeclaration> {
+        self.by_name.get(&(module, name)).copied()
+    }
+
+    /// The declaration a path such as `model.Vehicle` names when written in
+    /// `module`, and the rest of the path after it (`.Variant`).
+    fn path<'p>(
+        &self,
+        module: &str,
+        path: &'p [&'p str],
+    ) -> Option<(&'a ResolvedDeclaration, &'p [&'p str])> {
+        let (first, rest) = path.split_first()?;
+        let declaration = self.get(module, first)?;
+        match &declaration.imports {
+            Some(target) if !rest.is_empty() => self.path(target, rest),
+            _ => Some((declaration, rest)),
+        }
+    }
+
+    /// The struct `declaration` is, or is another name for.
+    fn structure(&self, declaration: &'a ResolvedDeclaration) -> Option<&'a ResolvedDefinitionId> {
+        if declaration.id.kind == "struct" {
+            return Some(&declaration.id);
+        }
+        declaration
+            .types
+            .iter()
+            .find_map(|(slot, shape)| match (slot, shape) {
+                (ResolvedTypeSlot::ConstValue, ResolvedTypeShape::Named(id))
+                    if id.kind == "struct" =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+    }
+
+    fn declaration(&self, id: &ResolvedDefinitionId) -> Option<&'a ResolvedDeclaration> {
+        self.analysis
+            .resolved
+            .declarations
+            .iter()
+            .find(|declaration| declaration.id == *id)
+    }
+
+    fn node(&self, declaration: &ResolvedDeclaration) -> Option<SyntaxNode<'a>> {
+        let (file, start, end) = declaration.location?;
+        let tree = self.analysis.file(file)?.tree()?;
+        node_at(tree, start, end).or_else(|| tree.covering_node(start..end))
+    }
+
+    /// Whether `name` means the same thing in both modules: one declaration
+    /// written twice, as `const std = @import("std");` is.
+    fn same_meaning(&self, one: &ResolvedDeclaration, other: &ResolvedDeclaration) -> bool {
+        if one.id.kind == "module" || other.id.kind == "module" {
+            return one.imports.is_some() && one.imports == other.imports;
+        }
+        let value = |declaration: &ResolvedDeclaration| {
+            declaration
+                .types
+                .iter()
+                .find(|(slot, _)| *slot == ResolvedTypeSlot::ConstValue)
+                .map(|(_, shape)| shape.clone())
+                .or_else(|| {
+                    matches!(declaration.id.kind, "struct" | "enum")
+                        .then(|| ResolvedTypeShape::Named(declaration.id.clone()))
+                })
+        };
+        fn known(shape: &ResolvedTypeShape) -> bool {
+            match shape {
+                ResolvedTypeShape::Named(_) => true,
+                ResolvedTypeShape::Generic(arguments) => arguments.iter().all(known),
+                _ => false,
+            }
+        }
+        // A generic's shape has its arguments but not which generic it is,
+        // so only a directly named type can be compared.
+        matches!((value(one), value(other)), (Some(one), Some(other))
+            if known(&one) && matches!(one, ResolvedTypeShape::Named(_)) && one == other)
+    }
+}
+
+/// A node's text without the whitespace and comments before it.
+fn code<'t>(node: SyntaxNode<'t>) -> &'t str {
+    let (text, range) = (node.text(), node.text_range());
+    &text[text.len() - range.len()..]
+}
+
+/// The identifiers of the path written before a literal's or pattern's
+/// brace, or `None` when it is not a plain path.
+fn head_path<'t>(node: SyntaxNode<'t>) -> Option<Vec<&'t str>> {
+    let brace = brace(node)?.start;
+    let mut path = Vec::new();
+    for token in node
+        .tokens()
+        .take_while(|token| token.text_range().start < brace)
+    {
+        if is_ident(&token) {
+            path.push(token.text());
+        } else if token.kind() != TokenKind::Dot {
+            return None;
+        }
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+fn brace(node: SyntaxNode<'_>) -> Option<std::ops::Range<u32>> {
+    direct_tokens(node)
+        .find(|token| token.kind() == TokenKind::LBrace)
+        .map(|token| token.text_range())
+}
+
+/// The range from a literal's or pattern's start to its brace: what it is
+/// called, for a listing.
+fn head_range(node: SyntaxNode<'_>) -> (u32, u32) {
+    let start = node.text_range().start;
+    let end = brace(node).map_or(node.text_range().end, |brace| brace.start);
+    let text = &code(node)[..(end - start) as usize];
+    (start, start + text.trim_end().len() as u32)
+}
+
+/// The elements of `kind` directly in a braced list.
+fn list_of<'t>(text: &'t str, node: SyntaxNode<'t>, kind: SyntaxKind) -> Option<List<'t>> {
+    let close = direct_tokens(node)
+        .filter(|token| token.kind() == TokenKind::RBrace)
+        .last()?;
+    Some(List {
+        text,
+        open: brace(node)?.end,
+        close: close.text_range().start,
+        elements: child_nodes(node)
+            .filter(|child| child.kind() == kind)
+            .map(|child| Element {
+                start: child.text_range().start,
+                end: child.text_range().end,
+                extent: extent_start(child),
+            })
+            .collect(),
+    })
+}
+
+/// The name of each element of `kind` directly in a braced list.
+fn element_names<'t>(node: SyntaxNode<'t>, kind: SyntaxKind) -> Vec<&'t str> {
+    child_nodes(node)
+        .filter(|child| child.kind() == kind)
+        .map(|child| {
+            child
+                .tokens()
+                .find(is_ident)
+                .map_or("", |token| token.text())
+        })
+        .collect()
+}
+
+// --- Finding the sites ------------------------------------------------------------
+
+/// A struct literal or struct pattern of the struct.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    info: &'a FileInfo,
+    node: SyntaxNode<'a>,
+    /// The compiler resolved it, or its code is type-checked with the rest.
+    analysed: bool,
+}
+
+impl<'a> Place<'a> {
+    fn start(&self) -> u32 {
+        self.node.text_range().start
+    }
+
+    /// `path:line name`, where name is the declaration it is written in.
+    fn label(&self) -> String {
+        label(self.info, self.node)
+    }
+}
+
+fn label(info: &FileInfo, node: SyntaxNode<'_>) -> String {
+    let (line, _) = info.line_col(node.text_range().start);
+    match enclosing_items(node).pop() {
+        Some(item) => format!("{}:{line} {item}", info.path),
+        None => format!("{}:{line}", info.path),
+    }
+}
+
+/// The struct a tool changes and everywhere its values are built or taken
+/// apart.
+struct Structure<'a> {
+    analysis: &'a Analysis,
+    items: Items<'a>,
+    id: ResolvedDefinitionId,
+    info: &'a FileInfo,
+    node: SyntaxNode<'a>,
+    fields: Vec<&'a str>,
+    literals: Vec<Place<'a>>,
+    patterns: Vec<Place<'a>>,
+    /// Literals and patterns written with the struct's name that may mean
+    /// another type: a comptime parameter, or a path the tool cannot follow.
+    unknown: Vec<Place<'a>>,
+}
+
+/// What a written path before a brace names.
+enum Spelled {
+    This,
+    Other,
+    Unknown,
+}
+
+impl<'a> Structure<'a> {
+    fn find(analysis: &'a Analysis, name: &str) -> Result<Self, Refusal> {
+        let items = Items::new(analysis);
+        let target = select_by_name(name, analysis)?;
+        let ResolvedUseTarget::Definition(id) = &target else {
+            return Err(Refusal::new(
+                "not-a-struct",
+                format!("`{name}` is a field or variant; name the struct"),
+            ));
+        };
+        let declaration = items.declaration(id);
+        // An alias (`const V = model.Vehicle;`) stands for its struct.
+        let id = match declaration.and_then(|declaration| items.structure(declaration)) {
+            Some(id) => id.clone(),
+            None => {
+                let why = match id.kind {
+                    "function" | "method" | "associated-function" => {
+                        "; a struct that a function returns has no declaration of its own: change the function with edit".to_owned()
+                    }
+                    "enum" => "; change an enum's variants with edit".to_owned(),
+                    _ => String::new(),
+                };
+                return Err(Refusal::new(
+                    "not-a-struct",
+                    format!("`{name}` is a {}, not a struct{why}", id.kind),
+                ));
+            }
+        };
+        refuse_foreign_target(&ResolvedUseTarget::Definition(id.clone()), analysis)?;
+        let declaration = items.declaration(&id);
+        let gone = || Refusal::new("no-declaration-site", format!("`{name}` has no text"));
+        let node = declaration
+            .and_then(|declaration| items.node(declaration))
+            .filter(|node| node.kind() == SyntaxKind::Struct)
+            .ok_or_else(gone)?;
+        let info = declaration
+            .and_then(|declaration| declaration.location)
+            .and_then(|(file, ..)| analysis.file(file))
+            .ok_or_else(gone)?;
+        let mut structure = Self {
+            analysis,
+            items,
+            id,
+            info,
+            node,
+            fields: element_names(node, SyntaxKind::Field),
+            literals: Vec::new(),
+            patterns: Vec::new(),
+            unknown: Vec::new(),
+        };
+        structure.find_places()?;
+        Ok(structure)
+    }
+
+    /// The struct's name as a message shows it.
+    fn name(&self) -> &str {
+        &self.id.name
+    }
+
+    fn find_places(&mut self) -> Result<(), Refusal> {
+        let target = ResolvedUseTarget::Definition(self.id.clone());
+        let mut resolved = BTreeSet::new();
+        for site in self
+            .analysis
+            .sites
+            .iter()
+            .filter(|site| site.role == "literal" && site.target == target)
+        {
+            let info = self.analysis.file(site.file);
+            let covering = info
+                .and_then(|info| info.tree())
+                .and_then(|tree| tree.covering_node(site.start..site.end));
+            // A use of a constant is recorded as the literal of its value;
+            // the literal itself is in the constant's declaration.
+            if !site.exact && covering.is_some_and(|node| path_of(node).is_some()) {
+                continue;
+            }
+            // An exact site is the name, or part of the path, before the brace.
+            let literal = std::iter::successors(covering, |node| node.parent())
+                .find(|node| node.kind() == SyntaxKind::StructLit)
+                .filter(|node| brace(*node).is_some_and(|brace| site.start < brace.start));
+            let (Some(info), Some(node)) = (info, literal) else {
+                return Err(Refusal::new(
+                    "inexact-site",
+                    "the compiler reports a literal of the struct whose text the tool cannot find",
+                ));
+            };
+            let place = Place {
+                info,
+                node,
+                analysed: true,
+            };
+            if resolved.insert((site.file, place.start())) {
+                self.literals.push(place);
+            }
+        }
+        // Names the compiler resolved to something else.
+        let elsewhere = self
+            .analysis
+            .sites
+            .iter()
+            .filter(|site| site.exact && site.target != target)
+            .map(|site| (site.file, site.start))
+            .collect::<BTreeSet<_>>();
+        for info in self.analysis.files.iter().filter(|info| !info.is_std) {
+            let Some(tree) = info.tree() else { continue };
+            for node in descendants(tree.root()) {
+                if !matches!(
+                    node.kind(),
+                    SyntaxKind::StructLit | SyntaxKind::StructPattern
+                ) || resolved.contains(&(info.file, node.text_range().start))
+                    || name_before(node, is_open_brace)
+                        .is_some_and(|(start, _)| elsewhere.contains(&(info.file, start)))
+                {
+                    continue;
+                }
+                let place = Place {
+                    info,
+                    node,
+                    analysed: self.is_analysed(info, node),
+                };
+                match self.spelled(info, node) {
+                    Spelled::Other => {}
+                    Spelled::Unknown => self.unknown.push(place),
+                    Spelled::This if node.kind() == SyntaxKind::StructLit => {
+                        self.literals.push(place)
+                    }
+                    Spelled::This => self.patterns.push(place),
+                }
+            }
+        }
+        for places in [&mut self.literals, &mut self.patterns, &mut self.unknown] {
+            places.sort_by(|a, b| (&a.info.path, a.start()).cmp(&(&b.info.path, b.start())));
+        }
+        Ok(())
+    }
+
+    /// Whether the compiler checks `node`: it is in an analysed body, or in a
+    /// module-level constant, which the check evaluates when it is used.
+    fn is_analysed(&self, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
+        let range = node.text_range();
+        self.analysis.resolved.bodies.iter().any(|body| {
+            body.file == info.file && body.start <= range.start && range.end <= body.end
+        }) || std::iter::successors(Some(node), |node| node.parent())
+            .find(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::Function
+                        | SyntaxKind::Method
+                        | SyntaxKind::Test
+                        | SyntaxKind::DropFn
+                        | SyntaxKind::Const
+                )
+            })
+            .is_some_and(|node| node.kind() == SyntaxKind::Const)
+    }
+
+    /// What the name written before `node`'s brace means.
+    fn spelled(&self, info: &FileInfo, node: SyntaxNode<'_>) -> Spelled {
+        let Some(path) = head_path(node) else {
+            return Spelled::Other;
+        };
+        if path == ["Self"] {
+            let owner = std::iter::successors(node.parent(), |node| node.parent()).find(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::Struct | SyntaxKind::Enum | SyntaxKind::TypeLit
+                )
+            });
+            let here = owner.is_some_and(|owner| {
+                info.file == self.info.file && owner.text_range() == self.node.text_range()
+            });
+            return if here { Spelled::This } else { Spelled::Other };
+        }
+        let named = path.last() == Some(&self.name());
+        let unknown = if named {
+            Spelled::Unknown
+        } else {
+            Spelled::Other
+        };
+        // A comptime type parameter of that name is in front of the module's.
+        let parameter = std::iter::successors(node.parent(), |node| node.parent())
+            .flat_map(|scope| child_nodes(scope).filter(|child| child.kind() == SyntaxKind::Param))
+            .any(|parameter| {
+                parameter
+                    .tokens()
+                    .find(is_ident)
+                    .is_some_and(|name| name.text() == path[0])
+            });
+        if parameter {
+            return unknown;
+        }
+        match self.items.path(&info.logical, &path) {
+            Some((declaration, [])) => match self.items.structure(declaration) {
+                Some(id) if *id == self.id => Spelled::This,
+                Some(_) => Spelled::Other,
+                None => unknown,
+            },
+            _ => unknown,
+        }
+    }
+
+    /// The places to change under `policy`, and the labels of those left
+    /// alone.
+    fn choose(&self, policy: &str) -> Result<(Vec<Place<'a>>, Vec<Place<'a>>), Refusal> {
+        let (analysed, others): (Vec<Place<'_>>, Vec<Place<'_>>) = self
+            .literals
+            .iter()
+            .chain(&self.patterns)
+            .copied()
+            .partition(|place| place.analysed);
+        if policy == "include" {
+            let all = analysed.into_iter().chain(others).collect();
+            return Ok((all, self.unknown.clone()));
+        }
+        let left = others
+            .into_iter()
+            .chain(self.unknown.iter().copied())
+            .collect::<Vec<_>>();
+        if policy == "refuse" && !left.is_empty() {
+            return Err(Refusal::new(
+                "unverified-sites",
+                format!(
+                    "code the compiler did not check, since no root reaches it or the program has errors, builds or takes apart a `{}` at {}; pass unverified: \"include\" to change that too, or \"skip\" to leave it, where it no longer compiles",
+                    self.name(),
+                    counted(left.len(), "site")
+                ),
+            )
+            .with(listed(left.iter().map(Place::label).collect())));
+        }
+        Ok((analysed, left))
+    }
+
+    /// Where a list of these names takes `field`: after the field declared
+    /// before it when the list follows the order of declaration, otherwise
+    /// last.
+    fn position_in(&self, names: &[&str], at: usize) -> usize {
+        let order = names
+            .iter()
+            .map(|name| self.fields.iter().position(|field| field == name))
+            .collect::<Option<Vec<_>>>();
+        match order {
+            Some(order) if order.is_sorted() => order.partition_point(|index| *index < at),
+            _ => names.len(),
+        }
+    }
+
+    /// The other value a literal copies field by field (`id: entity.id,
+    /// kind: entity.kind, ..`), when at least half of its fields do.
+    fn copied(
+        &self,
+        sites: &HashMap<(u32, u32), Vec<&Site>>,
+        place: &Place<'a>,
+    ) -> Option<(&'a str, Vec<u32>)> {
+        let mut bases: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        let mut count = 0;
+        for init in child_nodes(place.node).filter(|child| child.kind() == SyntaxKind::FieldInit) {
+            count += 1;
+            let Some(value) = child_nodes(init)
+                .last()
+                .and_then(|value| find_kind(value, &[SyntaxKind::FieldAccess]))
+            else {
+                continue;
+            };
+            let (Some(name), Some(read), Some(base)) = (
+                init.tokens().find(is_ident),
+                direct_tokens(value).filter(is_ident).last(),
+                child_nodes(value).next(),
+            ) else {
+                continue;
+            };
+            let of_struct = sites
+                .get(&(place.info.file, read.text_range().start))
+                .is_some_and(|sites| {
+                    sites.iter().any(|site| {
+                        matches!(&site.target, ResolvedUseTarget::Field { owner, .. } if *owner == self.id)
+                    })
+                });
+            let simple = descendants(base)
+                .iter()
+                .all(|node| matches!(node.kind(), SyntaxKind::Path | SyntaxKind::FieldAccess));
+            if name.text() == read.text() && of_struct && simple {
+                bases
+                    .entry(code(base))
+                    .or_default()
+                    .push(read.text_range().start);
+            }
+        }
+        bases
+            .into_iter()
+            .max_by_key(|(_, reads)| reads.len())
+            .filter(|(_, reads)| reads.len() >= 2 && reads.len() * 2 >= count)
+    }
+
+    /// Functions that read every field of the struct, or all but one of four
+    /// or more: an `equals`, a hash or a printer, which a new field makes
+    /// incomplete. `copies` are the reads of literals that copy a value.
+    fn enumerators(&self, copies: &BTreeSet<(u32, u32)>) -> Vec<String> {
+        let total = self.fields.len();
+        let wanted = match total {
+            0 | 1 => return Vec::new(),
+            2 | 3 => total,
+            _ => total - 1,
+        };
+        let mut read: BTreeMap<(&str, u32), (Place<'_>, BTreeSet<u32>)> = BTreeMap::new();
+        for site in &self.analysis.sites {
+            let ResolvedUseTarget::Field { owner, index } = &site.target else {
+                continue;
+            };
+            if *owner != self.id || site.role != "read" || copies.contains(&(site.file, site.start))
+            {
+                continue;
+            }
+            let Some(info) = self.analysis.file(site.file) else {
+                continue;
+            };
+            let function = info
+                .tree()
+                .and_then(|tree| tree.token_at_offset(site.start))
+                .and_then(|token| {
+                    std::iter::successors(Some(token.parent()), |node| node.parent()).find(|node| {
+                        matches!(
+                            node.kind(),
+                            SyntaxKind::Function
+                                | SyntaxKind::Method
+                                | SyntaxKind::Test
+                                | SyntaxKind::DropFn
+                        )
+                    })
+                });
+            if let Some(node) = function {
+                let place = Place {
+                    info,
+                    node,
+                    analysed: true,
+                };
+                read.entry((info.path.as_str(), place.start()))
+                    .or_insert_with(|| (place, BTreeSet::new()))
+                    .1
+                    .insert(*index);
+            }
+        }
+        read.into_values()
+            .filter(|(_, fields)| fields.len() >= wanted)
+            .map(|(place, fields)| {
+                format!(
+                    "{}: reads {} of {total} fields",
+                    place.label(),
+                    fields.len()
+                )
+            })
+            .collect()
+    }
+
+    /// `@size_of`, `@align_of` and `@offset_of` of the struct, by its name.
+    fn layout_uses(&self) -> Vec<String> {
+        self.analysis
+            .files
+            .iter()
+            .filter(|info| !info.is_std)
+            .filter_map(|info| Some((info, info.tree()?)))
+            .flat_map(|(info, tree)| {
+                descendants(tree.root())
+                    .into_iter()
+                    .filter(|node| node.kind() == SyntaxKind::Intrinsic)
+                    .map(move |node| (info, node))
+            })
+            .filter_map(|(info, node)| {
+                let tokens = node.tokens().map(|token| token.text()).collect::<Vec<_>>();
+                let name = ["size_of", "align_of", "offset_of"]
+                    .into_iter()
+                    .find(|name| {
+                        tokens
+                            .iter()
+                            .take(2)
+                            .any(|token| token.trim_start_matches('@') == *name)
+                    })?;
+                tokens
+                    .contains(&self.name())
+                    .then(|| format!("{}: @{name} of the struct", label(info, node)))
+            })
+            .collect()
+    }
+}
+
+/// `1 site`, `2 sites`.
+fn counted(count: usize, what: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {what}{plural}")
+}
+
+/// Labels as a result shows them: the count, the first ones, how many more.
+fn listed(rows: Vec<String>) -> Value {
+    let count = rows.len();
+    let mut value = json!({
+        "count": count,
+        "sites": rows.into_iter().take(SHOWN_SITES).collect::<Vec<_>>(),
+    });
+    if count > SHOWN_SITES {
+        value["more"] = json!(count - SHOWN_SITES);
+    }
+    value
+}
+
+// --- Values ------------------------------------------------------------------------
+
+/// A Rue expression given as an argument, parsed on its own.
+struct Written {
+    text: String,
+    snippet: Snippet,
+}
+
+/// What `parse_expression` puts before the expression.
+const EXPRESSION_PREFIX: &str = "const value = ";
+
+impl Written {
+    fn parse(what: &str, text: &str) -> Result<Self, Refusal> {
+        let text = text.trim();
+        let bad = || {
+            Refusal::new(
+                "bad-arguments",
+                format!("{what} must be one Rue expression, not `{text}`"),
+            )
+        };
+        let snippet = parse_snippet(&format!("{EXPRESSION_PREFIX}{text};"), false)
+            .map_err(|refusal| bad().with(refusal.into_value()))?;
+        let written = Self {
+            text: text.to_owned(),
+            snippet,
+        };
+        // Nothing but the expression: no second item, no comment that would
+        // swallow what follows it at a site.
+        let items = child_nodes(written.snippet.tree().root()).count();
+        let whole = written.node().is_some_and(|node| {
+            let range = node.text_range();
+            range.start as usize == EXPRESSION_PREFIX.len()
+                && range.len() == written.text.len()
+                && code(node) == written.text
+        });
+        if items == 1 && whole {
+            Ok(written)
+        } else {
+            Err(bad())
+        }
+    }
+
+    fn node(&self) -> Option<SyntaxNode<'_>> {
+        child_nodes(child_nodes(self.snippet.tree().root()).next()?).last()
+    }
+
+    /// Each name the expression takes from around it, with its offset and
+    /// whether a `.` follows: not a member after a `.`, a field's label, an
+    /// intrinsic or a name it binds itself.
+    fn free_names(&self) -> Vec<(usize, &str, bool)> {
+        let Some(node) = self.node() else {
+            return Vec::new();
+        };
+        let tokens = node.tokens().collect::<Vec<_>>();
+        let bound = descendants(node)
+            .into_iter()
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::LetPattern | SyntaxKind::PatternElement | SyntaxKind::For
+                )
+            })
+            .filter_map(|node| node.tokens().find(is_ident))
+            .map(|token| token.text())
+            .collect::<BTreeSet<_>>();
+        (0..tokens.len())
+            .filter_map(|index| {
+                let token = &tokens[index];
+                let previous = index.checked_sub(1).map(|index| tokens[index].kind());
+                let next = tokens.get(index + 1).map(|token| token.kind());
+                let label = token.parent().kind() == SyntaxKind::FieldInit
+                    && next == Some(TokenKind::Colon);
+                let free = matches!(token.kind(), TokenKind::Ident(_))
+                    && !matches!(previous, Some(TokenKind::Dot | TokenKind::At))
+                    && !label
+                    && !bound.contains(token.text());
+                free.then(|| {
+                    (
+                        token.text_range().start as usize - EXPRESSION_PREFIX.len(),
+                        token.text(),
+                        next == Some(TokenKind::Dot),
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether evaluating `node`, written in `module`, only produces a value: no
+/// call but of a function that returns a literal, and nothing that can panic
+/// or have an effect. `places` also allows reading a variable or its fields.
+fn only_a_value(items: &Items<'_>, module: &str, node: SyntaxNode<'_>, places: bool) -> bool {
+    descendants(node).into_iter().all(|node| match node.kind() {
+        SyntaxKind::Literal
+        | SyntaxKind::Paren
+        | SyntaxKind::StructLit
+        | SyntaxKind::FieldInit
+        | SyntaxKind::ArrayLit
+        | SyntaxKind::ArgList => true,
+        SyntaxKind::Unary => code(node).starts_with(['-', '!']),
+        SyntaxKind::Path | SyntaxKind::FieldAccess => {
+            places || path_of(node).is_some_and(|path| names_constant(items, module, &path))
+        }
+        SyntaxKind::Call | SyntaxKind::MethodCall => constant_call(items, module, node).is_some(),
+        _ => false,
+    })
+}
+
+/// The dotted names an expression is, when it is nothing else.
+fn path_of<'t>(node: SyntaxNode<'t>) -> Option<Vec<&'t str>> {
+    node.tokens()
+        .filter(|token| token.kind() != TokenKind::Dot)
+        .map(|token| is_ident(&token).then(|| token.text()))
+        .collect()
+}
+
+/// Whether `path` is, or is on the way to, a constant or an enum's variant.
+fn names_constant(items: &Items<'_>, module: &str, path: &[&str]) -> bool {
+    items.path(module, path).is_some_and(|(declaration, rest)| {
+        matches!(
+            (declaration.id.kind, rest.len()),
+            ("const" | "module" | "function" | "enum" | "struct", 0) | ("enum", 1)
+        )
+    })
+}
+
+/// The function a call without arguments calls, when its body is a literal.
+fn constant_call<'a>(
+    items: &Items<'a>,
+    module: &str,
+    node: SyntaxNode<'_>,
+) -> Option<&'a ResolvedDeclaration> {
+    let arguments = child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList)?;
+    if child_nodes(arguments).next().is_some() {
+        return None;
+    }
+    let end = arguments.text_range().start;
+    let path = node
+        .tokens()
+        .take_while(|token| token.text_range().start < end)
+        .filter(|token| token.kind() != TokenKind::Dot)
+        .map(|token| is_ident(&token).then(|| token.text()))
+        .collect::<Option<Vec<_>>>()?;
+    let (declaration, rest) = items.path(module, &path)?;
+    let body = child_nodes(items.node(declaration)?)
+        .find(|child| child.kind() == SyntaxKind::Block)
+        .filter(|block| child_nodes(*block).count() == 1)?;
+    (declaration.id.kind == "function"
+        && rest.is_empty()
+        && block_tail(body)?.kind() == SyntaxKind::Literal)
+        .then_some(declaration)
+}
+
+// --- add-field ------------------------------------------------------------------------
+
+/// Where a site's value came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Default,
+    Selected,
+    Carried,
+}
+
+fn policy_argument(arguments: &Map<String, Value>) -> Result<&str, Refusal> {
+    match arguments.get("unverified") {
+        None => Ok("refuse"),
+        Some(value) => value
+            .as_str()
+            .filter(|value| matches!(*value, "refuse" | "include" | "skip"))
+            .ok_or_else(|| {
+                Refusal::new(
+                    "bad-arguments",
+                    "unverified must be \"refuse\", \"include\" or \"skip\"",
+                )
+            }),
+    }
+}
+
+/// Where the new field goes among the declared ones.
+fn declared_position(
+    arguments: &Map<String, Value>,
+    structure: &Structure<'_>,
+) -> Result<usize, Refusal> {
+    let anchor = |key: &str| {
+        let Some(name) = arguments.get(key).and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let found = structure.fields.iter().position(|field| *field == name);
+        found.map(Some).ok_or_else(|| {
+            Refusal::new(
+                "unknown-field",
+                format!("{key}: `{}` has no field `{name}`", structure.name()),
+            )
+            .with(json!({"fields": structure.fields}))
+        })
+    };
+    match (anchor("after")?, anchor("before")?) {
+        (Some(_), Some(_)) => Err(Refusal::new(
+            "bad-arguments",
+            "give after or before, not both",
+        )),
+        (Some(after), None) => Ok(after + 1),
+        (None, Some(before)) => Ok(before),
+        (None, None) => Ok(structure.fields.len()),
+    }
+}
+
+/// The linear struct among the types `written` names where the struct is
+/// declared, or that one of them holds.
+fn linear_type(structure: &Structure<'_>, written: SyntaxNode<'_>) -> Option<String> {
+    fn named<'s>(shape: &'s ResolvedTypeShape, out: &mut Vec<&'s ResolvedDefinitionId>) {
+        match shape {
+            ResolvedTypeShape::Named(id) => out.push(id),
+            ResolvedTypeShape::Array(inner) => named(inner, out),
+            ResolvedTypeShape::Generic(arguments) => {
+                arguments.iter().for_each(|argument| named(argument, out))
+            }
+            // A pointer or slice does not own what it refers to.
+            _ => {}
+        }
+    }
+    let names = written
+        .tokens()
+        .filter(|token| is_ident(token) || token.kind() == TokenKind::Dot)
+        .map(|token| token.text())
+        .collect::<Vec<_>>();
+    if written
+        .tokens()
+        .any(|token| matches!(token.kind(), TokenKind::Ptr))
+    {
+        return None;
+    }
+    // Every path in the type: `ArrayBuf(m.Token)` has two.
+    let mut paths: Vec<Vec<&str>> = Vec::new();
+    let mut joined = false;
+    for name in names {
+        if name == "." {
+            joined = true;
+            continue;
+        }
+        match paths.last_mut() {
+            Some(path) if joined => path.push(name),
+            _ => paths.push(vec![name]),
+        }
+        joined = false;
+    }
+    let items = &structure.items;
+    let mut pending = Vec::new();
+    for path in &paths {
+        if let Some((declaration, _)) = items.path(&structure.info.logical, path) {
+            match declaration.id.kind {
+                "struct" | "enum" => pending.push(&declaration.id),
+                _ => declaration
+                    .types
+                    .iter()
+                    .filter(|(slot, _)| *slot == ResolvedTypeSlot::ConstValue)
+                    .for_each(|(_, shape)| named(shape, &mut pending)),
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(declaration) = items.declaration(id) else {
+            continue;
+        };
+        if items.node(declaration).is_some_and(is_linear) {
+            return Some(id.name.to_string());
+        }
+        for (slot, shape) in &declaration.types {
+            if matches!(
+                slot,
+                ResolvedTypeSlot::Field(_) | ResolvedTypeSlot::VariantPayload { .. }
+            ) {
+                named(shape, &mut pending);
+            }
+        }
+    }
+    None
+}
+
+fn is_linear(node: SyntaxNode<'_>) -> bool {
+    direct_tokens(node).any(|token| token.kind() == TokenKind::Linear)
+}
+
+fn is_copy(node: SyntaxNode<'_>) -> bool {
+    child_nodes(node)
+        .filter(|child| child.kind() == SyntaxKind::Directive)
+        .any(|directive| code(directive).trim_start_matches('@').trim() == "copy")
+}
+
+/// A default as each file writes it. The default is written as in the
+/// struct's own module; elsewhere, a name of that module is reached through
+/// the file's import of it.
+struct Default<'d> {
+    written: &'d Written,
+    /// The text for each file, with where its names are, or why a name does
+    /// not reach.
+    by_file: HashMap<u32, Result<Localised, String>>,
+}
+
+#[derive(Clone)]
+struct Localised {
+    text: String,
+    /// Each name of the struct's module in `text`, and what it must mean.
+    names: Vec<(usize, usize, ResolvedDefinitionId)>,
+    /// Names at the front of a path, which no local may hide.
+    heads: Vec<String>,
+}
+
+impl<'d> Default<'d> {
+    fn new(written: &'d Written) -> Self {
+        Self {
+            written,
+            by_file: HashMap::new(),
+        }
+    }
+
+    fn localise(&self, structure: &Structure<'_>, info: &FileInfo) -> Result<Localised, String> {
+        let home = &structure.info.logical;
+        let mut text = String::new();
+        let mut cursor = 0;
+        let mut names = Vec::new();
+        let mut heads = Vec::new();
+        for (offset, name, _) in self.written.free_names() {
+            text.push_str(&self.written.text[cursor..offset]);
+            cursor = offset + name.len();
+            let there = structure.items.get(home, name);
+            let here = structure.items.get(&info.logical, name);
+            let prefix = match (there, here) {
+                _ if info.file == structure.info.file => None,
+                (Some(there), Some(here)) if structure.items.same_meaning(there, here) => None,
+                (Some(there), _) => {
+                    let binding =
+                        import_binding(structure.analysis, info.file, &structure.info.physical)
+                            .ok_or_else(|| {
+                                format!(
+                                    "`{name}` is declared in {}, which this file does not import",
+                                    structure.info.path
+                                )
+                            })?;
+                    if !there.is_public {
+                        return Err(format!("`{name}` is private to {}", structure.info.path));
+                    }
+                    Some(binding)
+                }
+                (None, Some(_)) => {
+                    return Err(format!(
+                        "`{name}` is declared in this file, not in {}",
+                        structure.info.path
+                    ));
+                }
+                (None, None) => None,
+            };
+            heads.push(prefix.clone().unwrap_or_else(|| name.to_owned()));
+            if let Some(prefix) = prefix {
+                text.push_str(&prefix);
+                text.push('.');
+            }
+            if let Some(there) = there {
+                names.push((text.len(), name.len(), there.id.clone()));
+            }
+            text.push_str(name);
+        }
+        text.push_str(&self.written.text[cursor..]);
+        Ok(Localised { text, names, heads })
+    }
+
+    fn at(&mut self, structure: &Structure<'_>, place: &Place<'_>) -> Result<Localised, String> {
+        if !self.by_file.contains_key(&place.info.file) {
+            let localised = self.localise(structure, place.info);
+            self.by_file.insert(place.info.file, localised);
+        }
+        let localised = self.by_file[&place.info.file].clone()?;
+        let tree = place.info.tree().ok_or("no syntax tree")?;
+        for head in &localised.heads {
+            if let Some((start, _)) = shadowing_binding(tree, place.start(), head) {
+                let (line, _) = place.info.line_col(start);
+                return Err(format!(
+                    "`{head}` is the local declared on line {line} here"
+                ));
+            }
+        }
+        Ok(localised)
+    }
+}
+
+/// A default written as it is from outside the struct's module,
+/// `model.NONE()`, without the import's name.
+fn without_own_module(structure: &Structure<'_>, written: Written) -> Result<Written, Refusal> {
+    let home = &structure.info.logical;
+    let own = |name: &str| {
+        structure.items.get(home, name).is_none()
+            && structure.items.by_name.iter().any(|((_, known), item)| {
+                *known == name && item.imports.as_deref() == Some(home.as_str())
+            })
+    };
+    let mut text = String::new();
+    let mut cursor = 0;
+    for (offset, name, dotted) in written.free_names() {
+        if dotted && own(name) {
+            text.push_str(&written.text[cursor..offset]);
+            let rest = &written.text[offset + name.len()..];
+            // To after the `.`.
+            cursor = offset + name.len() + rest.find('.').map_or(0, |dot| dot + 1);
+        }
+    }
+    if cursor == 0 {
+        return Ok(written);
+    }
+    text.push_str(&written.text[cursor..]);
+    Written::parse("default", &text)
+}
+
+/// Diagnostics an outcome or a refused commit reports.
+fn diagnostics_of(outcome: &Result<Vec<(&'static str, Value)>, Refusal>) -> Vec<String> {
+    let value = match outcome {
+        Ok(outcome) => outcome
+            .iter()
+            .find(|(key, _)| *key == "newDiagnostics")
+            .map(|(_, value)| value),
+        Err(refusal) => refusal.detail.get("newDiagnostics"),
+    };
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|diagnostic| diagnostic.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let type_name = string_arg(arguments, "type")?;
+    let field = string_arg(arguments, "field")?;
+    let field_type = string_arg(arguments, "fieldType")?.trim();
+    let policy = policy_argument(arguments)?;
+    let carry = match arguments.get("copies").and_then(Value::as_str) {
+        None | Some("default") => false,
+        Some("carry") => true,
+        Some(other) => {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!("copies must be \"default\" or \"carry\", not `{other}`"),
+            ));
+        }
+    };
+    if !valid_identifier(field) {
+        return Err(Refusal::new(
+            "bad-arguments",
+            format!("`{field}` is not a field name"),
+        ));
+    }
+    let default = Written::parse("default", string_arg(arguments, "default")?)?;
+    let holder = parse_snippet(&format!("struct S {{ f: {field_type} }}"), false).ok();
+    let written_type = holder
+        .as_ref()
+        .and_then(|holder| {
+            let item = child_nodes(holder.tree().root()).next()?;
+            let mut members = child_nodes(item);
+            let only = members.next()?;
+            members.next().is_none().then_some(only)
+        })
+        .and_then(|field| child_nodes(field).find(|child| child.kind() == SyntaxKind::Type))
+        .filter(|written| code(*written) == field_type)
+        .ok_or_else(|| {
+            Refusal::new(
+                "bad-arguments",
+                format!("fieldType must be one Rue type, not `{field_type}`"),
+            )
+        })?;
+    let selected = arguments
+        .get("sites")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, entry)| {
+            let text = |key: &str| {
+                entry.get(key).and_then(Value::as_str).ok_or_else(|| {
+                    Refusal::new(
+                        "bad-arguments",
+                        format!("sites[{index}].{key} must be a string"),
+                    )
+                })
+            };
+            Ok((
+                SiteSelector::parse(text("in")?)?,
+                Written::parse(&format!("sites[{index}].value"), text("value")?)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Refusal>>()?;
+
+    with_program(root, |program, analysis, timing| {
+        let structure = Structure::find(analysis, type_name)?;
+        let name = structure.name().to_owned();
+        if structure.fields.contains(&field) {
+            return Err(Refusal::new(
+                "name-taken",
+                format!("`{name}` already has a field `{field}`"),
+            ));
+        }
+        let at = declared_position(arguments, &structure)?;
+        let default = without_own_module(&structure, default)?;
+        let (places, left) = structure.choose(policy)?;
+        let exact = exact_sites(analysis);
+
+        let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
+        let declared = list_of(structure.info.text(), structure.node, SyntaxKind::Field)
+            .ok_or_else(|| Refusal::new("no-tree", "the struct's fields have no braces"))?;
+        edits
+            .entry(structure.info.file)
+            .or_default()
+            .extend(declared.insert(at, &format!("{field}: {field_type}")));
+
+        let mut localised = Default::new(&default);
+        let mut decisions = Vec::new();
+        let mut probes = Vec::new();
+        let mut review = Vec::new();
+        let mut copies = BTreeSet::new();
+        let mut reset = 0usize;
+        let mut matched = vec![0usize; selected.len()];
+        let mut counts = [0usize; 3];
+        let mut patterns = 0usize;
+        let mut values = BTreeSet::new();
+        let mut evaluated = BTreeMap::new();
+        let linear = linear_type(&structure, written_type);
+        for place in &places {
+            let pattern = place.node.kind() == SyntaxKind::StructPattern;
+            let kind = if pattern {
+                SyntaxKind::StructPatternField
+            } else {
+                SyntaxKind::FieldInit
+            };
+            let list = list_of(place.info.text(), place.node, kind)
+                .ok_or_else(|| Refusal::new("no-tree", "a site has no braces"))?;
+            let position = structure.position_in(&element_names(place.node, kind), at);
+            let decide = |reason: String| {
+                let (start, _) = head_range(place.node);
+                let (line, column) = place.info.line_col(start);
+                json!({"site": place.label(), "line": line, "column": column, "reason": reason})
+            };
+            if pattern {
+                // A pattern names every field, and has no form for the rest.
+                if let Some(linear) = &linear {
+                    decisions.push(decide(format!(
+                        "this pattern must bind and consume the new field, since `{linear}` is linear"
+                    )));
+                    continue;
+                }
+                patterns += 1;
+                edits
+                    .entry(place.info.file)
+                    .or_default()
+                    .extend(list.insert(position, &format!("{field}: _")));
+                continue;
+            }
+            let items = enclosing_items(place.node);
+            let mut chosen = None;
+            for (index, (selector, value)) in selected.iter().enumerate() {
+                if selector.selects(place.info, &items) {
+                    matched[index] += 1;
+                    chosen = Some(value);
+                }
+            }
+            let copied = structure.copied(&exact, place);
+            if let Some((_, reads)) = &copied {
+                copies.extend(reads.iter().map(|start| (place.info.file, *start)));
+            }
+            let (value, source) = match (chosen, &copied) {
+                (Some(value), _) => {
+                    let module = &place.info.logical;
+                    let plain = value
+                        .node()
+                        .is_some_and(|node| only_a_value(&structure.items, module, node, false));
+                    if !plain {
+                        *evaluated.entry(value.text.clone()).or_insert(0) += 1;
+                    }
+                    let localised = Localised {
+                        text: value.text.clone(),
+                        names: Vec::new(),
+                        heads: Vec::new(),
+                    };
+                    (localised, Source::Selected)
+                }
+                (None, Some((base, _))) if carry => {
+                    let localised = Localised {
+                        text: format!("{base}.{field}"),
+                        names: Vec::new(),
+                        heads: Vec::new(),
+                    };
+                    (localised, Source::Carried)
+                }
+                _ => match localised.at(&structure, place) {
+                    Ok(localised) => {
+                        values.insert(default.text.clone());
+                        (localised, Source::Default)
+                    }
+                    Err(reason) => {
+                        decisions.push(decide(reason));
+                        continue;
+                    }
+                },
+            };
+            if source == Source::Selected {
+                values.insert(value.text.clone());
+            }
+            counts[source as usize] += 1;
+            if let Some((base, reads)) = &copied
+                && source != Source::Carried
+            {
+                reset += 1;
+                review.push(format!(
+                    "{}: copies {} fields of `{base}`, and takes `{field}` from `{}`",
+                    place.label(),
+                    reads.len(),
+                    value.text
+                ));
+            }
+            let new = format!("{field}: {}", value.text);
+            let inserted = list.insert(position, &new);
+            for edit in &inserted {
+                let Some(found) = edit.text.find(&new) else {
+                    continue;
+                };
+                for (offset, len, id) in &value.names {
+                    // A module binding or a named constant leaves nothing to
+                    // compare; a use of anything else must be recorded as it.
+                    if matches!(id.kind, "function" | "struct") {
+                        probes.push(crate::edits::Probe {
+                            file: place.info.file,
+                            edit_start: edit.start,
+                            offset: (found + field.len() + 2 + offset) as u32,
+                            len: *len as u32,
+                            label: id.name.to_string(),
+                            expect: Some(crate::edits::Expectation {
+                                target: ResolvedUseTarget::Definition(id.clone()),
+                                required: false,
+                            }),
+                        });
+                    }
+                }
+            }
+            edits.entry(place.info.file).or_default().extend(inserted);
+        }
+        if let Some(index) = matched.iter().position(|count| *count == 0) {
+            let known = places
+                .iter()
+                .filter(|place| place.node.kind() == SyntaxKind::StructLit)
+                .map(Place::label)
+                .collect();
+            return Err(Refusal::new(
+                "no-such-site",
+                format!(
+                    "sites[{index}]: no literal of `{name}` is written in `{}`",
+                    selected[index].0.written()
+                ),
+            )
+            .with(json!({"literals": listed(known)})));
+        }
+        if !decisions.is_empty() {
+            let count = decisions.len();
+            decisions.truncate(SHOWN_SITES);
+            return Err(Refusal::new(
+                "needs-decision",
+                format!(
+                    "`{}` cannot be written at {}; give each a value with sites: [{{in, value}}], written as it is at that site; nothing was written",
+                    default.text,
+                    counted(count, "site")
+                ),
+            )
+            .with(json!({"count": count, "sites": decisions})));
+        }
+
+        let plain = default.node().is_some_and(|node| {
+            only_a_value(&structure.items, &structure.info.logical, node, false)
+        });
+        if !plain && counts[Source::Default as usize] > 0 {
+            evaluated.insert(default.text.clone(), counts[Source::Default as usize]);
+        }
+        let enumerating = structure.enumerators(&copies);
+        let enumerators = enumerating.len();
+        review.extend(enumerating);
+        review.extend(structure.layout_uses());
+
+        let mut behaviour = vec![format!(
+            "no existing code reads `{field}`, so results stay the same except where whole `{name}` values are compared or measured"
+        )];
+        if enumerators > 0 {
+            behaviour.push(format!(
+                "{} reading all or nearly all of the fields one by one, like an equality or a printer, may need `{field}` (see review)",
+                counted(enumerators, "function")
+            ));
+        }
+        if reset > 0 {
+            behaviour.push(format!(
+                "`{field}` is not carried over by {} building a `{name}` from another one (see review); copies: \"carry\" copies it as well",
+                counted(reset, "literal")
+            ));
+        }
+        for (text, count) in &evaluated {
+            behaviour.push(format!(
+                "`{text}` is evaluated at each literal it fills ({count}), every time one runs, so its cost and any effect repeat"
+            ));
+        }
+        if values.len() > 1 || !evaluated.is_empty() {
+            behaviour.push(format!(
+                "`==` on `{name}` compares `{field}` too, and its values differ between literals"
+            ));
+        }
+        if let Some(linear) = linear
+            && !is_linear(structure.node)
+        {
+            behaviour.push(format!(
+                "`{linear}` is linear, so a `{name}` is now linear too: every owner must consume it, not drop it"
+            ));
+        }
+
+        let member = analysis
+            .files
+            .iter()
+            .filter(|info| info.editable)
+            .map(|info| (info.file, 0, info.text().len() as u32))
+            .collect();
+        let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
+        options.introduced = vec![crate::edits::Introduced {
+            name: field.to_owned(),
+            scope: member,
+            member: true,
+        }];
+        options.probes = probes;
+        let copy = is_copy(structure.node);
+        let changes = file_changes(analysis, edits);
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options);
+        let diagnostics = diagnostics_of(&outcome);
+        let has = |codes: &[&str]| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| codes.iter().any(|code| diagnostic.contains(code)))
+        };
+        if copy && has(&["E0403"]) {
+            return Err(Refusal::new(
+                "not-copy",
+                format!(
+                    "`{name}` is @copy, and `{field_type}` cannot be copied; nothing was written. Use a Copy type, or remove @copy first, after which each use of a `{name}` moves it"
+                ),
+            )
+            .with(json!({"newDiagnostics": diagnostics})));
+        }
+        if has(&["E0201", "E0202", "E0706", "E0707"]) {
+            return Err(Refusal::new(
+                "needs-decision",
+                "a name in a value does not resolve where it was put; write default as in the struct's own module, or give those sites a value with sites: [{in, value}]; nothing was written",
+            )
+            .with(json!({"newDiagnostics": diagnostics})));
+        }
+        let outcome = outcome?;
+        let mut sites = json!({
+            "literals": counts.iter().sum::<usize>(),
+            "patterns": patterns,
+            "review": review.len(),
+        });
+        for (key, source) in [("selected", Source::Selected), ("carried", Source::Carried)] {
+            if counts[source as usize] > 0 {
+                sites[key] = json!(counts[source as usize]);
+            }
+        }
+        let mut result = json!({
+            "field": format!("{name}.{field}"),
+            "behaviour": behaviour,
+            "sites": sites,
+        });
+        finish(&mut result, review, &left, outcome);
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}
+
+fn file_changes(
+    analysis: &Analysis,
+    edits: BTreeMap<u32, Vec<TextEdit>>,
+) -> Vec<crate::edits::FileChange> {
+    edits
+        .into_iter()
+        .map(|(file, list)| {
+            let info = analysis.file(file).expect("file of an edit");
+            (
+                info.physical.clone(),
+                info.path.clone(),
+                info.text().to_owned(),
+                list,
+            )
+        })
+        .collect()
+}
+
+/// The parts of a result both tools share.
+fn finish(
+    result: &mut Value,
+    review: Vec<String>,
+    left: &[Place<'_>],
+    outcome: Vec<(&'static str, Value)>,
+) {
+    if !review.is_empty() {
+        result["review"] = listed(review);
+    }
+    if !left.is_empty() {
+        let mut affected = listed(left.iter().map(Place::label).collect());
+        affected["note"] = json!(
+            "literals or patterns in code the compiler did not check, left as they are; they no longer compile if something comes to use them"
+        );
+        result["possiblyAffected"] = affected;
+    }
+    for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
+        result[key] = value;
+    }
+}
+
+// --- remove-field ------------------------------------------------------------------
+
+pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
+    let root = string_arg(arguments, "root")?;
+    let written = string_arg(arguments, "field")?;
+    let policy = policy_argument(arguments)?;
+    with_program(root, |program, analysis, timing| {
+        let target = select_by_name(written, analysis)?;
+        let ResolvedUseTarget::Field { owner, index } = &target else {
+            return Err(Refusal::new(
+                "not-a-field",
+                format!("`{written}` is not a field; write T.field"),
+            ));
+        };
+        // Named by its module, so a struct of the same name elsewhere is not
+        // meant.
+        let structure = Structure::find(
+            analysis,
+            &format!("{}::{}", owner.module.trim_start_matches('\0'), owner.name),
+        )?;
+        let name = structure.name().to_owned();
+        let at = *index as usize;
+        let field = *structure
+            .fields
+            .get(at)
+            .ok_or_else(|| Refusal::new("no-declaration-site", "the field has no text"))?;
+        let (places, left) = structure.choose(policy)?;
+        let references = collect_references(analysis, target.clone());
+
+        // Where the field is named as one of a literal's or pattern's own.
+        let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
+        let mut own = BTreeSet::new();
+        let mut decisions = Vec::new();
+        let mut counts = (0usize, 0usize);
+        for place in structure.literals.iter().chain(&structure.patterns) {
+            let pattern = place.node.kind() == SyntaxKind::StructPattern;
+            let kind = if pattern {
+                SyntaxKind::StructPatternField
+            } else {
+                SyntaxKind::FieldInit
+            };
+            let Some((position, element)) = child_nodes(place.node)
+                .filter(|child| child.kind() == kind)
+                .enumerate()
+                .find(|(_, child)| {
+                    child
+                        .tokens()
+                        .find(is_ident)
+                        .is_some_and(|token| token.text() == field)
+                })
+            else {
+                continue;
+            };
+            own.extend(
+                element
+                    .tokens()
+                    .find(is_ident)
+                    .map(|token| (place.info.file, token.text_range().start)),
+            );
+            if !places.iter().any(|chosen| {
+                chosen.info.file == place.info.file && chosen.start() == place.start()
+            }) {
+                continue;
+            }
+            let reason = if pattern {
+                let discards = element
+                    .tokens()
+                    .any(|token| token.kind() == TokenKind::Underscore);
+                (!discards).then(|| "this pattern binds the field".to_owned())
+            } else {
+                // `f` alone, as in `T { f }`, reads a variable.
+                let value = child_nodes(element).last();
+                value
+                    .filter(|value| {
+                        !only_a_value(&structure.items, &place.info.logical, *value, true)
+                    })
+                    .map(|value| {
+                        let mut text = code(value).split('\n').next().unwrap_or("").to_owned();
+                        if text.chars().count() > 80 {
+                            text = text.chars().take(80).collect::<String>() + "..";
+                        }
+                        format!("`{text}` would no longer be evaluated, and may do more than give a value")
+                    })
+            };
+            if let Some(reason) = reason {
+                let (line, column) = place.info.line_col(element.text_range().start);
+                decisions.push(
+                    json!({"site": place.label(), "line": line, "column": column, "reason": reason}),
+                );
+                continue;
+            }
+            if pattern {
+                counts.1 += 1;
+            } else {
+                counts.0 += 1;
+            }
+            let list = list_of(place.info.text(), place.node, kind)
+                .ok_or_else(|| Refusal::new("no-tree", "a site has no braces"))?;
+            edits
+                .entry(place.info.file)
+                .or_default()
+                .push(list.remove(position));
+        }
+
+        let rows = |sites: Vec<(u32, u32, u32, &'static str)>| {
+            let labels = sites
+                .iter()
+                .filter_map(|(file, start, _, role)| {
+                    let info = analysis.file(*file)?;
+                    let node = info.tree()?.token_at_offset(*start)?.parent();
+                    let (line, _) = info.line_col(*start);
+                    let item = enclosing_items(node).pop().unwrap_or_default();
+                    Some(format!("{}:{line} {item}: {role}", info.path))
+                })
+                .collect();
+            listed(labels)
+        };
+        let used = references
+            .sites
+            .iter()
+            .chain(&references.aliased)
+            .filter(|site| matches!(site.role, "read" | "write"))
+            .map(|site| (site.file, site.start, site.end, site.role))
+            .collect::<Vec<_>>();
+        if !used.is_empty() {
+            return Err(Refusal::new(
+                "still-read",
+                format!(
+                    "`{name}.{field}` is still used in {}; change that first",
+                    counted(used.len(), "place")
+                ),
+            )
+            .with(rows(used)));
+        }
+        let unverified = references
+            .unverified
+            .iter()
+            .filter(|(file, start, ..)| !own.contains(&(*file, *start)))
+            .copied()
+            .collect::<Vec<_>>();
+        if !unverified.is_empty() && policy != "skip" {
+            return Err(Refusal::new(
+                "unverified-sites",
+                format!(
+                    "the name `{field}` has {} in code the compiler does not check, which may read this field; pass unverified: \"skip\" to remove it anyway",
+                    counted(unverified.len(), "other use")
+                ),
+            )
+            .with(rows(unverified)));
+        }
+        if !decisions.is_empty() {
+            let count = decisions.len();
+            decisions.truncate(SHOWN_SITES);
+            return Err(Refusal::new(
+                "needs-decision",
+                format!(
+                    "removing `{field}` would lose more than a value at {}; change that first, for example by giving the value a `let` of its own; nothing was written",
+                    counted(count, "site")
+                ),
+            )
+            .with(json!({"count": count, "sites": decisions})));
+        }
+        let declared = list_of(structure.info.text(), structure.node, SyntaxKind::Field)
+            .ok_or_else(|| Refusal::new("no-tree", "the struct's fields have no braces"))?;
+        edits
+            .entry(structure.info.file)
+            .or_default()
+            .push(declared.remove(at));
+
+        let review = structure.layout_uses();
+        let behaviour = vec![format!(
+            "nothing reads `{field}`, so results stay the same except where whole `{name}` values are compared or measured"
+        )];
+        let options = crate::edits::ApplyOptions::from_arguments(arguments, false);
+        let changes = file_changes(analysis, edits);
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
+        let mut result = json!({
+            "field": format!("{name}.{field}"),
+            "behaviour": behaviour,
+            "sites": {"literals": counts.0, "patterns": counts.1, "review": review.len()},
+        });
+        if !unverified.is_empty() {
+            result["unverified"] = rows(unverified);
+        }
+        finish(&mut result, review, &left, outcome);
+        result["time"] = timing.value(analysis);
+        Ok(result)
+    })
+}

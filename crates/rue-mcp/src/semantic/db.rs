@@ -90,7 +90,7 @@ fn ident_text<'t>(node: SyntaxNode<'t>) -> Option<&'t str> {
 /// Start of the comments directly above `node`: a run of `//` lines with no
 /// blank line between them and the declaration, and not trailing the
 /// previous line's code.
-fn extent_start(node: SyntaxNode<'_>) -> u32 {
+pub(super) fn extent_start(node: SyntaxNode<'_>) -> u32 {
     let first = node.first_token();
     let mut position = first.full_range().start;
     let mut seen_newline = position == 0;
@@ -545,12 +545,12 @@ fn token_texts<'t>(tokens: impl Iterator<Item = SyntaxToken<'t>>) -> Vec<&'t str
 
 /// A parsed fragment, held with its wrapper text. A method has no meaning
 /// outside a type, so member snippets are parsed inside a synthetic struct.
-struct Snippet {
+pub(super) struct Snippet {
     ast: rue_parser::Ast,
     member: bool,
 }
 
-fn parse_snippet(source: &str, member: bool) -> Result<Snippet, Refusal> {
+pub(super) fn parse_snippet(source: &str, member: bool) -> Result<Snippet, Refusal> {
     let text = if member {
         format!("struct __Snippet {{\n{source}\n}}\n")
     } else {
@@ -585,7 +585,7 @@ fn parse_snippet(source: &str, member: bool) -> Result<Snippet, Refusal> {
 }
 
 impl Snippet {
-    fn tree(&self) -> &SyntaxTree {
+    pub(super) fn tree(&self) -> &SyntaxTree {
         self.ast.syntax.tree().expect("checked on parse")
     }
 

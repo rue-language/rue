@@ -1,0 +1,127 @@
+//! Choosing some of a tool's sites by where they are written.
+//!
+//! A tool that changes every construction or call of something can be told to
+//! treat some of them differently: `{in: "tests.rue::*", value: "1"}`. `in`
+//! is the handle, or a glob over handles, of what the site is written inside:
+//! a function, method, type, constant, test (by its name) or module.
+
+use super::db::{glob, module_selects};
+use super::*;
+
+/// One `in` selector.
+pub(super) struct SiteSelector {
+    written: String,
+    /// The module part, as a path ending or a glob over as many trailing
+    /// components as it has.
+    module: Option<String>,
+    /// The declaration part, with `::` written `.`; `None` takes the module
+    /// whole.
+    item: Option<String>,
+}
+
+impl SiteSelector {
+    pub(super) fn parse(written: &str) -> Result<Self, Refusal> {
+        let written = written.trim();
+        let (module, item) = match written.rsplit_once(".rue::") {
+            Some((module, item)) => (Some(format!("{module}.rue")), Some(item)),
+            None if written.ends_with(".rue") => (Some(written.to_owned()), None),
+            None => (None, Some(written)),
+        };
+        if item.is_some_and(str::is_empty) {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!(
+                    "`{written}` selects nothing: write f, T.method, a test's name, file.rue or a glob such as file.rue::*"
+                ),
+            ));
+        }
+        Ok(Self {
+            written: written.to_owned(),
+            module,
+            item: item.map(|item| item.replace("::", ".")),
+        })
+    }
+
+    pub(super) fn written(&self) -> &str {
+        &self.written
+    }
+
+    /// Whether a site in `info` written inside `items` (outermost first, as
+    /// [`enclosing_items`] gives them) is selected. Naming a type selects the
+    /// sites in its methods.
+    pub(super) fn selects(&self, info: &FileInfo, items: &[String]) -> bool {
+        let module = self.module.as_deref().is_none_or(|module| {
+            [info.path.as_str(), info.logical.as_str()]
+                .iter()
+                .any(|path| module_selects(module, path))
+        });
+        module
+            && self.item.as_deref().is_none_or(|item| {
+                item == "*"
+                    || items
+                        .iter()
+                        .any(|name| glob(item, &name.replace("::", ".")))
+            })
+    }
+}
+
+/// The declarations `node` is written inside, outermost first, each with the
+/// names of those around it: `Vehicle`, `Vehicle.new`. A test goes by its
+/// name.
+pub(super) fn enclosing_items(node: SyntaxNode<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut current = Some(node);
+    while let Some(node) = current {
+        let name = match node.kind() {
+            SyntaxKind::Function
+            | SyntaxKind::Method
+            | SyntaxKind::Struct
+            | SyntaxKind::Enum
+            | SyntaxKind::DropFn
+            | SyntaxKind::Const => direct_tokens(node)
+                .find(is_ident)
+                .map(|token| token.text().to_owned()),
+            SyntaxKind::Test => direct_tokens(node)
+                .find(|token| token.text().starts_with('"'))
+                .map(|token| token.text().trim_matches('"').to_owned()),
+            _ => None,
+        };
+        names.extend(name);
+        current = node.parent();
+    }
+    names.reverse();
+    (1..=names.len())
+        .map(|count| names[..count].join("."))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_match_whole_names() {
+        assert!(glob("Vehicle.*", "Vehicle.new"));
+        assert!(glob("*_tests", "text_tests"));
+        assert!(glob("a?c", "abc"));
+        assert!(!glob("Vehicle", "Vehicle.new"));
+        assert!(!glob("new", "Vehicle.new"));
+        assert!(!glob("vehicle.*", "Vehicle.new"));
+    }
+
+    #[test]
+    fn module_parts_match_path_endings() {
+        assert!(module_selects("tests.rue", "src/tests.rue"));
+        assert!(!module_selects("tests.rue", "src/my_tests.rue"));
+        assert!(module_selects("*_tests.rue", "src/my_tests.rue"));
+        assert!(!module_selects("*_tests.rue", "src/tests.rue"));
+        assert!(!module_selects("a/b/*.rue", "b/c.rue"));
+    }
+
+    #[test]
+    fn a_selector_must_select_something() {
+        assert!(SiteSelector::parse("tests.rue::").is_err());
+        assert!(SiteSelector::parse("").is_err());
+        assert!(SiteSelector::parse("tests.rue").is_ok());
+    }
+}

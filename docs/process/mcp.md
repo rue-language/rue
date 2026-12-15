@@ -34,7 +34,7 @@ For agents:
   knows Rust. It is served by the `primer` tool and as the resource
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
-- **Compact tool list.** `tools/list` is kept small, under 5 KB, because a
+- **Compact tool list.** `tools/list` is kept small, under 8 KB, because a
   client re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
@@ -87,6 +87,39 @@ The tools are:
   sites resolve those names differently from the first or to nothing
   recorded, and counts call sites that move or drop an argument that is not a
   literal, name or field path.
+- `add-field {root, type, field, fieldType, default}`: add a field to a struct
+  (last, or `after` / `before` another) and give every literal of it a value.
+  - **Literals** are the ones the compiler resolves to the struct: by its
+    name, `module.Name`, an alias or `Self`, inside other literals and in
+    tests. The value goes in declaration order where the literal follows that
+    order, otherwise last, on a line of its own where the others have one.
+  - **`default`** is one expression, written as in the struct's own module;
+    the tool writes `model.START` where another module needs it. It is
+    evaluated at each literal, which `behaviour` says when it is more than a
+    literal or a constant. A name that is private, not imported or means
+    something else at a literal is refused as `needs-decision`, listing those
+    literals.
+  - **`sites: [{in, value}]`** gives some literals another value, written as at
+    that literal. `in` is what they are written in: a function, `T.method`, a
+    type, a test's name, a module, or a glob over those (`*_tests.rue::*`).
+    The last entry that matches wins; one that matches nothing is refused as
+    `no-such-site`.
+  - **`copies: "carry"`** copies the new field too in a literal that copies
+    another value field by field (`S { a: s.a, c: s.c }`). By default such a
+    literal gets the default and is listed under `review`.
+  - **`review`** also lists functions that read all or nearly all of the
+    fields one by one (an equality, a hash, a printer) and `@size_of` and its
+    kin: they compile, but may need the new field.
+  - A struct pattern, which must name every field, gets `field: _`, or
+    `needs-decision` when the new field's type is linear. A field that is
+    not Copy in a `@copy` struct is refused as `not-copy`. Fields have no
+    visibility of their own.
+  - The structs a type function builds (`fn Pair(comptime T: type)`) have no
+    declaration the tool can change and are refused as `not-a-struct`.
+- `remove-field {root, field: "T.field"}`: remove a field and its initializer
+  in every literal. It is refused as `still-read` while anything reads or
+  writes the field, and as `needs-decision` where an initializer does more
+  than give a value, such as a call or arithmetic that can panic.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
 - `introduce-enum`: turn a family of integer constant functions
   (`pub fn MODE_COST() -> u64 { 1 }`, named by `constants` or `prefix`) into
@@ -387,8 +420,8 @@ whose process no longer runs and that are over a minute old.
 
 ## Program-aware tools
 
-`definition`, `references`, `rename`, `change-signature`, `find`, `rewrite`,
-`outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
+`definition`, `references`, `rename`, `change-signature`, `add-field`,
+`remove-field`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
@@ -421,7 +454,10 @@ casts, and inside analysed bodies, branches a comptime condition pruned,
 as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse as `unverified-sites` when any
 unverified site exists; `rename` alone accepts `unverified: "include"` (rename
-them too) or `"skip"` (leave them). `unverified` concerns only these tokens of
+them too) or `"skip"` (leave them). `add-field` and `remove-field` accept both
+as well, for literals in code the compiler did not check: they are found by
+following the written path through the modules' declarations, and what is left
+alone is listed under `possiblyAffected`. `unverified` concerns only these tokens of
 the old name, never tokens of the new one. A token that reaches the declaration under another
 name, such as a call through an alias, a named constant inlined at its use, or
 a variant qualified through an alias (`const Shape = geo.Shape;` then
