@@ -16,7 +16,9 @@ use super::introduce::{
     shadowing_binding,
 };
 use super::list_text::{Element, List};
+use super::moves::import_path;
 use super::owned::{Owned, discarded, is_linear};
+use super::paths::directory;
 use super::*;
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
 use rue_lexer::TokenKind;
@@ -1314,8 +1316,12 @@ impl Default {
                                     home.info.path
                                 )
                             })?;
-                    if !there.is_public {
-                        return Err(format!("`{name}` is private to {}", home.info.path));
+                    // Private is per directory (spec 10.3:2).
+                    if !there.is_public && directory(info) != directory(home.info) {
+                        return Err(format!(
+                            "`{name}` is private to the directory of {}",
+                            home.info.path
+                        ));
                     }
                     Some(binding)
                 }
@@ -1768,14 +1774,21 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             .with(json!({"newDiagnostics": diagnostics})));
         }
         let undeclared = undeclared(analysis, &diagnostics);
-        if let Some((missing, _)) = undeclared.first() {
-            let add = declare_first(&undeclared, &given, structure.info);
-            let example = add.map(|ops| in_one_script("add-field", arguments, ops));
+        let home = directory(structure.info);
+        let first = DeclareFirst {
+            analysis,
+            home: structure.info,
+            default: string_arg(arguments, "default")?,
+            apart: places.iter().any(|place| directory(place.info) != home),
+        };
+        if let Some((missing, _)) = undeclared.first()
+            && let Some(add) = first.operations(&undeclared, &given)
+        {
             return Err(Refusal::new(
                 "needs-decision",
                 format!("nothing is named `{missing}` where its value is put; nothing was written. If you have still to add it, do that and add the field in one `script`, whose steps see what the ones before them wrote: detail.script is that call, for you to fill in. If it has another name there, pass that"),
             )
-            .with(json!({"script": example, "newDiagnostics": diagnostics})));
+            .with(json!({"script": in_one_script("add-field", arguments, add), "newDiagnostics": diagnostics})));
         }
         if has(&["E0201", "E0202", "E0706", "E0707"]) {
             return Err(Refusal::new(
@@ -1837,55 +1850,136 @@ fn undeclared(analysis: &Analysis, diagnostics: &[String]) -> Vec<(String, bool)
     names
 }
 
-/// The `edit` operations that declare `names` for the caller to complete: a
-/// variable in front of the statement that the value naming it is put in, and
-/// the rest in `home`. None when there is no text to put a variable by.
-fn declare_first(
-    names: &[(String, bool)],
-    given: &[(&Place<'_>, &str)],
-    home: &FileInfo,
-) -> Option<Vec<Value>> {
-    let mut ops = Vec::new();
-    for (name, called) in names {
-        let uses = |text: &str| {
-            let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
-            words.any(|word| word == name)
-        };
-        let mut at = given.iter().filter(|(_, value)| uses(value)).peekable();
-        if *called || at.peek().is_none() {
-            let source = if *called {
-                format!("fn {name}(<parameters>) -> <type> {{ <body> }}")
-            } else {
-                format!("const {name}: <type> = <value>;")
-            };
-            let module = at.peek().map_or(home, |(place, _)| place.info);
-            ops.push(json!({"op": "insert", "module": module.path, "source": source}));
-        }
-        for (place, _) in at.filter(|_| !*called) {
-            let item = enclosing_items(place.node).pop()?;
-            let function = std::iter::successors(Some(place.node), |node| node.parent())
-                .find(|node| matches!(node.kind(), SyntaxKind::Function | SyntaxKind::Method))?;
-            let statement = std::iter::successors(Some(place.node), |node| node.parent())
-                .find(|node| {
-                    let block = node.parent();
-                    block.is_some_and(|block| block.kind() == SyntaxKind::Block)
-                })?
-                .text_range();
-            let text = |range: std::ops::Range<u32>| {
-                &place.info.text()[range.start as usize..range.end as usize]
-            };
-            let whole = text(statement);
-            let line = whole.lines().next()?.trim_end();
-            let once = text(function.text_range()).matches(line).count() == 1;
-            ops.push(json!({
-                "op": "patch",
-                "handle": format!("{}::{item}", place.info.path),
-                "before": if once { line } else { whole },
-                "new": format!("let {name} = <value>;"),
-            }));
+/// What is to be declared before the field is added, for the names its values
+/// use.
+struct DeclareFirst<'a> {
+    analysis: &'a Analysis,
+    home: &'a FileInfo,
+    default: &'a str,
+    /// Whether some literal is in another directory than `home`.
+    apart: bool,
+}
+
+/// Whether `text` has the word `name`, and whether with a `.` after it.
+fn word_in(text: &str, name: &str) -> (bool, bool) {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut found = (false, false);
+    for (at, _) in text.match_indices(name) {
+        let after = &text[at + name.len()..];
+        if !text[..at].ends_with(word) && !after.starts_with(word) {
+            found = (true, found.1 || after.trim_start().starts_with('.'));
         }
     }
-    Some(ops)
+    found
+}
+
+impl DeclareFirst<'_> {
+    /// The import that gives `info` the module `name`, if the program has one
+    /// file of that name.
+    fn import(&self, name: &str, info: &FileInfo) -> Option<String> {
+        let mut paths = self
+            .analysis
+            .files
+            .iter()
+            .filter(|file| file.editable)
+            .filter(|file| {
+                let stem = file.physical.file_stem().and_then(|stem| stem.to_str());
+                stem.is_some_and(|stem| stem == name || stem.strip_prefix('_') == Some(name))
+            });
+        let (found, None) = (paths.next()?, paths.next()) else {
+            return None;
+        };
+        let path = std::fs::canonicalize(&found.physical).ok()?;
+        let path = import_path(&directory(info)?, &path)?;
+        Some(format!("const {name} = @import(\"{path}\");"))
+    }
+
+    /// The `edit` operations that declare `names` for the caller to complete: a
+    /// variable in front of the statement that the value naming it is put in, and
+    /// the rest in `home`, or an import where a name is a module of the program.
+    /// None when there is no text to put a variable by.
+    fn operations(
+        &self,
+        names: &[(String, bool)],
+        given: &[(&Place<'_>, &str)],
+    ) -> Option<Vec<Value>> {
+        let mut ops = Vec::new();
+        for (name, called) in names {
+            let uses = |text: &str| word_in(text, name).0;
+            let mut files = BTreeSet::new();
+            let path = |info: &FileInfo, text: &str| {
+                word_in(text, name)
+                    .1
+                    .then(|| self.import(name, info))
+                    .flatten()
+            };
+            for (info, text) in given
+                .iter()
+                .map(|(place, text)| (place.info, *text))
+                .chain([(self.home, self.default)])
+            {
+                if let Some(source) = path(info, text)
+                    && files.insert(info.file)
+                {
+                    let public = if info.file == self.home.file && self.apart {
+                        "pub "
+                    } else {
+                        ""
+                    };
+                    ops.push(json!({"op": "insert", "module": info.path, "source": format!("{public}{source}")}));
+                }
+            }
+            if !files.is_empty() {
+                continue;
+            }
+            let mut at = given.iter().filter(|(_, value)| uses(value)).peekable();
+            if *called || at.peek().is_none() {
+                let module = at.peek().map_or(self.home, |(place, _)| place.info);
+                let public = if at.peek().is_none() && self.apart {
+                    "pub "
+                } else {
+                    ""
+                };
+                let in_default = at.peek().is_none() && word_in(self.default, name).1;
+                if in_default && name.starts_with(char::is_lowercase) {
+                    // A module, and none that the program has.
+                    return None;
+                }
+                let source = if *called {
+                    format!("{public}fn {name}(<parameters>) -> <type> {{ <body> }}")
+                } else {
+                    format!("{public}const {name}: <type> = <value>;")
+                };
+                ops.push(json!({"op": "insert", "module": module.path, "source": source}));
+            }
+            for (place, _) in at.filter(|_| !*called) {
+                let item = enclosing_items(place.node).pop()?;
+                let function =
+                    std::iter::successors(Some(place.node), |node| node.parent()).find(|node| {
+                        matches!(node.kind(), SyntaxKind::Function | SyntaxKind::Method)
+                    })?;
+                let statement = std::iter::successors(Some(place.node), |node| node.parent())
+                    .find(|node| {
+                        let block = node.parent();
+                        block.is_some_and(|block| block.kind() == SyntaxKind::Block)
+                    })?
+                    .text_range();
+                let text = |range: std::ops::Range<u32>| {
+                    &place.info.text()[range.start as usize..range.end as usize]
+                };
+                let whole = text(statement);
+                let line = whole.lines().next()?.trim_end();
+                let once = text(function.text_range()).matches(line).count() == 1;
+                ops.push(json!({
+                    "op": "patch",
+                    "handle": format!("{}::{item}", place.info.path),
+                    "before": if once { line } else { whole },
+                    "new": format!("let {name} = <value>;"),
+                }));
+            }
+        }
+        Some(ops)
+    }
 }
 
 /// The arguments of a `script` that makes the edits `ops` and then the call

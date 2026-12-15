@@ -245,7 +245,7 @@ fn fronted(path: &Path) -> Option<&Path> {
 }
 
 /// What `@import` is given in a file of the directory `from` to name `path`.
-fn import_path(from: &Path, path: &Path) -> Option<String> {
+pub(super) fn import_path(from: &Path, path: &Path) -> Option<String> {
     match fronted(path) {
         // From inside the directory, `..` would not say its name.
         Some(directory) if !from.starts_with(directory) => relative_path(from, directory),

@@ -3474,7 +3474,9 @@ def signature_tests():
             "m.rue": "pub const ONE: i32 = 1;\nconst TWO: i32 = 2;\n\npub fn three() -> i32 { 1 + 2 }\n\npub fn f(w: i32) -> i32 {\n    if w > 3 { w } else { f(w + 1) }\n}\n"}
     result, after = one(home, "m.rue::f", ["w", added("three() + m.ONE")])
     assert "m.f(1, m.three() + m.ONE)" in after["main.rue"] and "f(w + 1, three() + ONE)" in after["m.rue"], after
-    assert "private to" in refused(one(home, "m.rue::f", ["w", added("TWO")]), "needs-decision")["sites"][0]["reason"]
+    # A private one is in reach of the files of its directory.
+    result, after = one(home, "m.rue::f", ["w", added("TWO")])
+    assert "m.f(1, m.TWO)" in after["main.rue"] and "f(w + 1, TWO)" in after["m.rue"], after
     # In a recursive call the new parameter hides the constant it is named for.
     detail = refused(one(home, "m.rue::f", ["w", added("ONE", name="ONE")]), "needs-decision")
     assert detail["count"] == 1 and "`ONE` is a parameter being added here" in detail["sites"][0]["reason"], detail
@@ -3879,9 +3881,9 @@ def field_tests():
     assert not any("evaluated at each" in line for line in result["behaviour"]), result
     result, after = add(program, "model.rue::Car", "trips", "u64", "zero() + 1")
     assert any("`zero() + 1` is evaluated at each literal it fills (6)" in line for line in result["behaviour"]), result
-    # One that cannot be reached is a decision for those sites only.
-    result = refused(add(program, "model.rue::Car", "trips", "u64", "NONE_YET"), "needs-decision")
-    assert result["count"] == 4 and "private" in result["sites"][0]["reason"], result
+    # A private one is in reach of the files of its directory.
+    result, after = add(program, "model.rue::Car", "trips", "u64", "NONE_YET")
+    assert after["model.rue"].count("trips: NONE_YET") == 2 and after["main.rue"].count("trips: model.NONE_YET") == 4, after
     result, after = add(program, "model.rue::Car", "trips", "u64", "NONE_YET", sites=[{"in": "main.rue", "value": "9"}])
     assert after["model.rue"].count("trips: NONE_YET") == 2 and after["main.rue"].count("trips: 9") == 4, after
     assert result["sites"]["selected"] == 4, result
@@ -4325,7 +4327,7 @@ fn main() -> i32 { let p = P { a: 1 }; p.a }
              "make.rue": "const P = @import(\"model.rue\").P;\npub fn one() -> i32 { let p = P { a: 1 }; p.a }\n",
              "model.rue": "pub struct P { a: i32 }\nconst HIDDEN: i32 = 1;\npub const SHOWN: i32 = 2;\n"}
     reasons = [site["reason"] for site in refused(add(reach, type="model.rue::P", default="HIDDEN"), "needs-decision")["detail"]["sites"]]
-    assert any(reason.startswith("`HIDDEN` is private to ") for reason in reasons), reasons
+    assert len(reasons) == 1 and "which this file does not import" in reasons[0], reasons
     reasons = [site["reason"] for site in refused(add(reach, type="model.rue::P", default="SHOWN"), "needs-decision")["detail"]["sites"]]
     assert len(reasons) == 1 and "which this file does not import" in reasons[0], reasons
     # Two structs of that name.
@@ -4539,7 +4541,9 @@ def variant_tests():
     # An alias names the same enum.
     assert add(files, "S", "Flat", default="0")[1] == add(files, "geo.rue::Shape", "Flat", default="0")[1]
     # A default that cannot reach a match is asked for there.
-    asked = refused(add(files, "geo.rue::Shape", "Flat", default="ZERO"), "needs-decision")
+    assert add(files, "geo.rue::Shape", "Flat", default="ZERO")[1]["main.rue"].count(" => geo.ZERO") == 4
+    apart = {"main.rue": VARIANT_MAIN.replace('"geo.rue"', '"sub/geo.rue"'), "sub/geo.rue": VARIANT_GEO}
+    asked = refused(add(apart, "sub/geo.rue::Shape", "Flat", default="ZERO"), "needs-decision")
     assert asked["count"] == 4 and "private" in asked["sites"][0]["reason"] and "default" not in asked["message"], asked
 
     # Patterns around the enum: one arm for each set of them, none where
@@ -6537,6 +6541,57 @@ def add_field_first_tests():
             result, _ = handle_call(process, "script", {**call, "root": f"{directory}/main.rue"})
             assert result["committed"] is True, result
             assert name in (pathlib.Path(directory) / ("m.rue" if name == "DEPTH" else "main.rue")).read_text()
+    # What every literal can reach is what its directory can (spec 10.3:2):
+    # the default's declaration is pub only for a literal in another one.
+    program = {
+        "model.rue": "pub struct P { a: i32 }\npub fn mk() -> P { P { a: 2 } }\n",
+        "main.rue": 'const model = @import("DIR");\nfn main() -> i32 { let p = model.P { a: 1 }; p.a + model.mk().a }\n',
+        "other.rue": "pub fn q() -> i32 { 1 }\n",
+    }
+    for home, public in [("model.rue", ""), ("sub/model.rue", "pub ")]:
+        placed = {home: program["model.rue"], "main.rue": program["main.rue"].replace("DIR", home).replace("p.a +", "p.a + o.q() +") + 'const o = @import("other.rue");\n', "other.rue": program["other.rue"]}
+        up = "../" if public else ""
+        for default, source in [
+            ("wanted", f"{public}const wanted: <type> = <value>;"),
+            ("wanted()", f"{public}fn wanted(<parameters>) -> <type> {{ <body> }}"),
+            ("LIMITS.x", f"{public}const LIMITS: <type> = <value>;"),
+            ("other.q()", f'{public}const other = @import("{up}other.rue");'),
+        ]:
+            with tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory)
+                for file, text in placed.items():
+                    (base / file).parent.mkdir(exist_ok=True)
+                    (base / file).write_text(text)
+                result, _ = handle_call(process, "add-field", {"root": f"{directory}/main.rue", **field, "default": default, "commit": True})
+                script = refused_as(result, "needs-decision")["script"]
+                assert [op["source"] for op in script["steps"][0]["ops"]] == [source], (default, script)
+                if default == "LIMITS.x":
+                    continue
+                filled = json.dumps(script).replace("<parameters>", "").replace("<type>", "i32").replace("<body>", "7").replace("<value>", "7")
+                result, _ = handle_call(process, "script", json.loads(filled))
+                assert result["ok"] is True and result["committed"] is True, (home, default, result)
+    # One that cannot be reached is a decision for those sites only.
+    apart = {"sub/model.rue": program["model.rue"] + "const NEAR: i32 = 1;\n", "main.rue": program["main.rue"].replace("DIR", "sub/model.rue")}
+    result, _ = run_on_tree(process, "add-field", apart, {**field, "default": "NEAR"})
+    detail = refused_as(result, "needs-decision")
+    assert detail["count"] == 1 and "`NEAR` is private to the directory of" in detail["sites"][0]["reason"], result
+    _, after = run_on_tree(process, "add-field", apart, {**field, "default": "NEAR", "sites": [{"in": "main.rue", "value": "9"}]})
+    assert "b: NEAR" in after["sub/model.rue"] and "b: 9" in after["main.rue"], after
+    # Of a module that the program does not have, nothing is known.
+    apart = {"model.rue": program["model.rue"], "main.rue": program["main.rue"].replace("DIR", "model.rue")}
+    result, _ = run_on_tree(process, "add-field", apart, {**field, "default": "nowhere.q()"})
+    assert "script" not in refused_as(result, "needs-decision"), result
+    # The same rule for the default of a new parameter.
+    apart = {
+        "model.rue": "const START: i32 = 1;\npub fn f() -> i32 { START }\npub fn g() -> i32 { f() }\n",
+        "main.rue": 'const model = @import("model.rue");\nfn main() -> i32 { model.f() + model.g() }\n',
+    }
+    change = {"changes": [{"name": "f", "params": [{"name": "n", "type": "i32", "default": "START"}]}]}
+    result, _ = run_on_tree(process, "change-signature", apart, {**change, "diff": True}, commit=False)
+    assert "model.f(model.START)" in result["diff"], result
+    apart = {"sub/model.rue": apart["model.rue"], "main.rue": apart["main.rue"].replace("model.rue", "sub/model.rue")}
+    result, _ = run_on_tree(process, "change-signature", apart, change)
+    assert "private to the directory of" in json.dumps(refused_as(result, "needs-decision")), result
     # A name that is there and not in reach is not one to add.
     result, _ = run_on_tree(process, "add-field", {**files, "m.rue": files["m.rue"] + "const depth: i32 = 1;\nfn u() -> i32 { depth }\n"}, {**field, "default": "0", "sites": [{"in": "main", "value": "depth"}]})
     assert "script" not in refused_as(result, "needs-decision"), result
