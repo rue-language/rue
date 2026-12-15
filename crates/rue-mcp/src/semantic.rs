@@ -36,16 +36,21 @@ use std::time::Instant;
 mod fields;
 mod introduce;
 mod list_text;
+mod moves;
 mod owned;
 mod patch;
+mod paths;
 mod selector;
 mod signature;
 mod variants;
+mod visibility;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
+pub(crate) use moves::move_tool;
 pub(crate) use selector::{SiteSelector, enclosing_items};
 pub(crate) use signature::change_signature_tool;
 pub(crate) use variants::{add_variant_tool, remove_variant_tool};
+pub(crate) use visibility::set_visibility_tool;
 
 /// Sites returned per call before the result is cut with a `more` count.
 const DEFAULT_LIMIT: usize = 200;
@@ -210,7 +215,7 @@ pub(crate) struct Site {
     pub(crate) exact: bool,
     /// For a shorthand field initializer (`P { x }`), the one token is both
     /// the field's name and a read of the local.
-    shorthand: bool,
+    pub(crate) shorthand: bool,
     /// False when the token reaches the declaration under another name: a
     /// call through an alias (`const choose = util.pick`) or a named
     /// constant inlined at its use. Such a token is not a use to list or
@@ -806,8 +811,16 @@ fn narrow_sites(analysis: &mut Analysis) {
 
 /// A site whose token does not spell the declaration's own name reaches it
 /// under another name (an alias, an inlined named constant); it is not a
-/// use to list or rename.
+/// use to list or rename. Nor is the read of a value that the compiler held
+/// itself, which is declared where it is read (`f(x)` in `@assert_eq(f(x), y)`):
+/// its first name is another declaration's.
 fn check_site_names(analysis: &mut Analysis) {
+    let held = analysis
+        .sites
+        .iter()
+        .filter(|site| site.role == "decl" && !site.exact)
+        .map(|site| (site.target.clone(), site.file, site.start))
+        .collect::<BTreeSet<_>>();
     let spelled = |file: u32, start: u32, end: u32| {
         analysis
             .file(file)
@@ -826,9 +839,12 @@ fn check_site_names(analysis: &mut Analysis) {
         .enumerate()
         .filter(|(_, site)| {
             site.exact
-                && names.get(&site.target).is_some_and(|name| {
-                    spelled(site.file, site.start, site.end).as_deref() != Some(name.as_str())
-                })
+                && names.get(&site.target).map_or_else(
+                    || held.contains(&(site.target.clone(), site.file, site.start)),
+                    |name| {
+                        spelled(site.file, site.start, site.end).as_deref() != Some(name.as_str())
+                    },
+                )
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();

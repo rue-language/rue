@@ -866,6 +866,14 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "Remove an enum variant nothing builds, and its arms; checked dry run unless commit.",
     ),
     (
+        "set-visibility",
+        "Make declarations pub or private; checked dry run unless commit.",
+    ),
+    (
+        "move",
+        "Move declarations to a module, new or not, fixing uses and imports; checked dry run unless commit.",
+    ),
+    (
         "outline",
         "Program map by handle; filter by name, kind, module.",
     ),
@@ -977,6 +985,8 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "allowDropChange",
     "includeStd",
     "unverified",
+    "bindings",
+    "with",
     "verbose",
     "limit",
     "full",
@@ -1174,6 +1184,39 @@ fn detailed_tools() -> Value {
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
             "required": ["root", "variant"],
+            "additionalProperties": false
+        })),
+        tool("set-visibility", "Make functions, types and constants pub, or private. In Rue a private item can be used by every file of its own directory, so pub: false is refused with still-used-outside, listing where, only while another directory uses it. Methods, fields and variants have no visibility of their own and go with their type. already lists what was in that state. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"geometry/*.rue::clip_*\", pub: false, commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": one_or_more("f, T, file.rue::f, or a glob such as file.rue::f_*, or a list of them. A glob selects functions, types and constants; main and an import are selected by name."),
+                "pub": {"type": "boolean", "description": "true for pub, false for private."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "skip"], "description": "With pub: false, uses from other directories in functions no root reaches. Default refuse; skip leaves that code alone, where it no longer compiles."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name", "pub"],
+            "additionalProperties": false
+        })),
+        tool("move", "Move functions, types and constants to another module of the program, existing or new: a type goes with its methods and its drop fn, everything with its comments, in the order it was written. Every use is written for the new place, in the old file, the other files and the tests, and so are the names inside what moves; the imports both need are added, and those now unused are listed in imports.nowUnused, not removed. What another directory uses becomes pub (Rue's private is per directory). Refused, with the sites: needs-pub when what moves uses something private to another directory (makePub: true makes that pub), needs-decision when a local or another name is in the way (bindings names an import), name-taken, not-movable (an import, main), unverified-sites, file-exists, outside-project. Imports may be cyclic in Rue; a new cycle is mentioned. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: [\"route_cost\", \"Route\"], to: \"src/routing.rue\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": one_or_more("f, T, file.rue::f, or a glob such as file.rue::route_*, or a list of them. A glob selects functions, types and constants."),
+                "to": {"type": "string", "description": "The module's file, relative to the working directory like every path. A file that does not exist is created, in a directory that does."},
+                "with": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "More declarations to take along, such as the private helpers a result suggests."},
+                "makePub": {"type": "boolean", "description": "Make pub what the moved code uses and could not reach from the new directory."},
+                "bindings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Names for added imports, by module: {\"routing.rue\": \"r\"}. Default the file's name."},
+                "after": {"type": "string", "description": "The declaration of the target to put them after. Default last, before any tests."},
+                "before": {"type": "string", "description": "Or the declaration to put them before."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name", "to"],
             "additionalProperties": false
         })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
@@ -1405,6 +1448,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "remove-field"
             | "add-variant"
             | "remove-variant"
+            | "set-visibility"
+            | "move"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1417,7 +1462,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1572,6 +1617,8 @@ fn dispatch_tool(
         "remove-field" => program_tool(&id, name, arguments, semantic::remove_field_tool),
         "add-variant" => program_tool(&id, name, arguments, semantic::add_variant_tool),
         "remove-variant" => program_tool(&id, name, arguments, semantic::remove_variant_tool),
+        "set-visibility" => program_tool(&id, name, arguments, semantic::set_visibility_tool),
+        "move" => program_tool(&id, name, arguments, semantic::move_tool),
         "find" => program_tool(&id, name, arguments, pattern::find_tool),
         "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
         "introduce-enum" => program_tool(&id, name, arguments, semantic::introduce_enum_tool),
@@ -2862,6 +2909,8 @@ mod tests {
                 "remove-field",
                 "add-variant",
                 "remove-variant",
+                "set-visibility",
+                "move",
                 "outline",
                 "show",
                 "edit",
@@ -2880,7 +2929,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 10_090,
+            listed.len() <= 11_010,
             "tools/list is {} bytes",
             listed.len()
         );

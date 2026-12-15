@@ -154,14 +154,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 10090
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 11010
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -2807,7 +2807,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def schema_shape(schema, top=False):
@@ -6082,6 +6082,565 @@ def script_tests():
             assert files(ending) == before and list(scratch.iterdir()) == [], (ending, files(ending), list(scratch.iterdir()))
 
 
+def run_on_tree(process, tool, files, arguments, commit=True, extra=None):
+    """Run an editing tool on a program of several files, `main.rue` the root, from
+    its directory's parent: the result, and every .rue file after it.
+
+    `extra` are files that are there but not part of the program. A refusal or a
+    dry run must change nothing, and a commit must be clean."""
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        for name, text in {**files, **(extra or {})}.items():
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_bytes(text.encode())
+        arguments = {key: str(base / value) if key == "to" else value for key, value in arguments.items()}
+        result, _ = handle_call(process, tool, {"root": str(base / "main.rue"), "commit": commit, **arguments})
+        result = json.loads(json.dumps(result).replace(directory + "/", "").replace(os.path.realpath(directory) + "/", ""))
+        after = {str(path.relative_to(base)): path.read_bytes().decode() for path in base.rglob("*.rue")}
+        if not commit or "refused" in result:
+            assert after == {**files, **(extra or {})}, (arguments, result)
+        elif not result.get("note", "").startswith("nothing"):
+            assert result["committed"] is True and result["checked"] == "full", result
+            assert result["newDiagnostics"] == [] and result["behaviourChanged"] is False, result
+        return result, after
+
+
+def refused_as(result, reason):
+    """The detail of a refusal, which must be for `reason`."""
+    result = result[0] if isinstance(result, tuple) else result
+    assert result.get("refused") == reason, (reason, result)
+    return result.get("detail")
+
+
+VISIBLE = {
+    "main.rue": """const geo = @import("geo");
+const Alias = geo.Point;
+const other = @import("other.rue");
+
+fn main() -> i32 {
+    let g = @import("geo/shape.rue");
+    let p = Alias { x: 1 };
+    let inner = geo.inner;
+    p.x + g.area(2) + other.k() + geo.LIMIT + inner.deep()
+}
+
+fn idle() -> i32 { @import("geo/shape.rue").hidden() }
+""",
+    "other.rue": "pub fn k() -> i32 { 1 }\nconst area: i32 = 3;\nfn own() -> i32 { area }\n",
+    "geo/_geo.rue": """pub const inner = @import("shape.rue");
+pub struct Point { x: i32 }
+/// A limit.
+pub const LIMIT: i32 = 4;
+pub enum E { A, B }
+pub fn make() -> Point { Point { x: LIMIT } }
+""",
+    "geo/shape.rue": """const f = @import("_geo.rue");
+pub fn area(n: i32) -> i32 { n * f.LIMIT }
+pub fn deep() -> i32 { helper() + only_here() }
+pub fn hidden() -> i32 { 3 }
+pub   fn only_here() -> i32 { 3 }
+fn helper() -> i32 { 1 }
+""",
+}
+
+
+def visibility_tests():
+    """set-visibility: pub and private, which is per directory."""
+    process = server()
+
+    def change(name, pub, files=VISIBLE, **extra):
+        return run_on_tree(process, "set-visibility", files, {"name": name, "pub": pub, **extra})
+
+    # Private is refused where another directory uses it: by a path through the
+    # facade, an inline import, a local that is a module, an alias.
+    detail = refused_as(change(["geo/shape.rue::area", "LIMIT", "Point", "deep", "inner"], False), "still-used-outside")
+    assert detail == {"count": 5, "sites": [
+        "main.rue:2 Alias: Point", "main.rue:8 main: inner", "main.rue:9 main: geo/shape.rue::area", "main.rue:9 main: LIMIT", "main.rue:9 main: deep",
+    ]}, detail
+    # Or on the way to something else.
+    through = {**VISIBLE, "main.rue": VISIBLE["main.rue"].replace("let inner = geo.inner;", "").replace("inner.deep()", "geo.inner.deep()")}
+    assert refused_as(change("inner", False, through), "still-used-outside")["sites"] == ["main.rue:9 main: inner"]
+    # In the same directory it can stay in use.
+    result, after = change("only_here", False)
+    assert after["geo/shape.rue"] == VISIBLE["geo/shape.rue"].replace("pub   fn only_here", "fn only_here"), after
+    assert result["changed"] == ["only_here"] and "same directory" in result["behaviour"][1] and result["pub"] is False, result
+    assert result["behaviourChanged"] is False and "other programs importing geo/shape.rue" in result["behaviour"][2], result
+    # A use that no root reaches.
+    detail = refused_as(change("hidden", False), "unverified-sites")
+    assert detail == {"count": 1, "sites": ["main.rue:12 idle: hidden"]}, detail
+    result, after = change("hidden", False, unverified="skip")
+    assert "\nfn hidden" in after["geo/shape.rue"] and result["unverified"]["count"] == 1, result
+
+    # A glob, a list, a directive's and a comment's place; what is so already.
+    result, after = change(["geo/*.rue::h*", "make", "LIMIT"], True)
+    assert result["changed"] == ["helper"] and result["already"] == ["LIMIT", "make", "hidden"], result
+    assert "\npub fn helper" in after["geo/shape.rue"], after
+    copied = {"main.rue": "// A pair.\n@copy\nstruct P { x: i32 }\nfn main() -> i32 { P { x: 0 }.x }\n"}
+    result, after = change("P", True, copied)
+    assert after["main.rue"] == copied["main.rue"].replace("struct", "pub struct"), after
+    assert change("P", False, after)[1] == copied
+    # main and the imports are not a glob's, but can be named.
+    result, after = change("main.rue::*", True)
+    assert result["changed"] == ["Alias", "idle"], result
+    assert change("other", True)[1]["main.rue"] == VISIBLE["main.rue"].replace("const other", "pub const other")
+    result, after = change("make", True)
+    assert after == VISIBLE and result["note"] == "nothing to change: every one is pub already" and "committed" not in result, result
+    assert "private already" in change("helper", False)[0]["note"]
+
+    # A local of the same name, and a module's own, are other things.
+    assert change("geo/shape.rue::area", False, {**VISIBLE, "main.rue": VISIBLE["main.rue"].replace("g.area(2)", "other.own2()"),
+                                  "other.rue": VISIBLE["other.rue"] + "pub fn own2() -> i32 { let g = 1; area + g }\n"})[0]["changed"] == ["geo/shape.rue::area"]
+
+    # What has no visibility of its own.
+    for name in ["Point.x", "E.A"]:
+        refused_as(change(name, True), "not-a-module-item")
+    refused_as(change("S.go", True, {"main.rue": "struct S { x: i32, fn go(self) -> i32 { self.x } }\nfn go() -> i32 { 1 }\nfn main() -> i32 { S { x: go() }.go() }\n"}), "not-a-module-item")
+    refused_as(change("Sized", False, {"main.rue": "interface Sized { fn size(borrow self) -> i32; }\nfn main() -> i32 { 0 }\n"}), "not-supported")
+    refused_as(change("nope", False), "not-found")
+    refused_as(change("geo/*.rue::q*", False), "not-found")
+    refused_as(change("geo/*.rue", False), "bad-arguments")
+    refused_as(change(["main.rue::std.strbuf"], False, {"main.rue": 'const std = @import("std");\nfn main() -> i32 { 0 }\n'}), "not-found")
+    strbuf = {"main.rue": 'const std = @import("std");\nconst StrBuf = std.strbuf.StrBuf;\nfn main() -> i32 { let s = StrBuf.new(); 0 }\n'}
+    refused_as(change("strbuf.rue::StrBuf", False, strbuf), "standard-library")
+    refused_as(change([], True), "bad-arguments")
+    for arguments in [{"name": "f"}, {"name": "f", "pub": "yes"}, {"name": "f", "pub": False, "unverified": "include"}, {"name": "f", "pub": True, "force": True}]:
+        send(process, tool_call("visible", "set-visibility", {"root": "x", **arguments}))
+        assert_rpc_error(receive_id(process, "visible"), -32602)
+    close(process)
+
+
+MOVED = {
+    "main.rue": """const std = @import("std");
+const util = @import("util.rue");
+const StrBuf = std.strbuf.StrBuf;
+
+/// How far a route goes.
+const REACH: i32 = 4;
+
+struct Route { cost: i32, hops: i32 }  // a route
+
+drop fn Route(self) { @dbg(self.cost); }
+
+fn helper(n: i32) -> i32 { n + REACH }
+
+// What it costs.
+fn route_cost(borrow r: Route) -> i32 {
+    util.twice(helper(r.cost)) + REACH
+}
+
+fn label() -> StrBuf { StrBuf.new() }
+
+fn main() -> i32 {
+    let r = Route { cost: 3, hops: 1 };
+    let s = label();
+    route_cost(borrow r)
+}
+
+test "cost" {
+    let r = Route { cost: 1, hops: REACH };
+    @assert_eq(route_cost(borrow r), 14);
+}
+""",
+    "util.rue": """const start = @import("main.rue");
+
+pub fn twice(n: i32) -> i32 { n * 2 }
+
+fn idle(borrow r: start.Route) -> i32 { start.route_cost(borrow r) }
+""",
+}
+
+
+def move_tests():
+    """move: declarations, what they use, what uses them, and the imports."""
+    process = server()
+
+    def move(name, to, files=MOVED, extra_files=None, **extra):
+        return run_on_tree(process, "move", files, {"name": name, "to": to, **extra}, extra=extra_files)
+
+    def small(body, other="pub fn o() -> i32 { 0 }\n", head=""):
+        return {"main.rue": f'const a = @import("a.rue");\n{head}fn main() -> i32 {{ {body} }}\n', "a.rue": other}
+
+    # To a new file: both modules import the other, and code that no root
+    # reaches is changed only when asked.
+    detail = refused_as(move("route_cost", "routing.rue"), "unverified-sites")
+    assert detail == {"count": 1, "sites": ["util.rue:5 idle"]}, detail
+    result, after = move("route_cost", "routing.rue", unverified="include")
+    assert after["routing.rue"] == """const main = @import("main.rue");
+const util = @import("util.rue");
+
+// What it costs.
+fn route_cost(borrow r: main.Route) -> i32 {
+    util.twice(main.helper(r.cost)) + main.REACH
+}
+""", after
+    assert after["main.rue"] == MOVED["main.rue"].replace('"util.rue");\n', '"util.rue");\nconst routing = @import("routing.rue");\n').replace(
+        """// What it costs.
+fn route_cost(borrow r: Route) -> i32 {
+    util.twice(helper(r.cost)) + REACH
+}
+
+""", "").replace("    route_cost(", "    routing.route_cost(").replace("eq(route_cost", "eq(routing.route_cost"), after["main.rue"]
+    assert after["util.rue"] == MOVED["util.rue"].replace('"main.rue");\n', '"main.rue");\nconst routing = @import("routing.rue");\n').replace("start.route_cost", "routing.route_cost"), after
+    assert result["created"] == ["routing.rue"] and result["uses"] == 3 and result["moved"] == ["function route_cost"], result
+    assert result["imports"]["nowUnused"] == ["main.rue: util"] and len(result["imports"]["added"]) == 4, result
+    assert "`helper`" in result["review"]["sites"][0] and "now import each other" in result["behaviour"][2], result
+    assert "unverified" not in result and "madePub" not in result and "start.Route" in after["util.rue"], "a private item is its directory's"
+    result, skipped = move("route_cost", "routing.rue", unverified="skip")
+    assert skipped["util.rue"] == MOVED["util.rue"] and result["unverified"]["count"] == 1, result
+
+    # Into another directory, what is used across becomes pub, or is refused.
+    detail = refused_as(move(["route_cost", "Route"], "sub/roads.rue", extra_files={"sub/x.rue": ""}, unverified="include"), "needs-pub")
+    assert detail == {"private": ["REACH", "helper"], "with": ["helper"]}, detail
+    result, after = move(["route_cost", "Route", "label"], "sub/roads.rue", extra_files={"sub/x.rue": ""}, unverified="include", makePub=True)
+    assert after["sub/roads.rue"] == """const util = @import("../util.rue");
+const main = @import("../main.rue");
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+
+pub struct Route { cost: i32, hops: i32 }  // a route
+
+drop fn Route(self) { @dbg(self.cost); }
+
+// What it costs.
+pub fn route_cost(borrow r: Route) -> i32 {
+    util.twice(main.helper(r.cost)) + main.REACH
+}
+
+pub fn label() -> StrBuf { StrBuf.new() }
+""", after["sub/roads.rue"]
+    assert sorted(result["madePub"]) == ["REACH", "Route", "helper", "label", "route_cost"], result
+    assert "pub const REACH" in after["main.rue"] and "pub fn helper" in after["main.rue"], after
+    assert result["imports"]["nowUnused"] == ["main.rue: util", "util.rue: start"], result
+
+    # To a module of the program, with its helpers, after what is there; what
+    # the target declares is bare there.
+    result, after = move(["route_cost", "Route", "label"], "util.rue", unverified="include", **{"with": ["helper", "REACH"]})
+    assert "created" not in result and result["moved"][0] == "constant REACH" and "review" not in result, result
+    assert after["util.rue"] == """const start = @import("main.rue");
+const std = @import("std");
+const StrBuf = std.strbuf.StrBuf;
+
+pub fn twice(n: i32) -> i32 { n * 2 }
+
+fn idle(borrow r: Route) -> i32 { route_cost(borrow r) }
+
+/// How far a route goes.
+const REACH: i32 = 4;
+
+struct Route { cost: i32, hops: i32 }  // a route
+
+drop fn Route(self) { @dbg(self.cost); }
+
+fn helper(n: i32) -> i32 { n + REACH }
+
+// What it costs.
+fn route_cost(borrow r: Route) -> i32 {
+    twice(helper(r.cost)) + REACH
+}
+
+fn label() -> StrBuf { StrBuf.new() }
+""", after["util.rue"]
+    assert "hops: util.REACH }" in after["main.rue"] and "util.Route { cost: 3" in after["main.rue"], after
+    assert "now import" not in json.dumps(result["behaviour"]), "they already did"
+
+    # And back, the bytes are those before but for the imports.
+    result, back = move(["REACH", "Route", "helper", "route_cost", "label"], "main.rue", after, before="main", unverified="include")
+    assert back["main.rue"] == MOVED["main.rue"], back["main.rue"]
+    assert back["util.rue"] == MOVED["util.rue"].replace('"main.rue");\n', '"main.rue");\nconst std = @import("std");\nconst StrBuf = std.strbuf.StrBuf;\n'), back
+
+    # Constructs that spell a moved name: patterns, literals, types, arrays,
+    # generics, shorthand fields, aliases, inline and local imports.
+    files = {
+        "main.rue": """const a = @import("a.rue");
+const b = @import("b.rue");
+const Kind = a.Kind;
+const pick = a.pick;
+
+struct Holder { LIMIT: i32 }
+
+fn main() -> i32 {
+    let m = @import("a.rue");
+    let n = a;
+    let k: a.Kind = a.Kind.Two(1);
+    let cells: [i32; 2] = [0, a.LIMIT];
+    let p = a.P { x: cells[0] };
+    let x = p.x;
+    let v = match k {
+        a.Kind.One => 0,
+        a.Kind.Two(LIMIT) => LIMIT,
+    };
+    let w = match k { Kind.One => 1, Kind.Two(_) => m.pick(v) + n.pick(1) };
+    v + w + pick(x) + @import("a.rue").pick(2) + b.f() + a.Box(i32) { v: 1 }.v
+}
+""",
+        "a.rue": """const b = @import("b.rue");
+
+pub enum Kind { One, Two(i32) }
+pub const LIMIT: i32 = 2;
+@copy
+pub struct P {
+    x: i32,
+    fn twice(self) -> i32 { self.x * LIMIT }
+}
+pub fn pick(n: i32) -> i32 { if n > LIMIT { pick(n - 1) } else { P { x: n }.twice() } }
+pub fn Box(comptime T: type) -> type { struct { v: T } }
+
+struct S { LIMIT: i32 }
+pub fn held() -> i32 { S { LIMIT }.LIMIT }
+""",
+        "b.rue": "pub fn f() -> i32 { @import(\"a.rue\").held() }\n",
+    }
+    result, after = move(["a.rue::Kind", "LIMIT", "P", "a.rue::pick", "Box"], "c.rue", files)
+    assert after["c.rue"] == files["a.rue"].split("\n\n", 1)[1].split("\nstruct S")[0], after["c.rue"]
+    assert after["a.rue"] == """const b = @import("b.rue");
+const c = @import("c.rue");
+
+struct S { LIMIT: i32 }
+pub fn held() -> i32 { S { LIMIT: c.LIMIT }.LIMIT }
+""", after["a.rue"]
+    main = files["main.rue"].replace('const b = @import("b.rue");\n', 'const b = @import("b.rue");\nconst c = @import("c.rue");\n')
+    main = main.replace("a.Kind", "c.Kind").replace("a.LIMIT", "c.LIMIT").replace("a.P", "c.P").replace("a.pick", "c.pick").replace("a.Box", "c.Box")
+    main = main.replace("m.pick", "c.pick").replace("n.pick", "c.pick").replace('@import("a.rue").pick', '@import("c.rue").pick')
+    assert after["main.rue"] == main, after["main.rue"]
+    assert "now import each other" not in json.dumps(result["behaviour"]) and result["uses"] == 13, result
+    # Back, over the imports that stay; the shorthand stays spelled out.
+    result, back = move(["c.rue::Kind", "LIMIT", "P", "c.rue::pick", "Box"], "a.rue", after, before="S")
+    assert back["a.rue"].replace('const c = @import("c.rue");\n', "").replace("LIMIT: LIMIT", "LIMIT") == files["a.rue"], back["a.rue"]
+    assert back["c.rue"] == "" and back["main.rue"].replace('const c = @import("c.rue");\n', "").replace("a.pick(v) + a.pick(1)", "m.pick(v) + n.pick(1)") == files["main.rue"], back
+
+    # What moved code uses: locals that are modules, inline imports and an
+    # extensionless facade, from another directory.
+    files = {
+        "main.rue": """const geo = @import("geo");
+const far = geo.far;
+const span = geo.far.span;
+fn f() -> i32 {
+    let g = @import("geo");
+    let t = far;
+    g.near() + t.span() + @import("geo/far.rue").span() + span() + geo.far.span()
+}
+fn main() -> i32 { f() }
+""",
+        "geo/_geo.rue": 'pub const far = @import("far.rue");\npub fn near() -> i32 { 1 }\n',
+        "geo/far.rue": "pub fn span() -> i32 { 2 }\n",
+    }
+    result, after = move("f", "sub/deep/n.rue", files, extra_files={"sub/deep/x.txt": ""})
+    assert after["sub/deep/n.rue"] == """const geo = @import("../../geo");
+const far = geo.far;
+const span = geo.far.span;
+
+pub fn f() -> i32 {
+    let g = @import("../../geo");
+    let t = far;
+    g.near() + t.span() + @import("../../geo/far.rue").span() + span() + geo.far.span()
+}
+""", after["sub/deep/n.rue"]
+    assert result["imports"]["nowUnused"] == ["main.rue: far"], "span is an alias through geo"
+    result, after = move("f", "geo/far.rue", files)
+    assert '@import("_geo.rue")' in after["geo/far.rue"] and "g.near() + span() + span() + span() + span()" in after["geo/far.rue"], after["geo/far.rue"]
+    # So is an alias of what moves along.
+    result, after = move(["f", "geo/far.rue::span"], "n.rue", files)
+    assert "span() + geo" not in after["n.rue"] and "+ span() + span()" in after["n.rue"] and "const span" not in after["n.rue"], after["n.rue"]
+    # A facade is imported by its directory.
+    result, after = move("geo/far.rue::span", "geo/_geo.rue", {**files, "main.rue": 'fn main() -> i32 { let m = @import("geo/far.rue"); m.span() }\n',
+                                                  "geo/far.rue": 'const geo = @import("_geo.rue");\npub fn span() -> i32 { geo.near() }\n'})
+    assert after["main.rue"] == 'const geo = @import("geo");\n\nfn main() -> i32 { let m = @import("geo/far.rue"); geo.span() }\n', after
+    assert after["geo/_geo.rue"].endswith("\n\npub fn span() -> i32 { near() }\n"), after
+
+    # The target's alias of what moves is replaced, and stays pub.
+    files = small("a.f() + g()", 'const start = @import("main.rue");\npub const g = start.g;\npub fn f() -> i32 { g() }\n', "fn g() -> i32 { 1 }\n")
+    result, after = move("main.rue::g", "a.rue", files)
+    assert after["a.rue"] == 'const start = @import("main.rue");\npub fn f() -> i32 { g() }\n\npub fn g() -> i32 { 1 }\n', after
+    assert "the alias `g` there is replaced" in result["review"]["sites"][0] and result["imports"]["nowUnused"] == ["a.rue: start"], result
+
+    # An alias the target has already is used; one it has otherwise is not.
+    alias = 'const std = @import("std");\nconst StrBuf = std.strbuf.StrBuf;\n'
+    use = "fn f() -> i32 { let s = StrBuf.new(); 1 }\n"
+    result, after = move("f", "a.rue", small("f() + a.o()", alias + "pub fn o() -> i32 { let s = StrBuf.new(); 0 }\n", alias + use))
+    assert after["a.rue"].count("StrBuf =") == 1 and result["imports"]["added"] == [], (result, after)
+    result, after = move("f", "a.rue", small("f() + a.o()", "pub fn o() -> i32 { StrBuf {}.n() }\nstruct StrBuf { fn n(self) -> i32 { 0 } }\n", alias + use))
+    assert "let s = main.StrBuf.new()" in after["a.rue"], after
+
+    # A value that @assert_eq holds itself is not named by the call's first name.
+    files = small("a.o()", head=alias + 'fn same(s: StrBuf) -> StrBuf { s }\ntest "t" { @assert_eq(same("a"), "a"); }\n')
+    result, after = move("same", "b.rue", files)
+    assert '@assert_eq(b.same("a"), "a")' in after["main.rue"] and result["uses"] == 1, (result, after)
+    # An array's length takes no path.
+    files = small("let c: [i32; N] = [0, 0]; c[0] + a.o()", head="const N: i32 = 2;\n")
+    assert "an array's length" in refused_as(move("N", "a.rue", files), "needs-decision")["sites"][0]
+    files = small("f() + N", head="const N: i32 = 2;\nfn f() -> i32 { let c = [0; N]; c[0] + a.o() }\n")
+    assert "an array's length" in refused_as(move("f", "b.rue", files), "needs-decision")["sites"][0]
+    assert "[0; N]" in move("f", "b.rue", files, **{"with": ["N"]})[1]["b.rue"]
+
+    # A local, or something else of the file, in the way of an import's name.
+    files = small("let b = 1; a.f() + b", "pub fn f() -> i32 { 1 }\n")
+    detail = refused_as(move("f", "b.rue", files), "needs-decision")
+    assert detail["count"] == 1 and "the local `b` of line 2" in detail["sites"][0], detail
+    result, after = move("f", "b.rue", files, bindings={"b.rue": "bee"})
+    assert "const bee" in after["main.rue"] and "bee.f() + b" in after["main.rue"], after
+    files = small("a.f() + b()", "pub fn f() -> i32 { 1 }\n", "fn b() -> i32 { 1 }\n")
+    assert "`b` is already a name there" in refused_as(move("f", "b.rue", files), "needs-decision")["sites"][0]
+    assert 'bindings: {"b.rue": name}' in refused_as(move("f", "b.rue", files), "needs-decision")["sites"][0]
+    files = small("a.f()", "pub fn f() -> i32 { 1 }\n")
+    assert "is not an identifier" in refused_as(move("f", "my-b.rue", files), "needs-decision")["sites"][0]
+    # A builtin's name.
+    arch = small("a.f() + g()", "pub fn f() -> i32 { 1 }\n", "fn g() -> i32 { if @target_arch() == Arch.X86_64 { 1 } else { 1 } }\n")
+    assert "`Arch` already means something else" in refused_as(move("f", "Arch.rue", arch), "needs-decision")["sites"][0]
+    refused_as(move("f", "b.rue", files, bindings={"q.rue": "b"}), "not-in-program")
+    refused_as(move("f", "b.rue", files, bindings={"b.rue": "let"}), "bad-arguments")
+    # A parameter hides the module's name only where it is in scope.
+    files = small("a.f() + g(1) + h(2)", "pub fn f() -> i32 { 1 }\n", "fn g(b: i32) -> i32 { b }\nfn h(n: i32) -> i32 { { let b = n; } a.f() }\n")
+    assert "b = n; } b.f()" in move("f", "b.rue", files)[1]["main.rue"]
+    for scope in ["for b in [1, 2] { a.f(); } 0", "match E.A(1) { E.A(b) => a.f() }", "{ let b = 1; let c = a.f(); c }"]:
+        refused_as(move("f", "b.rue", small(scope, "pub fn f() -> i32 { 1 }\n", "enum E { A(i32) }\n")), "needs-decision")
+    later = small("let c = a.f(); let b = 1; b + c", "pub fn f() -> i32 { 1 }\n")
+    assert "let c = b.f(); let b = 1;" in move("f", "b.rue", later)[1]["main.rue"]
+    refused_as(move("f", "b.rue", small("g(1)", "pub fn f() -> i32 { 1 }\n", "fn g(b: i32) -> i32 { a.f() }\n")), "needs-decision")
+    # In what moves, too: the old module's name, a bare one, an import's.
+    files = small("f(1)", head="fn g() -> i32 { 1 }\nfn f(main: i32) -> i32 { g() + main }\n")
+    assert "the local `main`" in refused_as(move("f", "b.rue", files), "needs-decision")["sites"][0]
+    files = small("f(1)", head="fn f(o: i32) -> i32 { a.o() + o }\n")
+    assert "the local `o`" in refused_as(move("f", "a.rue", files), "needs-decision")["sites"][0]
+    files = small("f(1) + a.o()", 'const u = @import("main.rue");\npub fn o() -> i32 { 0 }\n', "fn g() -> i32 { 1 }\nfn f(u: i32) -> i32 { g() + u }\n")
+    assert "the local `u`" in refused_as(move("f", "a.rue", files), "needs-decision")["sites"][0]
+    files = {**small("f(1) + a.o()", 'const u = @import("c.rue");\npub fn o() -> i32 { u.c() }\n', 'const c = @import("c.rue");\nfn f(u: i32) -> i32 { c.c() + u }\n'), "c.rue": "pub fn c() -> i32 { 1 }\n"}
+    assert "a local `u` would hide" in refused_as(move("f", "a.rue", files), "needs-decision")["sites"][0]
+    files["main.rue"] = files["main.rue"].replace("u: i32", "n: i32").replace("+ u", "+ n")
+    assert "fn f(n: i32) -> i32 { u.c() + n }" in move("f", "a.rue", files)[1]["a.rue"]
+    files["a.rue"] = 'const c: i32 = 3;\npub fn o() -> i32 { c }\n'
+    assert "it uses the import `c`" in refused_as(move("f", "a.rue", files), "needs-decision")["sites"][0]
+    # A name that is the language's own in what moves.
+    files = small("f() + a.o()", "enum Arch { X86_64 }\npub fn o() -> i32 { match Arch.X86_64 { Arch.X86_64 => 0 } }\n", "fn f() -> i32 { if @target_arch() == Arch.X86_64 { 1 } else { 1 } }\n")
+    assert "`Arch` is something else in a.rue" in refused_as(move("f", "a.rue", files), "needs-decision")["sites"][0]
+    # Or in the target.
+    files = small("f() + a.o()", "pub fn o() -> i32 { if @target_arch() == Arch.X86_64 { 1 } else { 1 } }\n", "enum Arch { X }\nfn f() -> i32 { let x = Arch.X; 1 }\n")
+    assert "already means something else in a.rue:1 o" in refused_as(move("Arch", "a.rue", files), "name-taken")["sites"][0]
+    # A comment inside a path.
+    files = small("a // why\n  .f()", "pub fn f() -> i32 { 1 }\n")
+    assert "a comment is inside the path" in refused_as(move("f", "b.rue", files), "needs-decision")["sites"][0]
+
+    # Names the target has.
+    files = small("f() + a.o()", head="fn f() -> i32 { 1 }\nfn o() -> i32 { 1 }\n")
+    detail = refused_as(move("main.rue::o", "a.rue", files), "name-taken")
+    assert detail["sites"] == ["`o` is a function there"], detail
+    files["b.rue"] = 'pub fn f() -> i32 { 2 }\n'
+    files["main.rue"] = files["main.rue"].replace("f() +", 'f() + @import("b.rue").f() +')
+    assert "two declarations" in refused_as(move(["main.rue::f", "b.rue::f"], "a.rue", files), "name-taken")["sites"][0]
+
+    # What cannot move, and where nothing can go.
+    files = small("a.o()", head='struct P { x: i32 }\n')
+    for name in ["main", "a"]:
+        refused_as(move(name, "b.rue", files), "not-movable")
+    refused_as(move("P.x", "b.rue", files), "not-a-module-item")
+    refused_as(move("P", "there.rue", files, extra_files={"there.rue": "fn x() {}\n"}), "file-exists")
+    refused_as(move("P", "no/b.rue", files), "no-such-directory")
+    refused_as(move("P", "../b.rue", files), "outside-project")
+    for to in ["b", "b.txt", "", ".rue"]:
+        refused_as(move("P", to, files), "bad-arguments")
+    refused_as(move("P", "b.rue", files, bindings={"b.rue": 1}), "bad-arguments")
+    refused_as(move("P", "b.rue", files, **{"with": []}), "bad-arguments")
+    refused_as(move("P", "b.rue", files, after="main"), "no-such-item")
+    refused_as(move("P", "a.rue", files, after="P"), "no-such-item")
+    refused_as(move("P", "a.rue", files, after="o", before="o"), "bad-arguments")
+    assert move(["P", "o"], "a.rue", files, before="o")[1]["a.rue"] == "struct P { x: i32 }\n\npub fn o() -> i32 { 0 }\n"
+    result, after = move(["o", "a.rue::o"], "a.rue", files)
+    assert after == files and result["already"] == ["o"] and "nothing to move" in result["note"], result
+
+    # Where they go: after or before another, before the tests at the end,
+    # tight between one-line constants, and with the file's line breaks.
+    there = "pub const A: i32 = 1;\npub const B: i32 = 2;\n\npub fn o() -> i32 { A + B }\n\ntest \"t\" { @assert(true); }\n"
+    files = small("a.o() + C + f()", there, "const C: i32 = 3;  // three\nfn f() -> i32 { 4 }\n")
+    assert move("f", "a.rue", files)[1]["a.rue"] == there.replace("\n\ntest", "\n\nfn f() -> i32 { 4 }\n\ntest")
+    assert move("C", "a.rue", files, after="A")[1]["a.rue"] == there.replace("= 1;\n", "= 1;\nconst C: i32 = 3;  // three\n")
+    assert move("C", "a.rue", files, before="A")[1]["a.rue"] == "const C: i32 = 3;  // three\n" + there
+    assert move("f", "a.rue", files, after="A")[1]["a.rue"] == there.replace("= 1;\n", "= 1;\n\nfn f() -> i32 { 4 }\n\n")
+    assert move("f", "a.rue", files, before="o")[1]["a.rue"] == there.replace("pub fn o", "fn f() -> i32 { 4 }\n\npub fn o")
+    # A comment above the first of a group does not set the next apart.
+    group = {"main.rue": files["main.rue"], "a.rue": "// Two.\npub fn o() -> i32 { 1 }\npub fn p() -> i32 { o() }\n"}
+    assert move("f", "a.rue", group, after="o")[1]["a.rue"] == group["a.rue"].replace("pub fn p", "fn f() -> i32 { 4 }\npub fn p")
+    assert move("f", "a.rue", group, before="o")[1]["a.rue"] == "fn f() -> i32 { 4 }\n\n" + group["a.rue"]
+    dos = {"main.rue": files["main.rue"], "a.rue": there.replace("\n", "\r\n")}
+    result, after = move(["C", "f"], "a.rue", dos)
+    assert after["a.rue"] == there.replace("\n\ntest", "\n\nconst C: i32 = 3;  // three\nfn f() -> i32 { 4 }\n\ntest").replace("\n", "\r\n"), repr(after["a.rue"])
+    result, after = move(["A", "B", "o"], "n.rue", dos)
+    assert after["n.rue"] == there.split("\ntest")[0].replace("\n", "\r\n") and after["a.rue"] == 'test "t" { @assert(true); }\r\n', after
+    # A target with no items, or only a comment.
+    for start, expected in [("", "fn f() -> i32 { 4 }\n"), ("// Costs.\n", "// Costs.\n\nfn f() -> i32 { 4 }\n"), ("// Costs.", "// Costs.\n\nfn f() -> i32 { 4 }\n")]:
+        empty = {"main.rue": 'const a = @import("a.rue");\nconst C: i32 = 3;\nfn f() -> i32 { 4 }\nfn main() -> i32 { C + f() }\n', "a.rue": start}
+        assert move("f", "a.rue", empty)[1]["a.rue"] == expected
+    empty["main.rue"] = empty["main.rue"].replace("{ 4 }", "{ C }")
+    assert move("f", "a.rue", empty)[1]["a.rue"] == '// Costs.\n\nconst main = @import("main.rue");\n\nfn f() -> i32 { main.C }\n'
+    # Only imports: the new one and the moved after them, in one place.
+    empty["a.rue"] = 'const z = @import("main.rue");'
+    assert move("f", "a.rue", empty)[1]["a.rue"] == 'const z = @import("main.rue");\n\nfn f() -> i32 { z.C }'
+
+    # Modules that import each other already are not news.
+    files = small("a.o() + f() + g()", 'const main = @import("main.rue");\npub fn o() -> i32 { main.g() }\n', "fn f() -> i32 { g() }\nfn g() -> i32 { 2 }\n")
+    assert "import each other" not in json.dumps(move("f", "a.rue", files)[0]["behaviour"])
+    files = small("a.o() + a.q()", 'const b = @import("b.rue");\npub fn o() -> i32 { 1 }\npub fn q() -> i32 { b.r() }\n', "pub fn k() -> i32 { 2 }\n")
+    files["b.rue"] = 'const main = @import("main.rue");\npub fn r() -> i32 { main.k() }\n'
+    result, _ = move("o", "b.rue", files)
+    assert len(result["imports"]["added"]) == 1 and "import each other" not in json.dumps(result["behaviour"]), result
+
+    # An import that only what moves used is used by what uses that now.
+    files = small("f()", head="fn f() -> i32 { a.o() }\n")
+    assert move("f", "a.rue", files)[0]["imports"] == {"added": [], "nowUnused": []}
+
+    # A new file nothing uses is imported to stay in the program.
+    files = small("a.o()", "pub fn o() -> i32 { 0 }\nfn idle() -> i32 { 1 }\n")
+    result, after = move("idle", "b.rue", files)
+    assert after["a.rue"] == 'const b = @import("b.rue");\n\npub fn o() -> i32 { 0 }\n' and "only to keep b.rue" in result["review"]["sites"][0], (result, after)
+    assert "no root reaches `idle`" in result["review"]["sites"][1], result
+
+    # A file that appears after the dry run is not overwritten.
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        for name, text in small("a.o() + f()", head="fn f() -> i32 { 1 }\n").items():
+            (base / name).write_text(text)
+        arguments = {"root": str(base / "main.rue"), "name": "f", "to": str(base / "b.rue"), "diff": True}
+        result, _ = handle_call(process, "move", arguments)
+        assert "--- /dev/null\n+++ " in result["diff"] and not (base / "b.rue").exists(), result
+        (base / "b.rue").write_text("mine")
+        refused_as(handle_call(process, "move", dict(arguments, commit=True))[0], "file-exists")
+        assert (base / "b.rue").read_text() == "mine"
+        (base / "b.rue").unlink()
+        result, _ = handle_call(process, "move", dict(arguments, commit=True))
+        assert result["reusedCheck"] is True and result["committed"] is True, result
+        umask = os.umask(0)
+        os.umask(umask)
+        assert stat.S_IMODE((base / "b.rue").stat().st_mode) == 0o666 & ~umask, oct((base / "b.rue").stat().st_mode)
+        # The program has the new file now.
+        result, _ = handle_call(process, "rename", {"root": arguments["root"], "name": "f", "newName": "g", "commit": True})
+        assert result["files"] == 2 and "fn g()" in (base / "b.rue").read_text(), result
+    for arguments in [{"name": "f"}, {"name": "f", "to": "b.rue", "makePub": "yes"}, {"name": "f", "to": "b.rue", "with": [3]}, {"name": "f", "to": "b.rue", "create": True}]:
+        send(process, tool_call("moved", "move", {"root": "x", **arguments}))
+        assert_rpc_error(receive_id(process, "moved"), -32602)
+    close(process)
+
+    # In a script: a file one step creates is the next one's, and the commit's.
+    with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+        base = pathlib.Path(directory)
+        files = small("a.o() + f() + g()", head="fn f() -> i32 { 1 }\nfn g() -> i32 { 2 }\n")
+        for name, text in files.items():
+            (base / name).write_text(text)
+        (base / "empty").mkdir()
+        (base / "there.rue").write_text("mine")
+        steps = [{"tool": "move", "name": "f", "to": "empty/b.rue"}, {"tool": "move", "name": "g", "to": str(base / "empty/b.rue")},
+                 {"tool": "rename", "name": "f", "newName": "first"}, {"tool": "set-visibility", "name": "g", "pub": True}]
+        (base / "steps.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps))
+        status, output, error = cli(["script", "steps.jsonl", "--root", "main.rue"], cwd=directory)
+        assert status == 0 and not (base / "empty/b.rue").exists(), (output, error)
+        status, output, error = cli(["script", "steps.jsonl", "--root", "main.rue", "--commit"], cwd=directory)
+        assert status == 0 and output["files"] == {"count": 2, "names": ["empty/b.rue", "main.rue"]}, (output, error)
+        assert (base / "empty/b.rue").read_text() == "pub fn first() -> i32 { 1 }\n\npub fn g() -> i32 { 2 }\n", (base / "empty/b.rue").read_text()
+        assert "b.first() + b.g()" in (base / "main.rue").read_text()
+        # What is in the real tree but not in the copy is not overwritten.
+        for to, reason in [("there.rue", "file-exists"), ("no/b.rue", "no-such-directory"), ("../b.rue", "outside-project")]:
+            status, output, error = cli(["script", "-", "--root", "main.rue", "--commit"], cwd=directory, stdin=json.dumps({"tool": "move", "name": "first", "to": to}))
+            assert status == 1 and output["steps"][0]["refusal"]["refused"] == reason, (to, output)
+        assert (base / "there.rue").read_text() == "mine"
+
+
 def main():
     protocol_and_real_producer_tests()
     program_tool_tests()
@@ -6095,6 +6654,8 @@ def main():
     field_effect_tests()
     layout_tests()
     variant_tests()
+    visibility_tests()
+    move_tests()
     signature_tests()
     destructor_type_tests()
     destructor_corpus_tests()

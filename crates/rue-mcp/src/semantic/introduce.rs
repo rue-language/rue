@@ -637,9 +637,12 @@ pub(super) fn shadowing_binding(
 
 /// The names that `node`, a pattern or a `for`, binds.
 pub(super) fn bound_names(node: SyntaxNode<'_>) -> Vec<rue_parser::syntax::SyntaxToken<'_>> {
-    // A `for` loop binds the name after `for`, written directly in it.
+    // A `for` loop binds what its own pattern does, not its body's.
     if node.kind() == SyntaxKind::For {
-        return direct_tokens(node).filter(is_ident).take(1).collect();
+        return child_nodes(node)
+            .find(|child| child.kind() == SyntaxKind::LetPattern)
+            .map(bound_names)
+            .unwrap_or_default();
     }
     // In a pattern, a path segment (`Shape.Rect`) names a variant, a name
     // before a `:` a field, and one in a type or in a type function's
@@ -861,7 +864,7 @@ pub(super) fn line_indent(text: &str, offset: u32) -> String {
 
 /// The range of an item to delete: its text and the line break after it,
 /// and the indentation before it.
-fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
+pub(super) fn item_removal(text: &str, (start, end): (u32, u32)) -> (u32, u32) {
     let (start, end) = (start as usize, end as usize);
     let line_end = text[end..]
         .find('\n')
