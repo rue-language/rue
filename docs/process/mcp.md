@@ -101,7 +101,8 @@ The tools are:
     literals.
   - **`sites: [{in, value}]`** gives some literals another value, written as at
     that literal. `in` is what they are written in: a function, `T.method`, a
-    type, a test's name, a module, or a glob over those (`*_tests.rue::*`).
+    type, a module, a test written `test NAME` (`test main` is the test, `main`
+    the function), or a glob over those (`*_tests.rue::*`, `test add*`).
     The last entry that matches wins; one that matches nothing is refused as
     `no-such-site`.
   - **`copies: "carry"`** copies the new field too in a literal that copies
@@ -116,10 +117,24 @@ The tools are:
     visibility of their own.
   - The structs a type function builds (`fn Pair(comptime T: type)`) have no
     declaration the tool can change and are refused as `not-a-struct`.
+  - A type that has a destructor (`drop fn`), or holds one in a field, an
+    array, a variant or a generic's argument, changes what runs: `behaviour`
+    then starts with a `BEHAVIOUR CHANGE (requested):` line and
+    `behaviourChanged` is true. A type the tool cannot see into, such as one
+    built by the program's own type function, counts as having one. std's
+    collections only release memory, so only what they hold counts.
 - `remove-field {root, field: "T.field"}`: remove a field and its initializer
   in every literal. It is refused as `still-read` while anything reads or
   writes the field, and as `needs-decision` where an initializer does more
   than give a value, such as a call or arithmetic that can panic.
+  - It is also refused as `needs-decision` when the field's type has or holds a
+    destructor, as above: a value built for the field would no longer be
+    dropped, and one moved into it would be dropped elsewhere.
+    `allowDropChange: true` removes it anyway and says so first in
+    `behaviour`.
+  - `review` lists the comparisons (`==`, `!=`, `@assert_eq`, `@assert_ne`) of
+    values that are, or hold, the struct. Two values that differ only in the
+    removed field become equal. `add-field` lists them when its values differ.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
 - `introduce-enum`: turn a family of integer constant functions
   (`pub fn MODE_COST() -> u64 { 1 }`, named by `constants` or `prefix`) into
@@ -305,8 +320,8 @@ behaves like `rue-tool <mode> ...`.
   alternative (a `rules` entry, a `params` item) as JSON. `--json` gives
   the whole argument object (`-` reads it from stdin); flags add to it.
   The output is the compact JSON the MCP tool returns. The exit status is
-  0 when the tool ran, 1 when it refused (the refusal is still on stdout)
-  and 2 for a usage error or an invalid argument, with the message on
+  0 when the tool ran, 1 when it refused (the refusal is still on stdout) or
+  when a dry run's `newDiagnostics` say that the commit would be, and 2 for a usage error or an invalid argument, with the message on
   stderr, the same message an MCP client gets. A reader that closes the
   pipe early (`| head -1`) changes none of these; a result that cannot be
   written for another reason, such as a full disk, is status 3, and the
@@ -457,7 +472,9 @@ unverified site exists; `rename` alone accepts `unverified: "include"` (rename
 them too) or `"skip"` (leave them). `add-field` and `remove-field` accept both
 as well, for literals in code the compiler did not check: they are found by
 following the written path through the modules' declarations, and what is left
-alone is listed under `possiblyAffected`. `unverified` concerns only these tokens of
+alone is listed under `possiblyAffected`. There, `ambiguous` counts the ones
+left whatever the choice, because a local or parameter hides the first name of
+the path. `unverified` concerns only these tokens of
 the old name, never tokens of the new one. A token that reaches the declaration under another
 name, such as a call through an alias, a named constant inlined at its use, or
 a variant qualified through an alias (`const Shape = geo.Shape;` then

@@ -1,0 +1,237 @@
+//! What a value of a written type owns: the structs and enums inside it, and
+//! so whether dropping it runs a destructor or it must be consumed.
+
+use super::fields::Items;
+use super::*;
+use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
+use rue_lexer::TokenKind;
+
+/// The types a value of some type holds, itself included.
+#[derive(Default)]
+pub(super) struct Owned<'a> {
+    types: BTreeSet<&'a ResolvedDefinitionId>,
+    /// Types as written whose contents the tool cannot tell.
+    opaque: BTreeSet<String>,
+}
+
+type Tokens<'t> = [(TokenKind, &'t str)];
+
+fn tokens_of<'t>(node: SyntaxNode<'t>) -> Vec<(TokenKind, &'t str)> {
+    node.tokens()
+        .map(|token| (token.kind(), token.text()))
+        .collect()
+}
+
+impl<'a> Owned<'a> {
+    /// What the type `written` owns, where `module` is the one it is written
+    /// in.
+    pub(super) fn of(items: &Items<'a>, module: &str, written: SyntaxNode<'_>) -> Self {
+        let mut owned = Self::default();
+        owned.add(items, module, &tokens_of(written));
+        owned
+    }
+
+    pub(super) fn holds(&self, id: &ResolvedDefinitionId) -> bool {
+        self.types.contains(id)
+    }
+
+    /// The linear type in it.
+    pub(super) fn linear(&self, items: &Items<'a>) -> Option<String> {
+        self.types
+            .iter()
+            .find(|id| {
+                items
+                    .declaration(id)
+                    .and_then(|declaration| items.node(declaration))
+                    .is_some_and(is_linear)
+            })
+            .map(|id| id.name.to_string())
+    }
+
+    /// Why dropping it may do more than release memory, for a message:
+    /// "`D` has a destructor (`drop fn`)".
+    pub(super) fn destructor(&self, items: &Items<'a>) -> Option<String> {
+        let declared = self.types.iter().find(|id| {
+            let root = items
+                .declaration(id)
+                .and_then(|declaration| items.analysis.file(declaration.location?.0)?.tree())
+                .map(SyntaxTree::root);
+            root.is_some_and(|root| {
+                child_nodes(root)
+                    .filter(|item| item.kind() == SyntaxKind::DropFn)
+                    .filter_map(|item| direct_tokens(item).find(is_ident))
+                    .any(|name| name.text() == &*id.name)
+            })
+        });
+        match declared {
+            Some(id) => Some(format!("`{}` has a destructor (`drop fn`)", id.name)),
+            None => self
+                .opaque
+                .first()
+                .map(|written| format!("`{written}` may hold a type with a destructor")),
+        }
+    }
+
+    fn add(&mut self, items: &Items<'a>, module: &str, written: &Tokens<'_>) {
+        let Some((kind, text)) = written.first() else {
+            return;
+        };
+        match kind {
+            // A pointer, a slice or a function owns nothing it refers to.
+            TokenKind::Ptr | TokenKind::Fn => return,
+            TokenKind::LBracket => {
+                let inner = &written[1..written.len() - 1];
+                if let Some(end) = at_depth_0(inner, TokenKind::Semi).first() {
+                    self.add(items, module, &inner[..*end]);
+                }
+                return;
+            }
+            TokenKind::Ident(_) => {}
+            // A type with a name of its own: `i32`, `bool`, `type`; `()`, `!`.
+            _ if written.len() == 1 || *kind == TokenKind::LParen => return,
+            _ => {
+                self.opaque.insert(spelled(written));
+                return;
+            }
+        }
+        let open = written
+            .iter()
+            .position(|(kind, _)| *kind == TokenKind::LParen)
+            .unwrap_or(written.len());
+        let path = written[..open]
+            .iter()
+            .filter(|(kind, _)| matches!(kind, TokenKind::Ident(_)))
+            .map(|(_, text)| *text)
+            .collect::<Vec<_>>();
+        if path.len() * 2 != open + 1 {
+            self.opaque.insert(spelled(written));
+            return;
+        }
+        if open < written.len() {
+            if written[written.len() - 1].0 != TokenKind::RParen {
+                self.opaque.insert(spelled(written));
+                return;
+            }
+            let arguments = &written[open + 1..written.len() - 1];
+            let mut start = 0;
+            for end in at_depth_0(arguments, TokenKind::Comma)
+                .into_iter()
+                .chain([arguments.len()])
+            {
+                let argument = &arguments[start..end];
+                // A value, such as a length, owns nothing.
+                if !matches!(argument.first(), Some((TokenKind::Int(_), _))) {
+                    self.add(items, module, argument);
+                }
+                start = end + 1;
+            }
+        }
+        match items.path(module, &path) {
+            Some((declaration, [])) => self.add_named(items, declaration, written),
+            // A name no module declares is the compiler's own: `StrBuf`,
+            // which std declares, or `Str(8)`, which has no destructor.
+            None if path.len() == 1 => {
+                if let Some(declaration) = items.std_type(text) {
+                    self.add_type(items, declaration);
+                }
+            }
+            _ => {
+                self.opaque.insert(spelled(written));
+            }
+        }
+    }
+
+    /// What `written` names: a type, another name for one, or the function
+    /// that builds one.
+    fn add_named(
+        &mut self,
+        items: &Items<'a>,
+        declaration: &'a ResolvedDeclaration,
+        written: &Tokens<'_>,
+    ) {
+        let in_std = declaration
+            .location
+            .and_then(|(file, ..)| items.analysis.file(file))
+            .is_some_and(|info| info.is_std);
+        match declaration.id.kind {
+            "struct" | "enum" => self.add_type(items, declaration),
+            "const" => {
+                let named = declaration
+                    .types
+                    .iter()
+                    .find_map(|(slot, shape)| match shape {
+                        ResolvedTypeShape::Named(id) if *slot == ResolvedTypeSlot::ConstValue => {
+                            items.declaration(id)
+                        }
+                        _ => None,
+                    });
+                let value = items
+                    .node(declaration)
+                    .filter(|node| node.kind() == SyntaxKind::Const)
+                    .and_then(|node| {
+                        child_nodes(node)
+                            .filter(|child| child.kind() != SyntaxKind::Type)
+                            .last()
+                    });
+                match (named, value) {
+                    (Some(named), _) => self.add_type(items, named),
+                    _ if in_std => {}
+                    // `const Ids = std.ArrayBuf(D);`, written there.
+                    (None, Some(value)) => {
+                        self.add(items, &declaration.id.module, &tokens_of(value));
+                    }
+                    (None, None) => {
+                        self.opaque.insert(spelled(written));
+                    }
+                }
+            }
+            // The structs std's type functions build release their memory and
+            // drop what they hold, which the arguments name.
+            "function" if in_std => {}
+            _ => {
+                self.opaque.insert(spelled(written));
+            }
+        }
+    }
+
+    fn add_type(&mut self, items: &Items<'a>, declaration: &'a ResolvedDeclaration) {
+        if !self.types.insert(&declaration.id) {
+            return;
+        }
+        let Some(node) = items.node(declaration) else {
+            self.opaque.insert(declaration.id.name.to_string());
+            return;
+        };
+        for member in child_nodes(node)
+            .filter(|child| matches!(child.kind(), SyntaxKind::Field | SyntaxKind::Variant))
+        {
+            for written in child_nodes(member).filter(|child| child.kind() == SyntaxKind::Type) {
+                self.add(items, &declaration.id.module, &tokens_of(written));
+            }
+        }
+    }
+}
+
+pub(super) fn is_linear(node: SyntaxNode<'_>) -> bool {
+    direct_tokens(node).any(|token| token.kind() == TokenKind::Linear)
+}
+
+fn spelled(written: &Tokens<'_>) -> String {
+    let text = written.iter().map(|(_, text)| *text).collect::<String>();
+    text.replace(',', ", ")
+}
+
+/// Where `wanted` is in `written` outside any parentheses and brackets.
+fn at_depth_0(written: &Tokens<'_>, wanted: TokenKind) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    for (index, (kind, _)) in written.iter().enumerate() {
+        match kind {
+            TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket => depth = depth.saturating_sub(1),
+            kind if depth == 0 && *kind == wanted => found.push(index),
+            _ => {}
+        }
+    }
+    found
+}

@@ -642,15 +642,18 @@ pub(super) fn shadowing_binding(
                     .collect::<Vec<_>>();
             }
             // In a pattern, a path segment (`Shape.Rect`) names a variant;
-            // only a name with no `.` beside it binds.
-            let dot = |index: Option<usize>| {
+            // only a name with no `.` beside it binds. One before a `{` is
+            // the struct a pattern takes apart.
+            let is = |index: Option<usize>, kind: rue_lexer::TokenKind| {
                 index
                     .and_then(|index| tokens.get(index))
-                    .is_some_and(|token| token.kind() == rue_lexer::TokenKind::Dot)
+                    .is_some_and(|token| token.kind() == kind)
             };
+            let dot = |index| is(index, rue_lexer::TokenKind::Dot);
             (0..tokens.len())
                 .filter(|index| is_ident(&tokens[*index]))
                 .filter(|index| !dot(index.checked_sub(1)) && !dot(Some(index + 1)))
+                .filter(|index| !is(Some(index + 1), rue_lexer::TokenKind::LBrace))
                 .map(|index| tokens[index])
                 .collect()
         })

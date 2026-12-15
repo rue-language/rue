@@ -369,7 +369,7 @@ fn resolution_change(
         let info = before.file(*file)?;
         let (line, column) = info.line_col(*offset);
         Some(
-            json!({"path": info.path, "line": line, "column": column, "problem": why, "text": info.line_text(line).trim()}),
+            json!({"path": info.path, "line": line, "column": column, "problem": why, "text": info.line_text(line, column)}),
         )
     };
     // Code the edited program no longer analyses (a function whose only
@@ -590,8 +590,11 @@ fn check_in_overlay(
                     // In an edited file the position is in the edited text,
                     // which is not on disk: quote the line it names there.
                     let quoted = edited_by_path.get(&canonical).and_then(|text| {
-                        let line = tail.split(':').next()?.parse::<usize>().ok()?;
-                        let source = text.lines().nth(line.checked_sub(1)?)?.trim();
+                        let mut position = tail.split(':').map(str::parse::<usize>);
+                        let line = position.next()?.ok()?;
+                        let column = position.next().and_then(Result::ok).unwrap_or(1);
+                        let source = text.lines().nth(line.checked_sub(1)?)?;
+                        let source = crate::semantic::quoted(source, column);
                         Some(format!("{EDITED_TEXT_NOTE}{line} reads `{source}`)"))
                     });
                     format!("{spelled}:{tail}{}", quoted.unwrap_or_default())
@@ -753,6 +756,12 @@ fn probe_resolutions(
                 site.exact && site.file == *after_file && low <= site.start && site.end <= high
             })
             .map(|site| &site.target)
+            // The compiler's own local for a temporary (`T.new().a`) has no
+            // declaration, and is not what a name means.
+            .filter(|target| {
+                !matches!(target, ResolvedUseTarget::Local { .. })
+                    || after.declaration_names.contains_key(*target)
+            })
             .collect::<Vec<_>>();
         if let Some(expect) = &probe.expect
             && (if found.is_empty() {
@@ -944,7 +953,7 @@ fn unknowable_tokens(
                     possible.push((file, range.start, range.end));
                 } else {
                     let (line, column) = info.line_col(range.start);
-                    captures.push(json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line).trim()}));
+                    captures.push(json!({"path": info.path, "line": line, "column": column, "text": info.line_text(line, column)}));
                 }
             }
         }

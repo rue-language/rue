@@ -125,13 +125,15 @@ impl List<'_> {
         }
     }
 
-    /// The edit that takes element `at` out, with its comma, its line when it
+    /// The edits that take element `at` out, with its comma, its line when it
     /// has one, and the comments attached to that line.
-    pub(super) fn remove(&self, at: usize) -> TextEdit {
+    pub(super) fn remove(&self, at: usize) -> Vec<TextEdit> {
         let text = self.text;
         let element = self.elements[at];
-        let after = comma_after(text, element.end).unwrap_or(element.end);
+        let comma = comma_after(text, element.end);
+        let after = comma.unwrap_or(element.end);
         let first = first_on_line(text, element.start);
+        let mut edits = Vec::new();
         let (start, end) = if first && last_on_line(text, after) {
             let start = text[..element.extent as usize]
                 .rfind('\n')
@@ -139,6 +141,16 @@ impl List<'_> {
             let end = text[after as usize..]
                 .find('\n')
                 .map_or(text.len() as u32, |index| after + index as u32 + 1);
+            // A list without a comma at its end stays one.
+            if let (None, Some(previous)) = (comma, at.checked_sub(1))
+                && let Some(comma) = comma_after(text, self.elements[previous].end)
+            {
+                edits.push(TextEdit {
+                    start: comma - 1,
+                    end: comma,
+                    text: String::new(),
+                });
+            }
             (start, end)
         } else if let (true, Some(next)) = (first || at == 0, self.elements.get(at + 1)) {
             (element.start, next.start)
@@ -151,13 +163,16 @@ impl List<'_> {
         {
             (self.open, self.close)
         } else {
-            (element.start, after)
+            let rest = &text[after as usize..];
+            let space = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            (element.start, after + space as u32)
         };
-        TextEdit {
+        edits.push(TextEdit {
             start,
             end,
             text: String::new(),
-        }
+        });
+        edits
     }
 }
 
@@ -192,8 +207,8 @@ mod tests {
     }
 
     fn removed(text: &str, names: &[&str], at: usize) -> String {
-        let edit = list(text, names).remove(at);
-        crate::edits::apply(text, &[edit]).unwrap()
+        let edits = list(text, names).remove(at);
+        crate::edits::apply(text, &edits).unwrap()
     }
 
     #[test]
@@ -252,5 +267,19 @@ mod tests {
             "{\n  a, b,\n  d,\n}"
         );
         assert_eq!(removed("{ a, // c\n  b }", &["a", "b"], 0), "{ b }");
+        assert_eq!(removed("{ a, fn m }", &["a"], 0), "{ fn m }");
+    }
+
+    #[test]
+    fn adding_and_removing_an_element_changes_nothing() {
+        for text in [
+            "{\n  a,\n  b\n}",
+            "{\r\n  a,\r\n  b // c\r\n}",
+            "{\n  a,\n  b,\n}",
+            "{ a, b }",
+        ] {
+            let added = inserted(text, &["a", "b"], 2);
+            assert_eq!(removed(&added, &["a", "b", "N"], 2), text);
+        }
     }
 }

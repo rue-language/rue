@@ -11,8 +11,12 @@
 //! (`unverified`).
 
 use super::db::{Snippet, extent_start, parse_snippet};
-use super::introduce::{block_tail, descendants, exact_sites, import_binding, shadowing_binding};
+use super::introduce::{
+    block_tail, descendants, exact_sites, import_binding, line_ending, line_indent,
+    shadowing_binding,
+};
 use super::list_text::{Element, List};
+use super::owned::{Owned, is_linear};
 use super::selector::{SiteSelector, enclosing_items};
 use super::*;
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
@@ -24,8 +28,8 @@ const SHOWN_SITES: usize = 20;
 // --- Names written in a program ------------------------------------------------
 
 /// The module-level declarations, by module and name.
-struct Items<'a> {
-    analysis: &'a Analysis,
+pub(super) struct Items<'a> {
+    pub(super) analysis: &'a Analysis,
     by_name: HashMap<(&'a str, &'a str), &'a ResolvedDeclaration>,
 }
 
@@ -58,7 +62,7 @@ impl<'a> Items<'a> {
 
     /// The declaration a path such as `model.Vehicle` names when written in
     /// `module`, and the rest of the path after it (`.Variant`).
-    fn path<'p>(
+    pub(super) fn path<'p>(
         &self,
         module: &str,
         path: &'p [&'p str],
@@ -89,7 +93,7 @@ impl<'a> Items<'a> {
             })
     }
 
-    fn declaration(&self, id: &ResolvedDefinitionId) -> Option<&'a ResolvedDeclaration> {
+    pub(super) fn declaration(&self, id: &ResolvedDefinitionId) -> Option<&'a ResolvedDeclaration> {
         self.analysis
             .resolved
             .declarations
@@ -97,10 +101,24 @@ impl<'a> Items<'a> {
             .find(|declaration| declaration.id == *id)
     }
 
-    fn node(&self, declaration: &ResolvedDeclaration) -> Option<SyntaxNode<'a>> {
+    pub(super) fn node(&self, declaration: &ResolvedDeclaration) -> Option<SyntaxNode<'a>> {
         let (file, start, end) = declaration.location?;
         let tree = self.analysis.file(file)?.tree()?;
         node_at(tree, start, end).or_else(|| tree.covering_node(start..end))
+    }
+
+    /// The type std declares as `name`.
+    pub(super) fn std_type(&self, name: &str) -> Option<&'a ResolvedDeclaration> {
+        self.by_name.iter().find_map(|((_, known), declaration)| {
+            let in_std = || {
+                declaration
+                    .location
+                    .and_then(|(file, ..)| self.analysis.file(file))
+                    .is_some_and(|info| info.is_std)
+            };
+            (*known == name && matches!(declaration.id.kind, "struct" | "enum") && in_std())
+                .then_some(*declaration)
+        })
     }
 
     /// Whether `name` means the same thing in both modules: one declaration
@@ -318,6 +336,20 @@ impl<'a> Structure<'a> {
         &self.id.name
     }
 
+    /// What to say of code that is not in this program.
+    fn beyond(&self) -> Option<String> {
+        let public = self
+            .items
+            .declaration(&self.id)
+            .is_some_and(|declaration| declaration.is_public);
+        public.then(|| {
+            format!(
+                "Only this program was checked; other programs importing {} were not.",
+                self.info.path
+            )
+        })
+    }
+
     fn find_places(&mut self) -> Result<(), Refusal> {
         let target = ResolvedUseTarget::Definition(self.id.clone());
         let mut resolved = BTreeSet::new();
@@ -439,16 +471,12 @@ impl<'a> Structure<'a> {
         } else {
             Spelled::Other
         };
-        // A comptime type parameter of that name is in front of the module's.
-        let parameter = std::iter::successors(node.parent(), |node| node.parent())
-            .flat_map(|scope| child_nodes(scope).filter(|child| child.kind() == SyntaxKind::Param))
-            .any(|parameter| {
-                parameter
-                    .tokens()
-                    .find(is_ident)
-                    .is_some_and(|name| name.text() == path[0])
-            });
-        if parameter {
+        // A parameter or local of that name (`let model = other;`) is in
+        // front of the module's.
+        let hidden = info
+            .tree()
+            .is_none_or(|tree| shadowing_binding(tree, node.text_range().start, path[0]).is_some());
+        if hidden {
             return unknown;
         }
         match self.items.path(&info.logical, &path) {
@@ -611,6 +639,181 @@ impl<'a> Structure<'a> {
                 )
             })
             .collect()
+    }
+
+    /// `==`, `!=`, `@assert_eq` and `@assert_ne` of values the struct is, or
+    /// is part of: they compare every field. An operand whose type is not
+    /// written anywhere the tool looks is not found.
+    fn comparisons(&self, sites: &HashMap<(u32, u32), Vec<&Site>>) -> Vec<String> {
+        let mut found = Vec::new();
+        for info in self.analysis.files.iter().filter(|info| !info.is_std) {
+            let Some(tree) = info.tree() else { continue };
+            for node in descendants(tree.root()) {
+                let sign = match node.kind() {
+                    SyntaxKind::Binary => direct_tokens(node)
+                        .find(|token| matches!(token.kind(), TokenKind::EqEq | TokenKind::BangEq))
+                        .map(|token| token.text()),
+                    SyntaxKind::Intrinsic => node
+                        .tokens()
+                        .take(2)
+                        .map(|token| token.text().trim_start_matches('@'))
+                        .find(|text| matches!(*text, "assert_eq" | "assert_ne")),
+                    _ => None,
+                };
+                let Some(sign) = sign else { continue };
+                let holder = child_nodes(node)
+                    .find(|child| child.kind() == SyntaxKind::ArgList)
+                    .unwrap_or(node);
+                if child_nodes(holder).any(|operand| self.holds(sites, info, operand, 8)) {
+                    found.push(format!(
+                        "{}: `{sign}` compares every field",
+                        label(info, node)
+                    ));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `value`'s type is the struct or holds it, by what is written:
+    /// a literal, or the declared type of a variable, field or result.
+    /// `steps` bounds following variables to their values.
+    fn holds(
+        &self,
+        sites: &HashMap<(u32, u32), Vec<&Site>>,
+        info: &FileInfo,
+        value: SyntaxNode<'a>,
+        steps: usize,
+    ) -> bool {
+        let site = |start: u32, wanted: fn(&ResolvedUseTarget) -> bool| {
+            sites
+                .get(&(info.file, start))?
+                .iter()
+                .find(|site| wanted(&site.target))
+                .map(|site| &site.target)
+        };
+        let declared = |id: &ResolvedDefinitionId, written: Option<SyntaxNode<'a>>| {
+            written.is_some_and(|written| {
+                if written
+                    .tokens()
+                    .any(|token| token.kind() == TokenKind::SelfType)
+                {
+                    return id.module == self.id.module && id.owner.as_ref() == Some(&self.id.name);
+                }
+                Owned::of(&self.items, &id.module, written).holds(&self.id)
+            })
+        };
+        let type_of =
+            |node: SyntaxNode<'a>| child_nodes(node).find(|child| child.kind() == SyntaxKind::Type);
+        match value.kind() {
+            SyntaxKind::Paren | SyntaxKind::ArrayLit => child_nodes(value)
+                .next()
+                .is_some_and(|inner| self.holds(sites, info, inner, steps)),
+            SyntaxKind::StructLit => {
+                let path = head_path(value).unwrap_or_default();
+                matches!(self.spelled(info, value), Spelled::This)
+                    || self
+                        .items
+                        .path(&info.logical, &path)
+                        .and_then(|(declaration, _)| self.items.structure(declaration))
+                        .and_then(|id| self.items.node(self.items.declaration(id)?))
+                        .is_some_and(|node| {
+                            child_nodes(node)
+                                .filter(|child| child.kind() == SyntaxKind::Field)
+                                .filter_map(type_of)
+                                .any(|written| {
+                                    Owned::of(&self.items, &info.logical, written).holds(&self.id)
+                                })
+                        })
+            }
+            SyntaxKind::FieldAccess => {
+                let name = direct_tokens(value).filter(is_ident).last();
+                let target = name.and_then(|name| {
+                    site(name.text_range().start, |target| {
+                        matches!(target, ResolvedUseTarget::Field { .. })
+                    })
+                });
+                let Some(ResolvedUseTarget::Field { owner, index }) = target else {
+                    return false;
+                };
+                let node = self
+                    .items
+                    .declaration(owner)
+                    .and_then(|declaration| self.items.node(declaration));
+                let field = node.and_then(|node| {
+                    child_nodes(node)
+                        .filter(|child| child.kind() == SyntaxKind::Field)
+                        .nth(*index as usize)
+                });
+                declared(owner, field.and_then(type_of))
+            }
+            SyntaxKind::Call | SyntaxKind::MethodCall => {
+                let target = name_before(value, is_arg_list).and_then(|(start, _)| {
+                    site(start, |target| {
+                        matches!(target, ResolvedUseTarget::Definition(_))
+                    })
+                });
+                let Some(ResolvedUseTarget::Definition(id)) = target else {
+                    return false;
+                };
+                let node = self
+                    .items
+                    .declaration(id)
+                    .and_then(|declaration| self.items.node(declaration));
+                declared(id, node.and_then(type_of))
+            }
+            SyntaxKind::Path => {
+                let mut tokens = value.tokens();
+                let (Some(name), None) = (tokens.next(), tokens.next()) else {
+                    return false;
+                };
+                if name.kind() == TokenKind::SelfValue {
+                    return std::iter::successors(value.parent(), |node| node.parent())
+                        .find(|node| node.kind() == SyntaxKind::Struct)
+                        .is_some_and(|node| {
+                            info.file == self.info.file
+                                && node.text_range() == self.node.text_range()
+                        });
+                }
+                let Some(&(file, start, _)) = site(name.text_range().start, |target| {
+                    matches!(
+                        target,
+                        ResolvedUseTarget::Local { .. } | ResolvedUseTarget::Param { .. }
+                    )
+                })
+                .and_then(|target| self.analysis.declaration_names.get(target)) else {
+                    return false;
+                };
+                let Some(home) = self.analysis.file(file) else {
+                    return false;
+                };
+                let binding = home
+                    .tree()
+                    .and_then(|tree| tree.token_at_offset(start))
+                    .map(|token| token.parent());
+                let Some(holder) = binding.and_then(|node| match node.kind() {
+                    SyntaxKind::LetPattern => node.parent(),
+                    _ => Some(node),
+                }) else {
+                    return false;
+                };
+                match type_of(holder) {
+                    Some(written) if written.text().trim() == "Self" => {
+                        std::iter::successors(holder.parent(), |node| node.parent())
+                            .any(|node| node == self.node)
+                    }
+                    Some(written) => Owned::of(&self.items, &home.logical, written).holds(&self.id),
+                    None => {
+                        steps > 0
+                            && holder.kind() == SyntaxKind::Let
+                            && child_nodes(holder)
+                                .last()
+                                .is_some_and(|value| self.holds(sites, home, value, steps - 1))
+                    }
+                }
+            }
+            _ => false,
+        }
     }
 
     /// `@size_of`, `@align_of` and `@offset_of` of the struct, by its name.
@@ -870,86 +1073,6 @@ fn declared_position(
     }
 }
 
-/// The linear struct among the types `written` names where the struct is
-/// declared, or that one of them holds.
-fn linear_type(structure: &Structure<'_>, written: SyntaxNode<'_>) -> Option<String> {
-    fn named<'s>(shape: &'s ResolvedTypeShape, out: &mut Vec<&'s ResolvedDefinitionId>) {
-        match shape {
-            ResolvedTypeShape::Named(id) => out.push(id),
-            ResolvedTypeShape::Array(inner) => named(inner, out),
-            ResolvedTypeShape::Generic(arguments) => {
-                arguments.iter().for_each(|argument| named(argument, out))
-            }
-            // A pointer or slice does not own what it refers to.
-            _ => {}
-        }
-    }
-    let names = written
-        .tokens()
-        .filter(|token| is_ident(token) || token.kind() == TokenKind::Dot)
-        .map(|token| token.text())
-        .collect::<Vec<_>>();
-    if written
-        .tokens()
-        .any(|token| matches!(token.kind(), TokenKind::Ptr))
-    {
-        return None;
-    }
-    // Every path in the type: `ArrayBuf(m.Token)` has two.
-    let mut paths: Vec<Vec<&str>> = Vec::new();
-    let mut joined = false;
-    for name in names {
-        if name == "." {
-            joined = true;
-            continue;
-        }
-        match paths.last_mut() {
-            Some(path) if joined => path.push(name),
-            _ => paths.push(vec![name]),
-        }
-        joined = false;
-    }
-    let items = &structure.items;
-    let mut pending = Vec::new();
-    for path in &paths {
-        if let Some((declaration, _)) = items.path(&structure.info.logical, path) {
-            match declaration.id.kind {
-                "struct" | "enum" => pending.push(&declaration.id),
-                _ => declaration
-                    .types
-                    .iter()
-                    .filter(|(slot, _)| *slot == ResolvedTypeSlot::ConstValue)
-                    .for_each(|(_, shape)| named(shape, &mut pending)),
-            }
-        }
-    }
-    let mut seen = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let Some(declaration) = items.declaration(id) else {
-            continue;
-        };
-        if items.node(declaration).is_some_and(is_linear) {
-            return Some(id.name.to_string());
-        }
-        for (slot, shape) in &declaration.types {
-            if matches!(
-                slot,
-                ResolvedTypeSlot::Field(_) | ResolvedTypeSlot::VariantPayload { .. }
-            ) {
-                named(shape, &mut pending);
-            }
-        }
-    }
-    None
-}
-
-fn is_linear(node: SyntaxNode<'_>) -> bool {
-    direct_tokens(node).any(|token| token.kind() == TokenKind::Linear)
-}
-
 fn is_copy(node: SyntaxNode<'_>) -> bool {
     child_nodes(node)
         .filter(|child| child.kind() == SyntaxKind::Directive)
@@ -1049,6 +1172,35 @@ impl<'d> Default<'d> {
             }
         }
         Ok(localised)
+    }
+}
+
+impl Localised {
+    fn verbatim(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            names: Vec::new(),
+            heads: Vec::new(),
+        }
+    }
+
+    /// With its lines after the first indented as `offset`'s in `text`, and
+    /// ended as they are there.
+    fn laid_out(mut self, text: &str, offset: u32) -> Self {
+        let end = format!("{}{}", line_ending(text, offset), line_indent(text, offset));
+        let mut at = 0;
+        while let Some(found) = self.text[at..].find('\n') {
+            let start = at + found;
+            let from = start - usize::from(self.text[..start].ends_with('\r'));
+            self.text.replace_range(from..start + 1, &end);
+            for (name, ..) in &mut self.names {
+                if *name > start {
+                    *name = *name + end.len() - (start + 1 - from);
+                }
+            }
+            at = from + end.len();
+        }
+        self
     }
 }
 
@@ -1191,7 +1343,8 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let mut patterns = 0usize;
         let mut values = BTreeSet::new();
         let mut evaluated = BTreeMap::new();
-        let linear = linear_type(&structure, written_type);
+        let owned = Owned::of(&structure.items, &structure.info.logical, written_type);
+        let linear = owned.linear(&structure.items);
         for place in &places {
             let pattern = place.node.kind() == SyntaxKind::StructPattern;
             let kind = if pattern {
@@ -1243,20 +1396,11 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     if !plain {
                         *evaluated.entry(value.text.clone()).or_insert(0) += 1;
                     }
-                    let localised = Localised {
-                        text: value.text.clone(),
-                        names: Vec::new(),
-                        heads: Vec::new(),
-                    };
-                    (localised, Source::Selected)
+                    (Localised::verbatim(&value.text), Source::Selected)
                 }
                 (None, Some((base, _))) if carry => {
-                    let localised = Localised {
-                        text: format!("{base}.{field}"),
-                        names: Vec::new(),
-                        heads: Vec::new(),
-                    };
-                    (localised, Source::Carried)
+                    let value = Localised::verbatim(&format!("{base}.{field}"));
+                    (value, Source::Carried)
                 }
                 _ => match localised.at(&structure, place) {
                     Ok(localised) => {
@@ -1284,6 +1428,11 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     value.text
                 ));
             }
+            let beside = list
+                .elements
+                .first()
+                .map_or(place.start(), |element| element.start);
+            let value = value.laid_out(place.info.text(), beside);
             let new = format!("{field}: {}", value.text);
             let inserted = list.insert(position, &new);
             for edit in &inserted {
@@ -1348,11 +1497,26 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let enumerating = structure.enumerators(&copies);
         let enumerators = enumerating.len();
         review.extend(enumerating);
+        let varies =
+            values.len() > 1 || !evaluated.is_empty() || counts[Source::Carried as usize] > 0;
+        let comparing = structure.comparisons(&exact);
+        let comparisons = comparing.len();
+        if varies {
+            review.extend(comparing);
+        }
         review.extend(structure.layout_uses());
 
-        let mut behaviour = vec![format!(
-            "no existing code reads `{field}`, so results stay the same except where whole `{name}` values are compared or measured"
-        )];
+        let mut behaviour = Vec::new();
+        let destructor = owned.destructor(&structure.items);
+        if let Some(why) = &destructor {
+            behaviour.push(format!(
+                "BEHAVIOUR CHANGE (requested): {why}, so dropping a `{name}` now also drops its `{field}`, and a value moved into `{field}` is dropped with the `{name}` instead of where it was"
+            ));
+        }
+        behaviour.push(format!(
+            "no existing code reads `{field}`, so {}results stay the same except where whole `{name}` values are compared or measured",
+            if destructor.is_some() { "other " } else { "" }
+        ));
         if enumerators > 0 {
             behaviour.push(format!(
                 "{} reading all or nearly all of the fields one by one, like an equality or a printer, may need `{field}` (see review)",
@@ -1370,9 +1534,13 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 "`{text}` is evaluated at each literal it fills ({count}), every time one runs, so its cost and any effect repeat"
             ));
         }
-        if values.len() > 1 || !evaluated.is_empty() {
+        if varies {
             behaviour.push(format!(
-                "`==` on `{name}` compares `{field}` too, and its values differ between literals"
+                "`==` on `{name}` compares `{field}` too, and its values can differ between literals{}",
+                match comparisons {
+                    0 => String::new(),
+                    _ => format!("; {} to check (see review)", counted(comparisons, "comparison")),
+                }
             ));
         }
         if let Some(linear) = linear
@@ -1382,6 +1550,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 "`{linear}` is linear, so a `{name}` is now linear too: every owner must consume it, not drop it"
             ));
         }
+        behaviour.extend(structure.beyond());
 
         let member = analysis
             .files
@@ -1435,9 +1604,10 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let mut result = json!({
             "field": format!("{name}.{field}"),
             "behaviour": behaviour,
+            "behaviourChanged": destructor.is_some(),
             "sites": sites,
         });
-        finish(&mut result, review, &left, outcome);
+        finish(&mut result, review, &left, &structure, outcome);
         result["time"] = timing.value(analysis);
         Ok(result)
     })
@@ -1466,6 +1636,7 @@ fn finish(
     result: &mut Value,
     review: Vec<String>,
     left: &[Place<'_>],
+    structure: &Structure<'_>,
     outcome: Vec<(&'static str, Value)>,
 ) {
     if !review.is_empty() {
@@ -1476,6 +1647,11 @@ fn finish(
         affected["note"] = json!(
             "literals or patterns in code the compiler did not check, left as they are; they no longer compile if something comes to use them"
         );
+        // Those that may build another type, such as `m.T` where `m` is a
+        // local, are left whatever `unverified` says.
+        if !structure.unknown.is_empty() {
+            affected["ambiguous"] = json!(structure.unknown.len());
+        }
         result["possiblyAffected"] = affected;
     }
     for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
@@ -1489,6 +1665,7 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let written = string_arg(arguments, "field")?;
     let policy = policy_argument(arguments)?;
+    let allowed = arguments.get("allowDropChange") == Some(&json!(true));
     with_program(root, |program, analysis, timing| {
         let target = select_by_name(written, analysis)?;
         let ResolvedUseTarget::Field { owner, index } = &target else {
@@ -1584,7 +1761,7 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             edits
                 .entry(place.info.file)
                 .or_default()
-                .push(list.remove(position));
+                .extend(list.remove(position));
         }
 
         let rows = |sites: Vec<(u32, u32, u32, &'static str)>| {
@@ -1650,24 +1827,69 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         edits
             .entry(structure.info.file)
             .or_default()
-            .push(declared.remove(at));
+            .extend(declared.remove(at));
 
-        let review = structure.layout_uses();
-        let behaviour = vec![format!(
-            "nothing reads `{field}`, so results stay the same except where whole `{name}` values are compared or measured"
-        )];
+        let owned = child_nodes(structure.node)
+            .filter(|child| child.kind() == SyntaxKind::Field)
+            .nth(at)
+            .and_then(|field| child_nodes(field).find(|child| child.kind() == SyntaxKind::Type))
+            .map(|written| Owned::of(&structure.items, &structure.info.logical, written))
+            .unwrap_or_default();
+        let mut behaviour = Vec::new();
+        let destructor = owned.destructor(&structure.items);
+        if let Some(why) = &destructor {
+            if !allowed {
+                let literals = structure
+                    .literals
+                    .iter()
+                    .map(Place::label)
+                    .collect::<Vec<_>>();
+                return Err(Refusal::new(
+                    "needs-decision",
+                    format!(
+                        "{why}, so removing `{field}` can change whether or when one runs: a value built for the field is no longer built or dropped, and one moved into it is dropped where it was; pass allowDropChange: true to remove it anyway; nothing was written"
+                    ),
+                )
+                .with(json!({"literals": listed(literals)})));
+            }
+            behaviour.push(format!(
+                "BEHAVIOUR CHANGE (requested): {why}; a value built for `{field}` is no longer built or dropped, and one that was moved into it is dropped where it was instead of with the `{name}`"
+            ));
+        }
+        let mut review = structure.comparisons(&exact_sites(analysis));
+        let comparisons = review.len();
+        review.extend(structure.layout_uses());
+        behaviour.push(format!(
+            "nothing reads `{field}`, so {}results stay the same except where whole `{name}` values are compared or measured",
+            if destructor.is_some() { "other " } else { "" }
+        ));
+        if comparisons > 0 {
+            behaviour.push(format!(
+                "{} of whole values no longer see `{field}` (see review): two `{name}` values that differ only in it become equal",
+                counted(comparisons, "comparison")
+            ));
+        }
+        if let Some(linear) = owned.linear(&structure.items)
+            && !is_linear(structure.node)
+        {
+            behaviour.push(format!(
+                "`{linear}` is linear, so without `{field}` a `{name}` may be dropped instead of consumed, unless another field is linear"
+            ));
+        }
+        behaviour.extend(structure.beyond());
         let options = crate::edits::ApplyOptions::from_arguments(arguments, false);
         let changes = file_changes(analysis, edits);
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let mut result = json!({
             "field": format!("{name}.{field}"),
             "behaviour": behaviour,
+            "behaviourChanged": destructor.is_some(),
             "sites": {"literals": counts.0, "patterns": counts.1, "review": review.len()},
         });
         if !unverified.is_empty() {
             result["unverified"] = rows(unverified);
         }
-        finish(&mut result, review, &left, outcome);
+        finish(&mut result, review, &left, &structure, outcome);
         result["time"] = timing.value(analysis);
         Ok(result)
     })

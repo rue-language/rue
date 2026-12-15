@@ -3,7 +3,7 @@
 //! A tool that changes every construction or call of something can be told to
 //! treat some of them differently: `{in: "tests.rue::*", value: "1"}`. `in`
 //! is the handle, or a glob over handles, of what the site is written inside:
-//! a function, method, type, constant, test (by its name) or module.
+//! a function, method, type, constant, test (`test its name`) or module.
 
 use super::db::{glob, module_selects};
 use super::*;
@@ -31,7 +31,7 @@ impl SiteSelector {
             return Err(Refusal::new(
                 "bad-arguments",
                 format!(
-                    "`{written}` selects nothing: write f, T.method, a test's name, file.rue or a glob such as file.rue::*"
+                    "`{written}` selects nothing: write f, T.method, test NAME, file.rue or a glob such as file.rue::*"
                 ),
             ));
         }
@@ -66,8 +66,8 @@ impl SiteSelector {
 }
 
 /// The declarations `node` is written inside, outermost first, each with the
-/// names of those around it: `Vehicle`, `Vehicle.new`. A test goes by its
-/// name.
+/// names of those around it: `Vehicle`, `Vehicle.new`. A test goes by `test`
+/// and its name, which is free text and may be a function's too.
 pub(super) fn enclosing_items(node: SyntaxNode<'_>) -> Vec<String> {
     let mut names = Vec::new();
     let mut current = Some(node);
@@ -83,7 +83,7 @@ pub(super) fn enclosing_items(node: SyntaxNode<'_>) -> Vec<String> {
                 .map(|token| token.text().to_owned()),
             SyntaxKind::Test => direct_tokens(node)
                 .find(|token| token.text().starts_with('"'))
-                .map(|token| token.text().trim_matches('"').to_owned()),
+                .map(|token| format!("test {}", token.text().trim_matches('"'))),
             _ => None,
         };
         names.extend(name);
