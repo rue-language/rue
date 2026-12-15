@@ -15,7 +15,7 @@ use super::db::{Snippet, parse_snippet};
 use super::fields::{
     Default, Home, Items, Localised, SHOWN_SITES, Spelled, Written, code, counted, diagnostics_of,
     file_changes, first_line, is_analysed, label, layout_note, layout_uses, list_of, listed,
-    parse_sites, policy_argument, without_own_module,
+    one_anchor, parse_sites, policy_argument, without_own_module,
 };
 use super::introduce::{descendants, exact_sites, shadowing_binding};
 use super::owned::{Owned, is_linear};
@@ -672,11 +672,7 @@ fn declared_position(
         })
     };
     match (anchor("after")?, anchor("before")?) {
-        (Some(_), Some(_)) => Err(Refusal::new(
-            "bad-arguments",
-            "give after or before, not both",
-        )),
-        (Some(after), None) => Ok(after + 1),
+        (Some(after), _) => Ok(after + 1),
         (None, Some(before)) => Ok(before),
         (None, None) => Ok(enumeration.variants.len()),
     }
@@ -738,6 +734,7 @@ pub(crate) fn add_variant_tool(arguments: &Map<String, Value>) -> ToolResult {
         )?),
     };
     let selected = parse_sites("sites", arguments.get("sites"))?;
+    one_anchor(arguments)?;
 
     with_program(root, |program, analysis, timing| {
         let enumeration = Enumeration::find(analysis, type_name)?;

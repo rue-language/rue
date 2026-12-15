@@ -21,6 +21,7 @@ use super::fields::{
 use super::introduce::{descendants, first_on_line, shadowing_binding};
 use super::list_text::{Element, List, comma_after, line_end};
 use super::owned::{Owned, discarded};
+use super::paths::item_glob;
 use super::*;
 use crate::edits::{Expectation, Introduced, Kept, Probe};
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeSlot};
@@ -137,6 +138,9 @@ impl Change {
                 .ok_or_else(|| bad("name must list at least one function"))?,
             _ => return Err(bad("needs a name, or a list of names")),
         };
+        for name in &names {
+            item_glob(name, "name functions in them", "f")?;
+        }
         let mut params = Vec::new();
         let mut added = Vec::new();
         let mut seen = BTreeSet::new();
@@ -291,7 +295,7 @@ fn functions_named<'a>(
     items: &Items<'a>,
     written: &str,
 ) -> Result<Vec<&'a ResolvedDeclaration>, Refusal> {
-    if !written.contains(['*', '?']) {
+    let Some(selector) = item_glob(written, "name functions in them", "f")? else {
         let target = select_by_name(written, analysis)?;
         refuse_foreign_target(&target, analysis)?;
         return match &target {
@@ -307,14 +311,7 @@ fn functions_named<'a>(
                 format!("`{written}` is a field or variant"),
             )),
         };
-    }
-    let selector = SiteSelector::parse(written)?;
-    if selector.whole_module() {
-        return Err(Refusal::new(
-            "bad-arguments",
-            format!("`{written}` names modules; name functions in them, as in `{written}::f`"),
-        ));
-    }
+    };
     let found = analysis
         .resolved
         .declarations

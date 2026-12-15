@@ -1193,6 +1193,17 @@ pub(super) fn policy_argument(arguments: &Map<String, Value>) -> Result<&str, Re
     }
 }
 
+/// Refuse `after` with `before`.
+pub(super) fn one_anchor(arguments: &Map<String, Value>) -> Result<(), Refusal> {
+    if arguments.contains_key("after") && arguments.contains_key("before") {
+        return Err(Refusal::new(
+            "bad-arguments",
+            "give after or before, not both",
+        ));
+    }
+    Ok(())
+}
+
 /// Where the new field goes among the declared ones.
 fn declared_position(
     arguments: &Map<String, Value>,
@@ -1212,11 +1223,7 @@ fn declared_position(
         })
     };
     match (anchor("after")?, anchor("before")?) {
-        (Some(_), Some(_)) => Err(Refusal::new(
-            "bad-arguments",
-            "give after or before, not both",
-        )),
-        (Some(after), None) => Ok(after + 1),
+        (Some(after), _) => Ok(after + 1),
         (None, Some(before)) => Ok(before),
         (None, None) => Ok(structure.fields.len()),
     }
@@ -1478,6 +1485,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
     let written_type = type_in(&holder)
         .ok_or_else(|| Refusal::new("bad-arguments", "fieldType must be one Rue type"))?;
     let selected = parse_sites("sites", arguments.get("sites"))?;
+    one_anchor(arguments)?;
 
     with_program(root, |program, analysis, timing| {
         let structure = Structure::find(analysis, type_name)?;

@@ -442,6 +442,51 @@ pub(super) fn kind_name(id: &ResolvedDefinitionId) -> &'static str {
     }
 }
 
+/// The handles and globs the argument `key` gives, which are well formed.
+pub(super) fn names_given<'n>(
+    arguments: &'n Map<String, Value>,
+    key: &str,
+) -> Result<Vec<&'n str>, Refusal> {
+    let bad = || {
+        Refusal::new(
+            "bad-arguments",
+            format!("{key} must be a handle or a list of handles"),
+        )
+    };
+    let names: Vec<&str> = match arguments.get(key) {
+        Some(Value::String(one)) => vec![one.as_str()],
+        Some(Value::Array(list)) if !list.is_empty() => list
+            .iter()
+            .map(|one| one.as_str().ok_or_else(bad))
+            .collect::<Result<_, _>>()?,
+        _ => return Err(bad()),
+    };
+    for name in &names {
+        item_glob(name, "name declarations in them", "f*")?;
+    }
+    Ok(names)
+}
+
+/// `name` as a glob over declarations, when it is one. One that takes
+/// modules whole is refused, saying `instead`, as in `module::example`.
+pub(super) fn item_glob(
+    name: &str,
+    instead: &str,
+    example: &str,
+) -> Result<Option<SiteSelector>, Refusal> {
+    if !name.contains(['*', '?']) {
+        return Ok(None);
+    }
+    let selector = SiteSelector::parse(name)?;
+    if selector.whole_module() {
+        return Err(Refusal::new(
+            "bad-arguments",
+            format!("`{name}` names modules; {instead}, as in `{name}::{example}`"),
+        ));
+    }
+    Ok(Some(selector))
+}
+
 /// The module-level declarations that `name`, a handle, a glob over handles
 /// or a list of either, selects, in the order of their files and text. A
 /// glob leaves out `main` and module bindings, which are selected by name.
@@ -450,25 +495,11 @@ pub(super) fn selected<'a>(
     arguments: &Map<String, Value>,
     key: &str,
 ) -> Result<Vec<&'a ResolvedDeclaration>, Refusal> {
-    let bad = || {
-        Refusal::new(
-            "bad-arguments",
-            format!("{key} must be a handle or a list of handles"),
-        )
-    };
-    let written = match arguments.get(key) {
-        Some(Value::String(one)) => vec![one.as_str()],
-        Some(Value::Array(list)) if !list.is_empty() => list
-            .iter()
-            .map(|one| one.as_str().ok_or_else(bad))
-            .collect::<Result<_, _>>()?,
-        _ => return Err(bad()),
-    };
     let analysis = items.analysis;
     let mut found: Vec<&ResolvedDeclaration> = Vec::new();
-    for name in written {
-        if name.contains(['*', '?']) {
-            found.extend(matching(items, name)?);
+    for name in names_given(arguments, key)? {
+        if let Some(selector) = item_glob(name, "name declarations in them", "f*")? {
+            found.extend(matching(items, name, &selector)?);
             continue;
         }
         let target = select_by_name(name, analysis)
@@ -499,14 +530,11 @@ pub(super) fn selected<'a>(
 }
 
 /// What a glob over handles selects.
-fn matching<'a>(items: &Items<'a>, name: &str) -> Result<Vec<&'a ResolvedDeclaration>, Refusal> {
-    let selector = SiteSelector::parse(name)?;
-    if selector.whole_module() {
-        return Err(Refusal::new(
-            "bad-arguments",
-            format!("`{name}` names modules; name declarations in them, as in `{name}::f*`"),
-        ));
-    }
+fn matching<'a>(
+    items: &Items<'a>,
+    name: &str,
+    selector: &SiteSelector,
+) -> Result<Vec<&'a ResolvedDeclaration>, Refusal> {
     let analysis = items.analysis;
     let found = analysis
         .resolved

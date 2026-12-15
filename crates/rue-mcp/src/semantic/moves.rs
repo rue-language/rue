@@ -9,9 +9,11 @@
 //! (`paths`) and compared with what the compiler recorded, before and after.
 
 use super::db::extent_start;
-use super::fields::{Items, code, counted, label, listed, policy_argument};
+use super::fields::{Items, code, counted, label, listed, one_anchor, policy_argument};
 use super::introduce::{item_removal, last_on_line, line_ending};
-use super::paths::{Head, Paths, Use, directory, handle, kind_name, local_at, selected};
+use super::paths::{
+    Head, Paths, Use, directory, handle, kind_name, local_at, names_given, selected,
+};
 use super::visibility::{names, naming, place};
 use super::*;
 use crate::edits::{Kept, Relocated};
@@ -33,16 +35,22 @@ struct Target<'a> {
     directory: PathBuf,
 }
 
+/// `written` as the path of a module's file.
+fn module_file(written: &str) -> Result<&Path, Refusal> {
+    let path = Path::new(written);
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    if path.extension().is_none_or(|extension| extension != "rue") || stem.is_none() {
+        return Err(Refusal::new(
+            "bad-arguments",
+            format!("to must name a module's file, as in `sub/routing.rue`, not `{written}`"),
+        ));
+    }
+    Ok(path)
+}
+
 impl<'a> Target<'a> {
     fn find(paths: &Paths<'a>, root: &Path, written: &str) -> Result<Self, Refusal> {
-        let path = Path::new(written);
-        let stem = path.file_stem().and_then(|stem| stem.to_str());
-        if path.extension().is_none_or(|extension| extension != "rue") || stem.is_none() {
-            return Err(Refusal::new(
-                "bad-arguments",
-                format!("to must name a module's file, as in `sub/routing.rue`, not `{written}`"),
-            ));
-        }
+        let path = module_file(written)?;
         let project = std::fs::canonicalize(root)
             .ok()
             .and_then(|root| Some(root.parent()?.to_path_buf()))
@@ -1252,13 +1260,7 @@ fn anchored<'a>(
 ) -> Result<Option<(SyntaxNode<'a>, bool)>, Refusal> {
     let (key, after) = match (arguments.get("after"), arguments.get("before")) {
         (None, None) => return Ok(None),
-        (Some(_), Some(_)) => {
-            return Err(Refusal::new(
-                "bad-arguments",
-                "give after or before, not both",
-            ));
-        }
-        (Some(_), None) => ("after", true),
+        (Some(_), _) => ("after", true),
         (None, Some(_)) => ("before", false),
     };
     let found = selected(items, arguments, key)?;
@@ -1324,6 +1326,14 @@ pub(crate) fn move_tool(arguments: &Map<String, Value>) -> ToolResult {
     let policy = policy_argument(arguments)?;
     let chosen_names = bindings(arguments)?;
     let make_public = arguments.get("makePub") == Some(&json!(true));
+    module_file(to)?;
+    names_given(arguments, "name")?;
+    for key in ["with", "after", "before"] {
+        if arguments.contains_key(key) {
+            names_given(arguments, key)?;
+        }
+    }
+    one_anchor(arguments)?;
 
     with_program(root, |program, analysis, timing| {
         let paths = Paths::new(analysis);

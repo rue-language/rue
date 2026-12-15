@@ -803,6 +803,28 @@ fn script(flags: &[String]) -> i32 {
     }
     let report =
         |value: &Value| print_line(&serde_json::to_string(value).unwrap_or_default(), REFUSED);
+    // A step whose arguments no program makes good fails before any step runs.
+    let bad = steps.iter().enumerate().find_map(|(position, step)| {
+        let refusal = crate::bad_arguments(&step.tool, &step.arguments)?;
+        Some((position, step, refusal))
+    });
+    if let Some((position, step, refusal)) = bad {
+        let entry = if results {
+            batch::report(position, step, false, Ok(refusal))
+        } else {
+            json!({"step": position, "line": step.line, "tool": step.tool, "ok": false, "ms": 0, "refusal": summary(&refusal)})
+        };
+        return report(&json!({
+            "ok": false,
+            "committed": false,
+            "steps": [entry],
+            "failed": batch::failures(&[position]),
+            "files": {"count": 0, "names": []},
+            "newDiagnostics": [],
+            "time": {"ms": started.elapsed().as_millis()},
+            "message": "a step's arguments are wrong; no step ran and nothing was written",
+        }));
+    }
     let Ok(cwd) = std::env::current_dir() else {
         return usage("the working directory is unreadable");
     };

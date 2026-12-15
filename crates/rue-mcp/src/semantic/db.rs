@@ -1367,6 +1367,37 @@ fn plan_replace(
     Ok(())
 }
 
+/// What [`parse_body`] puts before the block.
+const BODY_PREFIX: &str = "fn __snippet() ";
+
+/// The block `body` is, parsed as a function's, and nothing else.
+fn parse_body(body: &str) -> Result<Snippet, Refusal> {
+    let snippet = parse_snippet(&format!("{BODY_PREFIX}{body}"), false).map_err(as_rewrite)?;
+    snippet.items().map_err(as_rewrite)?;
+    if body_block(&snippet, body).is_none() {
+        return Err(Refusal::new(
+            "bad-rewrite",
+            "body must be exactly one block, braces included",
+        ));
+    }
+    Ok(snippet)
+}
+
+fn body_block<'t>(snippet: &'t Snippet, body: &str) -> Option<SyntaxNode<'t>> {
+    let items = snippet.items().ok()?;
+    let [function] = items.as_slice() else {
+        return None;
+    };
+    (function.kind() == SyntaxKind::Function).then_some(())?;
+    child_nodes(*function)
+        .find(|child| child.kind() == SyntaxKind::Block)
+        .filter(|block| {
+            let range = block.text_range();
+            range.start as usize == BODY_PREFIX.len()
+                && range.end as usize == BODY_PREFIX.len() + body.len()
+        })
+}
+
 fn plan_replace_body(
     catalog: &Catalog,
     analysis: &Analysis,
@@ -1389,25 +1420,8 @@ fn plan_replace_body(
         .find(|child| child.kind() == SyntaxKind::Block)
         .ok_or_else(|| Refusal::new("no-body", "the declaration has no body block"))?;
     let body = body.trim();
-    let prefix = "fn __snippet() ";
-    let snippet = parse_snippet(&format!("{prefix}{body}"), false).map_err(as_rewrite)?;
-    let items = snippet.items().map_err(as_rewrite)?;
-    let new_block = match items.as_slice() {
-        [function] if function.kind() == SyntaxKind::Function => child_nodes(*function)
-            .find(|child| child.kind() == SyntaxKind::Block)
-            .filter(|block| {
-                let range = block.text_range();
-                range.start as usize == prefix.len()
-                    && range.end as usize == prefix.len() + body.len()
-            }),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        Refusal::new(
-            "bad-rewrite",
-            "body must be exactly one block, braces included",
-        )
-    })?;
+    let snippet = parse_body(body)?;
+    let new_block = body_block(&snippet, body).expect("checked on parse");
     let unchanged = token_texts(block.tokens()) == token_texts(new_block.tokens());
     let text = info.text();
     let indent = indent_before(text, decl.extent);
@@ -1437,15 +1451,17 @@ fn plan_replace_body(
     Ok(())
 }
 
-/// Replace a snippet inside one declaration, or put text after or before it.
-fn plan_patch(
-    catalog: &Catalog,
-    analysis: &Analysis,
-    plan: &mut Plan,
-    index: usize,
-    op: &Map<String, Value>,
-) -> Result<(), Refusal> {
-    use super::patch::{Place, Scope};
+/// What a patch op asks for.
+struct Patch<'a> {
+    handle: &'a str,
+    snippet: &'a str,
+    new: &'a str,
+    place: super::patch::Place,
+    count: Option<usize>,
+}
+
+fn patch_arguments(index: usize, op: &Map<String, Value>) -> Result<Patch<'_>, Refusal> {
+    use super::patch::Place;
     let bad = |message: String| Refusal::new("bad-arguments", format!("ops[{index}]{message}"));
     let handle = string_field(op, index, "handle")?;
     let new = string_field(op, index, "new")?;
@@ -1483,6 +1499,30 @@ fn plan_patch(
                 as usize,
         ),
     };
+    Ok(Patch {
+        handle,
+        snippet,
+        new,
+        place: *place,
+        count,
+    })
+}
+
+/// Replace a snippet inside one declaration, or put text after or before it.
+fn plan_patch(
+    catalog: &Catalog,
+    analysis: &Analysis,
+    plan: &mut Plan,
+    index: usize,
+    op: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    let Patch {
+        handle,
+        snippet,
+        new,
+        place,
+        count,
+    } = patch_arguments(index, op)?;
     let decl = require_user(catalog.resolve(analysis, handle)?, "patch")?;
     if matches!(decl.kind, "field" | "variant") {
         return Err(Refusal::new(
@@ -1491,13 +1531,13 @@ fn plan_patch(
         ));
     }
     let info = file_of(analysis, decl)?;
-    let scope = Scope {
+    let scope = super::patch::Scope {
         file: info.text(),
         start: decl.extent as usize,
         end: decl.end as usize,
     };
     let (splices, matched) = scope
-        .patch(snippet, new, *place, count)
+        .patch(snippet, new, place, count)
         .map_err(|mut refusal| {
             refusal.message = format!("ops[{index}] (`{handle}`): {}", refusal.message);
             refusal
@@ -1604,12 +1644,7 @@ fn plan_insert(
     let source = source.as_str();
     match (op.get("after"), op.get("module")) {
         (Some(after), None) => {
-            let handle = after.as_str().ok_or_else(|| {
-                Refusal::new(
-                    "bad-arguments",
-                    format!("ops[{index}].after must be a string"),
-                )
-            })?;
+            let handle = after.as_str().expect("checked");
             let anchor = require_user(catalog.resolve(analysis, handle)?, "insert")?;
             if matches!(anchor.kind, "field" | "variant") {
                 return Err(Refusal::new(
@@ -1660,12 +1695,7 @@ fn plan_insert(
             Ok(())
         }
         (None, Some(module)) => {
-            let wanted = module.as_str().ok_or_else(|| {
-                Refusal::new(
-                    "bad-arguments",
-                    format!("ops[{index}].module must be a string"),
-                )
-            })?;
+            let wanted = module.as_str().expect("checked");
             let user = || analysis.files.iter().filter(|info| info.editable);
             let exact = user()
                 .filter(|info| info.path == wanted || info.logical == wanted)
@@ -1713,10 +1743,7 @@ fn plan_insert(
             }
             Ok(())
         }
-        _ => Err(Refusal::new(
-            "bad-arguments",
-            format!("ops[{index}]: insert takes exactly one of after or module"),
-        )),
+        _ => unreachable!("checked by check_ops"),
     }
 }
 
@@ -2114,6 +2141,98 @@ fn resolve_appends(plan: &mut Plan, analysis: &Analysis) {
     plan.appends.clear();
 }
 
+/// Check what can be checked of the ops without the program: their shape,
+/// and that their snippets parse.
+fn check_ops(ops: &[Value]) -> Result<(), Refusal> {
+    for (index, op) in ops.iter().enumerate() {
+        let op = op.as_object().ok_or_else(|| {
+            Refusal::new("bad-arguments", format!("ops[{index}] must be an object"))
+        })?;
+        let name = string_field(op, index, "op")?;
+        let allowed: &[&str] = match name {
+            "replace" => &["op", "handle", "source"],
+            "replace-body" => &["op", "handle", "body"],
+            "patch" => &["op", "handle", "old", "after", "before", "new", "count"],
+            "insert" => &["op", "source", "after", "module"],
+            "delete" => &["op", "handle"],
+            other => {
+                return Err(Refusal::new(
+                    "bad-arguments",
+                    format!(
+                        "ops[{index}].op must be patch, replace, replace-body, insert or delete, not `{other}`"
+                    ),
+                ));
+            }
+        };
+        if let Some(unknown) = op.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(Refusal::new(
+                "bad-arguments",
+                format!("ops[{index}] ({name}) takes {allowed:?}, not `{unknown}`"),
+            ));
+        }
+        let place = |mut refusal: Refusal| {
+            refusal.message = format!("ops[{index}]: {}", refusal.message);
+            refusal
+        };
+        match name {
+            "replace" => {
+                let handle = string_field(op, index, "handle")?;
+                let count = declarations_in(string_field(op, index, "source")?, handle)
+                    .map_err(|refusal| place(as_rewrite(refusal)))?;
+                if count != 1 {
+                    return Err(Refusal::new(
+                        "bad-rewrite",
+                        format!(
+                            "ops[{index}]: replace must leave exactly one declaration, got {count}"
+                        ),
+                    ));
+                }
+            }
+            "replace-body" => {
+                string_field(op, index, "handle")?;
+                parse_body(normalised(string_field(op, index, "body")?).trim()).map_err(place)?;
+            }
+            "patch" => {
+                patch_arguments(index, op)?;
+            }
+            "insert" => {
+                let source = string_field(op, index, "source")?;
+                let handle = match (op.get("after"), op.get("module")) {
+                    (Some(_), None) => string_field(op, index, "after")?,
+                    (None, Some(_)) => string_field(op, index, "module").map(|_| "")?,
+                    _ => {
+                        return Err(Refusal::new(
+                            "bad-arguments",
+                            format!("ops[{index}]: insert takes exactly one of after or module"),
+                        ));
+                    }
+                };
+                if declarations_in(source, handle).map_err(place)? == 0 {
+                    return Err(Refusal::new(
+                        "bad-snippet",
+                        format!("ops[{index}]: the snippet declares nothing"),
+                    ));
+                }
+            }
+            _ => {
+                string_field(op, index, "handle")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How many declarations `source` consists of, read as items or, where it is
+/// none, as a type's methods. What is wrong with it is said of the reading
+/// `handle`, what it replaces or follows, suggests.
+fn declarations_in(source: &str, handle: &str) -> Result<usize, Refusal> {
+    let source = normalised(source);
+    let read = |member| Ok(parse_snippet(&source, member)?.items()?.len());
+    let item = handle.rsplit("::").next().unwrap_or(handle);
+    let method = item.contains('.') || (handle.contains("::") && !handle.contains(".rue::"));
+    read(method).or_else(|refusal| read(!method).map_err(|_: Refusal| refusal))
+}
+
 pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let unverified = match arguments.get("unverified").and_then(Value::as_str) {
@@ -2132,6 +2251,7 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
         .and_then(Value::as_array)
         .filter(|ops| !ops.is_empty())
         .ok_or_else(|| Refusal::new("bad-arguments", "ops must be a non-empty array"))?;
+    check_ops(ops)?;
     with_program(root, |program, analysis, timing| {
         let catalog = Catalog::build(analysis);
         let mut plan = Plan {
@@ -2144,32 +2264,8 @@ pub(crate) fn edit_tool(arguments: &Map<String, Value>) -> ToolResult {
             mixed: Vec::new(),
         };
         for (index, op) in ops.iter().enumerate() {
-            let op = op.as_object().ok_or_else(|| {
-                Refusal::new("bad-arguments", format!("ops[{index}] must be an object"))
-            })?;
-            let name = string_field(op, index, "op")?;
-            let allowed: &[&str] = match name {
-                "replace" => &["op", "handle", "source"],
-                "replace-body" => &["op", "handle", "body"],
-                "patch" => &["op", "handle", "old", "after", "before", "new", "count"],
-                "insert" => &["op", "source", "after", "module"],
-                "delete" => &["op", "handle"],
-                other => {
-                    return Err(Refusal::new(
-                        "bad-arguments",
-                        format!(
-                            "ops[{index}].op must be patch, replace, replace-body, insert or delete, not `{other}`"
-                        ),
-                    ));
-                }
-            };
-            if let Some(unknown) = op.keys().find(|key| !allowed.contains(&key.as_str())) {
-                return Err(Refusal::new(
-                    "bad-arguments",
-                    format!("ops[{index}] ({name}) takes {allowed:?}, not `{unknown}`"),
-                ));
-            }
-            match name {
+            let op = op.as_object().expect("checked");
+            match string_field(op, index, "op")? {
                 "replace" => plan_replace(
                     &catalog,
                     analysis,
