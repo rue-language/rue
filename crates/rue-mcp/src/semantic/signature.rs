@@ -281,7 +281,7 @@ fn is_function(id: &ResolvedDefinitionId) -> bool {
 }
 
 /// A function's name as a handle's last part: `f` or `T.method`.
-fn item_name(id: &ResolvedDefinitionId) -> String {
+pub(super) fn item_name(id: &ResolvedDefinitionId) -> String {
     match &id.owner {
         Some(owner) => format!("{owner}.{}", id.name),
         None => id.name.to_string(),
@@ -336,7 +336,7 @@ pub(super) fn functions_named<'a>(
 
 /// The parenthesised list directly in `node`: from after `(` to `)`, and its
 /// elements, each the nodes and tokens between two commas.
-fn parenthesised(node: SyntaxNode<'_>) -> Option<(u32, u32, Vec<Element>)> {
+pub(super) fn parenthesised(node: SyntaxNode<'_>) -> Option<(u32, u32, Vec<Element>)> {
     let open = direct_tokens(node)
         .find(|token| token.kind() == TokenKind::LParen)?
         .text_range()
@@ -463,7 +463,7 @@ impl<'a> Target<'a> {
 pub(super) struct Call<'a> {
     pub(super) info: &'a FileInfo,
     pub(super) node: SyntaxNode<'a>,
-    target: usize,
+    pub(super) target: usize,
 }
 
 /// The call whose callee's name is the token at `start`.
@@ -489,7 +489,7 @@ fn call_within<'t>(tree: &'t SyntaxTree, range: (u32, u32), name: &str) -> Optio
 
 /// The name a call calls, also where an array's length or a type is written as
 /// one: `[i32; size(2)]`, `Pair(i32)`.
-fn callee(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
+pub(super) fn callee(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
     let open = |child: &SyntaxElement<'_>| matches!(child, SyntaxElement::Token(token) if token.kind() == TokenKind::LParen);
     match node.kind() {
         SyntaxKind::Call | SyntaxKind::MethodCall => callee_name(node),

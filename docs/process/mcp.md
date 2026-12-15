@@ -132,6 +132,31 @@ The tools are:
   - The result gives the number of `functions` and `calls`, and the first ten
     functions with their own counts under `changed` (`moreChanged` counts the
     rest).
+- `change-return-type {root, name, type, wrap, call}`: give functions another
+  return type, and say once what becomes of the values and of the calls. `name`
+  is one function, a glob or a list, as for `change-signature`.
+  - **`wrap`** is an expression with one `$value` (`Parsed { value: $value }`),
+    put around each value returned: after each `return`, and at the end of the
+    body in each branch of an `if` or `match` and in blocks. An expression that
+    never ends, such as `@panic("..")`, stays as it is. A function that
+    returned nothing returns `wrap` of `()` at each `return` and where it ends.
+  - **`call`** is an expression with one `$call` (`$call.value`), put around
+    each call. `sites: [{in, value}]` gives some calls other text, written as
+    at that call.
+  - Without `wrap` or `call` the values or the calls stay as they are. The dry
+    run's `newDiagnostics` then says which do not fit the new type.
+  - **Names** in `type`, `wrap` and `call` are written as in the function's
+    own module; a call elsewhere gets `model.value_of(..)`. A name that does
+    not reach, or that a local hides, is refused as `needs-decision`.
+  - **Numbers** take their type from the code around them, so `100 + 100` in a
+    function that now returns a `u32` is no longer a sum of `u8`s, and neither
+    is `f() + 200` where it is called. That is refused as `type-change`, with
+    the place, unless `allowTypeChange: true`.
+  - **`?`** returns what it finds as it is. `behaviour` counts those in a
+    function whose values are wrapped.
+  - Calls in code the compiler did not resolve are `unverified`, as for
+    `change-signature`. A function used as a value is refused as
+    `function-reference`.
 - `add-field {root, type, field, fieldType, default}`: add a field to a struct
   (last, or `after` / `before` another) and give every literal of it a value.
   - **Literals** are the ones the compiler resolves to the struct: by its
@@ -892,7 +917,7 @@ whose process no longer runs and that are over a minute old.
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
 `extract-function`, `inline-function`, `extract-variable`, `inline-variable`,
-`find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
+`change-return-type`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.

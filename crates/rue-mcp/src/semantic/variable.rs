@@ -105,11 +105,13 @@ impl<'a> Within<'a> {
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
         options.clean = true;
         let body = body_of(self.function).expect("analysed").text_range();
-        options.typed = Some(Typed {
+        options.typed = vec![Typed {
             file: self.info.file,
             body: (body.start, body.end),
             facts: self.facts.bodies.clone(),
-        });
+            other: HashSet::new(),
+            seams: BTreeMap::new(),
+        }];
         options
     }
 

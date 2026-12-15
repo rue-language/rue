@@ -947,6 +947,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("extract-variable", "Name an expression."),
     ("inline-variable", "Put a variable's value at its uses."),
+    (
+        "change-return-type",
+        "Change a return type, values (wrap: W { v: $value }) and calls (call: $call.v).",
+    ),
     ("outline", "Find declarations by name or module."),
     ("show", "Read declarations, not files."),
     (
@@ -1083,6 +1087,7 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "allowUnchecked",
     "allowUnreached",
     "allowDropChange",
+    "allowTypeChange",
     "includeStd",
     "unverified",
     "bindings",
@@ -1397,6 +1402,32 @@ fn detailed_tools() -> Value {
             "required": ["root", "in", "name"],
             "additionalProperties": false
         })),
+        tool("change-return-type", "Give functions another return type and rewrite every value they return and every call. type is the new type. wrap is put around each returned value, which is $value: each return, and the end of the body through if, match and blocks. A function that returned nothing returns wrap of () where it ended. call is put around each call, which is $call; sites gives some calls other text. Without wrap or call the values or the calls stay as they are, and newDiagnostics says which no longer fit. wrap, call and type are written as in the function's own module; a call in another module gets model.default() for default(). name takes several functions or a glob, all changed together and checked once. A call in a returned value gets both, one inside the other. Refused, with the site: type-change (a number beside a value or a call would be of another type; allowTypeChange: true allows it), needs-decision (a name in wrap or call does not reach, or a local hides it), function-reference (used as a value), unverified-sites, conflicting-calls, not-supported. behaviour says how many ? still return early without wrap. Dry run by default. Example: {root, name: \"parse_port\", type: \"Parsed\", wrap: \"Parsed { value: $value, ok: true }\", call: \"$call.value\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": one_or_more(FUNCTION_FORMS),
+                "type": {"type": "string", "description": "The new return type, as written in the function's module. () for none."},
+                "wrap": {"type": "string", "description": "An expression with one $value, for each value returned: Wrapped { value: $value }."},
+                "call": {"type": "string", "description": "An expression with one $call, for each call: $call.value, or unwrap($call)."},
+                "sites": {"type": "array", "description": "Other text for some calls.", "items": {
+                    "type": "object",
+                    "properties": {
+                        "in": {"type": "string", "description": "Where the calls are: f, T.method, test name, file.rue, or a glob."},
+                        "value": {"type": "string", "description": "As call, written as it is at that call: $call? or $call."}
+                    },
+                    "required": ["in", "value"],
+                    "additionalProperties": false
+                }},
+                "allowTypeChange": {"type": "boolean", "description": "Numbers beside the values and the calls may become of another type."},
+                "unverified": {"type": "string", "enum": ["refuse", "include", "skip"], "description": "Calls in code the compiler did not resolve. Default refuse."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name", "type"],
+            "additionalProperties": false
+        })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
@@ -1630,6 +1661,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "inline-function"
             | "extract-variable"
             | "inline-variable"
+            | "change-return-type"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1642,7 +1674,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1819,6 +1851,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "inline-function" => semantic::inline_function_tool,
         "extract-variable" => semantic::extract_variable_tool,
         "inline-variable" => semantic::inline_variable_tool,
+        "change-return-type" => semantic::change_return_type_tool,
         "find" => pattern::find_tool,
         "rewrite" => pattern::rewrite_tool,
         "introduce-enum" => semantic::introduce_enum_tool,
@@ -3126,6 +3159,7 @@ mod tests {
                 "inline-function",
                 "extract-variable",
                 "inline-variable",
+                "change-return-type",
                 "outline",
                 "show",
                 "edit",
@@ -3143,7 +3177,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 9_210,
+            listed.len() <= 9_700,
             "tools/list is {} bytes",
             listed.len()
         );
