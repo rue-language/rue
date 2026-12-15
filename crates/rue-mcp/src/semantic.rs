@@ -1986,9 +1986,27 @@ pub(crate) fn reanalyse(program: &mut Program) -> Result<Arc<Analysis>, Refusal>
 
 /// The files the program at `root` reads, the root included, as absolute
 /// paths: found by loading its sources, without analysing them. The
-/// standard library is acquired only by analysis, so it is not listed.
+/// standard library is acquired only by analysis, so it is not listed. A
+/// source reached through a symbolic link is refused: a copy of the program
+/// laid out by real paths would not reach it.
 pub(crate) fn program_sources(root: &str) -> Result<Vec<PathBuf>, Refusal> {
     let host = open_host(root)?;
+    let linked = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    };
+    let refuse = |path: &Path| {
+        Refusal::new(
+            "symlinked-source",
+            format!(
+                "{} is reached through a symbolic link, which a script's copy of the program cannot reproduce",
+                display_path(path)
+            ),
+        )
+    };
+    if linked(Path::new(root)) || linked(host.root_path()) {
+        return Err(refuse(Path::new(root)));
+    }
     let root_path = std::fs::canonicalize(host.root_path())
         .map_err(|error| Refusal::new("io", format!("{root}: {error}")))?;
     let root_dir = root_path
@@ -2008,9 +2026,20 @@ pub(crate) fn program_sources(root: &str) -> Result<Vec<PathBuf>, Refusal> {
         } else {
             host.resolve_path(&physical)
         };
-        if let Ok(canonical) = std::fs::canonicalize(&physical)
-            && !sources.contains(&canonical)
+        let Ok(canonical) = std::fs::canonicalize(&physical) else {
+            continue;
+        };
+        // A link anywhere between the root's directory and the file.
+        if linked(&physical)
+            || physical
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| ancestor.starts_with(&root_dir) && *ancestor != root_dir)
+                .any(linked)
         {
+            return Err(refuse(&physical));
+        }
+        if !sources.contains(&canonical) {
             sources.push(canonical);
         }
     }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Black-box MCP stdio tests against real and controllable Rue producers."""
 
+import fcntl
 import itertools
 import json
 import os
@@ -3185,6 +3186,9 @@ def edit_robustness_tests():
 
 
 
+# Pairs of concurrent commits each of the two kinds of race runs.
+RACE_PAIRS = 60
+
 CLI_MAIN = """const lib = @import("lib.rue");
 
 fn main() -> i32 { lib.one() + lib.two() + lib.three() }
@@ -3343,6 +3347,11 @@ def cli_tests():
         assert sorted(os.path.realpath(name) for name in names) == sorted(
             os.path.realpath(base / "away/app" / name) for name in ["lib.rue", "main.rue"]), names
 
+        # An absolute path nested in an argument (`ops[].module`) is mapped too.
+        status, output, error = cli(["script", "-", "--root", str(base / "away/app/main.rue")], cwd=outside,
+                                    stdin=json.dumps({"tool": "edit", "allowUnreached": True, "ops": [
+                                        {"op": "insert", "module": str(lib), "source": "pub fn four() -> i32 { 4 }"}]}) + "\n")
+        assert status == 0 and output["steps"][0]["ok"] is True, (status, output, error)
         # A refusal that names a path names the real one, never the copy's.
         other = base / "away/app/other.rue"
         other.write_text("fn other() {}\n")
@@ -3350,6 +3359,26 @@ def cli_tests():
                                     stdin=json.dumps({"tool": "references", "path": str(other), "line": 1, "column": 4}) + "\n")
         message = output["steps"][0]["refusal"]["message"]
         assert status == 1 and os.path.realpath(other) in message and "/tree/" not in message, (status, output, error)
+
+        # From a directory inside the program, a script spells its files as a
+        # single call does.
+        program("inside")
+        deep = base / "inside/app/deep"
+        deep.mkdir()
+        rename = {"name": "lib.rue::one", "newName": "uno"}
+        for root_text in ["../main.rue", str(base / "inside/app/main.rue")]:
+            status, single, error = cli(["rename", "--root", root_text, "--json", json.dumps(rename)], cwd=deep)
+            assert status == 0, (single, error)
+            status, output, error = cli(["script", "-", "--root", root_text], cwd=deep,
+                                        stdin=json.dumps(dict(rename, tool="rename")) + "\n")
+            assert status == 0 and output["files"]["names"] == sorted(single["lines"]), (root_text, output, single)
+        # A source reached through a symbolic link is refused by name.
+        program("linked")
+        (base / "linked/app/lib.rue").rename(base / "linked/real.rue")
+        (base / "linked/app/lib.rue").symlink_to(base / "linked/real.rue")
+        status, output, error = cli(["script", "-", "--root", "linked/app/main.rue"], cwd=directory,
+                                    stdin=json.dumps(dict(rename, tool="rename")) + "\n")
+        assert status == 1 and output["refused"] == "symlinked-source" and "lib.rue" in output["message"], (output, error)
 
         # Atomic: step 3 of 4 refuses, so nothing is written, and the modes
         # stay, a read-only file's included.
@@ -3432,9 +3461,11 @@ def cli_tests():
         marker = base / "check-started"
         environment = wrapper("slow.sh", f"touch {marker}; sleep 3")
         text = "\n".join(json.dumps(step) for step in [steps[0], steps[1], {"tool": "check"}, steps[3]]) + "\n"
+        scratch = base / "killed-tmp"
+        scratch.mkdir()
         process = subprocess.Popen([binary, "script", "-", "--root", "killed/app/main.rue", "--commit"], cwd=directory,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env=dict(os.environ, **environment))
+                                   env=dict(os.environ, TMPDIR=str(scratch), **environment))
         process.stdin.write(text.encode())
         process.stdin.close()
         deadline = time.time() + 60
@@ -3446,6 +3477,77 @@ def cli_tests():
         process.stdout.close()
         process.stderr.close()
         assert files("killed") == before and modes("killed") == before_modes, "a killed script must write nothing"
+        assert list(scratch.iterdir()) == [], ("a killed script removes its copy", list(scratch.iterdir()))
+
+        # SIGTERM while a commit waits for the commit lock: nothing written,
+        # no file left beside the sources, no copy left behind.
+        program("waiting")
+        app = base / "waiting/app"
+        before, before_modes = files("waiting"), modes("waiting")
+        scratch = base / "waiting-tmp"
+        scratch.mkdir()
+        held = os.open(app, os.O_RDONLY)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            process = subprocess.Popen([binary, "script", "-", "--root", "waiting/app/main.rue", "--commit"], cwd=directory,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=dict(os.environ, TMPDIR=str(scratch)))
+            process.stdin.write((json.dumps(steps[0]) + "\n").encode())
+            process.stdin.close()
+            # The script says when it starts to wait.
+            line = process.stderr.readline().decode()
+            assert "waiting for another commit" in line, line
+            process.terminate()
+            assert process.wait(timeout=60) == -15, process.returncode
+            output = json.loads(process.stdout.read())
+            assert output["commit"]["refused"] == "interrupted" and output["committed"] is False, output
+            process.stdout.close()
+            process.stderr.close()
+        finally:
+            os.close(held)
+        assert files("waiting") == before and modes("waiting") == before_modes, "an interrupted commit writes nothing"
+        assert sorted(path.name for path in app.iterdir()) == ["lib.rue", "main.rue"], list(app.iterdir())
+        assert list(scratch.iterdir()) == [], list(scratch.iterdir())
+
+        # Concurrent commits never both win while one's edits are lost: the
+        # commit lock makes the later one see the earlier one's files and
+        # refuse as stale. Both processes are started first and then given
+        # their input together, so that they race. Without the lock, pairs
+        # started this way lost an update 377 to 400 times in 400 on macOS,
+        # where syncing the new files is slow; looser starts on Linux lost
+        # 15 in 300. Even at that 5%, all 120 pairs pass with probability
+        # 0.95 ** 120, about 0.2%.
+        renames = [{"name": "lib.rue::one", "newName": "uno"}, {"name": "lib.rue::two", "newName": "dos"}]
+        for index in range(RACE_PAIRS * 2):
+            name = f"race{index}"
+            program(name)
+            path = f"{name}/app/main.rue"
+            # Half the pairs are two scripts, half a script and a single call.
+            kinds = ["script", "script" if index % 2 else "call"]
+            racers = [subprocess.Popen([binary] + (["script", "-", "--root", path, "--commit"] if kind == "script"
+                                                   else ["rename", "--root", path, "--commit", "--json", "-"]),
+                                       cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True) for kind in kinds]
+            for racer, kind, rename in zip(racers, kinds, renames):
+                racer.stdin.write(json.dumps(dict(rename, tool="rename") if kind == "script" else rename) + "\n")
+            for racer in racers:
+                racer.stdin.close()
+            results = []
+            for racer in racers:
+                results.append(json.loads(racer.stdout.read()))
+                racer.stdout.close()
+                racer.wait(timeout=120)
+            committed = [result.get("committed", False) for result in results]
+            assert any(committed), results
+            # The loser is refused, at its commit or, when it read the tree
+            # between the winner's renames, before it.
+            for result, won in zip(results, committed):
+                assert won or "refused" in result or "commit" in result or result["failedStep"] is not None, result
+            lib, main = (files(name)[file].decode() for file in ["lib.rue", "main.rue"])
+            for won, rename in zip(committed, renames):
+                old, new = rename["name"].split("::")[1], rename["newName"]
+                assert (f"fn {new}" in lib) == won and (f"lib.{new}()" in main) == won, (index, results, lib, main)
+                assert (f"fn {old}" in lib) != won and (f"lib.{old}()" in main) != won, (index, results, lib, main)
 
         # Output stays bounded however many steps run.
         program("many")

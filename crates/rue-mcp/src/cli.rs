@@ -10,9 +10,9 @@
 use crate::{PRIMER, RequestControl, RequestPhase, RequestState, call_tool, detailed_tools};
 use serde_json::{Map, Value, json};
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -442,6 +442,95 @@ fn new_diagnostics(value: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// What a signal does: while the steps run, it removes the script's private
+/// copy and ends the process; during a commit, it lets the commit abandon
+/// (while the new files are prepared, removing them) or finish (once they
+/// are being renamed into place) before the process ends.
+enum Phase {
+    Idle,
+    Steps(PathBuf),
+    Commit,
+}
+
+static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
+
+/// The signal that arrived during a commit, or 0.
+static SIGNALLED: AtomicI32 = AtomicI32::new(0);
+
+/// The write end of the pipe the signal handler reports on.
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(signal: libc::c_int) {
+    let byte = signal as u8;
+    // SAFETY: write(2) is async-signal-safe; the byte outlives the call.
+    unsafe {
+        libc::write(
+            SIGNAL_PIPE.load(Ordering::SeqCst),
+            (&raw const byte).cast(),
+            1,
+        )
+    };
+}
+
+fn set_phase(phase: Phase) {
+    *PHASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = phase;
+}
+
+/// End the process by `signal`, as the signal's default action would.
+fn die(signal: i32) -> ! {
+    // SAFETY: restoring the default action and raising it ends the process.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+        libc::_exit(128 + signal)
+    }
+}
+
+/// Report SIGINT, SIGTERM and SIGHUP through a pipe to a thread that acts
+/// on them as `Phase` says, outside the signal handler.
+fn handle_signals() {
+    let mut ends = [0; 2];
+    // SAFETY: `ends` has room for the two descriptors.
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+        return;
+    }
+    SIGNAL_PIPE.store(ends[1], Ordering::SeqCst);
+    let read = ends[0];
+    std::thread::spawn(move || {
+        let mut byte = 0u8;
+        loop {
+            // SAFETY: reads at most one byte into `byte`.
+            match unsafe { libc::read(read, (&raw mut byte).cast(), 1) } {
+                1 => break,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+                }
+                _ => return,
+            }
+        }
+        let signal = i32::from(byte);
+        let phase = PHASE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*phase {
+            Phase::Commit => SIGNALLED.store(signal, Ordering::SeqCst),
+            Phase::Steps(copy) => {
+                let _ = std::fs::remove_dir_all(copy);
+                die(signal)
+            }
+            Phase::Idle => die(signal),
+        }
+    });
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only writes one byte to a pipe.
+        unsafe { libc::signal(signal, on_signal as libc::sighandler_t) };
+    }
+}
+
+/// Arguments that name files, at any depth (`ops[].module` included).
+const PATH_ARGUMENTS: &[&str] = &["path", "paths", "exclude", "module"];
+
 /// The program copied into a private directory. Its files sit where they
 /// sit around the working directory, and the script runs inside the copy,
 /// so every path a step names or reports is spelled as in the real tree.
@@ -463,7 +552,7 @@ fn io_refusal(error: impl std::fmt::Display) -> Value {
     json!({"refused": "io", "message": error.to_string()})
 }
 
-fn copy_program(root: &str, cwd: &Path) -> Result<Copy, Value> {
+fn copy_program(root: &str, cwd: &Path, directory: tempfile::TempDir) -> Result<Copy, Value> {
     let sources = crate::semantic::program_sources(root).map_err(|refusal| refusal.into_value())?;
     let mut anchor = std::fs::canonicalize(cwd).map_err(io_refusal)?;
     for source in &sources {
@@ -476,7 +565,6 @@ fn copy_program(root: &str, cwd: &Path) -> Result<Copy, Value> {
                 .to_path_buf();
         }
     }
-    let directory = tempfile::tempdir().map_err(io_refusal)?;
     let mirror = std::fs::canonicalize(directory.path())
         .map_err(io_refusal)?
         .join("tree");
@@ -507,17 +595,26 @@ fn copy_program(root: &str, cwd: &Path) -> Result<Copy, Value> {
 }
 
 impl Copy {
-    /// An absolute path argument under the anchor, as the copy's path.
-    fn inward(&self, value: &mut Value) {
+    /// Absolute paths in a file-naming argument, at any depth, as the
+    /// copy's paths.
+    fn inward(&self, key: Option<&str>, value: &mut Value) {
         match value {
-            Value::String(text) if Path::new(text.as_str()).is_absolute() => {
+            Value::String(text)
+                if key.is_some_and(|key| PATH_ARGUMENTS.contains(&key))
+                    && Path::new(text.as_str()).is_absolute() =>
+            {
                 let path =
                     std::fs::canonicalize(text.as_str()).unwrap_or_else(|_| PathBuf::from(&*text));
                 if let Ok(relative) = path.strip_prefix(&self.anchor) {
                     *text = self.mirror.join(relative).to_string_lossy().into_owned();
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(|item| self.inward(item)),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.inward(key, item)),
+            Value::Object(fields) => {
+                for (key, field) in fields.iter_mut() {
+                    self.inward(Some(key), field);
+                }
+            }
             _ => {}
         }
     }
@@ -529,6 +626,31 @@ impl Copy {
             anchor.push('/');
         }
         text.replace(&format!("{}/", self.mirror.to_string_lossy()), &anchor)
+    }
+
+    /// Each real file as the tools spell it, which depends on how the root
+    /// was given: read from the copy's analysis, with the working directory
+    /// in the copy.
+    fn spellings(&self, root: &str) -> std::collections::BTreeMap<PathBuf, String> {
+        let by_copy = crate::semantic::with_program(root, |_, analysis, _| {
+            Ok(analysis
+                .files
+                .iter()
+                .filter_map(|info| {
+                    Some((
+                        std::fs::canonicalize(&info.physical).ok()?,
+                        info.path.clone(),
+                    ))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>())
+        })
+        .unwrap_or_default();
+        self.files
+            .iter()
+            .filter_map(|(real, copied, _)| {
+                Some((real.clone(), self.outward(by_copy.get(copied)?)))
+            })
+            .collect()
     }
 
     /// The real files the script changed, with their new bytes.
@@ -552,23 +674,14 @@ impl Copy {
             .collect()
     }
 
-    /// Write the changed files to the real tree: refused, writing nothing, if
-    /// any source changed on disk since the script copied it. Every new file
-    /// is prepared before the first rename, so an interruption can only
-    /// fall between renames, each of which replaces one file whole.
-    fn commit(&self, root_dir: &Path) -> Result<Vec<String>, Value> {
+    /// Write the changed files to the real tree, under the commit lock of
+    /// `root_dir`: refused, writing nothing, if any source changed on disk
+    /// since the script copied it. Every new file is prepared beside its
+    /// target before the first rename; `interrupted` abandons the commit
+    /// while they are prepared, removing them, and once the renames start,
+    /// they finish.
+    fn commit(&self, root_dir: &Path, interrupted: &dyn Fn() -> bool) -> Result<(), Value> {
         let changed = self.changed()?;
-        let stale = |stale: Vec<String>| {
-            json!({
-                "refused": "stale",
-                "message": "files changed on disk while the script ran; nothing was written",
-                "detail": {"count": stale.len(), "files": stale.iter().take(SHOWN_FILES).collect::<Vec<_>>()},
-            })
-        };
-        let before = self.stale();
-        if !before.is_empty() {
-            return Err(stale(before));
-        }
         let std_root =
             std::env::var_os("RUE_STD_PATH").and_then(|path| std::fs::canonicalize(path).ok());
         if let Some((real, _)) = changed.iter().find(|(real, _)| {
@@ -581,17 +694,37 @@ impl Copy {
                 "detail": {"path": crate::semantic::display_path(real)},
             }));
         }
+        let _lock = crate::edits::lock_for_commit(root_dir, interrupted)
+            .map_err(|refusal| refusal.into_value())?;
+        crate::edits::sweep_leftovers(changed.iter().filter_map(|(real, _)| real.parent()));
+        let stale = self.stale();
+        if !stale.is_empty() {
+            return Err(json!({
+                "refused": "stale",
+                "message": "files changed on disk while the script ran; nothing was written",
+                "detail": {"count": stale.len(), "files": stale.iter().take(SHOWN_FILES).collect::<Vec<_>>()},
+            }));
+        }
+        let abandoned = || {
+            json!({
+                "refused": "interrupted",
+                "message": "interrupted while preparing the commit; nothing was written",
+            })
+        };
+        // Dropping a prepared file removes it.
         let mut prepared = Vec::new();
         for (real, bytes) in &changed {
+            if interrupted() {
+                return Err(abandoned());
+            }
             prepared.push((
                 *real,
                 crate::edits::prepare_replacement(real, bytes)
                     .map_err(|error| io_refusal(format!("{}: {error}", real.display())))?,
             ));
         }
-        let after = self.stale();
-        if !after.is_empty() {
-            return Err(stale(after));
+        if interrupted() {
+            return Err(abandoned());
         }
         let mut written = Vec::new();
         let total = prepared.len();
@@ -605,7 +738,7 @@ impl Copy {
             }
             written.push(crate::semantic::display_path(real));
         }
-        Ok(written)
+        Ok(())
     }
 }
 
@@ -691,29 +824,48 @@ fn script(flags: &[String]) -> i32 {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let copy = match copy_program(&root, &cwd) {
-        Ok(copy) => copy,
-        Err(refusal) => return report(&refusal),
+    let directory = match tempfile::tempdir() {
+        Ok(directory) => directory,
+        Err(error) => return report(&io_refusal(error)),
     };
-    let copied_root = copy
-        .mirror
-        .join(root_path.strip_prefix(&copy.anchor).unwrap_or(&root_path))
-        .to_string_lossy()
-        .into_owned();
-    for step in &mut steps {
-        step.arguments.insert("root".to_owned(), json!(copied_root));
-        for (key, value) in step.arguments.iter_mut() {
-            if key != "root" {
-                copy.inward(value);
-            }
-        }
+    // The steps' own temporary files (a `check` build) go inside the copy,
+    // so that removing the copy removes them too.
+    let temporary = directory.path().join("tmp");
+    if let Err(error) = std::fs::create_dir(&temporary) {
+        return report(&io_refusal(error));
     }
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::set_var("TMPDIR", &temporary) };
     // A relative standard-library path must survive the change of directory.
     if let Some(std_path) = std::env::var_os("RUE_STD_PATH")
         && Path::new(&std_path).is_relative()
     {
-        // SAFETY: the command line is single-threaded until a tool runs.
+        // SAFETY: no other thread runs yet.
         unsafe { std::env::set_var("RUE_STD_PATH", cwd.join(std_path)) };
+    }
+    handle_signals();
+    set_phase(Phase::Steps(directory.path().to_path_buf()));
+    let copy = match copy_program(&root, &cwd, directory) {
+        Ok(copy) => copy,
+        Err(refusal) => return report(&refusal),
+    };
+    // A relative root names the copy's from inside it, spelled as given, so
+    // the tools spell every path as a single call would.
+    let step_root = if Path::new(&root).is_absolute() {
+        copy.mirror
+            .join(root_path.strip_prefix(&copy.anchor).unwrap_or(&root_path))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        root.clone()
+    };
+    for step in &mut steps {
+        step.arguments.insert("root".to_owned(), json!(step_root));
+        for (key, value) in step.arguments.iter_mut() {
+            if key != "root" {
+                copy.inward(Some(key), value);
+            }
+        }
     }
     if let Err(error) = std::env::set_current_dir(&copy.working) {
         return report(&io_refusal(error));
@@ -721,8 +873,8 @@ fn script(flags: &[String]) -> i32 {
     crate::edits::check_in_place(true);
 
     // Each editing step commits to the copy, so the next one sees its
-    // edits; its own check compares the diagnostics with the state before
-    // it, so a script whose steps all pass adds none to the start's.
+    // edits; its own check compares the errors with the state before it,
+    // so a script whose steps all pass adds none to the start's.
     let mut reports = Vec::new();
     let mut failed: Option<usize> = None;
     let mut failed_diagnostics = Vec::new();
@@ -771,6 +923,11 @@ fn script(flags: &[String]) -> i32 {
         }
     }
     crate::edits::check_in_place(false);
+    let spelled = if failed.is_none() {
+        copy.spellings(&step_root)
+    } else {
+        Default::default()
+    };
     let _ = std::env::set_current_dir(&cwd);
 
     let changed = match copy.changed() {
@@ -779,7 +936,20 @@ fn script(flags: &[String]) -> i32 {
         Ok(changed) => {
             let mut names = changed
                 .iter()
-                .map(|(real, _)| crate::semantic::display_path(real))
+                .map(|(real, _)| {
+                    // Under an absolute root, as that root was written: the
+                    // copy knows only its real path.
+                    let given = Path::new(&root)
+                        .parent()
+                        .filter(|parent| parent.is_absolute())
+                        .zip(real.strip_prefix(&root_dir).ok())
+                        .map(|(parent, relative)| {
+                            crate::semantic::display_path(&parent.join(relative))
+                        });
+                    given
+                        .or_else(|| spelled.get(*real).cloned())
+                        .unwrap_or_else(|| crate::semantic::display_path(real))
+                })
                 .collect::<Vec<_>>();
             names.sort();
             names
@@ -789,7 +959,8 @@ fn script(flags: &[String]) -> i32 {
     let succeeded = failed.is_none();
     let mut commit_refusal = None;
     if succeeded && commit {
-        if let Err(refusal) = copy.commit(&root_dir) {
+        set_phase(Phase::Commit);
+        if let Err(refusal) = copy.commit(&root_dir, &|| SIGNALLED.load(Ordering::SeqCst) != 0) {
             commit_refusal = Some(refusal);
         }
     }
@@ -835,6 +1006,14 @@ fn script(flags: &[String]) -> i32 {
     }
     let text = copy.outward(&serde_json::to_string(&result).unwrap_or_default());
     println!("{text}");
+    // A signal that arrived during the commit ends the process now, after
+    // the copy is removed.
+    drop(copy);
+    let signal = SIGNALLED.load(Ordering::SeqCst);
+    if signal != 0 {
+        let _ = std::io::stdout().flush();
+        die(signal);
+    }
     if result["ok"] == json!(true) {
         OK
     } else {
@@ -867,9 +1046,80 @@ mod tests {
             working: mirror,
             files: vec![(outside.clone(), copy_of_outside, b"x".to_vec())],
         };
-        let refusal = copy.commit(&app).unwrap_err();
+        let refusal = copy.commit(&app, &|| false).unwrap_err();
         assert_eq!(refusal["refused"], "outside-project");
         assert_eq!(std::fs::read(&outside).unwrap(), b"x");
+    }
+
+    /// A copy of three files in `app`, each changed from "old" to "new".
+    fn changed_copy(base: &Path) -> (PathBuf, Copy) {
+        let app = base.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let copied = tempfile::tempdir().unwrap();
+        let mirror = std::fs::canonicalize(copied.path()).unwrap();
+        std::fs::create_dir_all(mirror.join("app")).unwrap();
+        let mut files = Vec::new();
+        for name in ["a.rue", "b.rue", "c.rue"] {
+            std::fs::write(app.join(name), "old").unwrap();
+            std::fs::write(mirror.join("app").join(name), "new").unwrap();
+            files.push((
+                app.join(name),
+                mirror.join("app").join(name),
+                b"old".to_vec(),
+            ));
+        }
+        let copy = Copy {
+            _directory: copied,
+            anchor: base.to_path_buf(),
+            mirror: mirror.clone(),
+            working: mirror,
+            files,
+        };
+        (app, copy)
+    }
+
+    #[test]
+    fn an_interrupted_commit_removes_what_it_prepared() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let (app, copy) = changed_copy(&base);
+        // Interrupted after two of the three files are prepared.
+        let calls = std::cell::Cell::new(0);
+        let interrupted = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        };
+        let refusal = copy.commit(&app, &interrupted).unwrap_err();
+        assert_eq!(refusal["refused"], "interrupted");
+        let mut names = std::fs::read_dir(&app)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["a.rue", "b.rue", "c.rue"]);
+        for name in &names {
+            assert_eq!(std::fs::read(app.join(name)).unwrap(), b"old");
+        }
+        copy.commit(&app, &|| false).unwrap();
+        assert_eq!(std::fs::read(app.join("c.rue")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_commit_sweeps_what_a_killed_commit_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let (app, copy) = changed_copy(&base);
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let prefix = crate::edits::TEMPORARY_PREFIX;
+        let leftover = app.join(format!("{prefix}{dead}-abc"));
+        let live = app.join(format!("{prefix}{}-def", std::process::id()));
+        std::fs::write(&leftover, "partial").unwrap();
+        std::fs::write(&live, "in progress").unwrap();
+        copy.commit(&app, &|| false).unwrap();
+        assert!(!leftover.exists(), "a dead process's file is swept");
+        assert!(live.exists(), "a running process's file is kept");
     }
 
     #[test]
