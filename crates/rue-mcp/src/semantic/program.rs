@@ -674,7 +674,10 @@ impl Program {
         if let Engine::Mirror(mirror) = &mut self.engine {
             let base = mirror.layout.base.clone();
             mirror.hold(&wanted(&analysis.files, &[], &base))?;
-            self.edited = None;
+            let held = self.edited.as_deref();
+            if !held.is_some_and(|held| std::ptr::eq(held, analysis)) {
+                self.edited = None;
+            }
         }
         let host = match &mut self.engine {
             Engine::InPlace(host) => host.as_mut(),
@@ -760,9 +763,21 @@ impl Program {
     }
 }
 
-/// The analysis of the program at `root`, which is not retained.
-pub(crate) fn analyse_once(root: &str) -> Result<Analysis, Refusal> {
-    analyse(&mut open_host(root)?, None)
+/// The program at `root`, analysed where it is and not retained.
+pub(crate) fn analyse_once(root: &str) -> Result<(Program, Arc<Analysis>), Refusal> {
+    let mut host = open_host(root)?;
+    let analysis = Arc::new(analyse(&mut host, None)?);
+    let program = Program {
+        root: host.root_path().to_path_buf(),
+        engine: Engine::InPlace(Box::new(host)),
+        unplaced: None,
+        analysis: Some(Arc::clone(&analysis)),
+        followed: None,
+        edited: None,
+        outside: Vec::new(),
+        last_check: None,
+    };
+    Ok((program, analysis))
 }
 
 thread_local! {

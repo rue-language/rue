@@ -133,7 +133,7 @@ pub(super) fn shape(node: SyntaxNode<'_>) -> Shape {
 }
 
 /// Whether text of `shape` in the place of `node` needs parentheses.
-fn needs_parens(node: SyntaxNode<'_>, shape: Shape) -> bool {
+pub(super) fn needs_parens(node: SyntaxNode<'_>, shape: Shape) -> bool {
     let delimited = shape == Shape::Atom || node.kind() == SyntaxKind::Type;
     let Some(parent) = node.parent().filter(|_| !delimited) else {
         return false;
@@ -186,7 +186,7 @@ pub(super) fn ends_early(text: &str, shape: Shape) -> bool {
 }
 
 /// Whether `node` is what a statement, or the value of a block, starts with.
-fn starts_statement(node: SyntaxNode<'_>) -> bool {
+pub(super) fn starts_statement(node: SyntaxNode<'_>) -> bool {
     let start = node.text_range().start;
     std::iter::successors(Some(node), |node| node.parent())
         .take_while(|node| node.text_range().start == start)
@@ -196,7 +196,7 @@ fn starts_statement(node: SyntaxNode<'_>) -> bool {
         })
 }
 
-fn parenthesised(node: SyntaxNode<'_>, text: &str, shape: Shape) -> String {
+pub(super) fn parenthesised(node: SyntaxNode<'_>, text: &str, shape: Shape) -> String {
     if needs_parens(node, shape) {
         format!("({text})")
     } else {
@@ -206,7 +206,7 @@ fn parenthesised(node: SyntaxNode<'_>, text: &str, shape: Shape) -> String {
 
 /// Whether the type of `node` is the same whatever is around it: an integer
 /// literal and `@intCast` take theirs from there.
-fn says_type(node: SyntaxNode<'_>) -> bool {
+pub(super) fn says_type(node: SyntaxNode<'_>) -> bool {
     let children = || child_nodes(node);
     match node.kind() {
         SyntaxKind::Path
@@ -255,7 +255,7 @@ fn says_type(node: SyntaxNode<'_>) -> bool {
 
 /// Whether `node` is a literal, or minus one, that is of the type `ty` with
 /// nothing around it that says so.
-fn literal_of(node: SyntaxNode<'_>, ty: &str) -> bool {
+pub(super) fn literal_of(node: SyntaxNode<'_>, ty: &str) -> bool {
     let inner = match node.kind() {
         SyntaxKind::Unary if code(node).starts_with('-') => child_nodes(node).next(),
         _ => Some(node),
@@ -1282,7 +1282,10 @@ impl<'a> Inlining<'a, '_> {
             let ty = result.as_deref().unwrap_or("()");
             callee.result.is_some() && !says_type(node) && !literal_of(node, ty)
         });
-        let untyped = untyped.is_some() && !self.typed_around(call.node);
+        let untyped = untyped.is_some()
+            && !typed_around(call.node, &|call| {
+                self.chosen.values().any(|chosen| chosen.node == call)
+            });
         let callee = &self.callee;
 
         let simple = lets.is_empty() && lead.is_none() && callee.trail.is_none();
@@ -1548,32 +1551,37 @@ impl<'a> Inlining<'a, '_> {
         out.text.push_str(if parens { "})" } else { "}" });
         Ok(out.placed(start, end, "block"))
     }
+}
 
-    /// Whether what is around `node` says which type it has.
-    fn typed_around(&self, node: SyntaxNode<'a>) -> bool {
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        match parent.kind() {
-            SyntaxKind::Assign | SyntaxKind::FieldInit | SyntaxKind::Jump => true,
-            SyntaxKind::Let => written_type(parent).is_some(),
-            SyntaxKind::Paren => self.typed_around(parent),
-            SyntaxKind::ArgList => parent.parent().is_some_and(|call| {
-                // The argument of a call that goes itself may end up anywhere.
-                matches!(call.kind(), SyntaxKind::Call | SyntaxKind::MethodCall)
-                    && !self.chosen.values().any(|chosen| chosen.node == call)
-            }),
-            SyntaxKind::Binary => {
-                let shift = direct_tokens(parent).any(|token| matches!(token.text(), "<<" | ">>"));
-                !shift && child_nodes(parent).any(|other| other != node && says_type(other))
-            }
-            _ => gives_result(node),
+/// Whether what is around `node` says which type it has. An argument of a
+/// call that `goes` may end up anywhere.
+pub(super) fn typed_around<'a>(
+    node: SyntaxNode<'a>,
+    goes: &dyn Fn(SyntaxNode<'a>) -> bool,
+) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        SyntaxKind::Assign | SyntaxKind::FieldInit | SyntaxKind::Jump => true,
+        SyntaxKind::Let => written_type(parent).is_some(),
+        SyntaxKind::Paren => typed_around(parent, goes),
+        SyntaxKind::ArgList => parent.parent().is_some_and(|call| {
+            matches!(call.kind(), SyntaxKind::Call | SyntaxKind::MethodCall) && !goes(call)
+        }),
+        SyntaxKind::Binary => {
+            let shift = direct_tokens(parent).any(|token| matches!(token.text(), "<<" | ">>"));
+            let stays = |other| descendants(other).into_iter().all(|one| !goes(one));
+            !shift
+                && child_nodes(parent)
+                    .any(|other| other != node && says_type(other) && stays(other))
         }
+        _ => gives_result(node),
     }
 }
 
 /// Whether `token` is a field's name and its value in one: `S { x }`.
-fn shorthand(tree: &SyntaxTree, token: SyntaxToken<'_>) -> bool {
+pub(super) fn shorthand(tree: &SyntaxTree, token: SyntaxToken<'_>) -> bool {
     token.parent().kind() == SyntaxKind::FieldInit
         && next_token(tree, token).is_none_or(|next| next.kind() != TokenKind::Colon)
         && previous_token(tree, token)

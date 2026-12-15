@@ -7,12 +7,12 @@
 //! it. The caller's files are never touched by a dry run.
 
 use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse_once, display_path};
-use rue_compiler::unstable::ResolvedUseTarget;
+use rue_compiler::unstable::{BodyFacts, ResolvedType, ResolvedUseTarget};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// One file's edits: its physical path, display path, the text the edits were
@@ -613,7 +613,9 @@ fn check_in_overlay(
     kept: &[Kept],
     relocated: &[Relocated],
     touched: &[Touched],
+    typed: Option<&Typed>,
 ) -> Result<Checked, Refusal> {
+    let mut once = None;
     let user_files = analysis
         .files
         .iter()
@@ -703,7 +705,11 @@ fn check_in_overlay(
         let overlay_root = overlay
             .path()
             .join(root.strip_prefix(&base).unwrap_or(&root));
-        let check = analyse_once(&overlay_root.to_string_lossy()).map(Arc::new);
+        let check = analyse_once(&overlay_root.to_string_lossy());
+        let check = check.map(|(program, analysis)| {
+            once = Some(program);
+            analysis
+        });
         let overlay_dir = overlay.path().to_path_buf();
         (Some(overlay), overlay_dir, check)
     };
@@ -899,7 +905,136 @@ fn check_in_overlay(
         )
         .with(problem));
     }
+    if let Some(typed) = typed {
+        let program = once.as_mut().unwrap_or(program);
+        typed.check(program, analysis, after, &edits_by_path)?;
+    }
     Ok((new_diagnostics, probed, unreached))
+}
+
+/// A function whose code must stay of the types it is of, wherever the edit
+/// leaves it: what an integer literal is comes from what is around it.
+pub(crate) struct Typed {
+    pub(crate) file: u32,
+    pub(crate) body: (u32, u32),
+    pub(crate) facts: Vec<BodyFacts>,
+}
+
+impl Typed {
+    fn check(
+        &self,
+        program: &mut Program,
+        before: &Analysis,
+        after: &Analysis,
+        edits_by_path: &BTreeMap<PathBuf, Vec<TextEdit>>,
+    ) -> Result<(), Refusal> {
+        let Some(info) = before.file(self.file) else {
+            return Ok(());
+        };
+        let canonical =
+            std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+        let none = Vec::new();
+        let edits = edits_by_path.get(&canonical).unwrap_or(&none);
+        let grown = |edit: &TextEdit| edit.text.len() as i64 - i64::from(edit.end - edit.start);
+        // Where the code that starts, or ends, at an offset now does.
+        let start = |at: u32| {
+            let mut moved = i64::from(at);
+            for edit in edits.iter().take_while(|edit| edit.start <= at) {
+                if at < edit.end {
+                    return (at == edit.start).then_some(moved as u32);
+                }
+                moved += grown(edit);
+            }
+            Some(moved as u32)
+        };
+        let end = |at: u32| {
+            let mut moved = i64::from(at);
+            for edit in edits.iter().take_while(|edit| edit.start < at) {
+                if at < edit.end {
+                    return None;
+                }
+                moved += grown(edit);
+            }
+            Some(moved as u32)
+        };
+        let mut files = after.files.iter();
+        let Some(now) = files.find(|file| file.logical == info.logical) else {
+            return Ok(());
+        };
+        let (Some(from), Some(to)) = (start(self.body.0), end(self.body.1)) else {
+            return Ok(());
+        };
+        // A body without statements is recorded from its value.
+        let tokens = now.tree().into_iter().flat_map(|tree| tree.root().tokens());
+        let mut starts = tokens.map(|token| token.text_range().start);
+        let inner = starts.find(|at| from < *at).unwrap_or(from);
+        let mut facts = program.body_facts(after, &[(now.file, inner)])?;
+        facts.retain(|facts| from <= facts.start && facts.end <= to);
+        let text = now.text();
+        type Pick = fn(&BodyFacts) -> &Vec<(u32, u32, u32)>;
+        let picks: [Pick; 2] = [|facts| &facts.expressions, |facts| &facts.locals];
+        for pick in picks {
+            let types = |all: &[BodyFacts]| {
+                let mut found: HashMap<(u32, u32), Vec<ResolvedType>> = HashMap::new();
+                for facts in all {
+                    // The last of several is the outermost.
+                    let last = pick(facts).iter();
+                    let last = last.map(|(start, end, ty)| ((*start, *end), *ty));
+                    for (range, ty) in last.collect::<BTreeMap<_, _>>() {
+                        let ty = &facts.types[ty as usize].ty;
+                        let types = found.entry(range).or_default();
+                        if !types.contains(ty) {
+                            types.push(ty.clone());
+                        }
+                    }
+                }
+                found
+            };
+            let (was, is) = (types(&self.facts), types(&facts));
+            let was = was.into_iter().collect::<BTreeMap<_, _>>();
+            for ((from, to), was) in was {
+                let (Some(start), Some(end)) = (start(from), end(to)) else {
+                    continue;
+                };
+                // Parentheses are not recorded.
+                let inner = || {
+                    let new = text.get(start as usize..end as usize)?;
+                    let bare = new.starts_with('(') && new.ends_with(')');
+                    bare.then(|| is.get(&(start + 1, end - 1))).flatten()
+                };
+                let Some(is) = is.get(&(start, end)).or_else(inner) else {
+                    continue;
+                };
+                // A number alone is the same one, whatever it is of.
+                let new = text.get(start as usize..end as usize).unwrap_or("");
+                if new
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'_')
+                {
+                    continue;
+                }
+                if is.iter().any(|ty| !was.contains(ty)) {
+                    let (line, column) = info.line_col(from);
+                    let name = |types: &[ResolvedType]| match types {
+                        [ResolvedType::Builtin(name)] => format!("a `{name}`"),
+                        _ => "another type".to_owned(),
+                    };
+                    let shown = info.text()[from as usize..to as usize].lines().next();
+                    return Err(Refusal::new(
+                        "type-change",
+                        format!(
+                            "`{}` would be {}, where it was {}: a number's type comes from the code around it. Write the type where it is declared first",
+                            shown.unwrap_or(""),
+                            name(is),
+                            name(&was)
+                        ),
+                    )
+                    .with(json!([[line, column, info.line_text(line, column)]])));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Source text an edit keeps: `len` bytes at `from` in the unedited `file`
@@ -1407,6 +1542,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) touched: Vec<Touched>,
     /// Refuse a dry run as well when the edit brings new diagnostics.
     pub(crate) clean: bool,
+    /// Refuse an edit that changes the type of code it leaves in a function.
+    pub(crate) typed: Option<Typed>,
 }
 
 impl ApplyOptions {
@@ -1432,6 +1569,7 @@ impl ApplyOptions {
             relocated: Vec::new(),
             touched: Vec::new(),
             clean: false,
+            typed: None,
         }
     }
 }
@@ -1457,6 +1595,7 @@ pub(crate) fn check_and_apply(
         relocated,
         touched,
         clean,
+        typed,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -1533,6 +1672,7 @@ pub(crate) fn check_and_apply(
         // touched, so a check cached by a tool that names none (`rewrite`)
         // must not stand in for an `edit` producing the same text.
         touched.hash(&mut hasher);
+        typed.is_some().hash(&mut hasher);
         for probe in &probes {
             (
                 probe.file,
@@ -1608,6 +1748,7 @@ pub(crate) fn check_and_apply(
             &kept,
             &relocated,
             &touched,
+            typed.as_ref(),
         )?
     };
     if !commit && !in_place {

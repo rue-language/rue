@@ -6,6 +6,9 @@
 //! queries execute `rue-spec --machine-index`; and explanations project the
 //! compiler-owned `rue-error` records directly.
 
+// The list of tools is one `json!`, which takes a step for each of them.
+#![recursion_limit = "256"]
+
 mod batch;
 mod cli;
 mod codemod;
@@ -942,6 +945,8 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "inline-function",
         "Put a function's body at its calls, and remove it.",
     ),
+    ("extract-variable", "Name an expression."),
+    ("inline-variable", "Put a variable's value at its uses."),
     ("outline", "Find declarations by name or module."),
     ("show", "Read declarations, not files."),
     (
@@ -1361,6 +1366,37 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
+        tool("extract-variable", "Give an expression of a function, method or test a name: a let before its statement, and the name where the expression was. all: true does so for every place in the function that is written the same, where the value is the same: where nothing that it reads may change between the first place and that one, as the calls in between show, and left says why a place was left as it was. The let goes into the smallest block around them; in a match arm without a block it gets one. The type is written only where the expression does not say it, such as for a number that is not an i32. Refused, with the site: not-an-expression, not-a-value (a place that is written to or lent, or no value), not-always-evaluated (after && or in an else if, when evaluating it first could trap or do something), evaluated-again (in the condition of a loop that changes it), order (something before it in its statement and it affect each other), name-taken, needs-decision (give the type), ambiguous (give line, or all), not-analysed. behaviour notes a trap that now comes first, or a destructor that now runs at the end of the block. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, in: \"Router.route\", snippet: \"self.costs.get_or(i, 0)\", name: \"cost\", all: true, commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "in": {"type": "string", "description": "The function it is in: f, T.method (Box.get too, where fn Box returns the type), file.rue::f, test name or file.rue::test name."},
+                "snippet": {"type": "string", "description": "The expression, as written; whitespace differences are tolerated."},
+                "name": {"type": "string", "description": "The variable's name."},
+                "all": {"type": "boolean", "description": "Every place that is written the same and has the same value, not just the one."},
+                "line": {"type": "integer", "minimum": 1, "description": "The file's line number, when the snippet is in the function more than once; with all, the first to look at."},
+                "type": {"type": "string", "description": "The variable's type, when the tool cannot write it."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "in", "snippet", "name"],
+            "additionalProperties": false
+        })),
+        tool("inline-variable", "Put the value of a let where its variable is used, in parentheses where they are needed, and remove the let. A value that does something, moves what it reads or has a destructor must be used once, always, and with nothing before the use that affects it; any other value may be used any number of times, while nothing that it reads may have changed, as the calls in between show. A value that nothing uses is removed, or kept as a statement when it does something. Refused, with the site: assigned (the variable gets another value or is lent inout), used-again, evaluated-again (its use is in a loop), not-always-evaluated, order (something in between may change it), capture (a name in the value means something else there), needs-type (a number whose type only the let gives), ambiguous (several lets of that name: give line), not-supported, not-analysed. behaviour notes a trap that now comes later, and a destructor that runs earlier. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, in: \"Router.route\", name: \"cost\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "in": {"type": "string", "description": "The function it is in: f, T.method (Box.get too, where fn Box returns the type), file.rue::f, test name or file.rue::test name."},
+                "name": {"type": "string", "description": "The variable."},
+                "line": {"type": "integer", "minimum": 1, "description": "The file's line number of its let, when the function has several."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "in", "name"],
+            "additionalProperties": false
+        })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
@@ -1592,6 +1628,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "move"
             | "extract-function"
             | "inline-function"
+            | "extract-variable"
+            | "inline-variable"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1604,7 +1642,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1779,6 +1817,8 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "move" => semantic::move_tool,
         "extract-function" => semantic::extract_function_tool,
         "inline-function" => semantic::inline_function_tool,
+        "extract-variable" => semantic::extract_variable_tool,
+        "inline-variable" => semantic::inline_variable_tool,
         "find" => pattern::find_tool,
         "rewrite" => pattern::rewrite_tool,
         "introduce-enum" => semantic::introduce_enum_tool,
@@ -3084,6 +3124,8 @@ mod tests {
                 "move",
                 "extract-function",
                 "inline-function",
+                "extract-variable",
+                "inline-variable",
                 "outline",
                 "show",
                 "edit",
@@ -3101,7 +3143,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 8_550,
+            listed.len() <= 9_210,
             "tools/list is {} bytes",
             listed.len()
         );
