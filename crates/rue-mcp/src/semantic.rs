@@ -646,31 +646,32 @@ fn callee_name(node: SyntaxNode<'_>) -> Option<(u32, u32)> {
     }
 }
 
-/// The field names of a place expression, innermost first: `a.b[i].c` gives
-/// `b`, `c`.
-fn field_names(node: SyntaxNode<'_>) -> Vec<(u32, u32)> {
+/// The name of the field at `position` of the `of` that a place expression
+/// reads or writes: in `a.b[i].c`, `b` is the first of two. Counted from the
+/// end, because what is in front of the place can hold fields too: the place
+/// of `(a.b).c` or `f().b.c` may be the last one only.
+fn field_name(node: SyntaxNode<'_>, position: u32, of: u32) -> Option<(u32, u32)> {
     let mut names = Vec::new();
-    let mut current = find_kind(node, &[SyntaxKind::FieldAccess, SyntaxKind::Index]);
+    let mut current = Some(node);
     while let Some(node) = current {
-        match node.kind() {
-            SyntaxKind::FieldAccess => {
-                if let Some(token) = direct_tokens(node).filter(is_ident).last() {
-                    names.push((token.text_range().start, token.text_range().end));
-                }
-            }
-            SyntaxKind::Index => {}
-            _ => break,
+        let Some(place) = find_kind(node, &[SyntaxKind::FieldAccess, SyntaxKind::Index])
+            .or_else(|| find_kind(node, &[SyntaxKind::Paren]))
+        else {
+            break;
+        };
+        if place.kind() == SyntaxKind::FieldAccess
+            && let Some(token) = direct_tokens(place).filter(is_ident).last()
+        {
+            names.push((token.text_range().start, token.text_range().end));
         }
-        current = child_nodes(node)
-            .next()
-            .and_then(|base| find_kind(base, &[SyntaxKind::FieldAccess, SyntaxKind::Index]))
-            .filter(|_| true);
-        if current.is_none() {
+        if names.len() == of as usize {
             break;
         }
+        current = child_nodes(place).next();
     }
-    names.reverse();
-    names
+    // From the last name to the first.
+    let after = of.checked_sub(position + 1)?;
+    names.get(after as usize).copied()
 }
 
 /// The place an assignment starting at `start` writes: its first child.
@@ -693,13 +694,12 @@ fn narrow(
     // A field write, and what is read on the way to it, is reported with the
     // whole assignment's range, which need not be a node of its own (the
     // statement owns the `;`).
-    if let ResolvedUseRole::FieldWrite { position } | ResolvedUseRole::FieldRead { position } = role
+    if let ResolvedUseRole::FieldWrite { position, of }
+    | ResolvedUseRole::FieldRead { position, of } = role
         && let Some(place) = assignment_place(tree, start, end)
         && place.text_range().end < end
     {
-        return field_names(place)
-            .get(position as usize)
-            .map(|r| (r.0, r.1, false));
+        return field_name(place, position, of).map(|r| (r.0, r.1, false));
     }
     let node = node_at(tree, start, end)?;
     match role {
@@ -748,10 +748,9 @@ fn narrow(
             let shorthand = init.tokens().count() == 1;
             first_ident(init).map(|r| (r.0, r.1, shorthand))
         }
-        ResolvedUseRole::FieldRead { position } | ResolvedUseRole::FieldWrite { position } => {
-            field_names(node)
-                .get(position as usize)
-                .map(|r| (r.0, r.1, false))
+        ResolvedUseRole::FieldRead { position, of }
+        | ResolvedUseRole::FieldWrite { position, of } => {
+            field_name(node, position, of).map(|r| (r.0, r.1, false))
         }
         ResolvedUseRole::LocalDeclaration => {
             let node = find_kind(
