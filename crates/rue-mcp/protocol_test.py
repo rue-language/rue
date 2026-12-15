@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 VERSION = "2026-07-28"
@@ -477,6 +478,61 @@ write_marker({'descendant': child.pid})
 def write_producer(path, source):
     path.write_text(source, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+def id_reuse_tests():
+    """An id is free once its response can be read, whatever the response is."""
+    with tempfile.TemporaryDirectory(prefix="rue-mcp-ids-") as directory:
+        root = pathlib.Path(directory) / "main.rue"
+        root.write_text("fn main() -> i32 { 0 }\n")
+        root = str(root)
+        calls = [
+            (tool_call("same", "add-variant", {"root": root, "type": "E", "variant": "C", "value": "0"}), lambda r: r["error"]["code"] == -32602),
+            (tool_call("same", "show", {"root": root, "handles": ["main"]}), lambda r: "declarations" in r["result"]["content"][0]["text"]),
+            (tool_call("same", "show", {"root": root, "handles": ["nothing"]}), lambda r: "not-found" in r["result"]["content"][0]["text"]),
+            (tool_call("same", "check", {"root": root, "unknown": 1}), lambda r: r["error"]["code"] == -32602),
+            (tool_call("same", "nothing", {}), lambda r: r["error"]["code"] == -32602),
+            (request("same", "tools/nothing"), lambda r: r["error"]["code"] == -32601),
+            (request("same", "server/discover"), lambda r: r["result"]["supportedVersions"]),
+            ({"jsonrpc": "2.0", "id": "same", "method": "tools/list", "params": {}}, lambda r: r["error"]["code"] == -32602),
+        ]
+        lines = [((json.dumps(message) + "\n").encode(), answered) for message, answered in calls]
+        failures = []
+
+        # The answer is read and the next request sent at once, by several
+        # clients so that the servers' threads are often interrupted.
+        def client():
+            process = server()
+            try:
+                read, write = process.stdout.buffer, process.stdin.fileno()
+                for number in range(REUSED_ID_ROUNDS):
+                    line, answered = lines[number % len(lines)]
+                    os.write(write, line)
+                    response = json.loads(read.readline())
+                    try:
+                        right = response["id"] == "same" and answered(response)
+                    except KeyError:
+                        right = False
+                    if not right:
+                        failures.append((number, response))
+                        return
+            except Exception as error:
+                failures.append(repr(error))
+            finally:
+                close(process)
+
+        clients = [threading.Thread(target=client) for _ in range(REUSED_ID_CLIENTS)]
+        for thread in clients:
+            thread.start()
+        for thread in clients:
+            thread.join()
+        assert not failures, failures[:3]
+
+
+# A server that frees an id after it writes the response fails some of these
+# runs; the unit test of `dispatch` fails each time.
+REUSED_ID_ROUNDS = 1500
+REUSED_ID_CLIENTS = 8
 
 
 def cancellation_and_cleanup_tests():
@@ -7682,6 +7738,7 @@ def main():
     scope_tests()
     outline_show_tests()
     cancellation_and_cleanup_tests()
+    id_reuse_tests()
     output_limit_test()
     cli_tests()
     script_tests()
