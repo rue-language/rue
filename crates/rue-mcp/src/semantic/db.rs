@@ -15,7 +15,6 @@
 use super::*;
 use rue_lexer::TokenKind;
 use rue_parser::syntax::{SyntaxToken, TriviaKind};
-use std::collections::HashSet;
 
 /// Characters of signature text kept per row before it is cut.
 const SIGNATURE_LIMIT: usize = 200;
@@ -124,15 +123,20 @@ pub(super) fn comments_before(first: SyntaxToken<'_>) -> u32 {
 
 impl Catalog {
     fn build(analysis: &Analysis) -> Self {
+        let declarations = analysis.resolved.declarations.iter();
+        Self::of(declarations.filter_map(|declaration| {
+            let (file, start, end) = declaration.location?;
+            Some((analysis.file(file)?, &declaration.id, (start, end)))
+        }))
+    }
+
+    /// The declarations `declared`, each with its file and source range.
+    fn of<'a>(
+        declared: impl Iterator<Item = (&'a FileInfo, &'a ResolvedDefinitionId, (u32, u32))>,
+    ) -> Self {
         let mut decls = Vec::new();
-        for declaration in &analysis.resolved.declarations {
-            let Some((file, start, end)) = declaration.location else {
-                continue;
-            };
-            let Some((label, expected)) = kind_label(declaration.id.kind) else {
-                continue;
-            };
-            let Some(info) = analysis.file(file) else {
+        for (info, id, (start, end)) in declared {
+            let Some((label, expected)) = kind_label(id.kind) else {
                 continue;
             };
             let Some(tree) = info.tree() else { continue };
@@ -142,7 +146,7 @@ impl Catalog {
                 continue;
             };
             let name = &tree.text()[name_start as usize..name_end as usize];
-            if node.kind() != expected || name != &*declaration.id.name {
+            if node.kind() != expected || name != &*id.name {
                 continue;
             }
             let range = node.text_range();
@@ -155,13 +159,13 @@ impl Catalog {
                     )
                 })
                 .map(|parent| (parent.text_range().start, parent.text_range().end));
-            let owner = declaration.id.owner.as_deref().map(str::to_owned);
+            let owner = id.owner.as_deref().map(str::to_owned);
             decls.push(Decl {
-                target: ResolvedUseTarget::Definition(declaration.id.clone()),
+                target: ResolvedUseTarget::Definition(id.clone()),
                 kind: label,
                 syntax: expected,
-                file,
-                module: declaration.id.module.clone(),
+                file: info.file,
+                module: id.module.clone(),
                 owner: owner.clone(),
                 name: name.to_owned(),
                 start: range.start,
@@ -171,7 +175,7 @@ impl Catalog {
                 std: !info.editable,
                 standard: info.is_std,
             });
-            let (member_kind, member_label) = match declaration.id.kind {
+            let (member_kind, member_label) = match id.kind {
                 "struct" => (SyntaxKind::Field, "field"),
                 "enum" => (SyntaxKind::Variant, "variant"),
                 _ => continue,
@@ -185,12 +189,12 @@ impl Catalog {
                 };
                 let target = if member_kind == SyntaxKind::Field {
                     ResolvedUseTarget::Field {
-                        owner: declaration.id.clone(),
+                        owner: id.clone(),
                         index: index as u32,
                     }
                 } else {
                     ResolvedUseTarget::Variant {
-                        owner: declaration.id.clone(),
+                        owner: id.clone(),
                         index: index as u32,
                     }
                 };
@@ -199,9 +203,9 @@ impl Catalog {
                     target,
                     kind: member_label,
                     syntax: member_kind,
-                    file,
-                    module: declaration.id.module.clone(),
-                    owner: Some(declaration.id.name.to_string()),
+                    file: info.file,
+                    module: id.module.clone(),
+                    owner: Some(id.name.to_string()),
                     name: member_name.to_owned(),
                     start: member_range.start,
                     end: member_range.end,
@@ -804,11 +808,10 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
         .get("limit")
         .and_then(Value::as_u64)
         .map_or(OUTLINE_LIMIT, |limit| limit as usize);
-    with_program(root, |_, analysis, timing| {
+    let outline = |files: &[FileInfo], catalog: &Catalog, sites: &[Site]| -> ToolResult {
         // A module that selects no file is a mistake, not an empty outline.
         if let Some(wanted) = module
-            && !analysis
-                .files
+            && !files
                 .iter()
                 .any(|info| (include_std || info.editable) && module_matches(info, wanted))
         {
@@ -817,20 +820,23 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
                 format!("module `{wanted}` matches no file of the program"),
             ));
         }
-        let catalog = Catalog::build(analysis);
         let mut uses: HashMap<&ResolvedUseTarget, usize> = HashMap::new();
         if references {
-            for site in analysis.sites.iter().filter(|site| site.role != "decl") {
+            for site in sites.iter().filter(|site| site.role != "decl") {
                 *uses.entry(&site.target).or_insert(0) += 1;
             }
         }
+        let by_file = files
+            .iter()
+            .map(|info| (info.file, info))
+            .collect::<HashMap<_, _>>();
         let mut rows: Vec<(&str, u32, &str, Value)> = Vec::new();
         let mut omitted: BTreeMap<&str, usize> = BTreeMap::new();
         for decl in &catalog.decls {
             if decl.std && !include_std {
                 continue;
             }
-            let Some(info) = analysis.file(decl.file) else {
+            let Some(info) = by_file.get(&decl.file) else {
                 continue;
             };
             if module.is_some_and(|wanted| !module_matches(info, wanted)) {
@@ -838,7 +844,7 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
             let handle = catalog.handle(decl);
             if kind.is_some_and(|wanted| !kind_selects(wanted, decl.kind))
-                || name.is_some_and(|wanted| !selects_name(&catalog, info, decl, wanted))
+                || name.is_some_and(|wanted| !selects_name(catalog, info, decl, wanted))
             {
                 continue;
             }
@@ -896,6 +902,23 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             result["hint"] =
                 json!("large: narrow it with name, kind or module, or pass terse: true");
         }
+        if total > limit {
+            result["more"] = json!(total - limit);
+        }
+        Ok(result)
+    };
+    // Only use counts, and the standard library's files, need an analysis.
+    if !references && !include_std {
+        return with_sources(root, |sources, timing| {
+            let catalog = Catalog::of(sources.declarations());
+            let mut result = outline(&sources.files, &catalog, &[])?;
+            result["time"] = timing.unanalysed();
+            Ok(result)
+        });
+    }
+    with_program(root, |_, analysis, timing| {
+        let catalog = Catalog::build(analysis);
+        let mut result = outline(&analysis.files, &catalog, &analysis.sites)?;
         if !analysis.rejected.is_empty() {
             result["warning"] = json!(format!(
                 "the program has compile errors ({}); declarations in bodies the compiler could not analyse and the use counts are incomplete",
@@ -906,9 +929,6 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
-        }
-        if total > limit {
-            result["more"] = json!(total - limit);
         }
         result["time"] = timing.value(analysis);
         Ok(result)

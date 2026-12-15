@@ -22,14 +22,15 @@ mod db;
 pub(crate) use db::{edit_tool, outline_tool, show_tool};
 
 use rue_compiler::unstable::{
-    ResolvedDefinitionId, ResolvedUseRole, ResolvedUseTarget, ResolvedUses, syntax_tree,
+    ResolvedDefinitionId, ResolvedUseRole, ResolvedUseTarget, ResolvedUses, module_identity,
+    syntax_tree,
 };
 use rue_compiler::{CompileErrors, CompileOptions, CompilerSessionConfig, RootSelection};
 use rue_driver::{FilesystemCompilerHost, HostOpenRequest, HostPathContext};
 use rue_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTree};
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -41,6 +42,7 @@ mod moves;
 mod owned;
 mod patch;
 mod paths;
+mod program;
 mod selector;
 mod signature;
 mod variants;
@@ -48,6 +50,9 @@ mod visibility;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
+pub(crate) use program::{
+    Program, analyse_once, bad_arguments, end, program_sources, with_program, with_sources,
+};
 pub(crate) use selector::{SiteSelector, enclosing_items};
 pub(crate) use signature::change_signature_tool;
 pub(crate) use variants::{add_variant_tool, remove_variant_tool};
@@ -55,22 +60,6 @@ pub(crate) use visibility::set_visibility_tool;
 
 /// Sites returned per call before the result is cut with a `more` count.
 const DEFAULT_LIMIT: usize = 200;
-
-/// Retained programs, one per root path. A request holds the lock for its
-/// whole run: the compiler session is not shareable between threads.
-fn programs() -> &'static Mutex<HashMap<PathBuf, Program>> {
-    static PROGRAMS: OnceLock<Mutex<HashMap<PathBuf, Program>>> = OnceLock::new();
-    PROGRAMS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) struct Program {
-    pub(crate) host: FilesystemCompilerHost,
-    analysis: Option<Arc<Analysis>>,
-    /// The last edit set checked in an overlay and the new diagnostics it
-    /// found, so a commit of the same edits to unchanged files need not
-    /// check them again.
-    pub(crate) last_check: Option<(u64, Vec<String>, Value)>,
-}
 
 /// Structured refusal: a stable reason code and a human message.
 #[derive(Debug, Clone)]
@@ -262,7 +251,7 @@ pub(crate) fn display_path(physical: &Path) -> String {
         .into_owned()
 }
 
-pub(crate) fn open_host(root: &str) -> Result<FilesystemCompilerHost, Refusal> {
+fn open_host(root: &str) -> Result<FilesystemCompilerHost, Refusal> {
     let path_context = HostPathContext::capture().map_err(|error| Refusal::new("io", error))?;
     let std_root = std::env::var_os("RUE_STD_PATH").map(PathBuf::from);
     FilesystemCompilerHost::open(HostOpenRequest {
@@ -277,7 +266,7 @@ pub(crate) fn open_host(root: &str) -> Result<FilesystemCompilerHost, Refusal> {
 
 /// A load failure as a short structured refusal: the compiler's own
 /// diagnostics when the sources do not parse, never a debug dump.
-pub(crate) fn load_refusal(error: rue_driver::SourceLoadError) -> Refusal {
+fn load_refusal(error: rue_driver::SourceLoadError) -> Refusal {
     match error {
         rue_driver::SourceLoadError::Message(message) => Refusal::new("load-failed", message),
         rue_driver::SourceLoadError::Compiler { errors, .. } => Refusal::new(
@@ -302,7 +291,9 @@ pub(crate) fn load_refusal(error: rue_driver::SourceLoadError) -> Refusal {
 /// Errors rendered per rejected root selection; results list fewer.
 const RENDERED_ERRORS: usize = 200;
 
-pub(crate) fn render_errors(errors: &CompileErrors, files: &[FileInfo]) -> Vec<String> {
+/// `errors`, each with its place. A file of an analysed copy (`copied`) is
+/// spelled as the real one is.
+fn render_errors(errors: &CompileErrors, files: &[FileInfo], copied: bool) -> Vec<String> {
     errors
         .iter()
         .take(RENDERED_ERRORS)
@@ -312,7 +303,12 @@ pub(crate) fn render_errors(errors: &CompileErrors, files: &[FileInfo]) -> Vec<S
                 .and_then(|span| {
                     let info = files.iter().find(|info| info.file == span.file_id.0)?;
                     let (line, column) = info.line_col(span.start.min(info.text().len() as u32));
-                    Some(format!("{}:{line}:{column}: ", info.path))
+                    let path = if copied && !info.is_std {
+                        info.path.clone()
+                    } else {
+                        display_path(Path::new(info.module.path()))
+                    };
+                    Some(format!("{path}:{line}:{column}: "))
                 })
                 .unwrap_or_default();
             format!("{location}{}: {error}", error.kind.code())
@@ -320,27 +316,96 @@ pub(crate) fn render_errors(errors: &CompileErrors, files: &[FileInfo]) -> Vec<S
         .collect()
 }
 
-/// Run (or reuse) the analysis of `host`'s current revision.
-pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Refusal> {
-    let started = Instant::now();
-    if let Some(errors) = host.discovery_refusal() {
-        return Err(Refusal::new(
-            "imports-unresolved",
-            "the program's @import graph did not close",
-        )
-        .with(json!(
-            errors
-                .iter()
-                .take(10)
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-        )));
+/// Refuse a program whose imports do not all resolve.
+fn refuse_open_imports(host: &FilesystemCompilerHost) -> Result<(), Refusal> {
+    let Some(errors) = host.discovery_refusal() else {
+        return Ok(());
+    };
+    Err(Refusal::new(
+        "imports-unresolved",
+        "the program's @import graph did not close",
+    )
+    .with(json!(
+        errors
+            .iter()
+            .take(10)
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+    )))
+}
+
+/// Where a file of an analysed copy really is, and how results spell that.
+type Place<'a> = &'a dyn Fn(&Path) -> Option<(PathBuf, String)>;
+
+/// The files `host` holds. Of a copy of the program, `place` gives the real
+/// file each one stands for.
+fn files_of(
+    host: &FilesystemCompilerHost,
+    place: Option<Place<'_>>,
+) -> Result<Vec<FileInfo>, Refusal> {
+    let syntax = host
+        .syntax()
+        .ok_or_else(|| Refusal::new("not-parsed", "no published syntax for the program"))?;
+    let root_dir = host.root_path().parent().unwrap_or(Path::new(""));
+    let real_root = place
+        .and_then(|place| place(host.root_path()))
+        .map_or_else(|| host.root_path().to_path_buf(), |(real, _)| real);
+    // The std and project boundaries are drawn from the paths as well as
+    // from the modules' own identities.
+    let canonical_dir = |path: &Path| std::fs::canonicalize(path).ok();
+    let std_root = std::env::var_os("RUE_STD_PATH").and_then(|path| canonical_dir(path.as_ref()));
+    let project_root = real_root.parent().and_then(canonical_dir);
+    let mut files = Vec::new();
+    for module in syntax.modules() {
+        let mut physical = PathBuf::from(module.path());
+        if !physical.is_absolute() {
+            // Module paths are relative to the root's directory.
+            let beside_root = root_dir.join(&physical);
+            physical = if beside_root.exists() {
+                beside_root
+            } else {
+                host.resolve_path(&physical)
+            };
+        }
+        let placed = place.and_then(|place| place(&physical));
+        let canonical = match &placed {
+            // A file that only the copy has is where it will be created.
+            Some((real, _)) => std::fs::canonicalize(real).ok().or(Some(real.clone())),
+            None => std::fs::canonicalize(&physical).ok(),
+        };
+        let (physical, path) = placed.unwrap_or_else(|| {
+            let path = display_path(&physical);
+            (physical, path)
+        });
+        let under = |base: &Option<PathBuf>| matches!((&canonical, base), (Some(path), Some(base)) if path.starts_with(base));
+        let (logical, trusted_std) = module_identity(&module);
+        let is_std = trusted_std || canonical.is_none() || under(&std_root);
+        let starts = module.source().bytes().enumerate();
+        let starts = starts.filter(|(_, byte)| *byte == b'\n');
+        files.push(FileInfo {
+            file: module.file_id().0,
+            path,
+            is_std,
+            editable: !is_std && under(&project_root),
+            logical: logical.to_owned(),
+            line_starts: std::iter::once(0)
+                .chain(starts.map(|(index, _)| index as u32 + 1))
+                .collect(),
+            physical,
+            module,
+        });
     }
-    let root_dir = host
-        .root_path()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    Ok(files)
+}
+
+/// Analyse `host`'s current revision, reusing what earlier ones left.
+fn analyse(
+    host: &mut FilesystemCompilerHost,
+    place: Option<Place<'_>>,
+) -> Result<Analysis, Refusal> {
+    let started = Instant::now();
+    let revision = program::revision_of(host);
+    refuse_open_imports(host)?;
     let options = CompileOptions::default();
     // One analysis of both root selections where neither has errors. Where
     // one has, each is asked for by itself, the executable's last: the
@@ -365,80 +430,11 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
     // Read the published syntax only after analysing: analysis acquires the
     // standard-library modules the program reaches, and they must be listed
     // (and classified) on the first call too.
-    let syntax = host
-        .syntax()
-        .ok_or_else(|| Refusal::new("not-parsed", "no published syntax for the program"))?;
-    let mut files = Vec::new();
-    for module in syntax.modules() {
-        let physical = PathBuf::from(module.path());
-        let mut line_starts = vec![0u32];
-        for (index, byte) in module.source().bytes().enumerate() {
-            if byte == b'\n' {
-                line_starts.push(index as u32 + 1);
-            }
-        }
-        files.push(FileInfo {
-            file: module.file_id().0,
-            path: display_path(&physical),
-            physical,
-            is_std: false,
-            editable: false,
-            logical: String::new(),
-            module,
-            line_starts,
-        });
-    }
+    let files = files_of(host, place)?;
     let rejected = failures
         .into_iter()
-        .map(|(name, errors)| (name, render_errors(&errors, &files)))
+        .map(|(name, errors)| (name, render_errors(&errors, &files, place.is_some())))
         .collect::<Vec<_>>();
-    for module in &resolved.modules {
-        if let Some(info) = files.iter_mut().find(|info| info.file == module.file) {
-            let physical = PathBuf::from(&*module.physical_path);
-            info.physical = if physical.is_absolute() {
-                physical
-            } else {
-                // Module paths are relative to the root's directory.
-                let beside_root = root_dir.join(&physical);
-                if beside_root.exists() {
-                    beside_root
-                } else {
-                    host.resolve_path(&physical)
-                }
-            };
-            info.path = display_path(&info.physical);
-            info.logical = module.logical_path.to_string();
-        }
-    }
-    let std_files = resolved
-        .modules
-        .iter()
-        .filter(|module| module.is_standard_library)
-        .map(|module| module.file)
-        .collect::<BTreeSet<_>>();
-    // The projection only lists modules when a root analyses, so the std
-    // and project boundaries are also drawn from the paths themselves.
-    let canonical_dir = |path: &Path| std::fs::canonicalize(path).ok();
-    let std_root = std::env::var_os("RUE_STD_PATH")
-        .map(PathBuf::from)
-        .and_then(|path| canonical_dir(&path));
-    let project_root = canonical_dir(&root_dir);
-    for info in &mut files {
-        // Standard-library modules the toolchain provides have virtual paths.
-        if !info.physical.is_absolute() && !info.physical.starts_with("\0") {
-            let beside_root = root_dir.join(&info.physical);
-            info.physical = if beside_root.exists() {
-                beside_root
-            } else {
-                host.resolve_path(&info.physical)
-            };
-            info.path = display_path(&info.physical);
-        }
-        let canonical = std::fs::canonicalize(&info.physical).ok();
-        let under = |base: &Option<PathBuf>| matches!((&canonical, base), (Some(path), Some(base)) if path.starts_with(base));
-        info.is_std = std_files.contains(&info.file) || canonical.is_none() || under(&std_root);
-        info.editable = !info.is_std && under(&project_root);
-    }
     let file_index = files
         .iter()
         .enumerate()
@@ -452,7 +448,7 @@ pub(crate) fn analyse(host: &mut FilesystemCompilerHost) -> Result<Analysis, Ref
         sites: Vec::new(),
         declaration_names: BTreeMap::new(),
         analysed_ms: 0,
-        revision: None,
+        revision,
     };
     narrow_sites(&mut analysis);
     locate_declaration_names(&mut analysis);
@@ -791,7 +787,7 @@ fn role_name(role: ResolvedUseRole) -> &'static str {
 
 fn narrow_sites(analysis: &mut Analysis) {
     let mut sites = Vec::with_capacity(analysis.resolved.uses.len());
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     for resolved in &analysis.resolved.uses {
         let Some(info) = analysis.file(resolved.file) else {
             continue;
@@ -803,7 +799,7 @@ fn narrow_sites(analysis: &mut Analysis) {
             Some((start, end, shorthand)) => (start, end, true, shorthand),
             None => (resolved.start, resolved.end, false, false),
         };
-        if seen.insert((resolved.file, start, end, resolved.target.clone())) {
+        if seen.insert((resolved.file, start, end, &resolved.target)) {
             sites.push(Site {
                 file: resolved.file,
                 start,
@@ -915,6 +911,12 @@ fn locate_declaration_names(analysis: &mut Analysis) {
             }
         }
     }
+    let located = analysis
+        .resolved
+        .declarations
+        .iter()
+        .filter_map(|declaration| Some((&declaration.id, declaration.location?)))
+        .collect::<HashMap<_, _>>();
     // Locals are declared by their own `decl` site; parameters by the
     // signature parameter of the analysed body's function with the same name.
     for site in &analysis.sites {
@@ -938,13 +940,7 @@ fn locate_declaration_names(analysis: &mut Analysis) {
             continue;
         };
         let Some(owner) = &body.owner else { continue };
-        let Some((file, start, end)) = analysis
-            .resolved
-            .declarations
-            .iter()
-            .find(|declaration| declaration.id == *owner)
-            .and_then(|declaration| declaration.location)
-        else {
+        let Some(&(file, start, end)) = located.get(owner) else {
             continue;
         };
         let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
@@ -2006,175 +2002,6 @@ fn coverage(analysis: &Analysis, references: &References<'_>) -> Value {
 }
 
 // --- Program access ----------------------------------------------------------
-
-/// What [`with_program`] refuses with while only arguments are checked.
-const ARGUMENTS_CHECKED: &str = "arguments-checked";
-
-thread_local! {
-    static CHECKING_ARGUMENTS: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Why `tool` refuses `arguments` whatever the program: every tool checks
-/// what it can of them before it asks for the program.
-pub(crate) fn bad_arguments(
-    tool: fn(&Map<String, Value>) -> ToolResult,
-    arguments: &Map<String, Value>,
-) -> Option<Refusal> {
-    CHECKING_ARGUMENTS.set(true);
-    let outcome = tool(arguments);
-    CHECKING_ARGUMENTS.set(false);
-    outcome
-        .err()
-        .filter(|refusal| refusal.reason != ARGUMENTS_CHECKED)
-}
-
-/// Run `work` against the retained program for `root`, re-observing its files
-/// first and re-analysing only when they changed.
-pub(crate) fn with_program<T>(
-    root: &str,
-    work: impl FnOnce(&mut Program, &Arc<Analysis>, Timing) -> Result<T, Refusal>,
-) -> Result<T, Refusal> {
-    if CHECKING_ARGUMENTS.get() {
-        return Err(Refusal::new(
-            ARGUMENTS_CHECKED,
-            "the arguments are well formed",
-        ));
-    }
-    let started = Instant::now();
-    let key = std::fs::canonicalize(root)
-        .map_err(|error| Refusal::new("io", format!("{root}: {error}")))?;
-    let mut programs = programs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut cold = false;
-    if !programs.contains_key(&key) {
-        let host = open_host(root)?;
-        programs.insert(
-            key.clone(),
-            Program {
-                host,
-                analysis: None,
-                last_check: None,
-            },
-        );
-        cold = true;
-    } else {
-        let program = programs.get_mut(&key).expect("present");
-        program.host.reobserve().map_err(load_refusal)?;
-    }
-    let program = programs.get_mut(&key).expect("present");
-    let revision = program
-        .host
-        .syntax()
-        .map(|syntax| syntax.source_revision().clone());
-    let reuse = revision.is_some()
-        && program
-            .analysis
-            .as_ref()
-            .is_some_and(|analysis| analysis.revision == revision);
-    if !reuse {
-        let mut analysis = analyse(&mut program.host)?;
-        analysis.revision = revision;
-        program.analysis = Some(Arc::new(analysis));
-    }
-    let analysis = program.analysis.clone().expect("analysed");
-    let timing = Timing {
-        started,
-        cold,
-        reused: reuse,
-    };
-    work(program, &analysis, timing)
-}
-
-/// Re-observe `program`'s files and analyse them as they are now, keeping
-/// the result as its current analysis (a script's in-place check).
-pub(crate) fn reanalyse(program: &mut Program) -> Result<Arc<Analysis>, Refusal> {
-    program.host.reobserve().map_err(load_refusal)?;
-    let revision = program
-        .host
-        .syntax()
-        .map(|syntax| syntax.source_revision().clone());
-    let mut analysis = analyse(&mut program.host)?;
-    analysis.revision = revision;
-    let analysis = Arc::new(analysis);
-    program.analysis = Some(analysis.clone());
-    Ok(analysis)
-}
-
-/// The files the program at `root` reads, the root included, as absolute
-/// paths: found by loading its sources, without analysing them. The
-/// standard library is acquired only by analysis, so it is not listed. A
-/// source reached through a symbolic link is refused: a copy of the program
-/// laid out by real paths would not reach it.
-pub(crate) fn program_sources(root: &str) -> Result<Vec<PathBuf>, Refusal> {
-    let host = open_host(root)?;
-    let linked = |path: &Path| {
-        path.symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    };
-    let refuse = |path: &Path| {
-        Refusal::new(
-            "symlinked-source",
-            format!(
-                "{} is reached through a symbolic link, which a script's copy of the program cannot reproduce",
-                display_path(path)
-            ),
-        )
-    };
-    if linked(Path::new(root)) || linked(host.root_path()) {
-        return Err(refuse(Path::new(root)));
-    }
-    let root_path = std::fs::canonicalize(host.root_path())
-        .map_err(|error| Refusal::new("io", format!("{root}: {error}")))?;
-    let root_dir = root_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    let syntax = host
-        .syntax()
-        .ok_or_else(|| Refusal::new("not-parsed", "no published syntax for the program"))?;
-    let mut sources = vec![root_path];
-    for module in syntax.modules() {
-        let physical = PathBuf::from(module.path());
-        let physical = if physical.is_absolute() {
-            physical
-        } else if root_dir.join(&physical).exists() {
-            root_dir.join(&physical)
-        } else {
-            host.resolve_path(&physical)
-        };
-        let Ok(canonical) = std::fs::canonicalize(&physical) else {
-            continue;
-        };
-        // A link anywhere between the root's directory and the file.
-        if linked(&physical)
-            || physical
-                .ancestors()
-                .skip(1)
-                .take_while(|ancestor| ancestor.starts_with(&root_dir) && *ancestor != root_dir)
-                .any(linked)
-        {
-            return Err(refuse(&physical));
-        }
-        if !sources.contains(&canonical) {
-            sources.push(canonical);
-        }
-    }
-    Ok(sources)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Timing {
-    started: Instant,
-    cold: bool,
-    reused: bool,
-}
-
-impl Timing {
-    pub(crate) fn value(&self, analysis: &Analysis) -> Value {
-        json!({"ms": self.started.elapsed().as_millis(), "analysisMs": if self.reused { 0 } else { analysis.analysed_ms }, "cold": self.cold, "reusedAnalysis": self.reused})
-    }
-}
 
 pub(crate) fn string_arg<'a>(
     arguments: &'a Map<String, Value>,

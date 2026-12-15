@@ -6,10 +6,10 @@
 //! only for one check, so the directory is removed on every path out of
 //! it. The caller's files are never touched by a dry run.
 
-use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse, display_path, open_host};
+use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse_once, display_path};
 use rue_compiler::unstable::ResolvedUseTarget;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,7 +139,7 @@ pub(crate) fn diagnostic_keys(
     keys
 }
 
-fn common_base(paths: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn common_base(paths: &[PathBuf]) -> Option<PathBuf> {
     let mut base = paths.first()?.parent()?.to_path_buf();
     for path in paths {
         while !path.starts_with(&base) {
@@ -158,6 +158,10 @@ static IN_PLACE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn check_in_place(on: bool) {
     IN_PLACE.store(on, Ordering::SeqCst);
+}
+
+pub(crate) fn in_place() -> bool {
+    IN_PLACE.load(Ordering::SeqCst)
 }
 
 /// The files created by checks in place, which a script's commit adds to the
@@ -306,6 +310,34 @@ fn is_identifier(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Positions, by the target they resolve to.
+#[derive(Default)]
+struct Groups<'a> {
+    numbers: HashMap<&'a ResolvedUseTarget, usize>,
+    groups: Vec<(&'a ResolvedUseTarget, Vec<(u32, u32)>)>,
+}
+
+impl<'a> Groups<'a> {
+    /// Add a position of `target`, and return the target's number.
+    fn add(&mut self, target: &'a ResolvedUseTarget, key: (u32, u32)) -> usize {
+        let number = *self.numbers.entry(target).or_insert_with(|| {
+            self.groups.push((target, Vec::new()));
+            self.groups.len() - 1
+        });
+        self.groups[number].1.push(key);
+        number
+    }
+
+    /// The groups by number, each position once and in order.
+    fn sorted(mut self) -> Vec<(&'a ResolvedUseTarget, Vec<(u32, u32)>)> {
+        for (_, keys) in &mut self.groups {
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        self.groups
+    }
+}
+
 /// The first pre-existing use whose meaning the edit changes, or `None`.
 ///
 /// Uses are compared by identity, not by declaration name: each resolved
@@ -328,8 +360,7 @@ fn resolution_change(
     relocated: &[Relocated],
 ) -> Option<Value> {
     // Where each edit that says so put the source text it kept.
-    let mut moved: std::collections::HashMap<(u32, u32), BTreeMap<u32, &Kept>> =
-        std::collections::HashMap::new();
+    let mut moved: HashMap<(u32, u32), BTreeMap<u32, &Kept>> = HashMap::new();
     for kept in kept {
         moved
             .entry((kept.file, kept.edit_start))
@@ -361,7 +392,7 @@ fn resolution_change(
             let edits = edits_by_path.get(&canonical).unwrap_or(&empty);
             Some((info.file, (info, after_file, edits)))
         })
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<HashMap<_, _>>();
     // Text moved to another file, by where it was.
     let pieces = relocated
         .iter()
@@ -422,14 +453,16 @@ fn resolution_change(
         let (name, _) = edits[index].text.split_once(": ")?;
         is_identifier(name).then_some((after_file, start))
     };
-    // Every target's positions in the unedited program, as edited-program keys.
-    let mut groups: BTreeMap<&ResolvedUseTarget, BTreeSet<(u32, u32)>> = BTreeMap::new();
-    let mut origin: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    // Every target's positions in the unedited program, as edited-program
+    // keys. A program has many uses and few targets, whose identities are
+    // slow to compare, so each target stands as its number.
+    let mut groups = Groups::default();
+    let mut origin: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
     let mut add = |target, file: u32, offset: u32, shorthand: bool| {
         let label = shorthand && matches!(target, &ResolvedUseTarget::Field { .. });
         let spelled = label.then(|| spelled_out(file, offset)).flatten();
         if let Some(key) = spelled.or_else(|| locate(file, offset)) {
-            groups.entry(target).or_default().insert(key);
+            groups.add(target, key);
             origin.entry(key).or_insert((file, offset));
         }
     };
@@ -441,10 +474,9 @@ fn resolution_change(
     for (target, (file, start, _)) in &before.declaration_names {
         add(target, *file, *start, false);
     }
-    let preexisting = origin.keys().copied().collect::<BTreeSet<_>>();
     // The same in the edited program, keyed both ways.
-    let mut after_targets: BTreeMap<(u32, u32), BTreeSet<&ResolvedUseTarget>> = BTreeMap::new();
-    let mut after_groups: BTreeMap<&ResolvedUseTarget, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    let mut after_targets: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut after_groups = Groups::default();
     let positions = after
         .sites
         .iter()
@@ -457,18 +489,15 @@ fn resolution_change(
                 .map(|(target, (file, start, _))| (target, *file, *start)),
         );
     for (target, file, start) in positions {
-        if !preexisting.contains(&(file, start)) {
+        if !origin.contains_key(&(file, start)) {
             continue;
         }
-        after_targets
-            .entry((file, start))
-            .or_default()
-            .insert(target);
-        after_groups
-            .entry(target)
-            .or_default()
-            .insert((file, start));
+        let number = after_groups.add(target, (file, start));
+        after_targets.entry((file, start)).or_default().push(number);
     }
+    let mut groups = groups.sorted();
+    groups.sort_by_key(|(target, _)| *target);
+    let after_groups = after_groups.sorted();
     let describe = |key: &(u32, u32), why: &str| {
         let (file, offset) = origin.get(key)?;
         let info = before.file(*file)?;
@@ -500,27 +529,19 @@ fn resolution_change(
             .iter()
             .any(|&(body_file, start, end)| body_file == file && start <= offset && offset < end)
     };
-    for keys in groups.values_mut() {
+    for (_, keys) in &mut groups {
         keys.retain(|key| after_targets.contains_key(key) || in_analysed(*key));
     }
-    for keys in groups.values().filter(|keys| !keys.is_empty()) {
-        let mut candidates: Option<BTreeSet<&ResolvedUseTarget>> = None;
-        for key in keys {
-            let Some(targets) = after_targets.get(key) else {
-                return describe(key, "no longer resolves");
-            };
-            candidates = Some(match candidates {
-                None => targets.clone(),
-                Some(previous) => previous.intersection(targets).copied().collect(),
-            });
+    for (_, keys) in groups.iter().filter(|(_, keys)| !keys.is_empty()) {
+        if let Some(lost) = keys.iter().find(|key| !after_targets.contains_key(key)) {
+            return describe(lost, "no longer resolves");
         }
-        let same = candidates
-            .unwrap_or_default()
-            .into_iter()
-            .any(|target| after_groups.get(target) == Some(keys));
+        // One target there has these positions and no other.
+        let same = after_targets[&keys[0]]
+            .iter()
+            .any(|number| after_groups[*number].1 == *keys);
         if !same {
-            let key = keys.iter().next().expect("a group has a position");
-            return describe(key, "now refers to a different declaration");
+            return describe(&keys[0], "now refers to a different declaration");
         }
     }
     None
@@ -554,8 +575,8 @@ fn check_in_overlay(
         .filter(|info| !info.is_std)
         .map(|info| std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone()))
         .collect::<Vec<_>>();
-    let root = std::fs::canonicalize(program.host.root_path())
-        .unwrap_or_else(|_| program.host.root_path().to_path_buf());
+    let root = std::fs::canonicalize(program.root_path())
+        .unwrap_or_else(|_| program.root_path().to_path_buf());
     let mut all = user_files.clone();
     all.push(root.clone());
     let base = common_base(&all)
@@ -570,7 +591,8 @@ fn check_in_overlay(
         })
         .collect::<BTreeMap<_, _>>();
     // The overlay holds the edited program; `_overlay` keeps it alive.
-    let (_overlay, overlay_dir, check) = if IN_PLACE.load(Ordering::SeqCst) {
+    let mut mirrored = false;
+    let (_overlay, overlay_dir, check) = if in_place() {
         // A script's private copy: edit it where it is and re-analyse the
         // retained program, which reuses everything the edit leaves alone.
         for (physical, _, text) in edited {
@@ -584,20 +606,18 @@ fn check_in_overlay(
                     .push(physical.clone());
             }
         }
-        let check = match crate::semantic::reanalyse(program) {
-            Ok(after) => Ok(after),
-            Err(refusal) => {
-                let errors = edited
-                    .iter()
-                    .zip(changes)
-                    .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
-                    .collect::<Vec<_>>();
-                if !errors.is_empty() {
-                    return Ok((errors, Value::Null, Vec::new()));
-                }
-                Err(refusal)
-            }
-        };
+        let check = program.reanalyse();
+        (None, base.clone(), check)
+    } else if let Some(check) = program.with_edits(
+        &edited
+            .iter()
+            .zip(changes)
+            .map(|((physical, _, text), (_, path, ..))| {
+                (physical.clone(), path.clone(), text.clone())
+            })
+            .collect::<Vec<_>>(),
+    ) {
+        mirrored = true;
         (None, base.clone(), check)
     } else {
         let overlay = tempfile::tempdir().map_err(|error| Refusal::new("io", error.to_string()))?;
@@ -638,25 +658,22 @@ fn check_in_overlay(
         let overlay_root = overlay
             .path()
             .join(root.strip_prefix(&base).unwrap_or(&root));
-        // A program the edit leaves unparseable is the edit's fault: report
-        // the syntax errors of the edited files, with their locations.
-        let check = match open_host(&overlay_root.to_string_lossy()) {
-            Ok(mut host) => analyse(&mut host).map(Arc::new),
-            Err(refusal) => {
-                let errors = edited
-                    .iter()
-                    .zip(changes)
-                    .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
-                    .collect::<Vec<_>>();
-                if !errors.is_empty() {
-                    return Ok((errors, Value::Null, Vec::new()));
-                }
-                Err(refusal)
-            }
-        };
+        let check = analyse_once(&overlay_root.to_string_lossy()).map(Arc::new);
         let overlay_dir = overlay.path().to_path_buf();
         (Some(overlay), overlay_dir, check)
     };
+    // A program the edit leaves unparseable is the edit's fault: report the
+    // syntax errors of the edited files, with their locations.
+    if check.is_err() {
+        let errors = edited
+            .iter()
+            .zip(changes)
+            .flat_map(|((_, _, text), (_, path, _, _))| syntax_errors(path, text))
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Ok((errors, Value::Null, Vec::new()));
+        }
+    }
     let unreached = match &check {
         Ok(after) => touched
             .iter()
@@ -704,10 +721,14 @@ fn check_in_overlay(
                 .flat_map(|(_, errors)| errors)
                 .filter(|error| seen.insert(error.as_str()))
                 .map(|error| {
-                    // The overlay names a file relative to its root's
-                    // directory, or by its absolute overlay path.
+                    // A mirror's analysis spells a file as the program's
+                    // results do. An overlay's names it relative to its
+                    // root's directory, or by its absolute overlay path.
                     let (path, tail) = error.split_once(':').unwrap_or((error, ""));
+                    let mut spelled = spelling.iter().filter(|_| mirrored);
+                    let known = spelled.find(|(_, spelled)| *spelled == path);
                     let real = match path.strip_prefix(overlay_prefix.as_str()) {
+                        _ if known.is_some() => known.expect("checked").0.clone(),
                         Some(rest) => base.join(rest.trim_start_matches('/')),
                         None if Path::new(path).is_relative() => root_dir.join(path),
                         None => return error.clone(),
@@ -892,7 +913,7 @@ fn probe_resolutions(
         .collect::<BTreeMap<_, _>>();
     // Each probed file's counterpart and how far its edits move what follows
     // them, and the edited program's sites, looked up once.
-    let mut probed_files = std::collections::HashMap::new();
+    let mut probed_files = HashMap::new();
     for probe in probes {
         probed_files.entry(probe.file).or_insert_with(|| {
             let info = before.file(probe.file)?;
@@ -1327,7 +1348,7 @@ pub(crate) fn check_and_apply(
     changes: Vec<FileChange>,
     options: ApplyOptions,
 ) -> Result<Vec<(&'static str, Value)>, Refusal> {
-    let in_place = IN_PLACE.load(Ordering::SeqCst);
+    let in_place = in_place();
     let ApplyOptions {
         commit,
         full_diff,
@@ -1349,7 +1370,7 @@ pub(crate) fn check_and_apply(
         .filter(|info| info.editable)
         .filter_map(|info| std::fs::canonicalize(&info.physical).ok())
         .collect::<BTreeSet<_>>();
-    let project = std::fs::canonicalize(program.host.root_path())
+    let project = std::fs::canonicalize(program.root_path())
         .ok()
         .and_then(|root| Some(root.parent()?.to_path_buf()));
     for (physical, path, original, _) in &changes {
@@ -1565,8 +1586,8 @@ pub(crate) fn check_and_apply(
         // In place, the check already wrote the edits to the script's private
         // copy.
         if !in_place {
-            let root = std::fs::canonicalize(program.host.root_path())
-                .unwrap_or_else(|_| program.host.root_path().to_path_buf());
+            let root = std::fs::canonicalize(program.root_path())
+                .unwrap_or_else(|_| program.root_path().to_path_buf());
             // The check's verdict rests on every file of the program, not
             // only on those it edits.
             let sources = analysis

@@ -645,6 +645,23 @@ closure the driver would compile. The server keeps one `FilesystemCompilerHost` 
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
 
+Three things keep the calls short:
+
+- **Arguments first.** What is wrong with the arguments alone, such as a
+  snippet that does not parse, is refused before the program is read. A
+  script checks all its steps so before it runs the first.
+- **`outline` only parses.** It needs no analysis, unless `references` or
+  `includeStd` is given, so it also lists a program that does not compile.
+- **An edit is checked in the retained analysis.** The server analyses a
+  private copy of the program, its mirror, which is removed when the server
+  ends. The check writes the edited files there and analyses again, so what
+  the edit leaves alone is reused, and a commit's next call finds the edited
+  program analysed. A program that reaches a file through a symbolic link or
+  has a standard library of its own cannot be laid out elsewhere. It is
+  analysed where it is and each edit is checked in a fresh copy, which takes
+  about as long as the first analysis; so is every program when no temporary
+  directory can be made.
+
 Every fact comes from the compiler:
 
 - Which declaration a use resolves to comes from
@@ -690,8 +707,8 @@ direct alias is recognised: a variant reached through a re-exported alias
 rename that would rewrite it is refused.
 
 Edits are checked before anything is written. A dry run (the default) applies
-them to a private copy of the program's own files, analyses the executable and
-test roots there, and reports only the diagnostics the change introduces, with
+them to the private copy of the program's own files, analyses the executable
+and test roots there, and reports only the diagnostics the change introduces, with
 a bounded summary: edit and file counts, the changed lines of the first five
 files (`moreFiles` gives the count of the rest and names up to fifty of
 them; files with a new diagnostic are listed first; at most fifty lines per

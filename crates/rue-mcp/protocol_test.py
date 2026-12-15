@@ -1182,8 +1182,10 @@ def write_lifecycle_tests(directory):
     capture = write_program(directory, "lifecycle-capture", {"main.rue": CAPTURE_SOURCE}) / "main.rue"
     original = root.read_text(encoding="utf-8")
 
-    def no_overlay_left():
-        assert list(temporary.iterdir()) == [], list(temporary.iterdir())
+    def no_overlay_left(programs=1):
+        # One copy of each program is kept, for as long as the server runs.
+        left = [path.name.startswith("rue-mcp-program-") for path in temporary.iterdir()]
+        assert left == [True] * programs, list(temporary.iterdir())
 
     arguments = {"root": str(root), "name": "least", "newName": "smallest"}
     result = program_call(process, "reuse-dry-run", "rename", arguments)
@@ -1200,12 +1202,12 @@ def write_lifecycle_tests(directory):
         "root": str(capture), "path": str(capture), "line": 5, "column": 9, "newName": "j",
     })
     assert result["refused"] == "capture", result
-    no_overlay_left()
+    no_overlay_left(2)
     result = program_call(process, "cleanup-diagnostics", "rewrite", {
         "root": str(root), "rules": [{"pattern": "least(1, 2)", "template": "least(1)"}], "commit": True,
     })
     assert result["refused"] == "new-diagnostics", result
-    no_overlay_left()
+    no_overlay_left(2)
 
     # Cancelled while its check runs: the commit writes nothing and the
     # request gets no response.
@@ -1216,8 +1218,9 @@ def write_lifecycle_tests(directory):
     result = program_call(process, "after-cancel-call", "references", {"root": str(root), "name": "least"})
     assert result["count"] == 1, result
     assert root.read_text(encoding="utf-8") == original
-    no_overlay_left()
+    no_overlay_left(2)
     close(process)
+    assert list(temporary.iterdir()) == []
 
 
 def alias_name_tests(process, directory):
@@ -6226,6 +6229,131 @@ def argument_order_tests():
         assert output["steps"][0]["refusal"]["refused"] == "bad-rewrite", output
 
 
+def retained_program_tests():
+    """One analysis follows the program, whatever changes it, and what it
+    reads and writes on the way is never seen."""
+    files = {
+        "main.rue": 'const b = @import("sub/b.rue");\nconst again = b;\nconst k: i32 = b.K;\nfn unused() -> i32 { 1 }\nfn main() -> i32 { b.f() + k }\n',
+        "sub/b.rue": "pub const K: i32 = 2;\npub fn f() -> i32 { g() }\nfn g() -> i32 { 1 }\npub struct T { n: i32 }\n",
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        top = pathlib.Path(directory).resolve()
+        base, temporary = top / "w", top / "tmp"
+        temporary.mkdir()
+
+        def write(changes=files):
+            for name, text in changes.items():
+                (base / name).parent.mkdir(parents=True, exist_ok=True)
+                (base / name).write_text(text)
+
+        def start(**environment):
+            return server({"TMPDIR": str(temporary), **environment}, cwd=base)
+
+        def ask(tool, **arguments):
+            result, _ = handle_call(process, tool, {"root": "main.rue", **arguments})
+            assert "rue-mcp-program" not in json.dumps(result) and str(temporary) not in json.dumps(result), result
+            return result
+
+        def calls(name="main"):
+            shown = ask("show", handles=[name])
+            assert "declarations" in shown, shown
+            return shown["declarations"][0].get("calls")
+
+        def reused(result):
+            return result["time"]["reusedAnalysis"]
+
+        write()
+        process = start()
+        # The outline needs no analysis, so a program that has none has one.
+        rows = lambda result: {row[0]: row[1] for module in result["modules"].values() for row in module}
+        kinds = {"b": "mod", "again": "mod", "k": "const", "unused": "fn", "main": "fn", "K": "const", "f": "fn", "g": "fn", "T": "struct", "T.n": "field"}
+        assert rows(ask("outline")) == kinds
+        assert ask("outline")["time"]["analysisMs"] == 0
+        write({"main.rue": files["main.rue"] + "fn wrong() -> i32 { true }\n"})
+        assert rows(ask("outline")) == {**kinds, "wrong": "fn"}
+        write()
+
+        # An edit's check is the analysis of what it commits.
+        assert calls() == ["f"]
+        dry = ask("edit", ops=[{"op": "replace-body", "handle": "main", "body": "{ b.f() + unused() }"}])
+        assert dry["newDiagnostics"] == [] and calls() == ["f"], dry
+        done = ask("edit", ops=[{"op": "replace-body", "handle": "main", "body": "{ b.f() + unused() }"}], commit=True)
+        assert done["committed"] is True and done["reusedCheck"] is True, done
+        shown = ask("show", handles=["main"])
+        assert reused(shown) and shown["declarations"][0]["calls"] == ["f", "unused"], shown
+        # What is wrong is said of the program's own files.
+        bad = ask("edit", ops=[{"op": "insert", "module": "sub/b.rue", "source": "pub fn h() -> i32 { nothing }"}, {"op": "replace-body", "handle": "main", "body": "{ b.h() }"}])
+        assert [line.split(":")[0] for line in bad["newDiagnostics"]] == ["sub/b.rue"], bad
+        assert calls() == ["f", "unused"] and reused(ask("show", handles=["main"]))
+
+        # Every change on disk is followed: a text, a file more, one less.
+        write()
+        assert calls() == ["f"]
+        write({"main.rue": files["main.rue"].replace("b.f() + k", "c.z()") + 'const c = @import("c.rue");\n', "c.rue": "pub fn z() -> i32 { 3 }\n"})
+        assert calls() == ["z"] and "z" in rows(ask("outline"))
+        (base / "c.rue").unlink()
+        for tool, arguments in [("outline", {}), ("show", {"handles": ["main"]})]:
+            assert refused_as(ask(tool, **arguments), "imports-unresolved") is not None
+        write()
+        assert calls() == ["f"] and "z" not in rows(ask("outline"))
+        # What stops an edit's check is said of the program's own files.
+        for source in ['const q = @import("nowhere.rue");', 'const q = @import("main.rue/x.rue");']:
+            stopped = ask("edit", ops=[{"op": "insert", "module": "main.rue", "source": source}])
+            assert len(stopped["newDiagnostics"]) == 1, stopped
+        # A file moved behind a link is the same text, and no longer ours.
+        for name in ["sub/b.rue", "extra.rue"]:
+            write({"extra.rue": "pub fn e() -> i32 { 1 }\n", "main.rue": files["main.rue"].replace("+ k", "+ extra.e()") + 'const extra = @import("extra.rue");\n'})
+            assert calls() == ["e", "f"]
+            (base / name).rename(top / "real.rue")
+            (base / name).symlink_to(top / "real.rue")
+            assert calls() == (["e"] if name == "sub/b.rue" else ["f"]), name
+            detail = ask("rename", name="f" if name == "sub/b.rue" else "e", newName="renamed", commit=True)
+            assert "refused" in detail and "renamed" not in (top / "real.rue").read_text(), detail
+            # The second file follows the first behind a link.
+            if name == "sub/b.rue":
+                (base / "extra.rue").rename(top / "other.rue")
+                (base / "extra.rue").symlink_to(top / "other.rue")
+                assert calls() is None or calls() == [], calls()
+                (base / "extra.rue").unlink()
+            (base / name).unlink()
+            write()
+        # A standard library of the project's own is the one it imports.
+        write({"main.rue": files["main.rue"].replace("+ k", "+ own()") + 'const std = @import("std");\nfn own() -> i32 { std.mine() }\n'})
+        assert "calls" not in ask("show", handles=["own"])["declarations"][0]
+        write({"std/_std.rue": "pub fn mine() -> i32 { 1 }\n"})
+        own = ask("edit", ops=[{"op": "replace-body", "handle": "own", "body": "{ std.mine() + 1 }"}])
+        assert own.get("checked") == "full" and own["newDiagnostics"] == [], own
+        shutil.rmtree(base / "std")
+        write({
+            "std/_std.rue": 'pub const extra = @import("extra.rue");\n', "std/extra.rue": "pub fn mine() -> i32 { 1 }\n",
+            "main.rue": files["main.rue"].replace("+ k", "+ own()") + 'const std = @import("std");\nfn own() -> i32 { std.extra.mine() }\n',
+        })
+        own = ask("edit", ops=[{"op": "replace-body", "handle": "own", "body": "{ std.extra.mine() + 1 }"}])
+        assert own.get("checked") == "full" and own["newDiagnostics"] == [], own
+        shutil.rmtree(base / "std")
+        write()
+        assert calls() == ["f"]
+        # Every copy goes with the server, however that ends.
+        assert list(temporary.iterdir()) != []
+        close(process)
+        assert list(temporary.iterdir()) == []
+        process = start()
+        assert calls() == ["f"] and len(list(temporary.iterdir())) == 1
+        process.send_signal(signal.SIGTERM)
+        process.wait(timeout=10)
+        assert list(temporary.iterdir()) == []
+        process.stderr.read()
+        status, output, error = cli(["call", "show", "--json", json.dumps({"root": "main.rue", "handles": ["main"]})], cwd=base, extra_env={"TMPDIR": str(temporary)})
+        assert status == 0 and list(temporary.iterdir()) == [], (output, error)
+
+        # Reading needs no directory to put a copy in.
+        process = start(TMPDIR=str(temporary / "missing"))
+        assert calls() == ["f"] and reused(ask("show", handles=["main"]))
+        write({"main.rue": files["main.rue"].replace("b.f() + k", "unused()")})
+        assert calls() == ["unused"]
+        close(process)
+
+
 def visibility_tests():
     """set-visibility: pub and private, which is per directory."""
     process = server()
@@ -6737,6 +6865,7 @@ def main():
     layout_tests()
     variant_tests()
     argument_order_tests()
+    retained_program_tests()
     visibility_tests()
     move_tests()
     signature_tests()

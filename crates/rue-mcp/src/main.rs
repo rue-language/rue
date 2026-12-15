@@ -122,6 +122,7 @@ fn install_panic_hook(output: Output, requests: Requests) {
             }
         }
         default(info);
+        semantic::end();
     }));
 }
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
@@ -137,6 +138,7 @@ fn main() {
     // mode this is the MCP server.
     if let Some(status) = cli::run(env::args_os().collect()) {
         let _ = io::stdout().flush();
+        semantic::end();
         std::process::exit(status);
     }
     commit::handle_signals();
@@ -269,6 +271,7 @@ fn main() {
     for worker in workers {
         let _ = worker.join();
     }
+    semantic::end();
 }
 
 fn read_message(reader: &mut impl BufRead) -> io::Result<IncomingMessage> {

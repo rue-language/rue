@@ -365,7 +365,7 @@ fn run(
         .unwrap_or(TIMEOUT_SECONDS);
     // The steps and the script's private copy: for this user only, and gone
     // when this returns or a signal ends the server.
-    let directory = private_directory().map_err(failed)?;
+    let directory = private_directory("rue-script-").map_err(failed)?;
     let (script, errors) = (
         directory.path().join("steps.jsonl"),
         directory.path().join("stderr"),
@@ -489,9 +489,9 @@ enum Run {
 }
 
 /// A temporary directory that only this user can open.
-fn private_directory() -> std::io::Result<tempfile::TempDir> {
+pub(crate) fn private_directory(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix("rue-script-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
