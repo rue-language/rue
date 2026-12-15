@@ -151,6 +151,10 @@ The tools are:
     themselves.
     The last entry that matches wins; one that matches nothing is refused as
     `no-such-site`.
+  - **A value that names what you have still to add**, such as a parameter or
+    a constant, is refused as `needs-decision`. `detail.script` is then the
+    call to make instead: the arguments of a `script` that declares it and
+    then adds the field, with `<type>` and `<value>` for you to fill in.
   - **`copies: "carry"`** copies the new field too in a literal that copies
     another value field by field (`S { a: s.a, c: s.c }`). By default such a
     literal gets the default and is listed under `review`.

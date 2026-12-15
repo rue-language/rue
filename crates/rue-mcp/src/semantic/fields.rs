@@ -1524,6 +1524,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let mut patterns = 0usize;
         let mut values = BTreeSet::new();
         let mut evaluated = BTreeMap::new();
+        let mut given = Vec::new();
         let owned = Owned::of(&structure.items, &structure.info.logical, written_type);
         let linear = owned.linear(&structure.items);
         for place in &places {
@@ -1570,6 +1571,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
             let (value, source) = match (chosen, &copied) {
                 (Some(value), _) => {
+                    given.push((place, value.text.as_str()));
                     let module = &place.info.logical;
                     let plain = value
                         .node()
@@ -1765,6 +1767,16 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             )
             .with(json!({"newDiagnostics": diagnostics})));
         }
+        let undeclared = undeclared(analysis, &diagnostics);
+        if let Some((missing, _)) = undeclared.first() {
+            let add = declare_first(&undeclared, &given, structure.info);
+            let example = add.map(|ops| in_one_script("add-field", arguments, ops));
+            return Err(Refusal::new(
+                "needs-decision",
+                format!("nothing is named `{missing}` where its value is put; nothing was written. If you have still to add it, do that and add the field in one `script`, whose steps see what the ones before them wrote: detail.script is that call, for you to fill in. If it has another name there, pass that"),
+            )
+            .with(json!({"script": example, "newDiagnostics": diagnostics})));
+        }
         if has(&["E0201", "E0202", "E0706", "E0707"]) {
             return Err(Refusal::new(
                 "needs-decision",
@@ -1794,6 +1806,101 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         result["time"] = timing.value(analysis);
         Ok(result)
     })
+}
+
+/// The names that `diagnostics` call undefined and that no declaration of
+/// the program has, and whether each is called.
+fn undeclared(analysis: &Analysis, diagnostics: &[String]) -> Vec<(String, bool)> {
+    let mut names = Vec::new();
+    for diagnostic in diagnostics {
+        for (message, called) in [
+            ("E0201: undefined variable '", false),
+            ("E0202: undefined function '", true),
+        ] {
+            let name = diagnostic
+                .split_once(message)
+                .and_then(|(_, rest)| rest.split_once('\''))
+                .map(|(name, _)| name.to_owned());
+            names.extend(name.map(|name| (name, called)));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    names.retain(|(name, _)| seen.insert(name.clone()));
+    let declared = |name: &str| {
+        let mut declarations = analysis.resolved.declarations.iter();
+        declarations.any(|declaration| &*declaration.id.name == name)
+    };
+    // One that is declared elsewhere has to be reached, not added.
+    if names.iter().any(|(name, _)| declared(name)) {
+        return Vec::new();
+    }
+    names
+}
+
+/// The `edit` operations that declare `names` for the caller to complete: a
+/// variable in front of the statement that the value naming it is put in, and
+/// the rest in `home`. None when there is no text to put a variable by.
+fn declare_first(
+    names: &[(String, bool)],
+    given: &[(&Place<'_>, &str)],
+    home: &FileInfo,
+) -> Option<Vec<Value>> {
+    let mut ops = Vec::new();
+    for (name, called) in names {
+        let uses = |text: &str| {
+            let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+            words.any(|word| word == name)
+        };
+        let mut at = given.iter().filter(|(_, value)| uses(value)).peekable();
+        if *called || at.peek().is_none() {
+            let source = if *called {
+                format!("fn {name}(<parameters>) -> <type> {{ <body> }}")
+            } else {
+                format!("const {name}: <type> = <value>;")
+            };
+            let module = at.peek().map_or(home, |(place, _)| place.info);
+            ops.push(json!({"op": "insert", "module": module.path, "source": source}));
+        }
+        for (place, _) in at.filter(|_| !*called) {
+            let item = enclosing_items(place.node).pop()?;
+            let function = std::iter::successors(Some(place.node), |node| node.parent())
+                .find(|node| matches!(node.kind(), SyntaxKind::Function | SyntaxKind::Method))?;
+            let statement = std::iter::successors(Some(place.node), |node| node.parent())
+                .find(|node| {
+                    let block = node.parent();
+                    block.is_some_and(|block| block.kind() == SyntaxKind::Block)
+                })?
+                .text_range();
+            let text = |range: std::ops::Range<u32>| {
+                &place.info.text()[range.start as usize..range.end as usize]
+            };
+            let whole = text(statement);
+            let line = whole.lines().next()?.trim_end();
+            let once = text(function.text_range()).matches(line).count() == 1;
+            ops.push(json!({
+                "op": "patch",
+                "handle": format!("{}::{item}", place.info.path),
+                "before": if once { line } else { whole },
+                "new": format!("let {name} = <value>;"),
+            }));
+        }
+    }
+    Some(ops)
+}
+
+/// The arguments of a `script` that makes the edits `ops` and then the call
+/// of `tool` with `arguments`.
+fn in_one_script(tool: &str, arguments: &Map<String, Value>, ops: Vec<Value>) -> Value {
+    let mut step = arguments.clone();
+    step.insert("tool".to_owned(), json!(tool));
+    let mut script = Map::new();
+    for key in ["root", "commit"] {
+        script.extend(step.remove(key).map(|value| (key.to_owned(), value)));
+    }
+    // What the first step adds may not be reached before the second.
+    let edit = json!({"tool": "edit", "ops": ops, "allowUnreached": true});
+    script.insert("steps".to_owned(), json!([edit, step]));
+    Value::Object(script)
 }
 
 pub(super) fn file_changes(

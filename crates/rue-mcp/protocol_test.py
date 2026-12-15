@@ -6354,6 +6354,58 @@ def retained_program_tests():
         close(process)
 
 
+def add_field_first_tests():
+    """add-field, with a value that names what is still to be added: the
+    refusal is the script that adds both."""
+    process = server()
+    files = {
+        "main.rue": 'const m = @import("m.rue");\nfn main() -> i32 {\n    let n = 1;\n    let p = m.P { a: n };\n    p.a + m.other().a\n}\n',
+        "m.rue": "pub struct P { a: i32 }\npub fn other() -> P { P { a: 2 } }\n",
+    }
+    field = {"type": "P", "field": "b", "fieldType": "i32"}
+    cases = [
+        ({"default": "0", "sites": [{"in": "main", "value": "depth + 1"}]}, "depth",
+         [{"op": "patch", "handle": "main.rue::main", "before": "let p = m.P { a: n };", "new": "let depth = <value>;"}]),
+        ({"default": "0", "sites": [{"in": "main", "value": "depth(n)"}]}, "depth",
+         [{"op": "insert", "module": "main.rue", "source": "fn depth(<parameters>) -> <type> { <body> }"}]),
+        ({"default": "DEPTH"}, "DEPTH", [{"op": "insert", "module": "m.rue", "source": "const DEPTH: <type> = <value>;"}]),
+    ]
+    fill = {"<parameters>": "n: i32", "<type>": "i32", "<body>": "n", "<value>": "3"}
+    for arguments, name, ops in cases:
+        arguments = {**field, **arguments}
+        if name == "DEPTH":
+            arguments["sites"] = [{"in": "main", "value": "0"}]
+        result, _ = run_on_tree(process, "add-field", files, arguments)
+        detail = refused_as(result, "needs-decision")
+        assert f"`{name}`" in result["message"] and "`script`" in result["message"], result
+        script = detail["script"]
+        for op in script["steps"][0]["ops"]:
+            for key in ("handle", "module"):
+                if key in op:
+                    op[key] = op[key].split("/")[-1]
+        assert script["steps"][0] == {"tool": "edit", "ops": ops, "allowUnreached": True}, script
+        assert script["commit"] is True and script["steps"][1] == {"tool": "add-field", **arguments}, script
+        # Filled in, it is a script that runs.
+        text = json.dumps(script)
+        for hole, value in fill.items():
+            text = text.replace(hole, value)
+        with tempfile.TemporaryDirectory() as directory:
+            for file, source in files.items():
+                (pathlib.Path(directory) / file).write_text(source)
+            call = json.loads(text)
+            for op in call["steps"][0]["ops"]:
+                for key in ("handle", "module"):
+                    if key in op:
+                        op[key] = f"{directory}/{op[key]}" if key == "module" else op[key]
+            result, _ = handle_call(process, "script", {**call, "root": f"{directory}/main.rue"})
+            assert result["committed"] is True, result
+            assert name in (pathlib.Path(directory) / ("m.rue" if name == "DEPTH" else "main.rue")).read_text()
+    # A name that is there and not in reach is not one to add.
+    result, _ = run_on_tree(process, "add-field", {**files, "m.rue": files["m.rue"] + "const depth: i32 = 1;\nfn u() -> i32 { depth }\n"}, {**field, "default": "0", "sites": [{"in": "main", "value": "depth"}]})
+    assert "script" not in refused_as(result, "needs-decision"), result
+    close(process)
+
+
 def visibility_tests():
     """set-visibility: pub and private, which is per directory."""
     process = server()
@@ -6866,6 +6918,7 @@ def main():
     variant_tests()
     argument_order_tests()
     retained_program_tests()
+    add_field_first_tests()
     visibility_tests()
     move_tests()
     signature_tests()
