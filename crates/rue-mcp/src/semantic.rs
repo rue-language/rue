@@ -1467,13 +1467,8 @@ pub(crate) fn select_by_name(
     select_name(name, analysis, true)
 }
 
-/// `suggest` probes the other spelling once; the probe itself must not
-/// suggest, or `a.b` and `a::b` would retry each other forever.
-fn select_name(
-    name: &str,
-    analysis: &Analysis,
-    suggest: bool,
-) -> Result<ResolvedUseTarget, Refusal> {
+/// What `name` may mean, the program's own declarations before others.
+pub(crate) fn named_candidates(name: &str, analysis: &Analysis) -> Vec<ResolvedUseTarget> {
     let (module, rest) = match name.rsplit_once(".rue::") {
         Some((module, rest)) => (Some(format!("{module}.rue")), rest),
         None => (None, name),
@@ -1557,19 +1552,30 @@ fn select_name(
         .filter(|target| !target_is_foreign(target, analysis))
         .cloned()
         .collect::<Vec<_>>();
-    let candidates = if user.is_empty() { candidates } else { user };
+    if user.is_empty() { candidates } else { user }
+}
+
+/// `suggest` probes the other spelling once; the probe itself must not
+/// suggest, or `a.b` and `a::b` would retry each other forever.
+fn select_name(
+    name: &str,
+    analysis: &Analysis,
+    suggest: bool,
+) -> Result<ResolvedUseTarget, Refusal> {
+    let candidates = named_candidates(name, analysis);
     match candidates.len() {
         0 => {
             // `Type::field` and `Type.method` are near misses: name the
             // spelling that does resolve.
-            let other = match (owner, colons) {
-                (Some(_), true) => name
+            let member = name.rsplit_once(".rue::").map_or(name, |(_, rest)| rest);
+            let other = match (member.contains("::"), member.contains('.')) {
+                (true, _) => name
                     .rsplit_once("::")
                     .map(|(head, tail)| format!("{head}.{tail}")),
-                (Some(_), false) => name
+                (false, true) => name
                     .rsplit_once('.')
                     .map(|(head, tail)| format!("{head}::{tail}")),
-                (None, _) => None,
+                (false, false) => None,
             };
             let mut refusal = Refusal::new("not-found", format!("no declaration named `{name}`"));
             if suggest

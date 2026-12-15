@@ -103,6 +103,22 @@ impl<'a> Items<'a> {
             })
     }
 
+    /// The declaration `name` selects. An alias (`const Shape = geo.Shape;`)
+    /// is another name for its type of `kind`, not a second one to tell apart.
+    pub(super) fn select(&self, name: &str, kind: &str) -> Result<ResolvedUseTarget, Refusal> {
+        let candidates = named_candidates(name, self.analysis);
+        let mut types = candidates.iter().map(|target| match target {
+            ResolvedUseTarget::Definition(id) => self.nominal(self.declaration(id)?, kind),
+            _ => None,
+        });
+        match types.next().flatten() {
+            Some(first) if types.all(|other| other == Some(first)) => {
+                Ok(ResolvedUseTarget::Definition(first.clone()))
+            }
+            _ => select_by_name(name, self.analysis),
+        }
+    }
+
     pub(super) fn declaration(&self, id: &ResolvedDefinitionId) -> Option<&'a ResolvedDeclaration> {
         self.analysis
             .resolved
@@ -350,31 +366,27 @@ pub(super) fn is_analysed(analysis: &Analysis, info: &FileInfo, node: SyntaxNode
 impl<'a> Structure<'a> {
     fn find(analysis: &'a Analysis, name: &str) -> Result<Self, Refusal> {
         let items = Items::new(analysis);
-        let target = select_by_name(name, analysis)?;
+        let target = items.select(name, "struct")?;
         let ResolvedUseTarget::Definition(id) = &target else {
             return Err(Refusal::new(
                 "not-a-struct",
                 format!("`{name}` is a field or variant; name the struct"),
             ));
         };
-        let declaration = items.declaration(id);
-        // An alias (`const V = model.Vehicle;`) stands for its struct.
-        let id = match declaration.and_then(|declaration| items.structure(declaration)) {
-            Some(id) => id.clone(),
-            None => {
-                let why = match id.kind {
-                    "function" | "method" | "associated-function" => {
-                        "; a struct that a function returns has no declaration of its own: change the function with edit".to_owned()
-                    }
-                    "enum" => "; change an enum's variants with edit".to_owned(),
-                    _ => String::new(),
-                };
-                return Err(Refusal::new(
-                    "not-a-struct",
-                    format!("`{name}` is a {}, not a struct{why}", id.kind),
-                ));
-            }
-        };
+        if id.kind != "struct" {
+            let why = match id.kind {
+                "function" | "method" | "associated-function" => {
+                    "; a struct that a function returns has no declaration of its own: change the function with edit"
+                }
+                "enum" => "; add-variant and remove-variant change an enum",
+                _ => "",
+            };
+            return Err(Refusal::new(
+                "not-a-struct",
+                format!("`{name}` is a {}, not a struct{why}", id.kind),
+            ));
+        }
+        let id = id.clone();
         refuse_foreign_target(&ResolvedUseTarget::Definition(id.clone()), analysis)?;
         let declaration = items.declaration(&id);
         let gone = || Refusal::new("no-declaration-site", format!("`{name}` has no text"));
@@ -496,6 +508,18 @@ impl<'a> Structure<'a> {
             places.sort_by(|a, b| (&a.info.path, a.start()).cmp(&(&b.info.path, b.start())));
         }
         Ok(())
+    }
+
+    /// What a result says of the program's results where a field is `unread`.
+    fn unchanged(&self, unread: &str, dropped: bool, measured: usize) -> String {
+        if measured > 0 {
+            return format!("{unread}; {}", layout_note(measured));
+        }
+        format!(
+            "{unread}, so {}results stay the same except where whole `{}` values are compared",
+            if dropped { "other " } else { "" },
+            self.id.name
+        )
     }
 
     /// What the name written before `node`'s brace means.
@@ -847,36 +871,73 @@ impl<'a> Structure<'a> {
     }
 }
 
-/// `@size_of`, `@align_of` and `@offset_of` of a type, by its name: `what` is
-/// "struct" or "enum".
-pub(super) fn layout_uses(analysis: &Analysis, type_name: &str, what: &str) -> Vec<String> {
-    analysis
-        .files
-        .iter()
-        .filter(|info| !info.is_std)
-        .filter_map(|info| Some((info, info.tree()?)))
-        .flat_map(|(info, tree)| {
-            descendants(tree.root())
-                .into_iter()
-                .filter(|node| node.kind() == SyntaxKind::Intrinsic)
-                .map(move |node| (info, node))
-        })
-        .filter_map(|(info, node)| {
-            let tokens = node.tokens().map(|token| token.text()).collect::<Vec<_>>();
-            let name = ["size_of", "align_of", "offset_of"]
-                .into_iter()
-                .find(|name| {
-                    tokens
-                        .iter()
-                        .take(2)
-                        .any(|token| token.trim_start_matches('@') == *name)
-                })?;
-            tokens
-                .contains(&type_name)
-                .then(|| format!("{}: @{name} of the {what}", label(info, node)))
-        })
-        .collect()
+/// `@size_of`, `@align_of` and `@offset_of` of a type that is the type `id` or
+/// holds one, so that its layout is `id`'s too. A type parameter may be such a
+/// type.
+pub(super) fn layout_uses(items: &Items<'_>, id: &ResolvedDefinitionId) -> Vec<String> {
+    let mut rows = Vec::new();
+    for info in items.analysis.files.iter().filter(|info| !info.is_std) {
+        let Some(tree) = info.tree() else { continue };
+        let mut nodes = descendants(tree.root());
+        nodes.sort_by_key(|node| node.text_range().start);
+        for node in nodes {
+            let measures = node.kind() == SyntaxKind::Intrinsic
+                && node.tokens().take(2).any(|token| {
+                    let name = token.text().trim_start_matches('@');
+                    matches!(name, "size_of" | "align_of" | "offset_of")
+                });
+            let Some(written) = child_nodes(node).next().filter(|_| measures) else {
+                continue;
+            };
+            let at = node.text_range().start;
+            let hidden = written
+                .tokens()
+                .filter(is_ident)
+                .any(|token| shadowing_binding(tree, at, token.text()).is_some());
+            let owned = match code(written) {
+                // The type around a method.
+                "Self" => std::iter::successors(Some(node), |node| node.parent())
+                    .find(|node| matches!(node.kind(), SyntaxKind::Struct | SyntaxKind::Enum))
+                    .and_then(|around| direct_tokens(around).find(is_ident))
+                    .and_then(|name| items.get(&info.logical, name.text()))
+                    .map(|declaration| Owned::declaration(items, declaration)),
+                _ => (!hidden).then(|| Owned::of(items, &info.logical, written)),
+            };
+            let unsure = match &owned {
+                Some(owned) if owned.holds(id) => "",
+                Some(owned) if owned.is_known() => continue,
+                _ => " may measure it",
+            };
+            rows.push(format!(
+                "{}: `{}`{unsure}",
+                label(info, node),
+                first_line(code(node))
+            ));
+        }
+    }
+    rows
 }
+
+/// What a result says of the places that measure a type whose layout changes.
+pub(super) fn layout_note(measured: usize) -> String {
+    format!(
+        "the layout can change; {} it (see review), so results that depend on one can change",
+        match measured {
+            1 => "1 place measures".to_owned(),
+            _ => format!("{measured} places measure"),
+        }
+    )
+}
+
+/// The first line of `text`, or the start of a long one.
+pub(super) fn first_line(text: &str) -> String {
+    let line = text.split('\n').next().unwrap_or("").trim_end();
+    if line.chars().count() > 80 {
+        return line.chars().take(80).collect::<String>() + "..";
+    }
+    line.to_owned()
+}
+
 /// `1 site`, `2 sites`.
 pub(super) fn counted(count: usize, what: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
@@ -1617,7 +1678,9 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         if varies {
             review.extend(comparing);
         }
-        review.extend(layout_uses(analysis, &name, "struct"));
+        let measuring = layout_uses(&structure.items, &structure.id);
+        let measured = measuring.len();
+        review.extend(measuring);
 
         let mut behaviour = Vec::new();
         let destructor = owned.destructor(&structure.items);
@@ -1626,10 +1689,8 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 "BEHAVIOUR CHANGE (requested): {why}, so dropping a `{name}` now also drops its `{field}`, and a value moved into `{field}` is dropped with the `{name}` instead of where it was"
             ));
         }
-        behaviour.push(format!(
-            "no existing code reads `{field}`, so {}results stay the same except where whole `{name}` values are compared or measured",
-            if destructor.is_some() { "other " } else { "" }
-        ));
+        let unread = format!("no existing code reads `{field}`");
+        behaviour.push(structure.unchanged(&unread, destructor.is_some(), measured));
         if enumerators > 0 {
             behaviour.push(format!(
                 "{} reading all or nearly all of the fields one by one, like an equality or a printer, may need `{field}` (see review)",
@@ -1718,7 +1779,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             "field": format!("{name}.{field}"),
             "behaviour": behaviour,
             "behaviourChanged": destructor.is_some(),
-            "behaviourMayChange": varies && comparisons > 0,
+            "behaviourMayChange": (varies && comparisons > 0) || measured > 0,
             "sites": sites,
         });
         finish(&mut result, review, &left, &structure, outcome);
@@ -1976,11 +2037,11 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         let mut review = structure.comparisons(&exact_sites(analysis));
         let comparisons = review.len();
-        review.extend(layout_uses(analysis, &name, "struct"));
-        behaviour.push(format!(
-            "nothing reads `{field}`, so {}results stay the same except where whole `{name}` values are compared or measured",
-            if destructor.is_some() { "other " } else { "" }
-        ));
+        let measuring = layout_uses(&structure.items, &structure.id);
+        let measured = measuring.len();
+        review.extend(measuring);
+        let unread = format!("nothing reads `{field}`");
+        behaviour.push(structure.unchanged(&unread, destructor.is_some(), measured));
         if comparisons > 0 {
             behaviour.push(format!(
                 "{} of whole values no longer see `{field}` (see review): two `{name}` values that differ only in it become equal",
@@ -2002,7 +2063,7 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             "field": format!("{name}.{field}"),
             "behaviour": behaviour,
             "behaviourChanged": destructor.is_some(),
-            "behaviourMayChange": comparisons > 0,
+            "behaviourMayChange": comparisons > 0 || measured > 0,
             "sites": {"literals": counts.0, "patterns": counts.1, "review": review.len()},
         });
         if !unverified.is_empty() {

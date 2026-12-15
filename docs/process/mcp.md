@@ -34,8 +34,9 @@ For agents:
   knows Rust. It is served by the `primer` tool and as the resource
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
-- **Compact tool list.** `tools/list` is kept small, under 10.1 KB, because a
-  client re-sends it every turn. Each tool gets one line, and its listed schema
+- **Compact tool list.** `tools/list` is kept small: the `tools` array is
+  under 10.1 KB (the response around it adds about 200 bytes), because a client
+  re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
   (`offset`, `allowUnchecked`, `unverified`, `verbose`, `limit`, `full`, `sourceManifest`,
@@ -154,8 +155,14 @@ The tools are:
     another value field by field (`S { a: s.a, c: s.c }`). By default such a
     literal gets the default and is listed under `review`.
   - **`review`** also lists functions that read all or nearly all of the
-    fields one by one (an equality, a hash, a printer) and `@size_of` and its
-    kin: they compile, but may need the new field.
+    fields one by one (an equality, a hash, a printer): they compile, but may
+    need the new field.
+  - **Layout.** `review` lists each `@size_of`, `@align_of` and `@offset_of` of
+    the struct or of a type that holds one, such as another struct or an array,
+    and those of a type parameter, which may be one. A pointer or a slice to it
+    does not count. Where there are any, `behaviourMayChange` is true and
+    `behaviour` says how many places measure the layout. `remove-field`,
+    `add-variant` and `remove-variant` do the same.
   - A struct pattern, which must name every field, gets `field: _`, or
     `needs-decision` when the new field's type is linear. A field that is
     not Copy in a `@copy` struct is refused as `not-copy`. Fields have no
@@ -200,8 +207,10 @@ The tools are:
     its value uses and writes `_` for the rest.
   - **`review`** lists the matches whose `_` arm, or other arm for the rest,
     takes the new variant, since they compile unchanged and may be wrong.
-    `sites` gives one an arm of its own, before that one. Comparisons with a
-    variant of the enum (`e == E.A`) and `@size_of` are listed too.
+    `sites` gives one an arm of its own, before that one. An arm that takes
+    some of the new values is listed as well: `P.Two(E.A, x)` comes before a new
+    `P.Two(_, E.New)`. So are comparisons with a variant of the enum
+    (`e == E.A`) and the places that measure its layout, as for `add-field`.
   - An enum that a type function builds has no declaration the tool can change
     and is refused as `not-an-enum`.
 - `remove-variant {root, variant: "E.Name"}`: remove a variant and every arm
