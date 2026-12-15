@@ -595,12 +595,13 @@ impl<'a> Structure<'a> {
     }
 
     /// The other value a literal copies field by field (`id: entity.id,
-    /// kind: entity.kind, ..`), when at least half of its fields do.
+    /// kind: entity.kind, ..`), when at least half of its fields do, and
+    /// whether all do but for one at most.
     fn copied(
         &self,
         sites: &HashMap<(u32, u32), Vec<&Site>>,
         place: &Place<'a>,
-    ) -> Option<(&'a str, Vec<u32>)> {
+    ) -> Option<(&'a str, Vec<u32>, bool)> {
         let mut bases: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
         let mut count = 0;
         for init in child_nodes(place.node).filter(|child| child.kind() == SyntaxKind::FieldInit) {
@@ -638,7 +639,13 @@ impl<'a> Structure<'a> {
         bases
             .into_iter()
             .max_by_key(|(_, reads)| reads.len())
-            .filter(|(_, reads)| reads.len() >= 2 && reads.len() * 2 >= count)
+            .filter(|(_, reads)| {
+                reads.len() == count || reads.len() >= 2 && reads.len() * 2 >= count
+            })
+            .map(|(base, reads)| {
+                let nearly = reads.len() + 1 >= count || reads.len() * 3 >= count * 2;
+                (base, reads, nearly)
+            })
     }
 
     /// Functions that read every field of the struct, or all but one of four
@@ -1468,15 +1475,52 @@ pub(super) fn diagnostics_of(outcome: &Result<Vec<(&'static str, Value)>, Refusa
         .collect()
 }
 
+/// Which literals that copy another value copy the new field too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copying {
+    /// Those that copy two thirds of the fields, or all but one, if the type
+    /// can be copied out of any value.
+    Nearly,
+    /// Every one that copies at least half.
+    Any,
+    Never,
+}
+
+/// Whether the type that `written`, in `module`, writes is known to be copied,
+/// not moved: a plain one, a pointer, a `@copy` struct or an enum that holds
+/// only those. `depth` bounds an enum that holds itself.
+fn copies_freely(items: &Items<'_>, module: &str, written: SyntaxNode<'_>, depth: u32) -> bool {
+    let text = code(written);
+    if super::inline::PLAIN.contains(&text) || text.starts_with("ptr ") {
+        return true;
+    }
+    let path = text.split('.').map(str::trim).collect::<Vec<_>>();
+    let Some((found, [])) = items.path(module, &path) else {
+        return false;
+    };
+    items.node(found).is_some_and(|node| match found.id.kind {
+        "struct" => is_copy(node),
+        "enum" => {
+            depth > 0
+                && child_nodes(node)
+                    .filter(|child| child.kind() == SyntaxKind::Variant)
+                    .flat_map(child_nodes)
+                    .all(|held| copies_freely(items, &found.id.module, held, depth - 1))
+        }
+        _ => false,
+    })
+}
+
 pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let type_name = string_arg(arguments, "type")?;
     let field = string_arg(arguments, "field")?;
     let field_type = string_arg(arguments, "fieldType")?.trim();
     let policy = policy_argument(arguments)?;
-    let carry = match arguments.get("copies").and_then(Value::as_str) {
-        None | Some("default") => false,
-        Some("carry") => true,
+    let copying = match arguments.get("copies").and_then(Value::as_str) {
+        None => Copying::Nearly,
+        Some("default") => Copying::Never,
+        Some("carry") => Copying::Any,
         Some(other) => {
             return Err(Refusal::new(
                 "bad-arguments",
@@ -1537,6 +1581,8 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let mut given = Vec::new();
         let owned = Owned::of(&structure.items, &structure.info.logical, written_type);
         let linear = owned.linear(&structure.items);
+        let freely = copies_freely(&structure.items, &structure.info.logical, written_type, 8);
+        let mut carried = Vec::new();
         for place in &places {
             let pattern = place.node.kind() == SyntaxKind::StructPattern;
             let kind = if pattern {
@@ -1576,7 +1622,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 }
             }
             let copied = structure.copied(&exact, place);
-            if let Some((_, reads)) = &copied {
+            if let Some((_, reads, _)) = &copied {
                 copies.extend(reads.iter().map(|start| (place.info.file, *start)));
             }
             let (value, source) = match (chosen, &copied) {
@@ -1591,10 +1637,16 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     }
                     (Localised::verbatim(&value.text), Source::Selected)
                 }
-                (None, Some((base, _))) if carry => (
-                    Localised::verbatim(&format!("{base}.{field}")),
-                    Source::Carried,
-                ),
+                (None, Some((base, _, nearly)))
+                    if copying == Copying::Any
+                        || copying == Copying::Nearly && *nearly && freely =>
+                {
+                    carried.push(format!("{}: {base}.{field}", place.label()));
+                    (
+                        Localised::verbatim(&format!("{base}.{field}")),
+                        Source::Carried,
+                    )
+                }
                 _ => match localised.at(home, place.info, place.start()) {
                     Ok(value) => {
                         values.insert(localised.written.text.clone());
@@ -1610,7 +1662,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 values.insert(value.text.clone());
             }
             counts[source as usize] += 1;
-            if let Some((base, reads)) = &copied
+            if let Some((base, reads, _)) = &copied
                 && source != Source::Carried
             {
                 reset += 1;
@@ -1691,8 +1743,8 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let enumerating = structure.enumerators(&copies);
         let enumerators = enumerating.len();
         review.extend(enumerating);
-        let varies =
-            values.len() > 1 || !evaluated.is_empty() || counts[Source::Carried as usize] > 0;
+        // One that is carried over is some literal's value already.
+        let varies = values.len() > 1 || !evaluated.is_empty();
         let comparing = structure.comparisons(&exact);
         let comparisons = comparing.len();
         if varies {
@@ -1707,6 +1759,25 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         if let Some(why) = &destructor {
             behaviour.push(format!(
                 "BEHAVIOUR CHANGE (requested): {why}, so dropping a `{name}` now also drops its `{field}`, and a value moved into `{field}` is dropped with the `{name}` instead of where it was"
+            ));
+        }
+        if !carried.is_empty() {
+            let others = counts[Source::Default as usize];
+            behaviour.push(format!(
+                "`{field}` is carried over by {} that {} a `{name}` from another one, as their other fields are (sites.carriedAt); {} `{}`{}",
+                counted(carried.len(), "literal"),
+                if carried.len() == 1 { "builds" } else { "build" },
+                match others {
+                    0 => "none gets".to_owned(),
+                    1 => "the other 1 gets".to_owned(),
+                    _ => format!("the other {others} get"),
+                },
+                default.text,
+                if copying == Copying::Any {
+                    ""
+                } else {
+                    "; copies: \"default\" gives it to them as well"
+                },
             ));
         }
         let unread = format!("no existing code reads `{field}`");
@@ -1807,6 +1878,11 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             "patterns": patterns,
             "review": review.len(),
         });
+        if !carried.is_empty() {
+            sites["default"] = json!(counts[Source::Default as usize]);
+            carried.truncate(SHOWN_SITES);
+            sites["carriedAt"] = json!(carried);
+        }
         for (key, source) in [("selected", Source::Selected), ("carried", Source::Carried)] {
             if counts[source as usize] > 0 {
                 sites[key] = json!(counts[source as usize]);
@@ -2080,6 +2156,8 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         // Where the field is named as one of a literal's or pattern's own.
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut own = BTreeSet::new();
+        // What goes with it: `f: x.f`, which copies it to itself, reads it.
+        let mut gone = Vec::new();
         let mut decisions = Vec::new();
         let mut counts = (0usize, 0usize);
         for place in structure.literals.iter().chain(&structure.patterns) {
@@ -2144,6 +2222,7 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             } else {
                 counts.0 += 1;
             }
+            gone.push((place.info.file, element.text_range()));
             let list = list_of(place.info.text(), place.node, kind)
                 .ok_or_else(|| Refusal::new("no-tree", "a site has no braces"))?;
             edits
@@ -2170,6 +2249,11 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             .iter()
             .chain(&references.aliased)
             .filter(|site| matches!(site.role, "read" | "write"))
+            .filter(|site| {
+                !gone.iter().any(|(file, range)| {
+                    *file == site.file && range.start <= site.start && site.end <= range.end
+                })
+            })
             .map(|site| (site.file, site.start, site.end, site.role))
             .collect::<Vec<_>>();
         if !used.is_empty() {
