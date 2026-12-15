@@ -155,14 +155,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "change-return-type", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9210
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9700
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -2883,7 +2883,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def listed_schema_tests(process):
@@ -6282,6 +6282,7 @@ def argument_order_tests():
         "extract-function": [{"in": "f", "snippet": "a + b", "name": "g"}, {"in": "f", "from": "let a", "to": "b;", "name": "g", "types": {"a": "i32"}}, {"in": "test t", "lines": [1, 2], "name": "g"}],
         "extract-variable": [{"in": "f", "snippet": "a + b", "name": "c"}, {"in": "test t", "snippet": "a", "name": "c", "all": True, "line": 3, "type": "[i32; 2]"}],
         "inline-variable": [{"in": "T.f", "name": "c"}, {"in": "f", "name": "c", "line": 3}],
+        "change-return-type": [{"name": "f*", "type": "T", "wrap": "T { v: $value }"}, {"name": ["f"], "type": "T", "call": "$call.v", "sites": [{"in": "f", "value": "$call.w"}]}],
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
@@ -6314,6 +6315,7 @@ def argument_order_tests():
         ],
         "extract-variable": [{"in": "f*", "snippet": "a", "name": "c"}, {"in": "f", "snippet": " ", "name": "c"}, {"in": "f", "snippet": "a", "name": "not one"}, {"in": "f", "snippet": "a", "name": "c", "type": "not a type"}],
         "inline-variable": [{"in": "f*", "name": "c"}, {"in": "f", "name": "not one"}],
+        "change-return-type": [{"name": "m*.rue", "type": "T"}, {"name": "f", "type": "T", "wrap": "$call"}, {"name": "f", "type": "T", "sites": value}],
         "inline-function": [{"name": "f*"}, {"name": "f", "sites": []}],
         "introduce-enum": [
             {"name": "Mode", "prefix": "MODE_", "variants": ["A", "A"]},
@@ -8483,6 +8485,223 @@ def extract_variable_tests():
     close(process)
 
 
+def temporary_field_tests():
+    """A field of what is no variable is found where it is written."""
+    process = server()
+    source = """struct Q { x: i32, y: R }
+struct R { z: i32 }
+struct B { v: Q }
+fn f() -> B { B { v: Q { x: 1, y: R { z: 2 } } } }
+fn main() -> i32 {
+    let b = f();
+    b.v.x + f().v.x + f().v.y.z + (f().v).x + (b.v).y.z
+}
+"""
+    for name, lines in [("Q.x", "b.v.n + f().v.n + f().v.y.z + (f().v).n + (b.v).y.z"), ("R.z", "b.v.x + f().v.x + f().v.y.n + (f().v).x + (b.v).y.n"), ("B.v", "b.n.x + f().n.x + f().n.y.z + (f().n).x + (b.n).y.z")]:
+        result, after = run_on_files(process, "rename", source, {"name": name, "newName": "n"})
+        assert "refused" not in result, (name, result)
+        assert after.splitlines()[6].strip() == lines, after
+    close(process)
+
+
+def change_return_type_tests():
+    """change-return-type: the new type at every value returned and every call."""
+    process = server()
+
+    def change(source, arguments, wanted, same=True):
+        """Each of `wanted` is a line of the program after it, as is every other line before it."""
+        result, after = run_on_files(process, "change-return-type", source, arguments)
+        assert "refused" not in result, (source, result)
+        texts = "".join(after.values()) if isinstance(after, dict) else after
+        for line in wanted:
+            assert line in texts.splitlines(), (line, texts)
+        if isinstance(source, str):
+            assert (program_output(source) == program_output(after)) == same, after
+        return result
+
+    def refused(source, arguments, reason):
+        result, _ = run_on_files(process, "change-return-type", source, arguments)
+        return refused_as(result, reason)
+
+    # Through branches, blocks and `return`, and a call in a value.
+    parse = """struct Parsed { value: u32, ok: bool }
+fn parse(x: u32) -> u32 {
+    if x > 10 {
+        return 10; // most
+    }
+    match x {
+        0 => 1 + 2,
+        1 => { let y = x + 1; y },
+        _ => if x == 5 { parse(x - 1) } else { @panic("no") },
+    }
+}
+fn main() -> i32 {
+    let a = parse(5 - 5) + parse(1) * 2;
+    if parse(12) == 10 { println("ten"); }
+    @intCast(a)
+}
+"""
+    parsed = {"name": "parse", "type": "Parsed", "wrap": "Parsed { value: $value, ok: true }"}
+    result = change(parse, {**parsed, "call": "$call.value"}, [
+        "fn parse(x: u32) -> Parsed {",
+        "        return Parsed { value: 10, ok: true }; // most",
+        "        0 => Parsed { value: 1 + 2, ok: true },",
+        "        1 => { let y = x + 1; Parsed { value: y, ok: true } },",
+        "        _ => if x == 5 { Parsed { value: parse(x - 1).value, ok: true } } else { @panic(\"no\") },",
+        "    let a = parse(5 - 5).value + parse(1).value * 2;",
+        "    if parse(12).value == 10 { println(\"ten\"); }",
+    ])
+    assert result["changed"] == [{"name": "main.rue::parse", "values": 4, "calls": 4}], result
+    assert result["rewrittenCalls"] == 4 and "behaviour" not in result, result
+    # Without `call` the dry run says which calls no longer fit.
+    result, _ = run_on_files(process, "change-return-type", parse, parsed, commit=False)
+    assert any("expected Parsed" in row for row in result["newDiagnostics"]), result
+    refused(parse, parsed, "new-diagnostics")
+
+    # A function that returned nothing does where it ends, and at `return`.
+    unit = """fn note(x: i32) {
+    if x == 0 { return; }
+    println("note")
+    // done
+}
+fn empty() {}
+fn one() { println("x"); }
+fn spin() { loop { return; } }
+fn main() -> i32 { note(0); note(1); empty(); one(); spin(); 0 }
+"""
+    result = change(unit, {"name": ["note", "empty", "one", "spin"], "type": "bool", "wrap": "{ let u = $value; u == () }"}, [
+        "fn note(x: i32) -> bool {",
+        "    if x == 0 { return { let u = (); u == () }; }",
+        "    println(\"note\");",
+        "    { let u = (); u == () }",
+        "fn empty() -> bool { { let u = (); u == () } }",
+        "fn one() -> bool { println(\"x\"); { let u = (); u == () } }",
+        "fn spin() -> bool { loop { return { let u = (); u == () }; } }",
+    ])
+    assert [row["values"] for row in result["changed"]] == [2, 1, 1, 1], result
+
+    # Parentheses where the text around needs them, from the inside out.
+    plain = "fn f(n: i32) -> i32 { if n == 0 { return 1 + 1; } return f(n - 1); }\nfn main() -> i32 { f(3) * 3 }\n"
+    change(plain, {"name": "f", "type": "i32", "wrap": "$value * 2", "call": "$call + 1"}, [
+        "fn f(n: i32) -> i32 { if n == 0 { return (1 + 1) * 2; } return (f(n - 1) + 1) * 2; }",
+        "fn main() -> i32 { (f(3) + 1) * 3 }",
+    ], same=False)
+    method = "struct S { v: i32, fn get(borrow self) -> i32 { self.v } fn dbl(borrow self) -> i32 { self.get() * 2 } }\nfn main() -> i32 { let s = S { v: 3 }; s.dbl() + s.get() }\n"
+    result = change(method, {"name": "main.rue::S.*", "type": "i32", "wrap": "$value + 1", "call": "$call - 1"}, [
+        "fn main() -> i32 { let s = S { v: 3 }; s.dbl() - 1 + (s.get() - 1) }",
+    ])
+    assert result["matched"] == [{"name": "main.rue::S.*", "functions": 2}], result
+    generic = "fn f(comptime T: type, x: T) -> T { x }\nfn main() -> i32 { f(i32, 3) + f(i32, 4) }\n"
+    change(generic, {"name": "f", "type": "T", "wrap": "{ let y = $value; y }"}, ["fn f(comptime T: type, x: T) -> T { { let y = x; y } }"])
+
+    # `call` is written as in the function's module, `sites` as at the call.
+    modules = {
+        "main.rue": "const m = @import(\"sub/m.rue\");\nfn other() -> i32 { m.f(2) }\nfn main() -> i32 { m.f(1) + other() }\n",
+        "sub/m.rue": "pub struct B { v: i32 }\npub fn f(x: i32) -> i32 { x + 1 }\npub fn un(b: B) -> i32 { b.v }\nfn hid(b: B) -> i32 { b.v }\n",
+    }
+    boxed = {"name": "f", "type": "B", "wrap": "B { v: $value }"}
+    change(modules, {**boxed, "call": "un($call)", "sites": [{"in": "other", "value": "$call.v"}]}, [
+        "fn other() -> i32 { m.f(2).v }",
+        "fn main() -> i32 { m.un(m.f(1)) + other() }",
+        "pub fn f(x: i32) -> B { B { v: x + 1 } }",
+    ])
+    detail = refused(modules, {**boxed, "call": "hid($call)"}, "needs-decision")
+    assert detail["count"] == 2 and "private" in detail["sites"][0]["reason"], detail
+    refused(modules, {**boxed, "sites": [{"in": "nowhere", "value": "$call.v"}]}, "no-such-site")
+    hidden = "struct B { v: i32 }\nfn mk(x: i32) -> B { B { v: x } }\nfn f(%s: i32) -> i32 { 1 }\nfn main() -> i32 { let %s = 2; f(3) }\n"
+    for names in [("mk", "a"), ("a", "mk")]:
+        detail = refused(hidden % names, {"name": "f", "type": "B", "wrap": "mk($value)", "call": "mk($call.v).v"}, "needs-decision")
+        assert detail["count"] == 1 and "the local declared on line" in detail["sites"][0]["reason"], detail
+    refused("fn mk(x: i32) -> i32 { x }\nfn f() { let mk = 2; }\nfn main() -> i32 { f(); 0 }\n", {"name": "f", "type": "i32", "wrap": "{ let u = $value; mk(1) }"}, "needs-decision")
+
+    # A number's type comes from the code around it.
+    small = "fn f(a: bool) -> u8 { if a { 100 + 100 } else { 7 } }\nfn main() -> i32 { let x = f(false); if x > 5 { 1 } else { 2 } }\n"
+    back = "{ let n: u8 = @intCast($call); n }"
+    detail = refused(small, {"name": "f", "type": "u32", "call": back}, "type-change")
+    assert detail[0][1][:2] == [1, 30], detail
+    refused("fn w(x: u32) -> u32 { x }\n" + small, {"name": "f", "type": "u32", "wrap": "w($value)", "call": back}, "type-change")
+    narrow = small.replace("100 + 100", "100")
+    detail = refused(narrow, {"name": "f", "type": "u32"}, "type-change")
+    assert detail[0][1][0] == 2, detail
+    # Also where the call is the first thing in what changes.
+    refused("fn f() -> u8 { 7 }\nfn main() -> i32 { if f() + 200 > 5 { 1 } else { 2 } }\n", {"name": "f", "type": "u32"}, "type-change")
+    change(narrow, {"name": "f", "type": "u32", "call": back}, ["fn f(a: bool) -> u32 { if a { 100 } else { 7 } }"])
+    result = change(small, {"name": "f", "type": "u32", "allowTypeChange": True}, ["fn f(a: bool) -> u32 { if a { 100 + 100 } else { 7 } }"])
+    assert "allowTypeChange" in result["behaviour"][0], result
+
+    # `?` returns what it finds.
+    tried = """const std = @import("std");
+const R = std.result.Result(i32, i32);
+fn half(x: i32) -> R { if x < 0 { R.Err(1) } else { R.Ok(x / 2) } }
+fn next(x: i32) -> R { let h = half(x)?; R.Ok(h + 1) }
+fn main() -> i32 { match next(4) { R.Ok(v) => v, R.Err(e) => e } }
+"""
+    result = change(tried, {"name": "next", "type": "R", "wrap": "{ let r = $value; r }"}, ["fn next(x: i32) -> R { let h = half(x)?; { let r = R.Ok(h + 1); r } }"])
+    assert "1 `?` in `main.rue::next`" in result["behaviour"][0], result
+
+    tiny = "fn f() -> i32 { 1 }\nfn main() -> i32 { f() }\n"
+    # A name in what is wrapped means what it did.
+    one = {"name": "f", "type": "i32"}
+    taken = "fn f(x: i32) -> i32 { let z = x + 1; z }\nfn main() -> i32 { let y = 1; f(y) }\n"
+    for text in [{"wrap": "{ let z = 5; $value }"}, {"call": "{ let y = 5; $call }"}]:
+        refused(taken, {**one, **text}, "capture")
+    result = change(taken, {**one, "call": "$call + k"} | {"sites": [{"in": "main", "value": "$call + y"}]}, ["fn main() -> i32 { let y = 1; f(y) + y }"], same=False)
+    assert "`y` in sites[0].value" in result["behaviour"][0], result
+
+    for source, arguments, wanted, same in [
+        # A function inside returns for itself.
+        ("fn f() -> i32 { let T = struct { v: i32, fn g(borrow self) -> i32 { return self.v; } }; let t = T { v: 4 }; t.g() }\nfn main() -> i32 { f() }\n",
+         {**one, "wrap": "$value + 1"}, "fn f() -> i32 { let T = struct { v: i32, fn g(borrow self) -> i32 { return self.v; } }; let t = T { v: 4 }; t.g() + 1 }", False),
+        ("enum E { A, B }\nstruct W { v: i32 }\nfn f(e: E) -> i32 { match e { E.A => 1, E.B => 2 } }\nfn main() -> i32 { f(E.A) + f(E.B) }\n",
+         {"name": "f", "type": "W", "wrap": "W { v: $value }", "call": "$call.v"}, "fn f(e: E) -> W { match e { E.A => W { v: 1 }, E.B => W { v: 2 } } }", True),
+        # `{ .. } + 0` would end early where a statement starts.
+        ("fn f() -> i32 { 1 }\nfn main() -> i32 { f(); let a = f(); a }\n",
+         {**one, "call": "{ let b = $call; b } + 0"}, "fn main() -> i32 { ({ let b = f(); b } + 0); let a = { let b = f(); b } + 0; a }", True),
+        ("fn f(n: i32) -> i32 { if n == 0 { return 1; } return f(n - 1); }\nfn main() -> i32 { f(3) }\n",
+         {**one, "wrap": "$value * 2", "sites": [{"in": "f", "value": "$call + 1"}]}, "fn f(n: i32) -> i32 { if n == 0 { return 1 * 2; } return (f(n - 1) + 1) * 2; }", False),
+        ("fn f(x: i32) {\n    if x == 1 {\n        println(\"one\");\n    }\n}\nfn main() -> i32 { f(1); 0 }\n", {"name": "f", "type": "bool", "wrap": "$value == ()"}, "    }\n    () == ()\n}", True),
+        ("fn f() {\n}\nfn g() {\n\tprintln(\"a\");\n}\nfn main() -> i32 { f(); g(); 0 }\n", {"name": "f", "type": "bool", "wrap": "$value == ()"}, "{\n\t() == ()\n}", True),
+        # The old type is still used elsewhere, and a field of what is read.
+        ("struct Q { x: i32 }\nstruct B { v: Q }\nfn f() -> Q { Q { x: 1 } }\nfn k(q: Q) -> i32 { q.x }\nfn main() -> i32 { k(f()) + f().x }\n",
+         {"name": "f", "type": "B", "wrap": "B { v: $value }", "call": "$call.v"}, "fn main() -> i32 { k(f().v) + f().v.x }", True),
+    ]:
+        result, after = run_on_files(process, "change-return-type", source, arguments)
+        assert "refused" not in result and wanted in after, (result, after)
+        assert (program_output(source) == program_output(after)) == same, after
+    # The compiler records nothing for a function that nothing calls.
+    _, after = run_on_files(process, "change-return-type", tiny + "fn dead() { return; }\n", {"name": "dead", "type": "bool", "wrap": "$value == ()"})
+    assert "fn dead() -> bool { return () == (); }" in after, after
+
+    # What starts or ends with the call is compared too.
+    for text in ["f() + 200", "200 + f()"]:
+        source = "fn id(x: u32) -> u32 { x }\nfn f() -> u8 { 7 }\nfn main() -> i32 { if %s > 5 { 1 } else { 2 } }\n" % text
+        refused(source, {"name": "f", "type": "u32", "call": "id($call)"}, "type-change")
+    refused("struct S { v: i32, fn at(borrow self) -> borrow i32 { yield self.v; } }\nfn main() -> i32 { let s = S { v: 3 }; s.at() + 0 }\n", {"name": "S.at", "type": "u32"}, "not-supported")
+    refused("fn f(comptime k: i32) -> i32 { k }\nfn main() -> i32 { let a: [i32; f(2)] = [1, 2]; a[0] + f(1) }\n", {**one, "call": "$call + 0", "unverified": "include"}, "not-supported")
+    # One call in a generic's body, of two functions.
+    both = {
+        "main.rue": "const a = @import(\"a.rue\");\nconst b = @import(\"b.rue\");\nfn g(comptime T: type, borrow t: T) -> i32 { t.m() }\nfn main() -> i32 { g(a.A, borrow a.A { v: 1 }) + g(b.B, borrow b.B { v: 2 }) }\n",
+        "a.rue": "pub fn un(x: i32) -> i32 { x }\npub struct A { v: i32, fn m(borrow self) -> i32 { self.v } }\n",
+        "b.rue": "pub fn un(x: i32) -> i32 { x }\npub struct B { v: i32, fn m(borrow self) -> i32 { self.v } }\n",
+    }
+    refused(both, {"name": ["A.m", "B.m"], "type": "i32", "call": "un($call)"}, "conflicting-calls")
+    change(both, {"name": ["A.m", "B.m"], "type": "i32", "call": "$call + 0"}, ["fn g(comptime T: type, borrow t: T) -> i32 { t.m() + 0 }"])
+
+    for wrap in ["1", "$value + $value", "S { $value: 1 }", "\"$value\"", "$value; 2", "x.$value", "$valued"]:
+        refused(tiny, {"name": "f", "type": "i32", "wrap": wrap}, "bad-arguments")
+    refused(tiny, {"name": "f", "type": "i32 }"}, "bad-arguments")
+    result, _ = run_on_files(process, "change-return-type", tiny, {"name": "f", "type": "i32"}, commit=False)
+    assert "nothing to change" in result["note"], result
+    dead = tiny + "fn dead() -> i32 { f() }\n"
+    more = {"name": "f", "type": "i32", "wrap": "$value + 1", "call": "$call - 1"}
+    refused(dead, more, "unverified-sites")
+    result = change(dead, {**more, "unverified": "include"}, ["fn dead() -> i32 { f() - 1 }"])
+    assert "not type-checked" in result["behaviour"][0], result
+    refused("fn f() -> i32 { 3 }\nfn ap(g: fn() -> i32) -> i32 { g() }\nfn main() -> i32 { ap(f) }\n", more, "function-reference")
+    refused("fn f() -> i32 { 2 }\nfn main() -> i32 { let a: [i32; f()] = [1, 2]; a[0] + f() }\n", more, "unverified-sites")
+    close(process)
+
+
 def inline_variable_tests():
     """inline-variable: the value where the name was, if it is the same there."""
     process = server()
@@ -8578,25 +8797,6 @@ fn main() -> i32 { let mut b = Box(u8) { v: 1, n: 2 }; b.put(4); b.get() }
     close(process)
 
 
-def temporary_field_tests():
-    """A field of what is no variable is found where it is written."""
-    process = server()
-    source = """struct Q { x: i32, y: R }
-struct R { z: i32 }
-struct B { v: Q }
-fn f() -> B { B { v: Q { x: 1, y: R { z: 2 } } } }
-fn main() -> i32 {
-    let b = f();
-    b.v.x + f().v.x + f().v.y.z + (f().v).x + (b.v).y.z
-}
-"""
-    for name, lines in [("Q.x", "b.v.n + f().v.n + f().v.y.z + (f().v).n + (b.v).y.z"), ("R.z", "b.v.x + f().v.x + f().v.y.n + (f().v).x + (b.v).y.n"), ("B.v", "b.n.x + f().n.x + f().n.y.z + (f().n).x + (b.n).y.z")]:
-        result, after = run_on_files(process, "rename", source, {"name": name, "newName": "n"})
-        assert "refused" not in result, (name, result)
-        assert after.splitlines()[6].strip() == lines, after
-    close(process)
-
-
 def extract_inline_round_trip_tests():
     """Extracting any one part and inlining it again leaves the program as it was."""
     process = server()
@@ -8643,6 +8843,7 @@ def main():
         destructor_type_tests()
         destructor_corpus_tests()
         temporary_field_tests()
+        change_return_type_tests()
         return
     if group == "scripts":
         cli_tests()

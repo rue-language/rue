@@ -48,6 +48,7 @@ mod owned;
 mod patch;
 mod paths;
 mod program;
+mod results;
 mod selector;
 mod signature;
 mod variable;
@@ -64,6 +65,7 @@ pub(crate) use program::{
     Program, analyse_once, bad_arguments, end, in_background, outlive_background_panic,
     program_sources, warm, with_program, with_sources,
 };
+pub(crate) use results::change_return_type_tool;
 pub(crate) use selector::{SiteSelector, enclosing_items};
 pub(crate) use signature::change_signature_tool;
 pub(crate) use variable::{extract_variable_tool, inline_variable_tool};

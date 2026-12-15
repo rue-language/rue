@@ -6,10 +6,10 @@
 //! only for one check, so the directory is removed on every path out of
 //! it. The caller's files are never touched by a dry run.
 
-use crate::semantic::{Analysis, Program, Refusal, TextEdit, analyse_once, display_path};
+use crate::semantic::{Analysis, FileInfo, Program, Refusal, TextEdit, analyse_once, display_path};
 use rue_compiler::unstable::{BodyFacts, ResolvedType, ResolvedUseTarget};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -613,7 +613,7 @@ fn check_in_overlay(
     kept: &[Kept],
     relocated: &[Relocated],
     touched: &[Touched],
-    typed: Option<&Typed>,
+    typed: &[Typed],
 ) -> Result<Checked, Refusal> {
     let mut once = None;
     let user_files = analysis
@@ -905,9 +905,9 @@ fn check_in_overlay(
         )
         .with(problem));
     }
-    if let Some(typed) = typed {
+    if !typed.is_empty() {
         let program = once.as_mut().unwrap_or(program);
-        typed.check(program, analysis, after, &edits_by_path)?;
+        Typed::check(typed, program, analysis, after, &edits_by_path)?;
     }
     Ok((new_diagnostics, probed, unreached))
 }
@@ -918,63 +918,152 @@ pub(crate) struct Typed {
     pub(crate) file: u32,
     pub(crate) body: (u32, u32),
     pub(crate) facts: Vec<BodyFacts>,
+    /// Code that is meant to be of another type after the edit.
+    pub(crate) other: HashSet<(u32, u32)>,
+    /// For each offset where text is put around code from the inside out,
+    /// where in that text the code around it may start or end.
+    pub(crate) seams: BTreeMap<u32, Vec<u32>>,
+}
+
+/// Where the code of a function is after the edit.
+struct Shifted<'a> {
+    edits: &'a [TextEdit],
+    seams: &'a BTreeMap<u32, Vec<u32>>,
+}
+
+impl Shifted<'_> {
+    fn grown(edit: &TextEdit) -> i64 {
+        edit.text.len() as i64 - i64::from(edit.end - edit.start)
+    }
+
+    /// Where the code that starts at an offset now does: the innermost place
+    /// first.
+    fn starts(&self, at: u32) -> Vec<u32> {
+        let mut moved = i64::from(at);
+        for edit in self.edits.iter().take_while(|edit| edit.start <= at) {
+            if at < edit.end {
+                return (at == edit.start)
+                    .then_some(moved as u32)
+                    .into_iter()
+                    .collect();
+            }
+            moved += Self::grown(edit);
+        }
+        let inserted = self.inserted(at);
+        let mut found = vec![moved as u32];
+        found.extend(
+            self.seams(at)
+                .rev()
+                .map(|seam| moved as u32 - inserted + seam),
+        );
+        found
+    }
+
+    /// Where the code that ends at one does.
+    fn ends(&self, at: u32) -> Vec<u32> {
+        let mut moved = i64::from(at);
+        for edit in self.edits.iter().take_while(|edit| edit.start < at) {
+            if at < edit.end {
+                return Vec::new();
+            }
+            moved += Self::grown(edit);
+        }
+        let mut found = vec![moved as u32];
+        found.extend(self.seams(at).map(|seam| moved as u32 + seam));
+        found
+    }
+
+    fn inserted(&self, at: u32) -> u32 {
+        let here = |edit: &&TextEdit| edit.start == at && edit.end == at;
+        let here = self.edits.iter().filter(here);
+        here.map(|edit| edit.text.len() as u32).sum()
+    }
+
+    fn seams(&self, at: u32) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        self.seams.get(&at).into_iter().flatten().copied()
+    }
 }
 
 impl Typed {
+    /// Refuse an edit after which some code of `all` is of another type.
     fn check(
-        &self,
+        all: &[Self],
         program: &mut Program,
         before: &Analysis,
         after: &Analysis,
         edits_by_path: &BTreeMap<PathBuf, Vec<TextEdit>>,
     ) -> Result<(), Refusal> {
-        let Some(info) = before.file(self.file) else {
-            return Ok(());
-        };
-        let canonical =
-            std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+        struct Now<'a> {
+            typed: &'a Typed,
+            was: &'a FileInfo,
+            now: &'a FileInfo,
+            shifted: Shifted<'a>,
+            body: (u32, u32),
+        }
         let none = Vec::new();
-        let edits = edits_by_path.get(&canonical).unwrap_or(&none);
-        let grown = |edit: &TextEdit| edit.text.len() as i64 - i64::from(edit.end - edit.start);
-        // Where the code that starts, or ends, at an offset now does.
-        let start = |at: u32| {
-            let mut moved = i64::from(at);
-            for edit in edits.iter().take_while(|edit| edit.start <= at) {
-                if at < edit.end {
-                    return (at == edit.start).then_some(moved as u32);
-                }
-                moved += grown(edit);
-            }
-            Some(moved as u32)
-        };
-        let end = |at: u32| {
-            let mut moved = i64::from(at);
-            for edit in edits.iter().take_while(|edit| edit.start < at) {
-                if at < edit.end {
-                    return None;
-                }
-                moved += grown(edit);
-            }
-            Some(moved as u32)
-        };
-        let mut files = after.files.iter();
-        let Some(now) = files.find(|file| file.logical == info.logical) else {
+        let mut found = Vec::new();
+        let mut places = Vec::new();
+        for typed in all {
+            let Some(info) = before.file(typed.file) else {
+                continue;
+            };
+            let canonical =
+                std::fs::canonicalize(&info.physical).unwrap_or_else(|_| info.physical.clone());
+            let shifted = Shifted {
+                edits: edits_by_path.get(&canonical).unwrap_or(&none),
+                seams: &typed.seams,
+            };
+            let mut files = after.files.iter();
+            let Some(now) = files.find(|file| file.logical == info.logical) else {
+                continue;
+            };
+            let from = shifted.starts(typed.body.0).first().copied();
+            let to = shifted.ends(typed.body.1).first().copied();
+            let (Some(from), Some(to)) = (from, to) else {
+                continue;
+            };
+            // A body without statements is recorded from its value.
+            let token = now.tree().and_then(|tree| {
+                let first = tree.token_at_offset(from)?;
+                let mut tokens = first.parent().tokens();
+                tokens.find(|token| from < token.text_range().start)
+            });
+            let inner = token.map_or(from, |token| token.text_range().start);
+            places.push((now.file, inner));
+            found.push(Now {
+                typed,
+                was: info,
+                now,
+                shifted,
+                body: (from, to),
+            });
+        }
+        if places.is_empty() {
             return Ok(());
-        };
-        let (Some(from), Some(to)) = (start(self.body.0), end(self.body.1)) else {
-            return Ok(());
-        };
-        // A body without statements is recorded from its value.
-        let tokens = now.tree().into_iter().flat_map(|tree| tree.root().tokens());
-        let mut starts = tokens.map(|token| token.text_range().start);
-        let inner = starts.find(|at| from < *at).unwrap_or(from);
-        let mut facts = program.body_facts(after, &[(now.file, inner)])?;
-        facts.retain(|facts| from <= facts.start && facts.end <= to);
-        let text = now.text();
+        }
+        let facts = program.body_facts(after, &places)?;
+        for one in found {
+            let own = facts.iter().filter(|facts| {
+                facts.file == one.now.file && one.body.0 <= facts.start && facts.end <= one.body.1
+            });
+            let own = own.collect::<Vec<_>>();
+            one.typed
+                .compare(one.was, one.now.text(), &one.shifted, &own)?;
+        }
+        Ok(())
+    }
+
+    fn compare(
+        &self,
+        info: &FileInfo,
+        text: &str,
+        shifted: &Shifted<'_>,
+        facts: &[&BodyFacts],
+    ) -> Result<(), Refusal> {
         type Pick = fn(&BodyFacts) -> &Vec<(u32, u32, u32)>;
         let picks: [Pick; 2] = [|facts| &facts.expressions, |facts| &facts.locals];
         for pick in picks {
-            let types = |all: &[BodyFacts]| {
+            let types = |all: &[&BodyFacts]| {
                 let mut found: HashMap<(u32, u32), Vec<ResolvedType>> = HashMap::new();
                 for facts in all {
                     // The last of several is the outermost.
@@ -990,19 +1079,28 @@ impl Typed {
                 }
                 found
             };
-            let (was, is) = (types(&self.facts), types(&facts));
+            let was = self.facts.iter().collect::<Vec<_>>();
+            let (was, is) = (types(&was), types(facts));
             let was = was.into_iter().collect::<BTreeMap<_, _>>();
             for ((from, to), was) in was {
-                let (Some(start), Some(end)) = (start(from), end(to)) else {
+                // Nothing is written where a body ends without a value.
+                if from == to || self.other.contains(&(from, to)) {
                     continue;
-                };
-                // Parentheses are not recorded.
-                let inner = || {
-                    let new = text.get(start as usize..end as usize)?;
-                    let bare = new.starts_with('(') && new.ends_with(')');
-                    bare.then(|| is.get(&(start + 1, end - 1))).flatten()
-                };
-                let Some(is) = is.get(&(start, end)).or_else(inner) else {
+                }
+                let (starts, ends) = (shifted.starts(from), shifted.ends(to));
+                let ranges = starts
+                    .iter()
+                    .flat_map(|start| ends.iter().map(move |end| (*start, *end)));
+                let now = ranges.into_iter().find_map(|(start, end)| {
+                    // Parentheses are not recorded.
+                    let inner = || {
+                        let new = text.get(start as usize..end as usize)?;
+                        let bare = new.starts_with('(') && new.ends_with(')');
+                        bare.then(|| is.get(&(start + 1, end - 1))).flatten()
+                    };
+                    Some(((start, end), is.get(&(start, end)).or_else(inner)?))
+                });
+                let Some(((start, end), is)) = now else {
                     continue;
                 };
                 // A number alone is the same one, whatever it is of.
@@ -1029,7 +1127,7 @@ impl Typed {
                             name(&was)
                         ),
                     )
-                    .with(json!([[line, column, info.line_text(line, column)]])));
+                    .with(json!([[info.path, [line, column, info.line_text(line, column)]]])));
                 }
             }
         }
@@ -1543,7 +1641,7 @@ pub(crate) struct ApplyOptions {
     /// Refuse a dry run as well when the edit brings new diagnostics.
     pub(crate) clean: bool,
     /// Refuse an edit that changes the type of code it leaves in a function.
-    pub(crate) typed: Option<Typed>,
+    pub(crate) typed: Vec<Typed>,
 }
 
 impl ApplyOptions {
@@ -1569,7 +1667,7 @@ impl ApplyOptions {
             relocated: Vec::new(),
             touched: Vec::new(),
             clean: false,
-            typed: None,
+            typed: Vec::new(),
         }
     }
 }
@@ -1672,7 +1770,7 @@ pub(crate) fn check_and_apply(
         // touched, so a check cached by a tool that names none (`rewrite`)
         // must not stand in for an `edit` producing the same text.
         touched.hash(&mut hasher);
-        typed.is_some().hash(&mut hasher);
+        typed.len().hash(&mut hasher);
         for probe in &probes {
             (
                 probe.file,
@@ -1748,7 +1846,7 @@ pub(crate) fn check_and_apply(
             &kept,
             &relocated,
             &touched,
-            typed.as_ref(),
+            &typed,
         )?
     };
     if !commit && !in_place {
