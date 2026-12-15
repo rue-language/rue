@@ -7871,6 +7871,172 @@ fn resolved_uses_of_both_selections_keep_the_bodies_an_edit_leaves_alone() {
     assert_eq!(calls(&uses), executable.union(&tests).cloned().collect());
 }
 
+/// A program whose declarations can each be changed away from what the rest
+/// of it expects of them.
+#[derive(Clone, Default)]
+struct EditedProgram {
+    /// Of each function: its body, and what is wrong with it.
+    functions: [(u64, u64); 30],
+    /// Of each struct, what is wrong with it.
+    structs: [u64; 3],
+}
+
+impl EditedProgram {
+    fn snapshot(&self) -> SourceSnapshot {
+        let mut modules = [
+            String::from(
+                "const util = @import(\"util.rue\");\nconst S0 = util.S0;\nconst S1 = util.S1;\nconst S2 = util.S2;\n",
+            ),
+            String::from(
+                "pub fn Box(comptime T: type) -> type { struct { v: T, fn get(borrow self) -> T { self.v } } }\n",
+            ),
+        ];
+        for (index, wrong) in self.structs.iter().enumerate() {
+            let fields = match wrong {
+                1 => "x: i32",
+                2 => "x: i32, y: bool",
+                3 => "x: i32, y: i32, z: i32",
+                4 => "y: i32, x: i32",
+                _ => "x: i32, y: i32",
+            };
+            modules[1].push_str(&format!("pub struct S{index} {{ {fields} }}\n"));
+        }
+        // Each function calls earlier ones. The last are in the root.
+        for (index, (body, wrong)) in self.functions.iter().enumerate() {
+            let here = usize::from(index < 20);
+            let call = |back: usize, value: &str| {
+                let Some(callee) = index.checked_sub(back) else {
+                    return value.to_owned();
+                };
+                let module = if callee < 20 && here == 0 {
+                    "util."
+                } else {
+                    ""
+                };
+                format!("{module}f{callee}({value})")
+            };
+            let of = index % 3;
+            let builder = if here == 0 { "util.Box" } else { "Box" };
+            let (near, far) = (call(1, "a"), call(7, "a"));
+            let value = match body % 6 {
+                0 => format!("{near} + {body}"),
+                1 => format!("let s = S{of} {{ x: a, y: {far} }}; s.x + s.y"),
+                2 => format!("let B = {builder}(i32); let b = B {{ v: {near} }}; b.get() + {body}"),
+                3 => format!(
+                    "let s = S{of} {{ x: {body}, y: a }}; if s.x > 2 {{ {far} }} else {{ s.y }}"
+                ),
+                4 => format!("{near} + {far}"),
+                _ => format!("a + {body}"),
+            };
+            let (name, params, result, value) = match wrong {
+                1 => (format!("f{index}"), "a: i32, b: i32", "i32", value),
+                2 => (
+                    format!("f{index}"),
+                    "a: i32",
+                    "bool",
+                    format!("let r: i32 = {{ {value} }}; r > 0"),
+                ),
+                3 => (format!("g{index}"), "a: i32", "i32", value),
+                4 => (format!("f{index}"), "a: bool", "i32", "1".to_owned()),
+                5 => (
+                    format!("f{index}"),
+                    "a: i32",
+                    "i32",
+                    "missing(a)".to_owned(),
+                ),
+                6 => continue,
+                _ => (format!("f{index}"), "a: i32", "i32", value),
+            };
+            modules[here].push_str(&format!(
+                "pub fn {name}({params}) -> {result} {{ {value} }}\n"
+            ));
+        }
+        for index in 20..24 {
+            modules[0].push_str(&format!("test \"t{index}\" {{ let x = f{index}(1); }}\n"));
+        }
+        modules[0].push_str("fn main() -> i32 { f29(1) + util.f3(2) }\n");
+        snapshot(
+            &[
+                (1, "/p/main.rue", "main.rue", &modules[0]),
+                (2, "/p/util.rue", "util.rue", &modules[1]),
+            ],
+            1,
+        )
+    }
+}
+
+/// A session that has seen every edit says of the last what a new one does:
+/// also of an error far from the edit, as in a caller of a function whose
+/// parameters changed, and of a program that is right again.
+#[test]
+fn resolved_uses_after_random_edits_are_those_of_a_new_session() {
+    let options = CompileOptions::default();
+    let both = [
+        crate::RootSelection::Executable,
+        crate::RootSelection::Tests,
+    ];
+    let observe = |session: &mut CompilerSession, program: &SourceSnapshot| {
+        publish_with_test_imports(session, program);
+        let mut found = vec![session.resolved_uses(&options, &both)];
+        if found[0].is_err() {
+            found.extend(both.map(|selection| session.resolved_uses(&options, &[selection])));
+        }
+        found
+            .into_iter()
+            .map(|found| found.map_err(|errors| format!("{errors:?}")))
+            .collect::<Vec<_>>()
+    };
+    let (mut right, mut wrong, mut mixed) = (0, 0, 0);
+    for seed in 1..=3_u64 {
+        let mut state = seed;
+        let mut random = |below: u64| {
+            // splitmix64
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = state;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (mixed ^ (mixed >> 31)) % below
+        };
+        let mut program = EditedProgram::default();
+        for function in &mut program.functions {
+            function.0 = random(12);
+        }
+        let mut warm = CompilerSession::with_query_concurrency(4);
+        for step in 0..40 {
+            let at = random(30) as usize;
+            match random(6) {
+                // Every declaration is again as the others expect it.
+                0 | 1 => {
+                    program.functions.iter_mut().for_each(|one| one.1 = 0);
+                    program.structs = [0; 3];
+                }
+                2 => program.functions[at].0 = random(12),
+                3 => program.structs[at % 3] = random(5),
+                _ => program.functions[at].1 = random(7),
+            }
+            let source = program.snapshot();
+            let warm = observe(&mut warm, &source);
+            let fresh = observe(&mut CompilerSession::new(), &source);
+            assert!(
+                warm == fresh,
+                "seed {seed}, step {step}: {warm:#?}\n{fresh:#?}"
+            );
+            match fresh.as_slice() {
+                [Ok(_)] => right += 1,
+                [_, executable, tests] => {
+                    wrong += 1;
+                    mixed += usize::from(executable.is_ok() != tests.is_ok());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    assert!(
+        right > 30 && wrong > 30 && mixed > 0,
+        "{right} {wrong} {mixed}"
+    );
+}
+
 #[test]
 fn resolved_uses_fails_when_a_selected_root_is_rejected() {
     let mut session = CompilerSession::new();

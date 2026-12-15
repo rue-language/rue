@@ -1,5 +1,5 @@
 macro_rules! register_body_body_closure_publications {
-    ($closures_for_publication:ident, $imports_for_closure_publication:ident, $lease_for_closure_publication:ident, $names_for_closure_publication:ident, $reachability_for_publication:ident, $runtime:ident, $runtime_for_closure_publication:ident, $terminal_root_for_closure_publication:ident, $terminal_root_for_declaration_publication:ident, $terminal_root_for_reachability_publication:ident) => {{
+    ($closures_for_publication:ident, $declarations_for_publication:ident, $imports_for_closure_publication:ident, $lease_for_closure_publication:ident, $names_for_closure_publication:ident, $reachability_for_publication:ident, $runtime:ident, $runtime_for_closure_publication:ident, $terminal_root_for_closure_publication:ident, $terminal_root_for_declaration_publication:ident, $terminal_root_for_reachability_publication:ident, $toolchain_for_publication:ident, $transactions_for_publication:ident) => {{
         $runtime
                 .family_with_equality_and_evaluator(
                     "compiler.body-closure-publication",
@@ -54,6 +54,23 @@ macro_rules! register_body_body_closure_publications {
                         let _validated_registered = context
                             .endorse_registered_validations_from(&validation_fallbacks)
                             .expect("body retention roots belong to this query runtime");
+                        // Validating the closure looks at one body after the
+                        // other, and analyses there and then each one an edit
+                        // touched. Bring the last closure's bodies up to date
+                        // first, many at a time; what follows finds them.
+                        let reached = $terminal_root_for_closure_publication
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reached
+                            .clone();
+                        refresh_reached_bodies(
+                            context,
+                            &key.closure,
+                            reached,
+                            &$declarations_for_publication,
+                            &$toolchain_for_publication,
+                            &$transactions_for_publication,
+                        )?;
                         let closure = context
                             .query_registered(&$closures_for_publication, key.closure.clone())?;
                         let rue_query::QueryOutcome::Success(output) = closure.outcome() else {
