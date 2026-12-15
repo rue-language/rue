@@ -7713,6 +7713,23 @@ fn main() -> i32 {
 
 
 def main():
+    # Each group is a test target of its own, balanced by time, to keep every
+    # one well under the 600 s limit on a busy CI machine.
+    group = os.environ.get("RUE_PROTOCOL_GROUP")
+    if group == "signatures":
+        signature_tests()
+        destructor_type_tests()
+        destructor_corpus_tests()
+        return
+    if group == "scripts":
+        cli_tests()
+        script_tests()
+        commit_tests()
+        extract_function_tests()
+        inline_function_tests()
+        extract_inline_round_trip_tests()
+        return
+    assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()
     program_tool_tests()
     agent_surface_tests()
@@ -7732,20 +7749,11 @@ def main():
     add_field_first_tests()
     visibility_tests()
     move_tests()
-    signature_tests()
-    destructor_type_tests()
-    destructor_corpus_tests()
     scope_tests()
     outline_show_tests()
     cancellation_and_cleanup_tests()
     id_reuse_tests()
     output_limit_test()
-    cli_tests()
-    script_tests()
-    commit_tests()
-    extract_function_tests()
-    inline_function_tests()
-    extract_inline_round_trip_tests()
 
 
 if __name__ == "__main__":
