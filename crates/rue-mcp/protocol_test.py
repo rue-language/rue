@@ -6384,9 +6384,110 @@ def background_analysis_tests():
             assert analysed(process, directory, before), (arguments, environment, before)
             close(process)
             assert list((directory / "tmp").iterdir()) == []
+    # It holds up no other program, and leaves nothing when it is cut off.
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        (base / "tmp").mkdir()
+        many = "".join(f"fn step_{n}(a: i32) -> i32 {{ let b = a + {n}; if b > 3 {{ step_{n + 1}(b) }} else {{ b * 2 }} }}\n" for n in range(2000))
+        (base / "big.rue").write_text(many + "fn step_2000(a: i32) -> i32 { a }\nfn main() -> i32 { step_0(1) }\n")
+        (base / "main.rue").write_text("fn f() -> i32 { 1 }\nfn main() -> i32 { f() }\n")
+        process = server({"TMPDIR": str(base / "tmp")}, cwd=base, extra_args=["--root", "big.rue"])
+        deadline = time.monotonic() + 30
+        while not list((base / "tmp").iterdir()):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        send(process, tool_call("big", "show", {"root": "big.rue", "handles": ["main"]}))
+        send(process, tool_call("small", "show", {"root": "main.rue", "handles": ["main"]}))
+        assert receive(process, timeout=60)["id"] == "small"
+        receive_id(process, "big", timeout=60)
+        close(process)
+        for wait in [0, 0.001, 0.002, 0.004, 0.008] * 8:
+            process = server({"TMPDIR": str(base / "tmp")}, cwd=base)
+            handle_call(process, "outline", {"root": "main.rue"})
+            time.sleep(wait)
+            close(process)
+            assert list((base / "tmp").iterdir()) == [], wait
     # A root that is not there is for the call that names it.
     process = server(extra_args=["--root", "nowhere/main.rue"])
     assert "refused" in handle_call(process, "outline", {"root": "nowhere/main.rue"})[0]
+    close(process)
+
+
+def file_set_tests():
+    """An edit that changes which files the program has is checked as a fresh
+    analysis would: in a script, in the server's copy and on disk."""
+    files = {
+        "main.rue": 'const lib = @import("lib.rue");\nfn main() -> i32 { lib.one() }\nfn spare() -> i32 { 1 }\n',
+        "lib.rue": "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n",
+        "extra.rue": "pub fn ex() -> i32 { 41 }\n",
+    }
+    process = server()
+    add = {"op": "insert", "module": "main.rue", "source": 'const extra = @import("extra.rue");'}
+
+    def body(text, handle="main"):
+        return {"op": "replace-body", "handle": handle, "body": text}
+
+    edit = lambda *ops: {"tool": "edit", "ops": list(ops), "allowUnreached": True}
+    move = lambda name, to: {"tool": "move", "name": name, "to": to, "unverified": "include", "makePub": True}
+    drop = {"op": "delete", "handle": "main.rue::lib"}
+    moved = [move("two", "new.rue"), edit({"op": "insert", "module": "main.rue", "source": 'const fresh = @import("new.rue");'})]
+    cases = [
+        ([edit(add, body("{ lib.one() + true }"))], False),
+        ([edit(add, body("{ extra.nope() }"))], False),
+        ([edit(add), edit(body("{ extra.nope() }"))], False),
+        ([edit(add), edit(body("{ lib.one() + true }"))], False),
+        ([edit(body("{ true }"))], False),
+        ([edit(body("{ 3 }"), drop)], True),
+        ([edit(body("{ 3 }"), drop), edit(body("{ lib.one() }"))], False),
+        ([edit(body("{ 3 }"), drop), edit(body("{ true }"))], False),
+        ([edit(body("{ 3 }"), drop), edit(body("{ 4 }"))], True),
+        ([move("two", "new.rue"), edit(body("{ lib.nope() }"))], False),
+        ([*moved, edit(body("{ fresh.two() }"))], True),
+        ([*moved, edit(body("{ fresh.nope() }"))], False),
+        ([*moved, edit(body("{ lib.two() }"))], False),
+        ([move("spare", "new.rue"), move("spare", "lib.rue"), edit(body("{ lib.spare() }"))], True),
+        ([move("spare", "new.rue"), move("spare", "lib.rue"), edit(body("{ lib.spare() + true }"))], False),
+    ]
+    for steps, good in cases:
+        for whole in (True, False):
+            with tempfile.TemporaryDirectory() as directory:
+                base = pathlib.Path(directory).resolve()
+                for name, text in files.items():
+                    (base / name).write_text(text)
+                root = str(base / "main.rue")
+                placed = json.loads(json.dumps(steps).replace('"to": "', f'"to": "{base}/'))
+                if whole:
+                    result, _ = handle_call(process, "script", {"root": root, "commit": True, "steps": placed})
+                    committed = result["committed"]
+                else:
+                    for step in placed:
+                        arguments = {key: value for key, value in step.items() if key != "tool"}
+                        before = {path.name: path.read_text() for path in base.glob("*.rue")}
+                        result, _ = handle_call(process, step["tool"], {"root": root, "commit": True, **arguments})
+                        committed = result.get("committed", False)
+                        if not committed:
+                            break
+                assert committed is good, (steps, whole, result)
+                if not good:
+                    said = result["steps"][-1]["result"] if whole else result
+                    if whole:
+                        of_script = re.sub(r"/\S*/", "", json.dumps(said["detail"]["newDiagnostics"]))
+                    else:
+                        # A process that has kept nothing says the same.
+                        with tempfile.TemporaryDirectory() as copy:
+                            for name, text in before.items():
+                                (pathlib.Path(copy) / name).write_text(text)
+                            again = server()
+                            alone, _ = handle_call(again, step["tool"], {"root": f"{copy}/main.rue", "commit": True, **arguments})
+                            close(again)
+                        kept, alone = (re.sub(r"/\S*/", "", json.dumps(one["detail"]["newDiagnostics"])) for one in (said, alone))
+                        assert of_script == kept == alone != "[]", (steps, of_script, kept, alone)
+                # What is on disk is what the compiler takes, whole or not.
+                send(process, tool_call("fresh", "check", {"root": root}))
+                fresh = assert_tool_views(receive_id(process, "fresh", timeout=60))
+                assert fresh["success"] is True, (steps, whole, fresh)
+                if whole and not good:
+                    assert {path.name: path.read_text() for path in base.glob("*.rue")} == files, (steps, result)
     close(process)
 
 
@@ -6988,6 +7089,7 @@ def main():
     argument_order_tests()
     retained_program_tests()
     background_analysis_tests()
+    file_set_tests()
     add_field_first_tests()
     visibility_tests()
     move_tests()

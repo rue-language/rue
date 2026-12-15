@@ -22,20 +22,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, TryLockError};
 use std::time::Duration;
 
-/// Retained programs, one per root path. A request holds the lock for its
-/// whole run: the compiler session is not shareable between threads.
-fn programs() -> MutexGuard<'static, HashMap<PathBuf, Program>> {
-    static PROGRAMS: OnceLock<Mutex<HashMap<PathBuf, Program>>> = OnceLock::new();
-    lock(PROGRAMS.get_or_init(Mutex::default))
+/// What is kept for each root, by its path. Each has its own lock, so that
+/// work on one program never waits for another's.
+type ByRoot<T> = OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Option<T>>>>>>;
+
+/// Retained programs. A request holds its program's lock for its whole run:
+/// a compiler session is not shareable between threads.
+static PROGRAMS: ByRoot<Program> = OnceLock::new();
+
+fn of_root<T>(all: &ByRoot<T>, root: &Path) -> Arc<Mutex<Option<T>>> {
+    let all = all.get_or_init(Mutex::default);
+    let mut all = all.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(all.entry(root.to_path_buf()).or_default())
 }
 
-/// Set when the background analysis panicked, in which case it holds its
-/// locks for good.
-static CRASHED: AtomicBool = AtomicBool::new(false);
+/// The root whose background analysis panicked, in which case it holds that
+/// root's locks for good.
+static CRASHED: OnceLock<PathBuf> = OnceLock::new();
 
-/// Lock `mutex`. Panics when the background analysis did while it held it:
-/// the request would meet the same panic in its own analysis.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+/// Lock `mutex`, which is `root`'s. Panics when the background analysis did
+/// while it held it: the request would meet the same panic in its own
+/// analysis.
+fn lock<'a, T>(mutex: &'a Mutex<T>, root: &Path) -> MutexGuard<'a, T> {
     loop {
         match mutex.try_lock() {
             Ok(guard) => return guard,
@@ -43,7 +51,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
             Err(TryLockError::WouldBlock) => {}
         }
         assert!(
-            !CRASHED.load(Ordering::SeqCst),
+            CRASHED.get().is_none_or(|crashed| crashed != root),
             "the analysis of the program panicked"
         );
         std::thread::sleep(Duration::from_millis(1));
@@ -208,15 +216,16 @@ fn canonical_root(root: &str) -> Result<PathBuf, Refusal> {
 /// The program at `root` as it is on disk now, and whether this is the first
 /// time it is read.
 fn read_sources(root: &str) -> Result<(Arc<Sources>, bool), Refusal> {
-    static READERS: OnceLock<Mutex<HashMap<PathBuf, Reader>>> = OnceLock::new();
+    static READERS: ByRoot<Reader> = OnceLock::new();
     let key = canonical_root(root)?;
-    let mut readers = lock(READERS.get_or_init(Mutex::default));
-    let cold = !readers.contains_key(&key);
+    let reader = of_root(&READERS, &key);
+    let mut reader = lock(&reader, &key);
+    let cold = reader.is_none();
     if cold {
         let host = open_host(root)?;
-        readers.insert(key.clone(), Reader { host, last: None });
+        *reader = Some(Reader { host, last: None });
     }
-    let Reader { host, last } = readers.get_mut(&key).expect("present");
+    let Reader { host, last } = reader.as_mut().expect("present");
     // Looking whether a file changed is much quicker than reading again.
     if let Some((sources, inputs)) = last
         && !watch_inputs_changed(inputs)
@@ -321,16 +330,30 @@ struct Mirror {
     _directory: tempfile::TempDir,
 }
 
-/// The mirrors' directories, removed when the process ends.
-static DIRECTORIES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The mirrors' directories, removed when the process ends; none once it
+/// does. One is made, and a file in one written, only under this lock, so
+/// nothing comes after the removal.
+static DIRECTORIES: Mutex<Option<Vec<PathBuf>>> = Mutex::new(Some(Vec::new()));
 
-/// Set when the process ends: nothing more is written to a mirror.
-static ENDING: AtomicBool = AtomicBool::new(false);
+fn directories() -> MutexGuard<'static, Option<Vec<PathBuf>>> {
+    DIRECTORIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Do `work` on the mirrors' directories, unless the process is ending.
+fn unless_ending<T>(
+    work: impl FnOnce(&mut Vec<PathBuf>) -> std::io::Result<T>,
+) -> Result<T, Refusal> {
+    match directories().as_mut() {
+        Some(directories) => work(directories).map_err(io),
+        None => Err(Refusal::new("io", "the server is ending")),
+    }
+}
 
 /// Remove the mirrors, whatever is running: the process ends.
 pub(crate) fn end() {
-    ENDING.store(true, Ordering::SeqCst);
-    for directory in lock(&DIRECTORIES).drain(..) {
+    for directory in directories().take().into_iter().flatten() {
         let _ = std::fs::remove_dir_all(directory);
     }
 }
@@ -341,9 +364,11 @@ fn io(error: std::io::Error) -> Refusal {
 
 impl Mirror {
     fn new(layout: Layout) -> Result<Self, Refusal> {
-        let directory = crate::batch::private_directory("rue-mcp-program-").map_err(io)?;
-        lock(&DIRECTORIES).push(directory.path().to_path_buf());
-        crate::commit::remove_on_signal(directory.path());
+        let directory = unless_ending(|directories| {
+            let directory = crate::batch::private_directory("rue-mcp-program-")?;
+            directories.push(directory.path().to_path_buf());
+            Ok(directory)
+        })?;
         Ok(Self {
             layout,
             tree: std::fs::canonicalize(directory.path()).map_err(io)?,
@@ -360,17 +385,16 @@ impl Mirror {
         }
         self.held.retain(|path| wanted.contains_key(path));
         for (path, (_, _, text)) in wanted {
-            if ENDING.load(Ordering::SeqCst) {
-                return Err(Refusal::new("io", "the server is ending"));
-            }
             let target = self.tree.join(path);
             if self.held.contains(path)
                 && std::fs::read(&target).is_ok_and(|bytes| bytes == text.as_bytes())
             {
                 continue;
             }
-            std::fs::create_dir_all(target.parent().unwrap_or(&self.tree)).map_err(io)?;
-            std::fs::write(&target, text).map_err(io)?;
+            unless_ending(|_| {
+                std::fs::create_dir_all(target.parent().unwrap_or(&self.tree))?;
+                std::fs::write(&target, text)
+            })?;
             self.held.insert(path.clone());
         }
         Ok(())
@@ -417,7 +441,9 @@ impl Mirror {
 
 impl Drop for Mirror {
     fn drop(&mut self) {
-        lock(&DIRECTORIES).retain(|directory| directory != self._directory.path());
+        if let Some(directories) = directories().as_mut() {
+            directories.retain(|directory| directory != self._directory.path());
+        }
     }
 }
 
@@ -519,7 +545,8 @@ pub(crate) fn with_program<T>(
     refuse_if_checking()?;
     let started = Instant::now();
     let key = canonical_root(root)?;
-    let mut programs = programs();
+    let program = of_root(&PROGRAMS, &key);
+    let mut program = lock(&program, &key);
     // A script's program is a private copy already.
     let sources = if crate::edits::in_place() {
         None
@@ -529,15 +556,15 @@ pub(crate) fn with_program<T>(
     let layout = sources
         .as_ref()
         .and_then(|sources| layout(&sources.root, &sources.files));
-    let fits = programs
-        .get(&key)
+    let fits = program
+        .as_ref()
         .is_some_and(|program| match (&program.engine, &layout) {
             (Engine::Mirror(mirror), Some(layout)) => mirror.layout == *layout,
             (Engine::InPlace(_), layout) => program.unplaced == *layout,
             (Engine::Mirror(_), None) => false,
         });
     if !fits {
-        programs.remove(&key);
+        *program = None;
         // Reading a program works where no directory can be created.
         let mirror = layout.clone().and_then(|layout| Mirror::new(layout).ok());
         let unplaced = layout.filter(|_| mirror.is_none());
@@ -551,7 +578,7 @@ pub(crate) fn with_program<T>(
                 (path, Engine::InPlace(Box::new(host)))
             }
         };
-        let program = Program {
+        *program = Some(Program {
             root: path,
             engine,
             unplaced,
@@ -560,10 +587,9 @@ pub(crate) fn with_program<T>(
             edited: None,
             outside: Vec::new(),
             last_check: None,
-        };
-        programs.insert(key.clone(), program);
+        });
     }
-    let program = programs.get_mut(&key).expect("present");
+    let program = program.as_mut().expect("present");
     let reused = match &sources {
         Some(sources) if matches!(program.engine, Engine::Mirror(_)) => program.follow(sources)?,
         _ => program.follow_in_place(fits, sources.as_deref())?,
@@ -648,6 +674,9 @@ impl Program {
         if open {
             host.reobserve().map_err(load_refusal)?;
         }
+        // While an import finds no file the revision stays the last one that
+        // was whole, and so would its analysis.
+        refuse_open_imports(host)?;
         let revision = revision_of(host);
         let at_hand = self.analysis.as_ref().is_some_and(|analysis| {
             revision.is_some()
@@ -674,19 +703,22 @@ pub(crate) fn analyse_once(root: &str) -> Result<Analysis, Refusal> {
 }
 
 thread_local! {
-    static IN_BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    /// The root this thread analyses in the background.
+    static IN_BACKGROUND: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 /// Whether this thread analyses in the background.
 pub(crate) fn in_background() -> bool {
-    IN_BACKGROUND.get()
+    IN_BACKGROUND.with_borrow(Option::is_some)
 }
 
 /// Keep the process from ending with a panic of the background analysis,
 /// which no request has asked for yet: the thread stays in its panic, with
 /// its locks, and the first request that needs them panics.
 pub(crate) fn outlive_background_panic() -> ! {
-    CRASHED.store(true, Ordering::SeqCst);
+    if let Some(root) = IN_BACKGROUND.take() {
+        let _ = CRASHED.set(root);
+    }
     loop {
         std::thread::park();
     }
@@ -702,9 +734,11 @@ pub(crate) fn warm(root: &str) {
     let root = root.to_owned();
     let thread = std::thread::Builder::new().stack_size(crate::WORKER_STACK);
     let started = thread.spawn(move || {
-        IN_BACKGROUND.set(true);
         // What is wrong with the program is for the call that asks for it.
-        let _ = with_program(&root, |_, _, _| Ok(()));
+        if let Ok(key) = canonical_root(&root) {
+            IN_BACKGROUND.set(Some(key));
+            let _ = with_program(&root, |_, _, _| Ok(()));
+        }
         WARMING.store(false, Ordering::SeqCst);
     });
     if started.is_err() {
@@ -806,11 +840,32 @@ mod tests {
         static HELD: Mutex<()> = Mutex::new(());
         let (held, waits) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _guard = lock(&HELD);
+            IN_BACKGROUND.set(Some(PathBuf::from("a.rue")));
+            let _guard = lock(&HELD, Path::new("a.rue"));
             held.send(()).unwrap();
             outlive_background_panic();
         });
         waits.recv().unwrap();
-        drop(lock(&HELD));
+        drop(lock(&HELD, Path::new("a.rue")));
+    }
+
+    /// The mirrors of one process are removed once, when it ends: after that,
+    /// what the background still does leaves nothing.
+    #[test]
+    fn nothing_is_written_once_the_server_ends() {
+        let layout = || Layout {
+            base: PathBuf::from("/"),
+            root: PathBuf::from("a.rue"),
+        };
+        let mut mirror = Mirror::new(layout()).ok().expect("a mirror");
+        let tree = mirror.tree.clone();
+        assert!(tree.is_dir());
+        end();
+        assert!(!tree.exists());
+        let file = (PathBuf::from("/a.rue"), "a.rue".to_string(), "fn main() {}");
+        let wanted = Wanted::from([(PathBuf::from("a.rue"), file)]);
+        assert!(mirror.hold(&wanted).is_err());
+        assert!(!tree.exists());
+        assert!(Mirror::new(layout()).is_err());
     }
 }

@@ -29,7 +29,7 @@ use rue_compiler::{CompileErrors, CompileOptions, CompilerSessionConfig, RootSel
 use rue_driver::{FilesystemCompilerHost, HostOpenRequest, HostPathContext};
 use rue_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTree};
 use serde_json::{Map, Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
