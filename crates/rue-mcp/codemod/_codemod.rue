@@ -34,7 +34,7 @@
 
 const std = @import("std");
 const StrBuf = std.strbuf.StrBuf;
-const Strings = std.arraybuf.ArrayBuf(StrBuf);
+pub const Strings = std.arraybuf.ArrayBuf(StrBuf);
 const OptStr = std.option.Option(StrBuf);
 const OptInt = std.option.Option(i64);
 

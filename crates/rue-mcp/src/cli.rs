@@ -1048,6 +1048,27 @@ impl Session {
         self.copy.outward(text)
     }
 
+    /// Count as created the copy's sources that the program imports now but
+    /// that no tool created: files the codemod wrote itself.
+    pub(crate) fn adopt_new_sources(&self) -> Result<(), Value> {
+        let sources = crate::semantic::program_sources(&self.step_root)
+            .map_err(|refusal| refusal.into_value())?;
+        let known = self
+            .copy
+            .files
+            .iter()
+            .map(|(_, copied, _)| copied.clone())
+            .chain(self.copy.created().into_iter().map(|(_, copied)| copied))
+            .collect::<Vec<_>>();
+        for source in sources {
+            let source = std::fs::canonicalize(&source).unwrap_or(source);
+            if source.starts_with(&self.copy.mirror) && !known.contains(&source) {
+                crate::edits::note_created(&source);
+            }
+        }
+        Ok(())
+    }
+
     /// Every file of the copy by size and modification time.
     pub(crate) fn fingerprint(&self) -> Vec<(u64, Option<std::time::SystemTime>)> {
         self.copy.fingerprint()

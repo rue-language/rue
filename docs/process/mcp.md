@@ -666,10 +666,14 @@ the files again (about 50 ms a `references` call on examples/caldera).
 The changed files are written only when the codemod exits 0 and `--commit`
 was given, once, as for a script ("Commits" below); any other exit status, a
 `codemod.fail`, or a refused commit writes nothing. Files the codemod wrote
-itself rather than through a tool are found at the end (`writtenDirectly`)
-and the copy is checked once more: if it does not compile, nothing is
-written. Either way such a write is reported as `behaviourMayChange`, since
-nothing checked what it does.
+itself rather than through a tool are found at the end (`writtenDirectly`),
+new modules the program now imports included, and the copy is checked once
+more: if it does not compile, nothing is written. A write that compiles is
+reported as `behaviourMayChange`, since nothing checked what it does. The
+codemod's working directory is the copy's place for yours, so the paths
+tools report open the copy's files; a program file is reached from the
+directory of `RUE_TOOL_ROOT`, the root as the tools spell it. A file the
+program does not import is not part of the change.
 
 The codemod's own output (`println`, `eprintln`) goes to standard error;
 standard output carries one JSON result: `ok`, `committed`, `exitCode`,
@@ -689,9 +693,9 @@ The examples are classic refactorings, annotated as a starting point:
   resolved use. On examples/caldera, `'*render*'` deletes 672 functions in
   672 files in one checked edit, in about 50 s.
 
-The protocol under the module is internal: a request is one line on the
-codemod's standard output, a JSON object `{tool, arguments, view}` after the
-byte 0x1E; the answer, on its standard input, is a line `ok N` or
+The protocol under the module is internal: a request is a JSON object
+`{tool, arguments, view}` on the codemod's standard output after the byte
+0x1E, to the end of its line (what precedes the byte is output); the answer, on its standard input, is a line `ok N` or
 `refused N` and N rows of tab-separated fields (`\\`, `\t`, `\n`, `\r`
 escaped), shaped by the view: `json`, `sites`, `handles`, `text` or
 `outcome`. A refused call's row is its kind, message and whole result.

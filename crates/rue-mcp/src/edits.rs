@@ -188,6 +188,17 @@ pub(crate) fn is_settled() -> bool {
     in_place() && SETTLED.load(Ordering::SeqCst)
 }
 
+/// A file of the copy that something other than a check created, which a
+/// commit adds to the real tree like one a check created.
+pub(crate) fn note_created(path: &Path) {
+    let mut created = CREATED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !created.iter().any(|known| known == path) {
+        created.push(path.to_path_buf());
+    }
+}
+
 /// A file a refused check in place created, removed again.
 pub(crate) fn forget_created(path: &Path) {
     CREATED

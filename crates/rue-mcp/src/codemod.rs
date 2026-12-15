@@ -182,6 +182,8 @@ pub(crate) fn run(flags: &[String]) -> i32 {
             return report(&io_refusal(format!("starting the codemod: {error}")));
         }
     };
+    // A signal ends the codemod and removes its build with the copy.
+    let _ended_on_signal = crate::commit::end_on_signal(child.id(), stage.path());
     let mut to_codemod = child.stdin.take().expect("piped");
     let from_codemod = BufReader::new(child.stdout.take().expect("piped"));
 
@@ -203,15 +205,20 @@ pub(crate) fn run(flags: &[String]) -> i32 {
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        if line.first() != Some(&REQUEST) {
+        // A request starts at its marker, which need not start the line:
+        // output the codemod `print`ed without a newline comes before it.
+        let marker = line.iter().position(|byte| *byte == REQUEST);
+        let shown = &line[..marker.unwrap_or(line.len())];
+        if marker.is_none() || !shown.is_empty() {
             output_count += 1;
-            let text = String::from_utf8_lossy(&line).into_owned();
+            let text = String::from_utf8_lossy(shown).into_owned();
             let _ = writeln!(std::io::stderr(), "{}", session.outward(&text));
             if output.len() < KEPT_OUTPUT {
                 output.push(session.outward(&text));
             }
-            continue;
         }
+        let Some(marker) = marker else { continue };
+        let line = line[marker..].to_vec();
         step_count += 1;
         let now = session.fingerprint();
         crate::edits::settled(last_seen.as_ref() == Some(&now));
@@ -279,6 +286,14 @@ pub(crate) fn run(flags: &[String]) -> i32 {
     let mut unchecked_writes = None;
     let mut final_check = None;
     if succeeded {
+        // Sources the codemod created itself and the program now imports:
+        // part of the change, so the check and the commit include them.
+        if let Err(refusal) = session.adopt_new_sources() {
+            succeeded = false;
+            final_check = Some(refusal);
+        }
+    }
+    if succeeded {
         match session.changed() {
             Ok(now) if now != checked => {
                 let written = now
@@ -304,9 +319,11 @@ pub(crate) fn run(flags: &[String]) -> i32 {
                         Err(message) => json!({"message": message}),
                     });
                 }
-                tally.may_change(
-                    "the codemod changed files itself, not through a tool: the program compiles, but nothing checked what that change does",
-                );
+                if clean {
+                    tally.may_change(
+                        "the codemod changed files itself, not through a tool: the program compiles, but nothing checked what that change does",
+                    );
+                }
                 unchecked_writes = Some(written);
             }
             Ok(_) => {}
@@ -403,17 +420,29 @@ fn compile(script: &str, stage: &Path) -> Result<PathBuf, Value> {
         .arg("-o")
         .arg(&output)
         .arg(&root)
-        .current_dir(&sources)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| io_refusal(format!("running the compiler: {error}")))?;
     if !ran.status.success() {
         let mut text = String::from_utf8_lossy(&ran.stderr).into_owned();
         text.push_str(&String::from_utf8_lossy(&ran.stdout));
-        let text = text.replace(
-            &format!("{}/", sources.to_string_lossy()),
-            &format!("{}/", directory.to_string_lossy()),
-        );
+        // The compiler names files from the codemod's directory; name them
+        // as the caller would, from the working directory.
+        let shown = std::env::current_dir()
+            .ok()
+            .and_then(|cwd| std::fs::canonicalize(cwd).ok())
+            .and_then(|cwd| directory.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+            .unwrap_or_else(|| directory.clone());
+        let mut prefix = shown.to_string_lossy().into_owned();
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        let text = text
+            .replace(
+                &format!("{}/", sources.to_string_lossy()),
+                &format!("{}/", directory.to_string_lossy()),
+            )
+            .replace(" --> ", &format!(" --> {prefix}"));
         return Err(json!({
             "ok": false,
             "refused": "codemod-does-not-compile",

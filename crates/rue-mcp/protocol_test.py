@@ -7244,6 +7244,36 @@ fn main() -> i32 {
 """
 
 
+# Creates a module itself, then imports it through a tool, after output
+# that does not end its line.
+CODEMOD_NEW_FILE = """const std = @import("std");
+const codemod = @import("codemod");
+const StrBuf = std.strbuf.StrBuf;
+const FileRes = std.result.Result(std.fs.File, std.fs.FileError);
+const WriteRes = std.result.Result((), std.fs.FileError);
+
+fn main() -> i32 {
+    let mut tool = codemod.Tool.open();
+    let path = StrBuf.from_str(borrow "newfile/app/extra.rue");
+    let mut file = match std.fs.File.create(borrow path) {
+        FileRes.Ok(f) => f,
+        FileRes.Err(e) => codemod.fail(borrow "open"),
+    };
+    let text = StrBuf.from_str(borrow "pub fn extra() -> i32 { 5 }\\n");
+    let bytes = text.to_bytes();
+    match file.write_all(borrow bytes) {
+        WriteRes.Ok(u) => {},
+        WriteRes.Err(e) => codemod.fail(borrow "write"),
+    }
+    let _ = file.close();
+    print("working... ");
+    tool.insert_after(borrow "main", borrow "const extra = @import(\\"extra.rue\\");").expect();
+    tool.patch(borrow "main", borrow "lib.one() +", borrow "extra.extra() + lib.one() +").expect();
+    0
+}
+"""
+
+
 def splice_tests():
     """edit's splice op: bytes a program computed, guarded by their old text."""
     process = server()
@@ -7355,10 +7385,21 @@ def codemod_tests():
         assert status == 1 and not output["ok"] and "check" in output, (output, error)
         assert files("direct-bad") == before
 
+        # A module the codemod wrote itself and imported is committed with
+        # the rest; output without a newline does not hide a request.
+        (scripts / "new_file.rue").write_text(CODEMOD_NEW_FILE)
+        root = program("newfile")
+        status, output, error = run("new_file.rue", root, "--commit")
+        assert status == 0 and output["committed"], (output, error)
+        assert "newfile/app/extra.rue" in output["files"]["names"], output
+        assert (base / "newfile" / "app" / "extra.rue").exists() and "working... " in error, error
+        status, checked, _ = cli(["check", "--root", root], cwd=directory)
+        assert checked["success"], checked
+
         # A codemod that does not compile never runs.
         status, output, error = run("broken.rue", program("broken"))
         assert status == 1 and output["refused"] == "codemod-does-not-compile", output
-        assert "nope" in output["diagnostics"] and "broken.rue:1" in output["diagnostics"], output
+        assert "nope" in output["diagnostics"] and "scripts/broken.rue:1" in output["diagnostics"], output
 
         # Usage errors.
         status, _, error = cli(["run", "scripts/rename.rue"], cwd=directory)
