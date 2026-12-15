@@ -213,11 +213,12 @@ The tools are:
 - `help`: one tool's full description and documented argument schema, or
   with no tool, every tool's usage.
 - `outline`: the program as a map of handle, kind and one-line signature per
-  declaration, grouped by module. Use it instead of reading files.
-- `show`: read declarations by handle, as exact source or comment-free
-  `form: "dense"` tokens, with use counts and callees.
-- `edit`: replace, replace-body, insert and delete declarations by handle in
-  one transaction, leading with a `behaviour` receipt.
+  declaration, grouped by module; filtered by `name`, `kind` or `module`, or
+  `terse` for handles alone. Use it instead of reading files.
+- `show`: read declarations by handle, as exact source, some of its `lines`,
+  its `signature` or comment-free `dense` tokens, with use counts and callees.
+- `edit`: patch, replace, replace-body, insert and delete declarations by
+  handle in one transaction, leading with a `behaviour` receipt.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
 bounded build environment should always pass it. Module discovery remains the
@@ -513,11 +514,45 @@ like `paths` does for `find`; an empty or unmatched `module` is refused
 for constants, whose uses the compiler inlines). `outline`, `show` and `edit`
 refuse unknown arguments like the other tools.
 
+A whole program's outline is large (about 120 KB for examples/harbor), so
+narrow it. `name` keeps the declarations whose name, `Type.method` included,
+contains it, ignoring case; with `*` (any text) or `?` (one character) the
+name must match it whole, as in `Router.*`. `kind` is one of `fn` (methods
+included), `type` (structs and enums), `const`, `field`, `variant` and `mod`
+(an import). `terse: true` returns handles alone, `{module: {kind: [handle,
+...]}}`; without `name` or `kind` it leaves out fields, variants and imports
+and counts them in `omitted`. `limit` caps the rows (2000 by default) and
+`more` counts the rest.
+
+`show` takes several `handles` in one call. `form: "signature"` gives headers
+alone; `lines: [first, last]` gives part of one declaration, by the line
+numbers of its file, which `at` and diagnostics use. One call returns at most
+24,000 characters of declarations, whole lines only: a declaration cut short
+has `truncated`, which says the `lines` to ask for next, and the handles after
+it are in `more`.
+
 `edit` takes `ops`, applied as one transaction through the same checked path
 as `rename`: a dry run by default, new diagnostics only, `commit: true` writes
 atomically. The result reports `checked` and `reusedCheck` as the other writing
 tools do.
 
+- `patch {handle, old, new, count?}`: replaces a snippet inside one
+  declaration, so a one-line change costs about a line. `old` must occur once
+  in the declaration (its leading comments included), or exactly `count`
+  times, all of which change. It is looked for as written, then by its tokens
+  and comments with any whitespace between them; a match never starts or ends
+  inside a name, number or operator, though it may be some of the words of a
+  comment or string. `new` is moved to the indentation of its place. An empty
+  `new` removes the snippet, with its line when nothing else is on it.
+  `after` or `before` in place of `old` puts `new` next to a snippet instead,
+  on lines of its own when the snippet reaches that end of its line. A
+  snippet that is not there is `no-match`, with the `nearest` line and the
+  snippet line that differs from it; one that occurs too often is
+  `ambiguous`, with up to ten of the lines. All snippets of a transaction are
+  found in the text before it, and each patched declaration is checked as the
+  whole transaction leaves it: it must parse as one declaration of the same
+  kind and name, as for `replace`. Fields and variants are changed by
+  patching their type.
 - `replace {handle, source}`: `source` must re-parse as exactly one declaration
   of the same kind and name, or the edit is refused as `bad-rewrite` (a
   different name is refused with `use-rename`, which points at `rename`).

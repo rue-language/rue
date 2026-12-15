@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 mod introduce;
+mod patch;
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 
 /// Sites returned per call before the result is cut with a `more` count.

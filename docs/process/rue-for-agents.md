@@ -104,17 +104,16 @@ test "larger picks the bigger value" {
 
 ## Working with rue-mcp
 
-- **Renaming or changing a signature:** use `rename` or `change-signature`,
-  not text edits. Targets are named `f`, `Type.method`, `Enum.Variant` or
+- **Renames and signatures:** `rename`, `change-signature`, not text
+  edits. Targets are named `f`, `Type.method`, `Enum.Variant` or
   `file.rue::f`.
-- **Finding or changing a declaration:** `outline`, then `show` and `edit` by
-  handle (`Type.method`), not file reads.
-- **Many similar sites:** use `rewrite` with `$holes`; check them first with
-  `find`.
-- **Integer kind constants to an enum:** use `introduce-enum`.
-- **A primitive that should be its own type:** use `introduce-newtype`.
-- **Errors:** read the dry run's `newDiagnostics` instead of looping on
-  compile and fix.
+- **Finding a declaration:** `outline` by `name` or `kind` (`terse`: handles
+  only), then `show`, not file reads.
+- **Changing one:** `edit`; for a few lines its `patch` op (`old`, `new`).
+- **Many similar sites:** `find`, then `rewrite`, with `$holes`.
+- **Integer kind constants to an enum:** `introduce-enum`.
+- **A primitive to its own type:** `introduce-newtype`.
+- **Errors:** read the dry run's `newDiagnostics`, not compile and fix.
 - **Scripts:** `rue-tool <tool> --flag v` runs one tool; `rue-tool script
   s.jsonl --root main.rue --commit` runs `{"tool": ...}` lines, writing
   only if all pass.
