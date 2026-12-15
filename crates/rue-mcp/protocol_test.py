@@ -7248,6 +7248,36 @@ fn peek(borrow g: G) -> i32 { g.x }
 """
 
 
+BUILT = """fn Box(comptime T: type) -> type {
+    struct {
+        v: T,
+        fn get(borrow self, k: i32) -> i32 { let z = k * 2; z + 1 }
+    }
+}
+fn main() -> i32 { let B = Box(i32); let b = B { v: 4 }; b.get(3) }
+"""
+LENT = """const std = @import("std");
+const Row = std.arraybuf.ArrayBuf(i32);
+struct R { xs: std.arraybuf.ArrayBuf(Row) }
+fn next(inout i: u64) -> u64 { i += 1; i - 1 }
+fn show(borrow xs: Row) {
+    let mut h: u64 = 0;
+    while h < xs.len() { @dbg(xs.get_or(h, 0)); h += 1; }
+}
+fn main() -> i32 {
+    let mut r = R { xs: std.arraybuf.ArrayBuf(Row).new() };
+    let mut a = Row.new();
+    a.push(4);
+    a.push(5);
+    r.xs.push(a);
+    let mut i: u64 = 0;
+    show(borrow r.xs.get_ref(KEY));
+    next(inout i);
+    0
+}
+"""
+
+
 def extract_function_tests():
     """extract-function: what moves, how the locals reach it and what it gives."""
     process = server()
@@ -7284,6 +7314,39 @@ def extract_function_tests():
     # A dry run says the same and writes nothing.
     result, _ = run_on_files(process, "extract-function", source, {"in": "main", "name": "part", "lines": [3, 4]}, commit=False)
     assert result["call"] == "let b = part(a);" and result["checked"] == "full" and result["committed"] is False, result
+
+    # Words in a comment or a string are not the code a snippet names.
+    said = """fn main() -> i32 {
+    let a = 3;
+    // a + 1
+    @assert(a > 1, "a + 1");
+    @dbg(a + 1); // a + 1
+    a + 2
+}
+"""
+    result, after = extract(said, "main", snippet("a + 1"))
+    assert after.startswith(said.replace("@dbg(a + 1)", "@dbg(part(a))")), after
+    for old, new, reason, words in [("@dbg(a + 1)", "@dbg(a)", "no-match", "not in the code"), ("a + 2", "a + 1", "ambiguous", "more of the code around it")]:
+        result, _ = run_on_files(process, "extract-function", said.replace(old, new), {"in": "main", "name": "part", "snippet": "a + 1"})
+        assert result.get("refused") == reason and words in result["message"] and "count" not in result["message"], result
+    # A comment left out of a snippet is no difference.
+    for part in ["let b = a + 1;\n @dbg(b);", "let b = a + 1; // one more\n @dbg(b);"]:
+        assert "    let b = a + 1; // one more\n    @dbg(b);\n    b\n}\n" in extract(source, "main", snippet(part))[1]
+    # A value that starts with a block is a value in the new function too.
+    for body in ["{ let q = a * 2; q } + a", "if a > 2 { 1 } else { 0 } + a", "match a { 3 => 1, _ => 0 } - a"]:
+        source_of = f"fn main() -> i32 {{\n    let a = 3;\n    let k = {body};\n    k\n}}\n"
+        result, after = extract(source_of, "main", snippet(body))
+        assert f"    ({body})\n" in after and "let k = part(a);" in after, after
+        result, after = extract(source_of, "main", {"lines": [3, 3]})
+        assert f"    ({body})\n" in after, after
+    # A method of a type that a function builds.
+    for name in ["Box.get", "main.rue::Box.get"]:
+        result, after = extract(BUILT, name, snippet("z + 1"))
+        assert "let z = k * 2; part(z) }" in after and result["signature"] == "fn part(z: i32) -> i32", (result, after)
+    refused(BUILT, "Box.got", snippet("z + 1"), "not-found")
+    two = {"main.rue": "const b = @import(\"b.rue\");\n" + BUILT.replace("b.get(3)", "b.get(3) + 0"), "b.rue": BUILT[:BUILT.index("fn main")]}
+    refused(two, "Box.get", snippet("z + 1"), "ambiguous")
+    assert "part(z) }" in extract(two, "main.rue::Box.get", snippet("z + 1"))[1]["main.rue"]
 
     # What does not select whole code, or code that can move.
     for part, reason in [
@@ -7644,9 +7707,27 @@ fn main() -> i32 { one() + two() }
     calls = source.replace("fn never() -> i32 { f(3) }\n", "")
     result, after = inline(calls, "f", keep=True)
     assert result["removed"] is False and "left" not in result and "fn f(" in after and "f(1)" not in after, result
-    # Another name for it keeps it.
-    result, after = inline("const g = f;\n" + calls.replace("one() + two()", "one() + two() + g(4)"), "f")
-    assert result["removed"] is False and "fn f(" in after and result["keptBecause"], (result, after)
+    # Another name for it keeps it, and it cannot be removed under that name.
+    named = "const g = f;\n" + calls.replace("one() + two()", "one() + two() + g(4)")
+    result, after = inline(named, "f")
+    assert result["removed"] is False and "fn f(" in after and "g(4)" not in after and "constant" in result["keptBecause"], (result, after)
+    detail = refused(named, "f", "function-reference", keep=False)
+    assert detail["count"] == 1 and list(detail["sites"].values())[0][0][4] == "another name", detail
+    lib = {"main.rue": "const m = @import(\"m.rue\");\nconst g = m.f;\nfn main() -> i32 { g(2) }\n", "m.rue": "pub fn f(a: i32) -> i32 { a * 2 }\n"}
+    refused(lib, "m.rue::f", "function-reference", keep=False)
+    assert "fn main() -> i32 { 2 * 2 }" in inline(lib, "m.rue::f")[1]["main.rue"]
+
+    refused(BUILT, "Box.get", "not-supported")
+    # A value that starts with a block, where a statement would end at it.
+    result, after = inline("fn id(a: i32) -> i32 { a }\nfn main() -> i32 { let n = 3; id({ let q = n; q } * 2) + 1 }\n", "id")
+    assert "({ let q = n; q } * 2) + 1" in after, after
+    # What an accessor lends cannot be kept in a variable: it is looked up at
+    # each use, if that gives the same each time.
+    result, after = inline(LENT.replace("KEY", "i"), "show")
+    assert "while h < r.xs.get_ref(i).len() { @dbg(r.xs.get_ref(i).get_or(h, 0)); h += 1; }" in after, after
+    assert any("MAY CHANGE: `r.xs.get_ref(i)`" in line for line in result["behaviour"]), result
+    result, _ = run_on_files(process, "inline-function", LENT.replace("KEY", "next(inout i)"), {"name": "show"})
+    assert result.get("refused") == "not-supported" and "lent by an accessor" in result["message"], result
 
     # From another file: what the body names is reached through the import.
     lib = """pub const K: i32 = 3;
@@ -7656,8 +7737,10 @@ fn hid(a: i32) -> i32 { a }
 """
     files = {"main.rue": "const m = @import(\"m.rue\");\nfn main() -> i32 { let a = m.f(3); a + m.S.new(2).n }\n", "m.rue": lib}
     result, after = inline(files, "m.rue::f")
-    assert "m.S.new(" in after["main.rue"] and "m.hid(" in after["main.rue"] and "fn f(" not in after["m.rue"], after
-    assert "`f` was pub" in result["behaviour"][-1], result
+    assert "m.S.new(" in after["main.rue"] and "m.hid(" in after["main.rue"] and "fn f(" in after["m.rue"], after
+    assert result["removed"] is False and "it is pub" in result["keptBecause"], result
+    result, after = inline(files, "m.rue::f", keep=False)
+    assert result["removed"] and "fn f(" not in after["m.rue"] and "`f` was pub" in result["behaviour"][-1], result
     result, after = inline(files, "S.new")
     assert "m.S { n: 2 + m.K }" in after["main.rue"] and "S { n: a + K }" in after["m.rue"].replace("Self", "S"), after
     far = {"main.rue": files["main.rue"].replace("m.rue", "lib/m.rue"), "lib/m.rue": lib}

@@ -1313,8 +1313,8 @@ fn detailed_tools() -> Value {
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
-                "in": {"type": "string", "description": "The function it is in: f, T.method, file.rue::f, or test name, or file.rue::test name."},
-                "snippet": {"type": "string", "description": "The statements or the expression, as written, found once; whitespace differences are tolerated. Or give from and to, or lines."},
+                "in": {"type": "string", "description": "The function it is in: f, T.method (Box.get too, where fn Box returns the type), file.rue::f, test name or file.rue::test name."},
+                "snippet": {"type": "string", "description": "The statements or the expression, as written, found once in the code; whitespace differences are tolerated, and comments and strings do not count. Or give from and to, or lines."},
                 "from": {"type": "string", "description": "With to: a snippet, found once, in which the first statement starts."},
                 "to": {"type": "string", "description": "The first snippet at or after from's in which the last statement ends."},
                 "lines": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Or [first, last]: the file's line numbers of whole statements."},
@@ -1328,13 +1328,13 @@ fn detailed_tools() -> Value {
             "required": ["root", "in", "name"],
             "additionalProperties": false
         })),
-        tool("inline-function", "Put a function's or method's body where it is called, and remove the function when no call is left. Arguments are evaluated once and in order: a name or constant goes where the parameter was, in parentheses where they are needed, and one that computes or has effects becomes a let. A call that is a whole statement becomes the body's statements, unless one of their names is in use there or the body owns something with a destructor, which keeps its braces so that it is dropped when it was; any other call becomes an expression or a block. Names of the function's module are reached through the file's import of it. sites rows say what each call became. Refused: recursive, function-reference (it is used as a value), leaves-function (a return or ? in the body, where the call is not what its caller returns), capture (a local hides a name the body uses), needs-import, not-supported, not-analysed, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"routing.rue::clamp\", commit: true}.", json!({
+        tool("inline-function", "Put a function's or method's body where it is called, and remove the function when no call is left and it is not pub (another program may call it; keep: false removes that too). Arguments are evaluated once and in order: a name or constant goes where the parameter was, in parentheses where they are needed, and one that computes or has effects becomes a let. A call that is a whole statement becomes the body's statements, unless one of their names is in use there or the body owns something with a destructor, which keeps its braces so that it is dropped when it was; any other call becomes an expression or a block. Names of the function's module are reached through the file's import of it. sites rows say what each call became. Refused: recursive, function-reference (it is used as a value, or keep: false and a constant is another name for it), leaves-function (a return or ? in the body, where the call is not what its caller returns), capture (a local hides a name the body uses), needs-import, not-supported, not-analysed, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"routing.rue::clamp\", commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "name": {"type": "string", "description": "The function: f, T.method or file.rue::f."},
                 "sites": one_or_more("Only the calls inside these: f, T.method, test NAME, file.rue, or a glob such as file.rue::*, or a list of them. The function stays while calls are left."),
-                "keep": {"type": "boolean", "description": "Keep the function even when no call is left."},
+                "keep": {"type": "boolean", "description": "true keeps the function even when no call is left; false removes it even if it is pub. By default a pub one stays, and keptBecause says why."},
                 "commit": {"type": "boolean"},
                 "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions no root reaches, which the compiler does not check. Default refuse; include inlines them too; skip leaves them and the function."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},

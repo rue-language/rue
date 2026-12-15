@@ -513,6 +513,8 @@ pub(super) fn arguments_of(call: SyntaxNode<'_>) -> Option<(u32, u32, Vec<Elemen
 enum Meaning<'a> {
     /// A call of the target, by its written path.
     Call(usize, SyntaxNode<'a>),
+    /// `const other = m.f;`
+    Named,
     Other,
     /// Perhaps the target: its receiver's type is not known, or the function
     /// is not called there.
@@ -655,7 +657,7 @@ impl<'a> Paths<'a> {
             (None, _) => Meaning::Other,
             (Some(target), Some(call)) => Meaning::Call(target, call),
             // `const other = m.f;` only gives it a name, whose uses are found.
-            (Some(_), None) if self.names_it(info, token) => Meaning::Other,
+            (Some(_), None) if self.names_it(info, token) => Meaning::Named,
             (Some(_), None) => Meaning::Unknown,
         }
     }
@@ -679,6 +681,8 @@ pub(super) struct Calls<'a> {
     pub(super) written: Vec<Call<'a>>,
     /// Names with neither, as file, start, end and why.
     pub(super) unknown: Vec<(u32, u32, u32, &'static str)>,
+    /// Where a constant gives a target another name, as file and start.
+    pub(super) named: Vec<(u32, u32)>,
 }
 
 impl<'a> Calls<'a> {
@@ -692,6 +696,7 @@ impl<'a> Calls<'a> {
             resolved: Vec::new(),
             written: Vec::new(),
             unknown: Vec::new(),
+            named: Vec::new(),
         };
         let mut known = analysis
             .declaration_names
@@ -762,6 +767,7 @@ impl<'a> Calls<'a> {
                 }
                 match paths.meaning(info, tree, token) {
                     Meaning::Other => {}
+                    Meaning::Named => calls.named.push((info.file, range.start)),
                     Meaning::Call(target, node) => calls.written.push(Call { info, node, target }),
                     Meaning::Unknown => calls.unknown.push((
                         info.file,

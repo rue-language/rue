@@ -1373,6 +1373,8 @@ pub(crate) struct ApplyOptions {
     /// roots do not reach are reported as `unchecked`, and block a commit
     /// unless `allow_unreached`.
     pub(crate) touched: Vec<Touched>,
+    /// Refuse a dry run as well when the edit brings new diagnostics.
+    pub(crate) clean: bool,
 }
 
 impl ApplyOptions {
@@ -1397,6 +1399,7 @@ impl ApplyOptions {
             kept: Vec::new(),
             relocated: Vec::new(),
             touched: Vec::new(),
+            clean: false,
         }
     }
 }
@@ -1421,6 +1424,7 @@ pub(crate) fn check_and_apply(
         kept,
         relocated,
         touched,
+        clean,
     } = options;
     let started = Instant::now();
     // Every tool funnels its writes through here, so this is where the
@@ -1595,6 +1599,30 @@ pub(crate) fn check_and_apply(
         partial_because.push("unreached");
     }
     let mut committed = false;
+    let broken = || {
+        Refusal::new(
+            "new-diagnostics",
+            "the change introduces diagnostics; nothing was written",
+        )
+        .with(with_possible(
+            Value::Object(
+                diagnostic_fields(&new_diagnostics)
+                    .into_iter()
+                    .chain(change_summary(
+                        full_diff,
+                        changed_lines.clone(),
+                        &diffs,
+                        &new_diagnostics,
+                    ))
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+            ),
+            &possible,
+        ))
+    };
+    if clean && !commit && !new_diagnostics.is_empty() {
+        return Err(broken());
+    }
     if commit {
         if !analysis.rejected.is_empty() && !allow_unchecked {
             let unreached_note = if not_checked.is_empty() {
@@ -1617,25 +1645,7 @@ pub(crate) fn check_and_apply(
             }), &possible)));
         }
         if !new_diagnostics.is_empty() {
-            return Err(Refusal::new(
-                "new-diagnostics",
-                "the change introduces diagnostics; nothing was written",
-            )
-            .with(with_possible(
-                Value::Object(
-                    diagnostic_fields(&new_diagnostics)
-                        .into_iter()
-                        .chain(change_summary(
-                            full_diff,
-                            changed_lines,
-                            &diffs,
-                            &new_diagnostics,
-                        ))
-                        .map(|(key, value)| (key.to_owned(), value))
-                        .collect(),
-                ),
-                &possible,
-            )));
+            return Err(broken());
         }
         if !not_checked.is_empty() && !allow_unreached {
             return Err(Refusal::new(

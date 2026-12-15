@@ -115,10 +115,20 @@ fn by_tokens(text: &str, elements: &[Element], snippet: &str) -> Vec<(usize, usi
     let Some(wanted) = self::elements(snippet).filter(|wanted| !wanted.is_empty()) else {
         return Vec::new();
     };
+    windows(text, elements, snippet, &wanted)
+}
+
+/// Where `wanted`, elements of `snippet`, follow each other in `elements`.
+fn windows(
+    text: &str,
+    elements: &[Element],
+    snippet: &str,
+    wanted: &[Element],
+) -> Vec<(usize, usize)> {
     elements
         .windows(wanted.len())
         .filter(|window| {
-            window.iter().zip(&wanted).all(|(here, there)| {
+            window.iter().zip(wanted).all(|(here, there)| {
                 here.kind == there.kind
                     && text[here.start..here.end] == snippet[there.start..there.end]
             })
@@ -236,21 +246,62 @@ impl Scope<'_> {
         Ok((splices, matched))
     }
 
-    /// Where `snippet` is, which must occur once.
+    /// Where the code `snippet` is, which must occur once. Words of a comment
+    /// or a string are not code, and comments left out of the snippet are no
+    /// difference.
     pub(super) fn one(&self, snippet: &str) -> Result<(usize, usize), Refusal> {
-        let snippet = super::db::normalised(snippet);
-        let (found, _) = self.locate(&self.elements(), snippet.trim(), None)?;
-        Ok(found[0])
+        let found = self.code(snippet)?;
+        if let [one] = found.as_slice() {
+            return Ok(*one);
+        }
+        let lines = found
+            .iter()
+            .take(SHOWN_LINES)
+            .map(|(start, _)| json!([self.line(*start), shown(self.line_text(*start))]))
+            .collect::<Vec<_>>();
+        Err(Refusal::new(
+            "ambiguous",
+            format!(
+                "the snippet matches {} times; give more of the code around it, or lines",
+                found.len()
+            ),
+        )
+        .with(json!({"matches": found.len(), "lines": lines})))
     }
 
-    /// Where `snippet` occurs first.
+    /// Where the code `snippet` occurs first.
     pub(super) fn first(&self, snippet: &str) -> Result<(usize, usize), Refusal> {
+        Ok(self.code(snippet)?[0])
+    }
+
+    /// Every place the code `snippet` is at, of which there is one at least.
+    fn code(&self, snippet: &str) -> Result<Vec<(usize, usize)>, Refusal> {
         let snippet = super::db::normalised(snippet);
-        let elements = elements(self.text()).unwrap_or_default();
-        match by_tokens(self.text(), &elements, snippet.trim()).first() {
-            Some((start, end)) => Ok((self.start + start, self.start + end)),
-            None => self.one(&snippet),
+        let (all, text) = (elements(self.text()).unwrap_or_default(), self.text());
+        let mut found = by_tokens(text, &all, &snippet);
+        if found.is_empty() {
+            let code = |text: &str| {
+                let mut all = elements(text).unwrap_or_default();
+                all.retain(|element| element.kind != Kind::Comment);
+                all
+            };
+            let (here, there) = (code(text), code(&snippet));
+            if !there.is_empty() {
+                found = windows(text, &here, &snippet, &there);
+            }
         }
+        if found.is_empty() {
+            let refusal = Refusal::new(
+                "no-match",
+                "the snippet is not in the code of the declaration; copy it from show",
+            );
+            return Err(match self.nearest(snippet.trim()) {
+                Some(nearest) => refusal.with(json!({"nearest": nearest})),
+                None => refusal,
+            });
+        }
+        let at = |(start, end): (usize, usize)| (self.start + start, self.start + end);
+        Ok(found.into_iter().map(at).collect())
     }
 
     /// The matches in the file, and whether they are as written.
