@@ -39,6 +39,18 @@ impl<'a> Owned<'a> {
         owned
     }
 
+    /// What a value of the type `declaration` owns.
+    pub(super) fn declaration(items: &Items<'a>, declaration: &'a ResolvedDeclaration) -> Self {
+        let mut owned = Self::default();
+        owned.add_type(items, declaration);
+        owned
+    }
+
+    /// Whether the tool can tell all it holds.
+    pub(super) fn is_known(&self) -> bool {
+        self.opaque.is_empty()
+    }
+
     /// What the struct literal `node`, written in `module`, owns.
     fn built(items: &Items<'a>, module: &str, node: SyntaxNode<'_>) -> Self {
         let mut written = tokens_of(node);

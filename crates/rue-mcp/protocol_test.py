@@ -4419,6 +4419,60 @@ pub fn area(s: Shape) -> i32 {
 """
 
 
+def layout_tests():
+    """A place that measures a type holding the changed one sees its new layout."""
+    process = server()
+    rest = """struct W { c: T, k: i32 }
+struct Far { w: [W; 2] }
+struct Near { p: ptr const T, k: i32 }
+struct Own { c: T, fn size() -> i32 { @intCast(@size_of(Self)) } }
+struct Not { k: i32, fn size() -> i32 { @intCast(@size_of(Self)) } }
+const Also = W;
+fn Box(comptime U: type) -> type { struct { v: U } }
+fn any(comptime U: type) -> i32 { @intCast(@size_of(U)) }
+fn main() -> i32 {
+    MEASURED
+}
+"""
+    tools = [
+        ("enum T { A, B }", "add-variant", {"type": "T", "variant": "C(i64, i64)"}),
+        ("enum T { A, B, C(i64, i64) }", "remove-variant", {"variant": "T.C"}),
+        ("struct T { a: i32 }", "add-field", {"type": "T", "field": "b", "fieldType": "i64", "default": "0"}),
+        ("struct T { a: i32, b: i64 }", "remove-field", {"field": "T.b"}),
+    ]
+    generic = "any: `@size_of(U)` may measure it"
+    own = "size: `@size_of(Self)`"
+    cases = [(written, False) for written in ["@size_of(i32)", "@size_of(Near)", "@align_of(ptr const W)", "@size_of([i32; 3])", "@size_of(Not)"]]
+    cases += [(written, True) for written in ["@size_of(T)", "@size_of(W)", "@align_of(W)", "@offset_of(W, k)", "@size_of(Far)", "@size_of([T; 3])", "@size_of(Also)", "@size_of(Box(T))"]]
+    for declared, tool, arguments in tools:
+        base = [line for line in rest.splitlines(True) if "comptime U: type) -> i32" not in line and "struct Own" not in line]
+        for written, measures in cases:
+            source = declared + "\n" + "".join(base).replace("MEASURED", f"@intCast({written})")
+            result, after = run_on_files(process, tool, source, arguments, True)
+            assert after != source, result
+            rows = (result.get("review") or {}).get("sites", [])
+            same = any("results stay the same" in line for line in result["behaviour"])
+            said = any("the layout can change; 1 place measures it" in line for line in result["behaviour"])
+            assert [row.split("main: ")[-1] for row in rows] == ([f"`{written}`"] if measures else []), (tool, written, result)
+            assert result["behaviourMayChange"] == said == measures and same != measures, (tool, written, result)
+            assert result["behaviourChanged"] is False, result
+        # A type parameter may be the type, and `Self` is the one around it.
+        source = declared + "\n" + rest.replace("MEASURED", "any(W) + Own.size() + Not.size()")
+        result, _ = run_on_files(process, tool, source, arguments, True)
+        rows = result["review"]["sites"]
+        assert len(rows) == 2 and rows[0].endswith(own) and rows[1].endswith(generic), (tool, result)
+        assert result["behaviourMayChange"] and any("2 places measure it" in line for line in result["behaviour"]), result
+        # A name that a parameter hides may be another type, and so may one
+        # that a function decides.
+        for written, made in [("@size_of(Near)", "fn made(comptime Near: type) -> i32 { @intCast(@size_of(Near)) }"),
+                              ("@size_of(Made())", "fn Made() -> type { if true { W } else { i32 } }\nfn made(comptime U: type) -> i32 { @intCast(@size_of(Made())) }")]:
+            source = declared + "\n" + "".join(base).replace("MEASURED", "made(i32)") + made + "\n"
+            result, _ = run_on_files(process, tool, source, arguments, True)
+            rows = result["review"]["sites"]
+            assert len(rows) == 1 and rows[0].endswith(f"made: `{written}` may measure it"), (tool, result)
+    close(process)
+
+
 def variant_tests():
     """add-variant and remove-variant: the enum and every match that names its variants."""
     process = server()
@@ -4471,6 +4525,9 @@ def variant_tests():
     assert "geo.Shape.Rect(_, _) => 7," in main and "Wrap.One(S.Rect(_, _)) => 7," in main, main
     assert main.count("S.Empty => 0, S.Rect(_, _) => 0 }") == 2, main
     assert remove(after, "geo.rue::Shape.Rect")[1] == files
+    # The last that selects a match wins.
+    after = add(files, "geo.rue::Shape", "Flat", default="0", sites=[{"in": "wild", "value": "5"}, {"in": "w*", "value": "6"}])[1]
+    assert "S.Flat => 6," in after["main.rue"] and "=> 5" not in after["main.rue"], after
     missing = refused(add(files, "geo.rue::Shape", "Flat", default="0", sites=[{"in": "other", "value": "1"}]), "no-such-site")
     assert missing["matches"]["count"] == 6, missing
     # Without a default, the matches that need a value are listed.
@@ -4565,9 +4622,13 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     source = program("match e { E.A => 0, E.B(x) => x }", "fn gen(comptime E: type, e: E) -> i32 { match e { E.A => 0, E.B(x) => x } }\n")
     result, after = add(source, default="9", unverified="include")
     assert result["possiblyAffected"]["ambiguous"] == 1 and after.count("E.C => 9") == 1, (result, after)
+    assert add(source, default="9")[1] == after
     source = program("match e { E.A => 0, E.B(x) => x }", "enum W { O(E) }\nfn gen(comptime E: type, w: W) -> i32 { match w { W.O(E.A) => 0, W.O(E.B(x)) => x } }\n")
     result, after = add(source, default="9", unverified="include")
     assert result["possiblyAffected"]["ambiguous"] == 1 and after.count("E.C => 9") == 1, (result, after)
+    # Nor is one with such a name beside a sure one a reason to refuse.
+    result, after = add(source.replace("W.O(E.A)", "W.O(Sure.A)").replace("enum W", "const Sure = E;\nenum W"), default="9")
+    assert result["possiblyAffected"]["ambiguous"] == 1 and after.count("=> 9") == 1, (result, after)
     result, after = add("enum E {}\nfn none(e: E) -> i32 { match e {} }\nfn main() -> i32 { 0 }\n", default="9")
     assert after.startswith("enum E { C }\n") and result["possiblyAffected"]["sites"][0].endswith("2 none"), (result, after)
 
@@ -4614,6 +4675,9 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     source = program("if e == E.A { 1 } else { match e { E.A => 0, E.B(x) => x } }", "const K = E;\nfn g() -> E { K.A }\n").replace("{ let e", "{ let g = g(); let e")
     built = refused(remove(source, "E.A"), "still-built")
     assert built["count"] == 2, built
+    source = program("if e == K { 1 } else { 0 }", "const K: E = E.A;\n")
+    built = refused(remove(source, "E.A"), "still-built")
+    assert built["count"] == 1 and built["sites"][0].endswith("3 main: construct"), built
     source = program("match e { E.A => 0, E.B(x) => x }", "fn idle() -> E { E.A }\n")
     assert refused(remove(source, "E.A"), "unverified-sites")["sites"][0].endswith("2 idle: unanalysed")
     result, after = remove(source, "E.A", unverified="skip")
@@ -4629,6 +4693,53 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
         source = program(f"match e {{ {arms} }}", declared=declared)
         result, after = remove(source)
         assert after == source.replace(arms, kept).replace(", C(O)", "") and result["sites"]["arms"] == 2, after
+
+    # An enum may be left without variants.
+    alone = "enum E { A }\nfn main() -> i32 { 0 }\n"
+    result, after = remove(alone, "E.A")
+    assert "enum E {}" in after and "`E` has no variants left" in result["behaviour"][1], (result, after)
+    assert not any("no variants left" in line for line in remove(program("0"), "E.A")[0]["behaviour"])
+    # A variant of another enum in code no root reaches is not in the way.
+    source = program("match e { E.A => 0, E.B(x) => x }", "enum F { A, G }\nfn idle() -> F { F.A }\n")
+    result, after = remove(source, "E.A")
+    assert "enum E { B(i32) }" in after and "F.A" in after and "unverified" not in result, (result, after)
+    for hidden in ["fn idle(comptime F: type) -> F { F.A }", "const G = E;\nfn idle() -> G { G.A }", "fn idle() -> i32 { nope.A }"]:
+        unsure = source.replace("fn idle() -> F { F.A }", hidden)
+        assert refused(remove(unsure, "E.A"), "unverified-sites")["count"] == 1, hidden
+
+    # An alias of the same enum elsewhere is not another one; a second enum is.
+    aliased = {"main.rue": 'const geo = @import("geo.rue");\nconst Shape = geo.Shape;\nfn main() -> i32 { match Shape.A { Shape.A => 0 } }\n', "geo.rue": "pub enum Shape { A }\n"}
+    assert add(aliased, "Shape", "Flat", default="1")[1]["geo.rue"] == "pub enum Shape { A, Flat }\n"
+    two = {"main.rue": aliased["main.rue"].replace("const Shape = geo.Shape;", "enum Shape { A }").replace("{ match", "{ geo.u() + match"),
+           "geo.rue": "pub enum Shape { A }\npub fn u() -> i32 { 0 }\n"}
+    assert add(two, "Shape", "Flat", default="1")[0].get("refused") == "ambiguous"
+
+    # A comma after the last type is not kept.
+    source = program("match e { E.A => 0, E.B(x) => x }")
+    result, after = add(source, variant="C(i32, bool,)", default="1")
+    assert "B(i32), C(i32, bool) }" in after and "E.C(_, _) => 1" in after and result["variant"] == "E.C", after
+
+    # An arm before the new one that takes some of its values.
+    nested = """enum E { A, B }
+enum P { Two(E, E), None }
+fn f(p: P) -> i32 {
+    match p {
+        P.None => 0,
+        P.Two(E.A, x) => 1,
+        P.Two(_, E.A) => 2,
+        P.Two(_, E.B) => 3,
+        P.Two(E.B, _) => 4,
+    }
+}
+fn main() -> i32 { f(P.Two(E.A, E.B)) + f(P.None) + f(P.Two(E.B, E.B)) }
+"""
+    result, after = add(nested, default="9")
+    assert result["sites"] == {"arms": 2, "covered": 0, "review": 3}, (result, after)
+    assert [line.split("4 f: some ")[1] for line in result["review"]["sites"]] == [
+        "`P.Two(E.C, _)` take its `P.Two(_, E.A)` arm",
+        "`P.Two(E.C, _)` take its `P.Two(_, E.B)` arm",
+        "`P.Two(_, E.C)` take its `P.Two(E.A, x)` arm",
+    ], result
 
     # Tabs and CRLF are kept.
     source = "enum E {\r\n\tA,\r\n}\r\nfn main() -> i32 {\r\n\tmatch E.A {\r\n\t\tE.A => 0,\r\n\t}\r\n}\r\n"
@@ -5982,6 +6093,7 @@ def main():
     patch_tests()
     field_tests()
     field_effect_tests()
+    layout_tests()
     variant_tests()
     signature_tests()
     destructor_type_tests()

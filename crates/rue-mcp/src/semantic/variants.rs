@@ -14,10 +14,10 @@
 use super::db::{Snippet, parse_snippet};
 use super::fields::{
     Default, Home, Items, Localised, SHOWN_SITES, Spelled, Written, code, counted, diagnostics_of,
-    file_changes, is_analysed, label, layout_uses, list_of, listed, parse_sites, policy_argument,
-    without_own_module,
+    file_changes, first_line, is_analysed, label, layout_note, layout_uses, list_of, listed,
+    parse_sites, policy_argument, without_own_module,
 };
-use super::introduce::{descendants, exact_sites};
+use super::introduce::{descendants, exact_sites, shadowing_binding};
 use super::owned::{Owned, is_linear};
 use super::*;
 use rue_lexer::TokenKind;
@@ -126,6 +126,29 @@ impl<'a> Pat<'a> {
         }
     }
 
+    /// Whether it takes some value that `shape` does, where it takes any
+    /// variant at the new one's position.
+    fn overlaps(&self, shape: &Shape<'_>) -> bool {
+        match (self, shape) {
+            (Pat::Any, _) | (_, Shape::Any) => true,
+            (
+                Pat::Variant { name, elements, .. },
+                Shape::Variant {
+                    name: other,
+                    elements: others,
+                    ..
+                },
+            ) => {
+                name == other
+                    && elements
+                        .iter()
+                        .zip(others)
+                        .all(|(element, other)| element.overlaps(other))
+            }
+            _ => false,
+        }
+    }
+
     /// Each place in it that names a variant of the enum.
     fn named(&self) -> Vec<Named<'a>> {
         let Pat::Variant {
@@ -221,29 +244,27 @@ struct Enumeration<'a> {
 impl<'a> Enumeration<'a> {
     fn find(analysis: &'a Analysis, name: &str) -> Result<Self, Refusal> {
         let items = Items::new(analysis);
-        let target = select_by_name(name, analysis)?;
+        let target = items.select(name, "enum")?;
         let ResolvedUseTarget::Definition(id) = &target else {
             return Err(Refusal::new(
                 "not-an-enum",
                 format!("`{name}` is a field or variant; name the enum"),
             ));
         };
-        // An alias (`const S = geo.Shape;`) stands for its enum.
-        let id = items
-            .declaration(id)
-            .and_then(|declaration| items.nominal(declaration, "enum"))
-            .ok_or_else(|| {
-                let why = match id.kind {
-                    "function" => "; an enum that a function returns has no declaration of its own: change the function with edit",
-                    "struct" => "; add-field and remove-field change a struct",
-                    _ => "",
-                };
-                Refusal::new(
-                    "not-an-enum",
-                    format!("`{name}` is a {}, not an enum{why}", id.kind),
-                )
-            })?
-            .clone();
+        if id.kind != "enum" {
+            let why = match id.kind {
+                "function" => {
+                    "; an enum that a function returns has no declaration of its own: change the function with edit"
+                }
+                "struct" => "; add-field and remove-field change a struct",
+                _ => "",
+            };
+            return Err(Refusal::new(
+                "not-an-enum",
+                format!("`{name}` is a {}, not an enum{why}", id.kind),
+            ));
+        }
+        let id = id.clone();
         refuse_foreign_target(&ResolvedUseTarget::Definition(id.clone()), analysis)?;
         let gone = || Refusal::new("no-declaration-site", format!("`{name}` has no text"));
         let declaration = items.declaration(&id).ok_or_else(gone)?;
@@ -383,6 +404,36 @@ impl<'a> Enumeration<'a> {
         }
     }
 
+    /// Whether the name at `at` follows the path of another enum, as in
+    /// `Other.A`.
+    fn names_another(&self, file: u32, at: u32) -> bool {
+        let Some((info, tree)) = self
+            .analysis
+            .file(file)
+            .and_then(|info| Some((info, info.tree()?)))
+        else {
+            return false;
+        };
+        let before = &info.text()[..at as usize];
+        let start = before
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            .len();
+        let Some(path) = before[start..].strip_suffix('.') else {
+            return false;
+        };
+        let path = path.split('.').collect::<Vec<_>>();
+        match self.items.path(&info.logical, &path) {
+            Some((declaration, [])) => {
+                shadowing_binding(tree, at, path[0]).is_none()
+                    && self
+                        .items
+                        .nominal(declaration, "enum")
+                        .is_some_and(|named| *named != self.id)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `policy` lets a tool change `found`.
     fn changes(policy: &str, found: &Match<'_>) -> bool {
         !found.unknown && (found.analysed || policy == "include")
@@ -507,11 +558,28 @@ impl NewVariant {
         };
         let holder = parse_snippet(&format!("enum E {{ {text} }}"), false)
             .map_err(|refusal| bad().with(refusal.into_value()))?;
-        let name = Self::node(&holder)
+        let node = Self::node(&holder)
             .filter(|node| code(*node) == text)
-            .and_then(|node| node.tokens().find(is_ident))
+            .ok_or_else(bad)?;
+        let name = node
+            .tokens()
+            .find(is_ident)
             .map(|token| token.text().to_owned())
             .ok_or_else(bad)?;
+        // `Name(T,)` is `Name(T)`, as the enum's other variants are written.
+        let last = node.tokens().collect::<Vec<_>>();
+        if let [.., comma, close] = last.as_slice()
+            && comma.kind() == TokenKind::Comma
+        {
+            let start = node.text_range().start;
+            let at = |offset: u32| (offset - start) as usize;
+            let short = format!(
+                "{}{}",
+                &text[..at(comma.text_range().start)],
+                &text[at(close.text_range().start)..]
+            );
+            return Self::parse(&short);
+        }
         Ok(Self {
             text: text.to_owned(),
             name,
@@ -519,12 +587,9 @@ impl NewVariant {
         })
     }
 
-    /// The variant, when it is the only one.
+    /// The first variant, which is all of the text when there is one only.
     fn node(holder: &Snippet) -> Option<SyntaxNode<'_>> {
-        let mut items = child_nodes(holder.tree().root());
-        let mut variants = child_nodes(items.next()?);
-        let only = variants.next()?;
-        (items.next().is_none() && variants.next().is_none()).then_some(only)
+        child_nodes(child_nodes(holder.tree().root()).next()?).next()
     }
 
     /// Its payload's types.
@@ -764,7 +829,21 @@ pub(crate) fn add_variant_tool(arguments: &Map<String, Value>) -> ToolResult {
                         }
                     }
                 };
+                // `P.Two(E.A, x)` before an arm for `P.Two(_, E.New)`.
+                let partial = found.arms[..position]
+                    .iter()
+                    .filter(|arm| arm.pattern.overlaps(&need.named.shape))
+                    .filter_map(|arm| child_nodes(arm.node).next())
+                    .map(|taking| {
+                        format!(
+                            "{}: some `{shown}` take its `{}` arm",
+                            found.label(),
+                            first_line(code(taking))
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 if let (Some(covering), None) = (need.covering, chosen) {
+                    review.extend(partial);
                     covered += 1;
                     let taking = child_nodes(covering.node).next().map_or("_", code);
                     review.push(format!(
@@ -829,6 +908,7 @@ pub(crate) fn add_variant_tool(arguments: &Map<String, Value>) -> ToolResult {
                     }
                 }
                 arms += 1;
+                review.extend(partial);
                 edits.entry(found.info.file).or_default().extend(inserted);
             }
         }
@@ -861,10 +941,14 @@ pub(crate) fn add_variant_tool(arguments: &Map<String, Value>) -> ToolResult {
         let comparing = enumeration.comparisons();
         let comparisons = comparing.len();
         review.extend(comparing);
-        review.extend(layout_uses(analysis, &name, "enum"));
-        let mut behaviour = vec![format!(
-            "no existing code builds `{new}`, so results stay the same until some does"
-        )];
+        let measuring = layout_uses(&enumeration.items, &enumeration.id);
+        let measured = measuring.len();
+        review.extend(measuring);
+        let unbuilt = format!("no existing code builds `{new}`");
+        let mut behaviour = vec![match measured {
+            0 => format!("{unbuilt}, so results stay the same until some does"),
+            _ => format!("{unbuilt}; {}", layout_note(measured)),
+        }];
         if covered > 0 {
             behaviour.push(format!(
                 "once some does, {} it to an arm for all other values (see review); sites: [{{in, value}}] gives one its own arm instead",
@@ -923,6 +1007,7 @@ pub(crate) fn add_variant_tool(arguments: &Map<String, Value>) -> ToolResult {
             "variant": new,
             "behaviour": behaviour,
             "behaviourChanged": false,
+            "behaviourMayChange": measured > 0,
             "sites": sites,
         });
         finish(&mut result, review, &left, outcome?);
@@ -1009,15 +1094,7 @@ pub(crate) fn remove_variant_tool(arguments: &Map<String, Value>) -> ToolResult 
                 .extend(list.remove_all(&removed));
             arms += removed.len();
             for position in &removed {
-                let mut text = code(found.arms[*position].node)
-                    .split('\n')
-                    .next()
-                    .unwrap_or("")
-                    .trim_end()
-                    .to_owned();
-                if text.chars().count() > 80 {
-                    text = text.chars().take(80).collect::<String>() + "..";
-                }
+                let text = first_line(code(found.arms[*position].node));
                 review.push(format!("{}: removed `{text}`", found.label()));
             }
         }
@@ -1059,7 +1136,9 @@ pub(crate) fn remove_variant_tool(arguments: &Map<String, Value>) -> ToolResult 
         let unverified = references
             .unverified
             .iter()
-            .filter(|(file, start, ..)| !own.contains(&(*file, *start)))
+            .filter(|(file, start, ..)| {
+                !own.contains(&(*file, *start)) && !enumeration.names_another(*file, *start)
+            })
             .copied()
             .collect::<Vec<_>>();
         if !unverified.is_empty() && policy != "skip" {
@@ -1083,11 +1162,22 @@ pub(crate) fn remove_variant_tool(arguments: &Map<String, Value>) -> ToolResult 
             .or_default()
             .extend(declared.remove(at));
 
-        review.extend(layout_uses(analysis, &name, "enum"));
-        let mut behaviour = vec![format!(
-            "nothing in this program builds `{gone}`, so the {} removed never ran and results stay the same",
+        let measuring = layout_uses(&enumeration.items, &enumeration.id);
+        let measured = measuring.len();
+        review.extend(measuring);
+        let never = format!(
+            "nothing in this program builds `{gone}`, so the {} removed never ran",
             counted(arms, "arm")
-        )];
+        );
+        let mut behaviour = vec![match measured {
+            0 => format!("{never} and results stay the same"),
+            _ => format!("{never}; {}", layout_note(measured)),
+        }];
+        if enumeration.variants.len() == 1 {
+            behaviour.push(format!(
+                "`{name}` has no variants left: it is still a type, but no value of it can be built"
+            ));
+        }
         let payload = child_nodes(enumeration.node)
             .filter(|child| child.kind() == SyntaxKind::Variant)
             .nth(at)
@@ -1113,6 +1203,7 @@ pub(crate) fn remove_variant_tool(arguments: &Map<String, Value>) -> ToolResult 
             "variant": gone,
             "behaviour": behaviour,
             "behaviourChanged": false,
+            "behaviourMayChange": measured > 0,
             "sites": {"arms": arms, "review": review.len()},
         });
         if !unverified.is_empty() {
