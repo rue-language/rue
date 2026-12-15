@@ -4675,8 +4675,8 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     for outcome in [add(outside, "cmp.rue::Ordering", default="0"), remove(outside, "cmp.rue::Ordering.Equal")]:
         refused(outcome, "standard-library")
     for tool, arguments in [("add-variant", {"root": "x", "type": "E", "variant": "C", "value": "0"}), ("remove-variant", {"root": "x", "variant": "E.C", "default": "0"})]:
-        send(process, tool_call("unknown", tool, arguments))
-        assert_rpc_error(receive_id(process, "unknown"), -32602)
+        send(process, tool_call("unknown-" + tool, tool, arguments))
+        assert_rpc_error(receive_id(process, "unknown-" + tool), -32602)
 
     # A variant that is a value somewhere stays.
     source = program("if e == E.A { 1 } else { match e { E.A => 0, E.B(x) => x } }", "const K = E;\nfn g() -> E { K.A }\n").replace("{ let e", "{ let g = g(); let e")
@@ -7076,9 +7076,9 @@ pub fn f() -> i32 {
         # The program has the new file now.
         result, _ = handle_call(process, "rename", {"root": arguments["root"], "name": "f", "newName": "g", "commit": True})
         assert result["files"] == 2 and "fn g()" in (base / "b.rue").read_text(), result
-    for arguments in [{"name": "f"}, {"name": "f", "to": "b.rue", "makePub": "yes"}, {"name": "f", "to": "b.rue", "with": [3]}, {"name": "f", "to": "b.rue", "create": True}]:
-        send(process, tool_call("moved", "move", {"root": "x", **arguments}))
-        assert_rpc_error(receive_id(process, "moved"), -32602)
+    for index, arguments in enumerate([{"name": "f"}, {"name": "f", "to": "b.rue", "makePub": "yes"}, {"name": "f", "to": "b.rue", "with": [3]}, {"name": "f", "to": "b.rue", "create": True}]):
+        send(process, tool_call(f"moved-{index}", "move", {"root": "x", **arguments}))
+        assert_rpc_error(receive_id(process, f"moved-{index}"), -32602)
     close(process)
 
     # A standard library of the project's own would be every `@import("std")`.
