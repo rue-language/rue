@@ -6666,9 +6666,10 @@ def visibility_tests():
     strbuf = {"main.rue": 'const std = @import("std");\nconst StrBuf = std.strbuf.StrBuf;\nfn main() -> i32 { let s = StrBuf.new(); 0 }\n'}
     refused_as(change("strbuf.rue::StrBuf", False, strbuf), "standard-library")
     refused_as(change([], True), "bad-arguments")
-    for arguments in [{"name": "f"}, {"name": "f", "pub": "yes"}, {"name": "f", "pub": False, "unverified": "include"}, {"name": "f", "pub": True, "force": True}]:
-        send(process, tool_call("visible", "set-visibility", {"root": "x", **arguments}))
-        assert_rpc_error(receive_id(process, "visible"), -32602)
+    for index, arguments in enumerate([{"name": "f"}, {"name": "f", "pub": "yes"}, {"name": "f", "pub": False, "unverified": "include"}, {"name": "f", "pub": True, "force": True}]):
+        # A fresh id each time: the server answers before it releases an id.
+        send(process, tool_call("visible-{}".format(index), "set-visibility", {"root": "x", **arguments}))
+        assert_rpc_error(receive_id(process, "visible-{}".format(index)), -32602)
     close(process)
 
 
