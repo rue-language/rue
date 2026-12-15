@@ -453,6 +453,18 @@ fn resolution_change(
         let (name, _) = edits[index].text.split_once(": ")?;
         is_identifier(name).then_some((after_file, start))
     };
+    // The same in text moved to another file, where the edit is part of the
+    // text: `a` is now in `a: m.a`, and the field's name is what is in front.
+    let carried_label = |file: u32, offset: u32| -> Option<(u32, u32)> {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let (after_file, at) = carried(file, offset)?;
+        let source = &before.file(file)?.text()[offset as usize..];
+        let name = &source[..source.find(|c| !word(c)).unwrap_or(source.len())];
+        let text = &after.file(after_file)?.text()[..at as usize];
+        let path = text.trim_end_matches(|c| word(c) || c == '.');
+        let label = path.strip_suffix(": ")?.strip_suffix(name)?;
+        (!label.ends_with(word)).then_some((after_file, label.len() as u32))
+    };
     // Every target's positions in the unedited program, as edited-program
     // keys. A program has many uses and few targets, whose identities are
     // slow to compare, so each target stands as its number.
@@ -460,7 +472,8 @@ fn resolution_change(
     let mut origin: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
     let mut add = |target, file: u32, offset: u32, shorthand: bool| {
         let label = shorthand && matches!(target, &ResolvedUseTarget::Field { .. });
-        let spelled = label.then(|| spelled_out(file, offset)).flatten();
+        let spelled = || spelled_out(file, offset).or_else(|| carried_label(file, offset));
+        let spelled = label.then(spelled).flatten();
         if let Some(key) = spelled.or_else(|| locate(file, offset)) {
             groups.add(target, key);
             origin.entry(key).or_insert((file, offset));
@@ -1241,17 +1254,7 @@ fn change_summary(
         if diff.len() <= DIFF_BYTES {
             return vec![("diff", json!(diff))];
         }
-        // Cut at a line boundary and say how much is left.
-        let cut = diff[..DIFF_BYTES]
-            .rfind('\n')
-            .map_or(DIFF_BYTES, |index| index + 1);
-        return vec![
-            ("diff", json!(&diff[..cut])),
-            (
-                "diffTruncated",
-                json!({"shownBytes": cut, "totalBytes": diff.len(), "hint": "narrow the edit (paths, exclude) to see the rest"}),
-            ),
-        ];
+        return cut_diff(&diff, DIFF_BYTES);
     }
     let more = changed_lines.len().saturating_sub(SHOWN_FILES);
     // Files with a new diagnostic come first, so their lines are shown.
@@ -1286,6 +1289,49 @@ fn change_summary(
         summary.push(("moreFiles", json!({"count": more, "names": names})));
     }
     summary
+}
+
+/// `diff` cut at the last line that ends within `room`, and how much is left.
+fn cut_diff(diff: &str, room: usize) -> Vec<(&'static str, Value)> {
+    let end = diff.floor_char_boundary(room);
+    let cut = diff[..end].rfind('\n').map_or(0, |index| index + 1);
+    vec![
+        ("diff", json!(&diff[..cut])),
+        (
+            "diffTruncated",
+            json!({"shownBytes": cut, "totalBytes": diff.len(), "hint": "narrow the edit (paths, exclude) to see the rest"}),
+        ),
+    ]
+}
+
+/// `result` with no more of its diff than fits with the rest of it.
+pub(crate) fn fitted(mut result: Value) -> Value {
+    let excess = result.to_string().len().saturating_sub(DIFF_BYTES);
+    let holder = match result.get("diff") {
+        None if result["detail"].is_object() => &mut result["detail"],
+        _ => &mut result,
+    };
+    let Some(diff) = holder["diff"].as_str().filter(|_| excess > 0) else {
+        return result;
+    };
+    // What says how much is left takes room as well.
+    let mut excess = excess + 200;
+    let mut room = diff.len();
+    for line in diff.split_inclusive('\n').rev() {
+        if excess == 0 {
+            break;
+        }
+        room -= line.len();
+        excess = excess.saturating_sub(json!(line).to_string().len() - 2);
+    }
+    let total = holder["diffTruncated"]["totalBytes"].clone();
+    for (key, value) in cut_diff(diff, room) {
+        holder[key] = value;
+    }
+    if !total.is_null() {
+        holder["diffTruncated"]["totalBytes"] = total;
+    }
+    result
 }
 
 /// How a writing tool's edits are checked and applied.
@@ -1581,7 +1627,13 @@ pub(crate) fn check_and_apply(
                 "unreached",
                 "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnreached: true to write them anyway",
             )
-            .with(json!({"unchecked": not_checked, "diff": diffs})));
+            .with(Value::Object(
+                change_summary(true, changed_lines, &diffs, &new_diagnostics)
+                    .into_iter()
+                    .chain([("unchecked", json!(not_checked))])
+                    .map(|(key, value)| (key.to_owned(), value))
+                    .collect(),
+            )));
         }
         // In place, the check already wrote the edits to the script's private
         // copy.

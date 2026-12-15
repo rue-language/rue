@@ -6915,6 +6915,39 @@ pub fn f() -> i32 {
         assert_rpc_error(receive_id(process, "moved"), -32602)
     close(process)
 
+    # A standard library of the project's own would be every `@import("std")`.
+    process = server()
+    files = small("f()", head="fn f() -> i32 { 1 }\n")
+    for to, refused in [("std/_std.rue", True), ("STD/_Std.rue", True), ("std/x.rue", False), ("sub/_std.rue", False)]:
+        result, after = move("f", to, files, {to.split("/")[0] + "/kept.rue": ""})
+        if refused:
+            assert "standard library" in result["message"] and refused_as(result, "outside-project") is None, result
+        else:
+            assert to in after, result
+    # `P { a, b }` spells the field out where the constant is now a path.
+    files = {"main.rue": """struct P { a: i32, b: i32 }
+const a: i32 = 4;
+fn mk() -> P { let b = 1; P { a, b } }
+fn mk2() -> P { P { b: 2, a } }
+fn main() -> i32 { mk().a + mk2().b }
+"""}
+    _, after = move(["mk", "mk2"], "b.rue", files)
+    assert "main.P { a: main.a, b }" in after["b.rue"] and "main.P { b: 2, a: main.a }" in after["b.rue"], after
+    _, after = move(["mk", "mk2", "a"], "b.rue", files)
+    assert "main.P { a, b }" in after["b.rue"] and "main.P { b: 2, a }" in after["b.rue"], after
+    # The result fits with its diff, however long the rest of it is.
+    many = "".join(f"pub fn name_{n}(value: i32) -> i32 {{ value + {n} }}\n" for n in range(400))
+    files = small("a.name_1(2)", other=many)
+    for tool, arguments in [("move", {"name": "a.rue::name_*", "to": "b.rue", "unverified": "include"}), ("set-visibility", {"name": "a.rue::name_*", "pub": False})]:
+        for commit in (False, True):
+            result, _ = run_on_tree(process, tool, files, {**arguments, "diff": True}, commit=commit)
+            size = len(json.dumps(result, separators=(",", ":")))
+            assert 20_000 < size <= 24_000, (tool, size)
+            cut = result["diffTruncated"]
+            # The directory was taken out of the text above, after the cut.
+            assert len(result["diff"]) <= cut["shownBytes"] and cut["totalBytes"] > 30_000 and result["diff"].endswith("\n"), cut
+    close(process)
+
     # In a script: a file one step creates is the next one's, and the commit's.
     with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
         base = pathlib.Path(directory)

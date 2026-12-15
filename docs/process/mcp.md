@@ -253,7 +253,8 @@ The tools are:
     another.
   - **Refused** as well: an import or `main` (`not-movable`), a name that the
     target has (`name-taken`), a file that is there but not in the program
-    (`file-exists`), and a path outside the project (`outside-project`).
+    (`file-exists`), a path outside the project, and the file `std/_std.rue`, which would be
+    the standard library of the whole project (`outside-project`).
   - Modules may import each other in Rue (spec 10.2:4); `behaviour` says when
     the move makes two do so.
   - Moving back restores the text of the declarations and their uses. It leaves
@@ -729,7 +730,7 @@ rest; a position in an edited file is in the edited text, which is not on
 disk, so the entry quotes that line of it), `behaviour` notes and
 `possibleCaptures`. `diff: true`
 returns the full diff in place of the changed lines, cut at about 24 KB with
-`diffTruncated` saying how much is left. A commit refused as
+`diffTruncated` saying how much is left: the whole result keeps to that size. A commit refused as
 `new-diagnostics` shows its change the same way. Paths are spelled as everywhere else: as the server's working directory
 reaches them, which is also what `path` accepts. `commit: true` writes the
 files, each through a temporary file and a rename, only when no new

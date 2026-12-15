@@ -124,6 +124,16 @@ impl<'a> Target<'a> {
             });
         };
         let relative = relative.join(name);
+        // Some file systems take names that differ in case for one.
+        let spelled = relative.to_string_lossy().to_lowercase();
+        if Path::new(&spelled) == Path::new("std/_std.rue") {
+            return Err(Refusal::new(
+                "outside-project",
+                format!(
+                    "`{written}` would be a standard library of the project's own, which every `@import(\"std\")` then means; nothing was written"
+                ),
+            ));
+        }
         let path = directory.join(name);
         Ok(Self {
             file: NEW_FILE,
@@ -563,7 +573,7 @@ impl<'a, 'p> Move<'a, 'p> {
                 &format!("the local `{first}` of line {line} would hide the module's `{first}`; rename the local, or choose another name for the import with bindings"),
             );
         }
-        let label = if found.shorthand {
+        let label = if found.shorthand && !prefix.is_empty() {
             format!("{}: ", name.text())
         } else {
             String::new()

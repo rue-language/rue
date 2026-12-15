@@ -1477,8 +1477,8 @@ fn program_tool(id: &Value, name: &str, arguments: Map<String, Value>, run: Prog
         return rpc_error(id.clone(), INVALID_PARAMS, message);
     }
     match run(&arguments) {
-        Ok(value) => tool_success(value),
-        Err(refusal) => tool_result(refusal.into_value(), false),
+        Ok(value) => tool_success(edits::fitted(value)),
+        Err(refusal) => tool_result(edits::fitted(refusal.into_value()), false),
     }
 }
 
