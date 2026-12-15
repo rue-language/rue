@@ -21,7 +21,9 @@ The Buck target supplies the repository's `//std:std` directory as
 `RUE_STD_PATH`, so standard-library imports work without ambient configuration.
 
 Configure an MCP client with that command, the repository root as its working
-directory, and stdio transport. The server implements MCP revision
+directory, and stdio transport. `--root PATH`, or the variable `RUE_MCP_ROOT`,
+names a program for the server to analyse as it starts; without it, the first
+call that names one does. The server implements MCP revision
 `2026-07-28`; clients may start with `server/discover` and then use
 `tools/list` and `tools/call`. Every request must carry that version and client
 capabilities in `params._meta` as required by that revision.
@@ -649,13 +651,17 @@ closure the driver would compile. The server keeps one `FilesystemCompilerHost` 
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
 
-Three things keep the calls short:
+Four things keep the calls short:
 
 - **Arguments first.** What is wrong with the arguments alone, such as a
   snippet that does not parse, is refused before the program is read. A
   script checks all its steps so before it runs the first.
 - **`outline` only parses.** It needs no analysis, unless `references` or
   `includeStd` is given, so it also lists a program that does not compile.
+- **The next call's analysis runs ahead.** After a call that names a root the
+  server analyses that program in the background, if it has not yet. A call
+  that comes before that is done waits for the rest of it. Nothing is assumed
+  of the files: every call looks at them again.
 - **An edit is checked in the retained analysis.** The server analyses a
   private copy of the program, its mirror, which is removed when the server
   ends. The check writes the edited files there and analyses again, so what

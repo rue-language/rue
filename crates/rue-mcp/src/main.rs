@@ -96,6 +96,10 @@ pub(crate) fn claim_current_request() -> bool {
 fn install_panic_hook(output: Output, requests: Requests) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if semantic::in_background() {
+            default(info);
+            semantic::outlive_background_panic();
+        }
         let message = info
             .payload()
             .downcast_ref::<&str>()
@@ -148,6 +152,9 @@ fn main() {
     let mut workers = Vec::new();
     let mut input = io::stdin().lock();
     install_panic_hook(Arc::clone(&output), Arc::clone(&requests));
+    if let Some(root) = root_option() {
+        semantic::warm(&root);
+    }
 
     loop {
         reap_finished(&mut workers);
@@ -255,11 +262,17 @@ fn main() {
             let id = message.get("id").cloned().unwrap_or(Value::Null);
             CURRENT_REQUEST.with(|current| *current.borrow_mut() = Some(id));
             CURRENT_CONTROL.with(|current| *current.borrow_mut() = Some(Arc::clone(&control)));
-            dispatch(message, output, control, shutting_down);
+            let root = named_root(&message).map(str::to_owned);
+            dispatch(message, output, control, Arc::clone(&shutting_down));
             requests
                 .lock()
                 .expect("request registry poisoned")
                 .remove(&key);
+            // Analyse the program this call is about, unless the call has, so
+            // that the next one finds the analysis ready.
+            if let Some(root) = root.filter(|_| !shutting_down.load(Ordering::Relaxed)) {
+                semantic::warm(&root);
+            }
         });
         workers.push(worker.expect("a thread for a request"));
     }
@@ -385,6 +398,14 @@ fn dispatch(
     // A signal that arrived during a commit ends the server now that the
     // commit has been reported.
     commit::end_if_signalled();
+}
+
+/// The root source a tool call names.
+fn named_root(request: &Value) -> Option<&str> {
+    if request["method"] != "tools/call" {
+        return None;
+    }
+    request.pointer("/params/arguments/root")?.as_str()
 }
 
 fn validate_request(request: &Value) -> Result<&str, Value> {
@@ -809,6 +830,21 @@ const PRIMER: &str = include_str!("rue_for_agents.md");
 
 /// The resource URI the primer is served under.
 const PRIMER_URI: &str = "rue://primer";
+
+/// The root source of the program to analyse as the server starts, where it
+/// is told one: `--root PATH`, or else the variable `RUE_MCP_ROOT`.
+fn root_option() -> Option<String> {
+    let arguments = env::args_os().collect::<Vec<_>>();
+    let option = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--root")
+        .map(|pair| pair[1].clone());
+    option
+        .or_else(|| env::var_os("RUE_MCP_ROOT"))?
+        .into_string()
+        .ok()
+        .filter(|root| !root.is_empty())
+}
 
 /// Whether the server exposes one `rue` tool with an `op` argument instead
 /// of one tool per operation (`--surface single`), for comparing the two.
