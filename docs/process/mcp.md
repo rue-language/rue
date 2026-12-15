@@ -330,8 +330,9 @@ The tools are:
     computed (`a[i + 1]`), and a method of a type that a function builds.
   - **What an accessor lends** (`borrow xs.get_ref(i)`) cannot be kept in a
     variable, so the body looks it up at each use. That needs an argument that
-    gives the same each time, and `behaviour` says when an index out of bounds
-    would trap later than it did.
+    gives the same each time. Here and where a place such as `a[i]` is lent,
+    `behaviour` says when an index out of bounds would trap later than it did,
+    or not at all where the body does not use it.
   - A dry run whose check finds new errors is refused as `new-diagnostics`, as a
     commit is. `extract-function` does the same.
   - Calls in code that no root reaches are `unverified-sites`, as for

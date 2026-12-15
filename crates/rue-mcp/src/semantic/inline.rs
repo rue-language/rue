@@ -773,7 +773,7 @@ impl<'a> Inlining<'a, '_> {
                         always_runs(used.token.parent(), &[body]) && first_thing(body, used.start())
                     }) && others.is_empty();
                     if !indexes.is_empty() && !at_once {
-                        self.notes.insert(format!("MAY CHANGE: an index out of bounds in an argument such as `{}` traps where the body first uses it, no longer before the body runs", first_line(code(node))));
+                        self.notes.insert(format!("MAY CHANGE: an index out of bounds in an argument such as `{}` no longer traps before the body runs: it traps where the body first uses it, and not at all when the body does not get there", first_line(code(node))));
                     }
                     if others.iter().any(mentioned) {
                         return Err(self.refuse(
@@ -813,7 +813,7 @@ impl<'a> Inlining<'a, '_> {
                     if !first.is_some_and(|used| {
                         always_runs(used.token.parent(), &[body]) && first_thing(body, used.start())
                     }) {
-                        self.notes.insert(format!("MAY CHANGE: `{}` is looked up where the body uses it, so an index out of bounds traps there, no longer before the body runs", first_line(code(node))));
+                        self.notes.insert(format!("MAY CHANGE: `{}` is looked up where the body uses it, so an index out of bounds no longer traps before the body runs: it traps there, and not at all when the body does not get there", first_line(code(node))));
                     }
                     true
                 }
