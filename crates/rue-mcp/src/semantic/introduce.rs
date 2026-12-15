@@ -626,39 +626,48 @@ pub(super) fn shadowing_binding(
             )
         })
         .flat_map(|node| {
-            let tokens = node.tokens().collect::<Vec<_>>();
-            // A `for` loop binds the name after `for`, written directly in it.
-            if node.kind() == SyntaxKind::For {
-                return direct_tokens(node)
-                    .filter(is_ident)
-                    .take(1)
-                    .collect::<Vec<_>>();
-            }
             if node.kind() == SyntaxKind::Param {
-                return tokens
-                    .into_iter()
-                    .filter(is_ident)
-                    .take(1)
-                    .collect::<Vec<_>>();
+                return node.tokens().filter(is_ident).take(1).collect();
             }
-            // In a pattern, a path segment (`Shape.Rect`) names a variant;
-            // only a name with no `.` beside it binds. One before a `{` is
-            // the struct a pattern takes apart.
-            let is = |index: Option<usize>, kind: rue_lexer::TokenKind| {
-                index
-                    .and_then(|index| tokens.get(index))
-                    .is_some_and(|token| token.kind() == kind)
-            };
-            let dot = |index| is(index, rue_lexer::TokenKind::Dot);
-            (0..tokens.len())
-                .filter(|index| is_ident(&tokens[*index]))
-                .filter(|index| !dot(index.checked_sub(1)) && !dot(Some(index + 1)))
-                .filter(|index| !is(Some(index + 1), rue_lexer::TokenKind::LBrace))
-                .map(|index| tokens[index])
-                .collect()
+            bound_names(node)
         })
         .find(|token| token.text() == name)
         .map(|token| (token.text_range().start, name.to_owned()))
+}
+
+/// The names that `node`, a pattern or a `for`, binds.
+pub(super) fn bound_names(node: SyntaxNode<'_>) -> Vec<rue_parser::syntax::SyntaxToken<'_>> {
+    // A `for` loop binds the name after `for`, written directly in it.
+    if node.kind() == SyntaxKind::For {
+        return direct_tokens(node).filter(is_ident).take(1).collect();
+    }
+    // In a pattern, a path segment (`Shape.Rect`) names a variant, a name
+    // before a `:` a field, and one in a type or in a type function's
+    // arguments (`Result(i32, E).Ok`) a type.
+    let types = descendants(node)
+        .into_iter()
+        .filter(|node| matches!(node.kind(), SyntaxKind::Type | SyntaxKind::ArgList))
+        .map(|node| node.text_range())
+        .collect::<Vec<_>>();
+    let tokens = node.tokens().collect::<Vec<_>>();
+    let is = |index: Option<usize>, kinds: &[rue_lexer::TokenKind]| {
+        index
+            .and_then(|index| tokens.get(index))
+            .is_some_and(|token| kinds.contains(&token.kind()))
+    };
+    use rue_lexer::TokenKind::{Colon, Dot, LBrace, LParen};
+    (0..tokens.len())
+        .filter(|index| is_ident(&tokens[*index]))
+        .filter(|index| !is(index.checked_sub(1), &[Dot]))
+        .filter(|index| !is(Some(index + 1), &[Dot, Colon, LBrace, LParen]))
+        .map(|index| tokens[index])
+        .filter(|token| {
+            let at = token.text_range().start;
+            !types
+                .iter()
+                .any(|range| range.start <= at && at < range.end)
+        })
+        .collect()
 }
 
 /// Every node of a tree, parents before children.

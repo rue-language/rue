@@ -40,10 +40,12 @@ mod owned;
 mod patch;
 mod selector;
 mod signature;
+mod variants;
 pub(crate) use fields::{add_field_tool, remove_field_tool};
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use selector::{SiteSelector, enclosing_items};
 pub(crate) use signature::change_signature_tool;
+pub(crate) use variants::{add_variant_tool, remove_variant_tool};
 
 /// Sites returned per call before the result is cut with a `more` count.
 const DEFAULT_LIMIT: usize = 200;

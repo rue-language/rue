@@ -34,7 +34,7 @@ For agents:
   knows Rust. It is served by the `primer` tool and as the resource
   `rue://primer` (`resources/list`, `resources/read`).
   `//crates/rue-mcp:primer-test` compiles and runs its examples.
-- **Compact tool list.** `tools/list` is kept small, under 9.1 KB, because a
+- **Compact tool list.** `tools/list` is kept small, under 10.1 KB, because a
   client re-sends it every turn. Each tool gets one line, and its listed schema
   keeps names, types, enums and required keys, plus two hints: how a target
   `name` is written and how change-signature's `params` are. Rarely needed options
@@ -182,6 +182,32 @@ The tools are:
     values that are, or hold, the struct. Two values that differ only in the
     removed field become equal. `add-field` lists them when its values differ.
     Where there are any, `behaviourMayChange` is true.
+- `add-variant {root, type, variant}`: add a variant to an enum, written
+  `Name` or `Name(T, U)` (last, or `after` / `before` another), and an arm in
+  every `match` that needs one.
+  - **A `match` needs an arm** when it names variants of the enum and has none
+    for all other values. That includes one where the enum is inside another
+    variant's payload: `Result.Err(E.A)` and `Result.Err(E.B)` gain
+    `Result.Err(E.New)`. The arm follows the order of declaration where the
+    others do, otherwise it goes last, and is spelled as its neighbours are.
+  - **The arm's value** is `default`, written as in the enum's own module, or
+    the one that `sites: [{in, value}]` gives for that `match`, both as for
+    `add-field`. Without either, the call is refused as `needs-decision` and
+    lists the matches, so a call without `default` asks which there are. So is
+    a `match` whose arms tell apart other payload values as well, such as
+    `P.Two(E.A, E.B)`, until `sites` gives it a value.
+  - **`bind: ["w", "h"]`** names the payload's values. An arm binds those that
+    its value uses and writes `_` for the rest.
+  - **`review`** lists the matches whose `_` arm, or other arm for the rest,
+    takes the new variant, since they compile unchanged and may be wrong.
+    `sites` gives one an arm of its own, before that one. Comparisons with a
+    variant of the enum (`e == E.A`) and `@size_of` are listed too.
+  - An enum that a type function builds has no declaration the tool can change
+    and is refused as `not-an-enum`.
+- `remove-variant {root, variant: "E.Name"}`: remove a variant and every arm
+  whose pattern names it. It is refused as `still-built` while anything uses
+  the variant as a value, a comparison included; a script can change those
+  first. The removed arms, which could not run, are listed under `review`.
 - `find`, `rewrite`: structural search and rewrite with `$hole` patterns.
   `paths` and `exclude` choose files; `in` limits the matches to code inside
   some declarations, named as in `sites` above
@@ -566,8 +592,9 @@ whose process no longer runs and that are over a minute old.
 ## Program-aware tools
 
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
-`remove-field`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
-driver would compile. The server keeps one `FilesystemCompilerHost` per root,
+`remove-field`, `add-variant`, `remove-variant`, `find`, `rewrite`, `outline`,
+`show` and `edit` (ADR-0099) take the program's `root` and work on the module
+closure the driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
 
@@ -599,9 +626,9 @@ casts, and inside analysed bodies, branches a comptime condition pruned,
 as `unverified`. Strings and comments are never
 matched. `rename` and `change-signature` refuse as `unverified-sites` when any
 unverified site exists. `rename` accepts `unverified: "include"` (rename
-them too) or `"skip"` (leave them). `change-signature`, `add-field` and
-`remove-field` accept both as well, for calls or literals in code the compiler
-did not check: they are found by
+them too) or `"skip"` (leave them). `change-signature`, `add-field`,
+`remove-field`, `add-variant` and `remove-variant` accept both as well, for
+calls, literals or matches in code the compiler did not check: they are found by
 following the written path through the modules' declarations, and what is left
 alone is listed under `possiblyAffected`. There, `ambiguous` counts the ones
 left whatever the choice, because a local or parameter hides the first name of

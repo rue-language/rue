@@ -858,6 +858,14 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "Remove a struct field nothing reads, and its initializers; checked dry run unless commit.",
     ),
     (
+        "add-variant",
+        "Add an enum variant, and an arm in every match needing one; checked dry run unless commit.",
+    ),
+    (
+        "remove-variant",
+        "Remove an enum variant nothing builds, and its arms; checked dry run unless commit.",
+    ),
+    (
         "outline",
         "Program map by handle; filter by name, kind, module.",
     ),
@@ -1136,6 +1144,38 @@ fn detailed_tools() -> Value {
             "required": ["root", "field"],
             "additionalProperties": false
         })),
+        tool("add-variant", "Add a variant to an enum and an arm in every match that needs one, in one call: each match that names the enum's variants and has no arm for all other values, in functions, methods and tests, also where the enum is nested in another variant's payload. The arm goes in declaration order when the arms follow it, and is spelled as its neighbours are. default is what every new arm gives, one Rue expression written as in the enum's own module; sites gives some matches another value by where they are written: {in: \"Shape.area\" or \"tests.rue::*\", value}. Without default, the matches no sites entry selects are refused as needs-decision, which lists them. bind names the payload's values for use in the values given; the rest are written _. A match with an arm for all other values, such as _, compiles as it is and takes the new variant there: it is listed in review, and gets its own arm when sites selects it. Comparisons with a variant of the enum are in review too. Refused: needs-decision, name-taken, not-an-enum, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, type: \"Shape\", variant: \"Square(i32)\", bind: [\"side\"], default: \"side * side\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "type": {"type": "string", "description": "The enum: E or file.rue::E."},
+                "variant": {"type": "string", "description": "The new variant, Name or Name(T, U), its types written as in the enum's module."},
+                "bind": {"type": "array", "items": {"type": "string"}, "description": "A name for each value of its payload, which default and sites values may use."},
+                "default": {"type": "string", "description": "What each new arm gives: a Rue expression written as in the enum's module."},
+                "after": {"type": "string", "description": "The variant to put it after. Default last."},
+                "before": {"type": "string", "description": "Or the variant to put it before."},
+                "sites": sites("matches"),
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Matches in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "type", "variant"],
+            "additionalProperties": false
+        })),
+        tool("remove-variant", "Remove an enum's variant and every match arm whose pattern names it, at any depth; the removed arms are listed in review. Refused with still-built while anything uses the variant as a value, == included, listing where: change that first, in the same script if you like. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, variant: \"Shape.Square\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "variant": {"type": "string", "description": "E.Variant or file.rue::E.Variant."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Arms and uses of the name in functions no root reaches. Default refuse; include removes the arms there; skip leaves that code alone, where it no longer compiles."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "variant"],
+            "additionalProperties": false
+        })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
@@ -1363,6 +1403,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "change-signature"
             | "add-field"
             | "remove-field"
+            | "add-variant"
+            | "remove-variant"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1375,7 +1417,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1528,6 +1570,8 @@ fn dispatch_tool(
         "change-signature" => program_tool(&id, name, arguments, semantic::change_signature_tool),
         "add-field" => program_tool(&id, name, arguments, semantic::add_field_tool),
         "remove-field" => program_tool(&id, name, arguments, semantic::remove_field_tool),
+        "add-variant" => program_tool(&id, name, arguments, semantic::add_variant_tool),
+        "remove-variant" => program_tool(&id, name, arguments, semantic::remove_variant_tool),
         "find" => program_tool(&id, name, arguments, pattern::find_tool),
         "rewrite" => program_tool(&id, name, arguments, pattern::rewrite_tool),
         "introduce-enum" => program_tool(&id, name, arguments, semantic::introduce_enum_tool),
@@ -2816,6 +2860,8 @@ mod tests {
                 "change-signature",
                 "add-field",
                 "remove-field",
+                "add-variant",
+                "remove-variant",
                 "outline",
                 "show",
                 "edit",
@@ -2834,7 +2880,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 9_090,
+            listed.len() <= 10_090,
             "tools/list is {} bytes",
             listed.len()
         );

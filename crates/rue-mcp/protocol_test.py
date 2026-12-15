@@ -154,14 +154,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9090
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 10090
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -4354,6 +4354,304 @@ fn main() -> i32 { let p = P { a: 1 }; p.a }
         assert (base / "main.rue").read_text() == DESTRUCTOR.replace(", c: D }", " }").replace(", c: D { n: 1 } }", " }")
 
 
+VARIANT_MAIN = """const geo = @import("geo.rue");
+const S = geo.Shape;
+
+enum Wrap { One(geo.Shape), Two(geo.Shape, bool), None }
+
+fn name(s: geo.Shape) -> i32 {
+    match s {
+        geo.Shape.Circle(_) => 1,
+        // Flat.
+        geo.Shape.Empty => 2,
+    }
+}
+
+fn short(s: S) -> i32 { match s { S.Circle(r) => r, S.Empty => 0 } }
+
+fn wild(s: S) -> i32 {
+    match s {
+        S.Empty => 0,
+        _ => 1,
+    }
+}
+
+fn nested(w: Wrap) -> i32 {
+    match w {
+        Wrap.One(S.Circle(r)) => r,
+        Wrap.One(S.Empty) => 0,
+        Wrap.Two(_, b) => if b { 1 } else { 0 },
+        Wrap.None => 3,
+    }
+}
+
+test "a shape" {
+    let s = S.Circle(1);
+    let r = match s { S.Circle(r) => r, S.Empty => 0 };
+    @assert(r == 1);
+}
+
+fn main() -> i32 {
+    let e = S.Empty;
+    let t = other();
+    if e == S.Empty { name(e) + short(e) + wild(e) + nested(Wrap.One(e)) + geo.area(e) + t } else { 0 }
+}
+
+// Another enum of the same name.
+enum Shape { Circle, Empty }
+
+fn other() -> i32 { match Shape.Empty { Shape.Circle => 1, Shape.Empty => 0 } }
+"""
+VARIANT_GEO = """const ZERO: i32 = 0;
+pub fn unit() -> i32 { 1 }
+pub enum Shape {
+    Circle(i32),
+    // Nothing.
+    Empty,
+}
+
+pub fn area(s: Shape) -> i32 {
+    match s {
+        Shape.Circle(r) => r * r,
+        Shape.Empty => ZERO,
+    }
+}
+"""
+
+
+def variant_tests():
+    """add-variant and remove-variant: the enum and every match that names its variants."""
+    process = server()
+
+    def add(files, type_name="E", variant="C", commit=True, **extra):
+        return run_on_files(process, "add-variant", files, dict({"type": type_name, "variant": variant}, **extra), commit)
+
+    def remove(files, variant="E.C", commit=True, **extra):
+        return run_on_files(process, "remove-variant", files, dict({"variant": variant}, **extra), commit)
+
+    def refused(outcome, reason):
+        result = outcome[0]
+        assert result.get("refused") == reason, result
+        return dict(result.get("detail") or {}, message=result["message"])
+
+    def program(body, rest="", declared="enum E { A, B(i32) }"):
+        return f"{declared}\n{rest}fn main() -> i32 {{ let e = E.B(3); {body} }}\n"
+
+    files = {"main.rue": VARIANT_MAIN, "geo.rue": VARIANT_GEO}
+    # An arm in every match that needs one, spelled as its neighbours, in
+    # order; a match with an arm for the rest is listed.
+    result, after = add(files, "geo.rue::Shape", "Rect(i32, i32)", bind=["w", "h"], default="w * unit()", after="Circle")
+    main, geo = after["main.rue"], after["geo.rue"]
+    assert result["variant"] == "Shape.Rect" and result["sites"] == {"arms": 5, "covered": 1, "review": 2}, result
+    assert "    Circle(i32),\n    Rect(i32, i32),\n    // Nothing.\n    Empty,\n" in geo, geo
+    assert "r * r,\n        Shape.Rect(w, _) => w * unit(),\n        Shape.Empty => ZERO" in geo, geo
+    assert "(_) => 1,\n        geo.Shape.Rect(w, _) => w * geo.unit(),\n        // Flat.\n" in main, main
+    assert main.count("S.Circle(r) => r, S.Rect(w, _) => w * geo.unit(), S.Empty => 0 }") == 2, main
+    assert "        Wrap.One(S.Rect(w, _)) => w * geo.unit(),\n        Wrap.One(S.Empty)" in main and "Two(S" not in main, main
+    assert main.split("// Another enum")[1] == VARIANT_MAIN.split("// Another enum")[1], main
+    [wild, compared] = result["review"]["sites"]
+    assert wild.endswith("main.rue:17 wild: `S.Rect` takes its `_` arm") and compared.endswith("main.rue:41 main: `==` with `Shape.Empty`"), result
+    assert "no existing code builds `Shape.Rect`" in result["behaviour"][0] and "1 match gives it to an arm" in result["behaviour"][1], result
+    assert any("other programs importing" in line for line in result["behaviour"]), result
+    # And back: the program it started from, whichever arms were added.
+    back, undone = remove(after, "geo.rue::Shape.Rect")
+    assert undone == files and back["sites"] == {"arms": 5, "review": 5}, (back, undone)
+    assert any(line.endswith("short: removed `S.Rect(w, _) => w * geo.unit()`") for line in back["review"]["sites"]), back
+    assert "the 5 arms removed never ran" in back["behaviour"][0], back
+
+    # sites gives some matches another value, written as it is there, and one
+    # with an arm for the rest an arm of its own before that.
+    block = "{\n    let a = h;\n    a + r\n}"
+    result, after = add(files, "geo.rue::Shape", "Rect(i32, i32)", bind=["r", "h"], default="0",
+                        sites=[{"in": "wild", "value": "h"}, {"in": "*.rue::area", "value": block}, {"in": "main.rue::n*", "value": "7"}])
+    main, geo = after["main.rue"], after["geo.rue"]
+    assert result["sites"] == {"arms": 6, "covered": 0, "review": 1, "selected": 4}, result
+    assert "ZERO,\n        Shape.Rect(r, h) => {\n            let a = h;\n            a + r\n        },\n    }" in geo, geo
+    assert "S.Empty => 0,\n        S.Rect(_, h) => h,\n        _ => 1," in main, main
+    assert "geo.Shape.Rect(_, _) => 7," in main and "Wrap.One(S.Rect(_, _)) => 7," in main, main
+    assert main.count("S.Empty => 0, S.Rect(_, _) => 0 }") == 2, main
+    assert remove(after, "geo.rue::Shape.Rect")[1] == files
+    missing = refused(add(files, "geo.rue::Shape", "Flat", default="0", sites=[{"in": "other", "value": "1"}]), "no-such-site")
+    assert missing["matches"]["count"] == 6, missing
+    # Without a default, the matches that need a value are listed.
+    asked = refused(add(files, "geo.rue::Shape", "Flat", sites=[{"in": "area", "value": "1"}]), "needs-decision")
+    assert asked["count"] == 4 and "what `geo.Shape.Flat` gives here" in asked["sites"][0]["reason"] and "default" in asked["message"], asked
+    # An alias names the same enum.
+    assert add(files, "S", "Flat", default="0")[1] == add(files, "geo.rue::Shape", "Flat", default="0")[1]
+    # A default that cannot reach a match is asked for there.
+    asked = refused(add(files, "geo.rue::Shape", "Flat", default="ZERO"), "needs-decision")
+    assert asked["count"] == 4 and "private" in asked["sites"][0]["reason"] and "default" not in asked["message"], asked
+
+    # Patterns around the enum: one arm for each set of them, none where
+    # another arm takes the new variant.
+    pair = """enum A { X, Y }
+enum P { Two(A, A), None }
+fn f(p: P) -> i32 {
+    match p {
+        P.Two(A.X, A.X) => 1,
+        P.Two(A.X, A.Y) => 2,
+        P.Two(A.Y, _) => 3,
+        P.None => 4
+    }
+}
+fn main() -> i32 { f(P.Two(A.X, A.X)) + f(P.None) + f(P.Two(A.Y, A.Y)) }
+"""
+    asked = refused(add(pair, "A", "Z", default="9"), "needs-decision")
+    assert asked["count"] == 2 and "tell apart the other values around `P.Two(A.Z, _)`" in asked["sites"][0]["reason"], asked
+    result, after = add(pair, "A", "Z", sites=[{"in": "f", "value": "9"}])
+    assert after.count("P.Two(A.Z, _) => 9,") == 1 and after.count("P.Two(_, A.Z) => 9,") == 1, after
+    assert remove(after, "A.Z")[1] == pair
+    for covering in ["P.Two", "P.Two(_, _)", "P.Two(a, b)", "_"]:
+        source = pair.replace("P.Two(A.Y, _)", covering)
+        result, after = add(source, "A", "Z", default="9")
+        assert result["sites"] == {"arms": 0, "covered": 2, "review": 2}, (covering, result)
+        assert after == source.replace("X, Y }", "X, Y, Z }") and f"takes its `{covering}` arm" in result["review"]["sites"][0], result
+    # An enum named in a generic enum's own arguments binds nothing.
+    for head in ["std.result.Result(i32, E)", "Re(i32, E)", "R"]:
+        source = f"""const std = @import("std");
+const Re = std.result.Result;
+const R = std.result.Result(i32, E);
+enum E {{ A, B(i32) }}
+fn k(r: R) -> i32 {{
+    match r {{
+        {head}.Err(E.A) => 1,
+        {head}.Err(E.B(x)) => x,
+        {head}.Ok(v) => v,
+    }}
+}}
+fn main() -> i32 {{ k(R.Ok(1)) + k(R.Err(E.A)) }}
+"""
+        result, after = add(source, variant="C(i32)", bind=["x"], default="x")
+        assert f"=> x,\n        {head}.Err(E.C(x)) => x,\n" in after, after
+        assert remove(after)[1] == source
+    # A struct pattern takes any struct.
+    source = """struct T { v: i32 }
+enum E { A(T), B }
+enum W { O(E, T), N }
+fn unused(w: W) -> i32 { match w { W.O(E.A(T { v }), T { v: u }) => v + u, W.O(E.B, _) => 0, W.N => 1 } }
+fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
+"""
+    result, after = add(source, default="5", unverified="include")
+    assert "W.O(E.B, _) => 0, W.O(E.C, _) => 5, W.N => 1 }" in after and "E.B => 0, E.C => 5 }" in after, after
+
+    # Order: after the variant declared before it when the arms follow the
+    # declaration, else last of the group.
+    three = "enum E { A, B(i32), D }"
+    for arms, where, expected in [
+        ("E.A => 0, E.B(x) => x, E.D => 2", {"before": "A"}, "E.C => 9, E.A => 0, E.B(x) => x, E.D => 2"),
+        ("E.A => 0, E.B(x) => x, E.D => 2", {"after": "B"}, "E.A => 0, E.B(x) => x, E.C => 9, E.D => 2"),
+        ("E.A => 0, E.B(x) => x, E.D => 2", {}, "E.A => 0, E.B(x) => x, E.D => 2, E.C => 9"),
+        ("E.D => 2, E.A => 0, E.B(x) => x,", {"after": "A"}, "E.D => 2, E.A => 0, E.B(x) => x, E.C => 9,"),
+    ]:
+        source = program(f"match e {{ {arms} }}", declared=three)
+        after = add(source, default="9", **where)[1]
+        assert f"{{ {expected} }}" in after, after
+        assert remove(after)[1] == source, after
+    asked = refused(add(program("0"), after="Z", default="0"), "unknown-variant")
+    assert asked["variants"] == ["A", "B"], asked
+    refused(add(program("0"), after="A", before="B", default="0"), "bad-arguments")
+
+    # Code no root reaches.
+    source = program("match e { E.A => 0, E.B(x) => x }", "fn idle(e: E) -> i32 { match e { E.A => 0, E.B(x) => x } }\nfn open(e: E) -> i32 { match e { E.A => 0, _ => 1 } }\n")
+    unsure = refused(add(source, default="9"), "unverified-sites")
+    assert unsure["count"] == 1 and unsure["sites"][0].endswith("2 idle"), unsure
+    result, after = add(source, default="9", unverified="include")
+    assert after.count("E.C => 9") == 2 and result["sites"]["covered"] == 1 and "possiblyAffected" not in result, (result, after)
+    assert refused(remove(after), "unverified-sites")["count"] == 1
+    assert remove(after, unverified="include")[1] == source
+    result, after = add(source, default="9", unverified="skip")
+    assert after.count("E.C => 9") == 1 and result["possiblyAffected"]["count"] == 1, (result, after)
+    # A name that may be another type is never changed.
+    source = program("match e { E.A => 0, E.B(x) => x }", "fn gen(comptime E: type, e: E) -> i32 { match e { E.A => 0, E.B(x) => x } }\n")
+    result, after = add(source, default="9", unverified="include")
+    assert result["possiblyAffected"]["ambiguous"] == 1 and after.count("E.C => 9") == 1, (result, after)
+    source = program("match e { E.A => 0, E.B(x) => x }", "enum W { O(E) }\nfn gen(comptime E: type, w: W) -> i32 { match w { W.O(E.A) => 0, W.O(E.B(x)) => x } }\n")
+    result, after = add(source, default="9", unverified="include")
+    assert result["possiblyAffected"]["ambiguous"] == 1 and after.count("E.C => 9") == 1, (result, after)
+    result, after = add("enum E {}\nfn none(e: E) -> i32 { match e {} }\nfn main() -> i32 { 0 }\n", default="9")
+    assert after.startswith("enum E { C }\n") and result["possiblyAffected"]["sites"][0].endswith("2 none"), (result, after)
+
+    # A local of the default's name, and one that bind hides.
+    source = program("let one = 5; one + match e { E.A => 0, E.B(x) => x }", "fn one() -> i32 { 1 }\n")
+    asked = refused(add(source, default="one()"), "needs-decision")
+    assert "`one` is the local declared on line 3" in asked["sites"][0]["reason"], asked
+    result, after = add(source, variant="C(i32)", bind=["one"], default="{ let y = one; y }")
+    assert "E.C(one) => { let y = one; y } }" in after, after
+
+    # What the check finds is told, and nothing is written.
+    source = program("match e { E.A => 0, E.B(x) => x }", "linear struct L { v: i32 }\n")
+    assert "E0206" in refused(add(source, default="true"), "new-diagnostics")["newDiagnostics"][0]
+    assert "E0204" in refused(add(source, variant="C(Nope)", default="1"), "new-diagnostics")["newDiagnostics"][0]
+    assert "E0201" in refused(add(source, default="nope"), "needs-decision")["newDiagnostics"][0]
+    assert "E0486" in refused(add(source, variant="C(L)", default="1"), "new-diagnostics")["newDiagnostics"][0]
+    result, _ = add(source.replace("linear ", ""), variant="C(L)", default="1")
+    assert not any("linear" in line for line in result["behaviour"]), result
+    source = program("0", "linear struct L { v: i32 }\nfn use(l: L) -> i32 { l.v }\n").replace("let e = E.B(3); ", "")
+    result, after = add(source, variant="C(L)", default="1")
+    assert any("`L` is linear, so a `E` is now linear too" in line for line in result["behaviour"]), result
+    assert any("`L` is linear, so without `C`" in line for line in remove(after)[0]["behaviour"]), after
+
+    # Arguments.
+    source = program("match e { E.A => 0, E.B(x) => x }", "struct T { v: i32 }\nfn f() -> i32 { 0 }\n")
+    for wrong in ["C,D", "C(i32", "// x\nC", "C } fn x() {", "", "C()"]:
+        assert "one variant" in refused(add(source, variant=wrong, default="0"), "bad-arguments")["message"]
+    for names, message in [(["x"], "bind names 1 value, and `C(i32, i32)` has 2 values"), (["x", "x"], "twice"), (["x", "1"], "not a name")]:
+        assert message in refused(add(source, variant="C(i32, i32)", bind=names, default="0"), "bad-arguments")["message"]
+    refused(add(source, variant="B", default="0"), "name-taken")
+    for wrong in ["T", "f", "E.A"]:
+        refused(add(source, type_name=wrong, default="0"), "not-an-enum")
+    for wrong in ["T.v", "f", "E"]:
+        refused(remove(source, wrong), "not-a-variant")
+    # std's are not the program's to change.
+    outside = 'const std = @import("std");\nfn main() -> i32 { match std.cmp.Ordering.Less { std.cmp.Ordering.Less => 0, _ => 1 } }\n'
+    for outcome in [add(outside, "cmp.rue::Ordering", default="0"), remove(outside, "cmp.rue::Ordering.Equal")]:
+        refused(outcome, "standard-library")
+    for tool, arguments in [("add-variant", {"root": "x", "type": "E", "variant": "C", "value": "0"}), ("remove-variant", {"root": "x", "variant": "E.C", "default": "0"})]:
+        send(process, tool_call("unknown", tool, arguments))
+        assert_rpc_error(receive_id(process, "unknown"), -32602)
+
+    # A variant that is a value somewhere stays.
+    source = program("if e == E.A { 1 } else { match e { E.A => 0, E.B(x) => x } }", "const K = E;\nfn g() -> E { K.A }\n").replace("{ let e", "{ let g = g(); let e")
+    built = refused(remove(source, "E.A"), "still-built")
+    assert built["count"] == 2, built
+    source = program("match e { E.A => 0, E.B(x) => x }", "fn idle() -> E { E.A }\n")
+    assert refused(remove(source, "E.A"), "unverified-sites")["sites"][0].endswith("2 idle: unanalysed")
+    result, after = remove(source, "E.A", unverified="skip")
+    assert "enum E { B(i32) }" in after and "match e { E.B(x) => x }" in after and result["unverified"]["count"] == 1, (result, after)
+    # Neighbouring arms go together, with or without a comma at the end.
+    for arms, kept in [
+        ("E.C(1) => 1, E.C(_) => 2, E.A => 0, E.B(x) => x", "E.A => 0, E.B(x) => x"),
+        ("E.A => 0, E.C(1) => 1, E.C(_) => 2, E.B(x) => x,", "E.A => 0, E.B(x) => x,"),
+        ("\n        E.A => 0,\n        E.B(x) => x,\n        // Gone.\n        E.C(O.Y) => 1,\n        E.C(O.Z) => 2\n   ", "\n        E.A => 0,\n        E.B(x) => x\n   "),
+    ]:
+        declared = "enum O { Y, Z }\nenum E { A, B(i32), C(O) }"
+        arms = arms.replace("E.C(1)", "E.C(O.Y)")
+        source = program(f"match e {{ {arms} }}", declared=declared)
+        result, after = remove(source)
+        assert after == source.replace(arms, kept).replace(", C(O)", "") and result["sites"]["arms"] == 2, after
+
+    # Tabs and CRLF are kept.
+    source = "enum E {\r\n\tA,\r\n}\r\nfn main() -> i32 {\r\n\tmatch E.A {\r\n\t\tE.A => 0,\r\n\t}\r\n}\r\n"
+    result, after = add(source, default="{\n    1\n}")
+    assert after == source.replace("\tA,\r\n", "\tA,\r\n\tC,\r\n").replace("=> 0,\r\n", "=> 0,\r\n\t\tE.C => {\r\n\t\t\t1\r\n\t\t},\r\n"), after
+    assert remove(after)[1] == source
+    close(process)
+
+    # In a script: build the new variant once it is there, and the other way.
+    with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+        base = pathlib.Path(directory)
+        source = program("match e { E.A => 0, E.B(x) => x }")
+        (base / "main.rue").write_text(source)
+        steps = [{"tool": "add-variant", "type": "E", "variant": "C(i32)", "bind": ["n"], "default": "n"},
+                 {"tool": "rewrite", "rules": [{"pattern": "E.B(3)", "template": "E.C(3)"}]},
+                 {"tool": "remove-variant", "variant": "E.B"}]
+        (base / "steps.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps))
+        status, output, error = cli(["script", "steps.jsonl", "--root", "main.rue", "--commit"], cwd=directory)
+        assert status == 0, (output, error)
+        after = (base / "main.rue").read_text()
+        assert after == "enum E { A, C(i32) }\nfn main() -> i32 { let e = E.C(3); match e { E.A => 0, E.C(n) => n } }\n", after
+
+
 def outline_show_tests():
     """Narrow outlines and bounded shows."""
     process = server()
@@ -5684,6 +5982,7 @@ def main():
     patch_tests()
     field_tests()
     field_effect_tests()
+    variant_tests()
     signature_tests()
     destructor_type_tests()
     destructor_corpus_tests()
