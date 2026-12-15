@@ -1750,7 +1750,7 @@ fn compile_tool(
     } else {
         None
     };
-    let temporary = match tempfile::Builder::new().prefix("rue-mcp-build-").tempdir() {
+    let temporary = match commit::temporary("rue-mcp-build-") {
         Ok(directory) => directory,
         Err(error) => return tool_error(format!("failed to create build directory: {error}")),
     };
@@ -2300,6 +2300,7 @@ fn run_command(
             )));
         }
     };
+    let running = commit::compiler(child.id());
     let stdout = child.stdout.take().expect("piped producer stdout missing");
     let stderr = child.stderr.take().expect("piped producer stderr missing");
     let (limit_sender, limit_receiver) = mpsc::channel();
@@ -2338,6 +2339,7 @@ fn run_command(
         }
         thread::sleep(Duration::from_millis(10));
     };
+    drop(running);
     let stdout = receive_capture(stdout_receiver)?;
     let stderr = receive_capture(stderr_receiver)?;
     output_limit |= stdout.exceeded || stderr.exceeded;

@@ -522,6 +522,23 @@ def cancellation_and_cleanup_tests():
         wait_absent(pathlib.Path(state["output"]).parent)
         close(process)
 
+        # A signal takes the build's directory and the compiler with it.
+        temporary = directory / "temporary"
+        temporary.mkdir()
+        for number, delay in enumerate([None, 0.0, 0.01, 0.03, 0.06, 0.1]):
+            marker = directory / "signal-{}.json".format(number)
+            process = server({"RUE_BINARY": str(producer), "MCP_STARTED": str(marker), "TMPDIR": str(temporary)})
+            send(process, request("ready", "tools/list"))
+            receive_id(process, "ready")
+            send(process, tool_call("signalled", "check", {"root": "unused.rue"}))
+            state = wait_marker(marker) if delay is None else time.sleep(delay)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=10) == -signal.SIGTERM
+            assert list(temporary.iterdir()) == [], delay
+            if state:
+                wait_dead(state["producer"])
+                wait_dead(state["descendant"])
+
         # A producer that exits while its descendant retains inherited output
         # handles must still complete promptly; the owned group is terminated
         # before the leader is reaped and its PID can be reused.

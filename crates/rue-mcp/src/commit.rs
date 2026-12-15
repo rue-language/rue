@@ -288,16 +288,20 @@ fn sweep_leftovers<'a>(directories: impl IntoIterator<Item = &'a Path>, age: Dur
 struct Signals {
     /// Commits in progress: a signal waits for them.
     committing: usize,
-    /// Directories removed before the process ends: a script's private copy.
+    /// Directories removed before the process ends: a script's private copy,
+    /// and where a build goes.
     copies: Vec<PathBuf>,
     /// The script processes a server runs, which end before it does.
     scripts: Vec<u32>,
+    /// The compilers it runs, each the leader of its own process group.
+    compilers: Vec<u32>,
 }
 
 static SIGNALS: Mutex<Signals> = Mutex::new(Signals {
     committing: 0,
     copies: Vec::new(),
     scripts: Vec::new(),
+    compilers: Vec::new(),
 });
 
 /// How long a process that was signalled during a commit may take to report
@@ -418,6 +422,53 @@ pub(crate) fn remove_on_signal(copy: &Path) {
     signals().copies.push(copy.to_path_buf());
 }
 
+/// A temporary directory that is also removed when a signal ends the process.
+pub(crate) struct Temporary {
+    directory: Option<tempfile::TempDir>,
+    path: PathBuf,
+}
+
+/// Create one whose name starts with `prefix`. A signal that has begun to end
+/// the process holds the lock to the end, so none is created after that.
+pub(crate) fn temporary(prefix: &str) -> std::io::Result<Temporary> {
+    let mut state = signals();
+    let directory = tempfile::Builder::new().prefix(prefix).tempdir()?;
+    let path = directory.path().to_path_buf();
+    state.copies.push(path.clone());
+    Ok(Temporary {
+        directory: Some(directory),
+        path,
+    })
+}
+
+impl Temporary {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        drop(self.directory.take());
+        signals().copies.retain(|copy| *copy != self.path);
+    }
+}
+
+/// End the compiler `id` and what it started when a signal ends this
+/// process, until it is dropped.
+pub(crate) struct Compiler(u32);
+
+pub(crate) fn compiler(id: u32) -> Compiler {
+    signals().compilers.push(id);
+    Compiler(id)
+}
+
+impl Drop for Compiler {
+    fn drop(&mut self) {
+        signals().compilers.retain(|id| *id != self.0);
+    }
+}
+
 /// End the script process `id` and remove `directory` when a signal ends
 /// this process, until it is dropped.
 pub(crate) fn end_on_signal(id: u32, directory: &Path) -> Script {
@@ -449,6 +500,13 @@ impl Signals {
         crate::semantic::end();
         for id in &self.scripts {
             interrupt(*id);
+        }
+        for id in &self.compilers {
+            // SAFETY: a negative pid names the group the child leads, which
+            // is not yet reaped.
+            unsafe {
+                libc::kill(-(*id.min(&(i32::MAX as u32)) as libc::pid_t), libc::SIGTERM);
+            }
         }
         for copy in &self.copies {
             // A script that is ending may still write there.
