@@ -17,6 +17,16 @@ use crate::{
     TypeInternPool,
 };
 
+/// Whether `name` is a type the compiler defines, or the constructor of one
+/// (`Str(N)`): what a type name means when no declaration has it. Values of
+/// these types hold nothing and have no destructor.
+pub fn is_builtin_type_name(name: &str) -> bool {
+    Type::from_primitive_name(name).is_some()
+        || name == BuiltinUniverse::CORE_STR_NAME
+        || crate::sema::is_builtin_type_constructor(name)
+        || rue_builtins::get_builtin_enum(name).is_some()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinNominalId {
     Enum(EnumId),

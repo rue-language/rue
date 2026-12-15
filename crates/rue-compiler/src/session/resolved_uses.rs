@@ -132,7 +132,8 @@ pub struct ResolvedBody {
 
 /// The resolved structure of a written type, as far as tools can map it back
 /// onto its syntax: named declarations, and the arrays, pointers, slices and
-/// function types around them. Everything else is `Other`.
+/// function types around them, and the compiler's own types. Everything else is
+/// `Other`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTypeShape {
     Named(ResolvedDefinitionId),
@@ -143,6 +144,10 @@ pub enum ResolvedTypeShape {
     /// A type a generic produced, such as `ArrayBuf(Demand)`: its type
     /// arguments in order.
     Generic(Vec<ResolvedTypeShape>),
+    /// A type the compiler defines, which holds nothing: a number, `bool`,
+    /// `()`, `type`, a string view or a built-in enum, under any spelling.
+    Builtin,
+    /// A type parameter, or a generated type without type arguments.
     Other,
 }
 
@@ -164,7 +169,23 @@ impl ResolvedTypeShape {
                 Box::new(Self::from_type(result)),
             ),
             T::AnonymousNominal(key) => Self::from_anonymous(key),
-            _ => Self::Other,
+            T::I8
+            | T::I16
+            | T::I32
+            | T::I64
+            | T::U8
+            | T::U16
+            | T::U32
+            | T::U64
+            | T::Bool
+            | T::Unit
+            | T::Never
+            | T::ComptimeType
+            | T::F32
+            | T::F64
+            | T::ComptimeFloat
+            | T::BuiltinNominal { .. } => Self::Builtin,
+            T::Module(_) | T::GenericParameter(_) => Self::Other,
         }
     }
 
@@ -197,7 +218,8 @@ impl ResolvedTypeShape {
         }
     }
 
-    fn names_anything(&self) -> bool {
+    /// Whether a declaration of the program is in it.
+    pub fn names_anything(&self) -> bool {
         match self {
             Self::Named(_) => true,
             Self::Array(inner) | Self::Pointer(inner) | Self::Slice(inner) => {
@@ -207,7 +229,7 @@ impl ResolvedTypeShape {
                 params.iter().any(Self::names_anything) || result.names_anything()
             }
             Self::Generic(arguments) => arguments.iter().any(Self::names_anything),
-            Self::Other => false,
+            Self::Builtin | Self::Other => false,
         }
     }
 }
@@ -245,7 +267,7 @@ pub struct ResolvedDeclaration {
     /// of the module it binds.
     pub imports: Option<Arc<str>>,
     /// The resolved types the declaration's signature, fields or payloads
-    /// spell, for the slots that name a declaration.
+    /// spell, for the slots whose type is known.
     pub types: Vec<(ResolvedTypeSlot, ResolvedTypeShape)>,
 }
 
@@ -469,7 +491,7 @@ fn declaration_types(
     let mut types = Vec::new();
     let mut push = |slot, ty: &crate::durable_semantics::DurableType| {
         let shape = ResolvedTypeShape::from_type(ty);
-        if shape.names_anything() {
+        if shape != ResolvedTypeShape::Other {
             types.push((slot, shape));
         }
     };

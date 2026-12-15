@@ -1905,7 +1905,11 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             .filter(|child| child.kind() == SyntaxKind::Field)
             .nth(at)
             .and_then(|field| child_nodes(field).find(|child| child.kind() == SyntaxKind::Type))
-            .map(|written| Owned::of(&structure.items, &structure.info.logical, written))
+            .zip(structure.items.declaration(&structure.id))
+            .map(|(written, declaration)| {
+                let slot = ResolvedTypeSlot::Field(at as u32);
+                Owned::declared(&structure.items, declaration, slot, written)
+            })
             .unwrap_or_default();
         let mut behaviour = Vec::new();
         let destructor = owned.destructor(&structure.items);

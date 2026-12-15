@@ -61,6 +61,7 @@ rue_sh_test(
         "RUE_BINARY": "$(exe_target //crates/rue:rue)",
         "RUE_STD_PATH": "$(location //std:std)",
         "RUE_MCP_BINARY": "$(exe_target :rue-mcp)",
+        "RUE_EXAMPLES": "$(location //examples:examples)",
         "RUE_SPEC_BINARY": "$(exe_target //crates/rue-spec:rue-spec)",
         "RUE_SPEC_CASES": "$(location //crates/rue-spec:cases)/cases",
         "RUE_SPEC_DIR": "$(location //docs:spec-src)",

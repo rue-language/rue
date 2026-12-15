@@ -3190,6 +3190,136 @@ def run_on_files(process, tool, files, arguments, commit=True):
         return result, after if len(files) > 1 else after["main.rue"]
 
 
+# Every type name the compiler defines, and what holds only those.
+BUILTIN_NAMES = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "()", "str", "Str(8)"]
+BUILTIN_TYPES = BUILTIN_NAMES + ["[usize; 2]", "[[str; 2]; 3]", "[Str(8); 1]", "ptr const usize", "ptr mut D", "fn(usize, D) -> str", "Option(usize)", "Option(str)",
+                                 "Option([usize; 2])", "Index", "Plain", "Choice", "Pair(usize)", "Pair(Plain)"]
+DROPPED_TYPES = ["D", "[D; 2]", "Option(D)", "Alias", "Holds", "Maybe", "Pair(D)", "[Holds; 1]"]
+BUILTIN_PRELUDE = """const std = @import("std");
+const Option = std.option.Option;
+
+const Index = i64;
+
+struct Plain { n: usize, s: str, w: [isize; 2], t: Str(8), o: Option(usize) }
+
+enum Choice { None, Some(usize, str), Other(Plain) }
+
+struct D { n: usize }
+
+drop fn D(self) { @dbg(1); }
+
+const Alias = D;
+
+struct Holds { n: usize, d: D }
+
+enum Maybe { None, Some(str, Holds) }
+
+fn Pair(comptime T: type) -> type { struct { a: T, n: usize } }
+
+fn Number() -> type { i64 }
+
+enum Counted { None, Some(Number()) }
+
+"""
+
+
+def destructor_type_tests():
+    """Which types have or hold a destructor: none of the compiler's own do."""
+    process = server()
+
+    def parameters(types):
+        return ", ".join(f"p{index}: {written}" for index, written in enumerate(types))
+
+    def flagged(types, add, allowed=None):
+        """The parameters of these types that are said to drop something."""
+        source = BUILTIN_PRELUDE + f"fn f({'' if add else parameters(types)}) -> i32 {{ 0 }}\n\nfn main() -> i32 {{ 0 }}\n"
+        names = [f"p{index}" for index in range(len(types))]
+        change = {"name": "f", "params": [{"name": name, "type": written, "default": "0"} for name, written in zip(names, types)]} if add else {
+            "name": "f", "params": [], "remove": names}
+        result, _ = run_on_files(process, "change-signature", source, {"changes": [change]}, commit=False)
+        if result.get("refused") == "needs-decision":
+            return result["detail"]["count"]
+        assert "refused" not in result and result["newDiagnostics"] == [], result
+        return int(result.get("behaviourChanged", False))
+
+    for add in (False, True):
+        for written in BUILTIN_TYPES:
+            assert flagged([written], add) == 0, (add, written)
+        for written in DROPPED_TYPES:
+            assert flagged([written], add) == 1, (add, written)
+    assert flagged(BUILTIN_TYPES + DROPPED_TYPES, False) == len(DROPPED_TYPES)
+    # Only the compiler can tell what these are.
+    for written in ["Number()", "Counted", "[Number(); 2]"]:
+        assert flagged([written], False) == 0, written
+    for field, expected in [("n: i32", None), ("n: D", "`D` has a destructor")]:
+        method = BUILTIN_PRELUDE + f"struct S {{\n    {field},\n\n    fn m(borrow self, other: Self) -> i32 {{ 0 }}\n}}\n\nfn main() -> i32 {{ 0 }}\n"
+        result, _ = run_on_files(process, "change-signature", method, {"changes": [{"name": "S.m", "params": [], "remove": ["other"]}]}, commit=False)
+        assert expected in result["detail"]["sites"][0] if expected else "refused" not in result, result
+
+    # A field of such a type is dropped without a word. None is a function.
+    for written in [written for written in BUILTIN_TYPES if not written.startswith("fn")]:
+        source = BUILTIN_PRELUDE + f"struct S {{ a: i32, gone: {written} }}\n\nfn main() -> i32 {{ 0 }}\n"
+        result, after = run_on_files(process, "remove-field", source, {"field": "S.gone"})
+        assert "refused" not in result and not result.get("behaviourChanged") and "gone" not in after, (written, result)
+
+    # Reordered and added beside others, at calls.
+    calls = BUILTIN_PRELUDE + """fn g(w: i32, n: usize, label: str) -> i32 { w }
+
+fn main() -> i32 {
+    let k: usize = 3;
+    g(1, k, "x")
+}
+"""
+    count = {"name": "count", "type": "usize", "default": "4"}
+    for params, remove, call in [(["w", "label"], ["n"], 'g(1, "x")'), (["w", "n"], ["label"], "g(1, k)"), (["label", "n", "w"], [], 'g("x", k, 1)'),
+                                 (["w", count, "n", "label"], [], 'g(1, 4, k, "x")')]:
+        result, after = run_on_files(process, "change-signature", calls, {"changes": [{"name": "g", "params": params, "remove": remove}]})
+        assert "refused" not in result and "behaviour" not in result and call in after, (params, result)
+
+
+# The example programs the corpus test reads. The two large ones take longer
+# than a premerge test may.
+CORPUS = ["harbor", "gazette"]
+
+
+def destructor_corpus_tests(programs=None):
+    """No parameter or field of the example programs whose type is only the
+    compiler's own is said to have a destructor."""
+    own = re.compile(r"(?:\[+)?(?:" + "|".join(re.escape(name) for name in BUILTIN_NAMES) + r")(?:; *\w+\])*")
+    process = server()
+    for program in programs or CORPUS:
+        with tempfile.TemporaryDirectory() as directory:
+            base = pathlib.Path(directory) / program
+            shutil.copytree(pathlib.Path(os.environ["RUE_EXAMPLES"]) / program, base)
+            changes, seen = [], 0
+            for path in sorted(base.rglob("*.rue")):
+                text = path.read_text()
+                fields = {written for written in re.findall(r"^    (?:pub )?\w+: ([^,\n]+),$", text, re.M) if own.fullmatch(written)}
+                if fields:
+                    path.write_text(text + "\nfn zz_fields() -> i32 { 0 }\n")
+                    changes.append({"name": f"{path.relative_to(base)}::zz_fields", "params": [
+                        {"name": f"p{index}", "type": written, "default": "0"} for index, written in enumerate(sorted(fields))]})
+                for name, listed in re.findall(r"^(?:pub )?fn (\w+)\(([^()]*)\)", text, re.M):
+                    listed = [(entry.split(":")[0].split()[-1], entry.split(":", 1)[1].strip()) for entry in listed.split(",") if ":" in entry]
+                    gone = [parameter for parameter, written in listed if own.fullmatch(written)]
+                    if gone and name != "main":
+                        changes.append({"name": f"{path.relative_to(base)}::{name}", "params": [parameter for parameter, _ in listed if parameter not in gone], "remove": gone})
+                        seen += len(gone)
+            assert seen > 50 and len(changes) > 50, (program, seen)
+            # Leave out what is refused by name: functions used as values, and
+            # those in files the program does not import.
+            while True:
+                result, _ = handle_call(process, "change-signature", {"root": str(base / "main.rue"), "unverified": "include", "changes": changes})
+                if result.get("refused") not in ("function-reference", "not-found"):
+                    break
+                name = re.search(r"`([^`]+)`", result["message"]).group(1)
+                module = name.split("::")[0] + "::" if result["refused"] == "not-found" else name
+                left = [change for change in changes if not (change["name"] + " ").startswith(module) and not name.endswith(change["name"])]
+                assert len(left) < len(changes), (name, result)
+                changes = left
+            assert len(changes) > 50 and "refused" not in result and not result.get("behaviourChanged"), (program, len(changes), result)
+
+
 SIGNATURE_MAIN = """const a = @import("sys_a.rue");
 const b = @import("sys_b.rue");
 const model = @import("model.rue");
@@ -5555,6 +5685,8 @@ def main():
     field_tests()
     field_effect_tests()
     signature_tests()
+    destructor_type_tests()
+    destructor_corpus_tests()
     scope_tests()
     outline_show_tests()
     cancellation_and_cleanup_tests()

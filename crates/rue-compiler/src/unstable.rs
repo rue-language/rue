@@ -174,7 +174,7 @@ impl QueryRuntimeLiveness {
 /// membership set — reduces its keys with it too, so a spelling cannot be
 /// declared by one layer and denied by another (RUE-1979). It is purely
 /// lexical: anchoring a relative spelling is the host's own step.
-pub use rue_air::normalize_module_path;
+pub use rue_air::{is_builtin_type_name, normalize_module_path};
 /// A diagnostic's source location, as the diagnostic types already hand it out.
 ///
 /// `CompileError::span` is public and returns one of these, so a consumer that

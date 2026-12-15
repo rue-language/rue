@@ -7641,7 +7641,7 @@ fn unstable_views_do_not_alias_query_engine_records() {
             "pubusecrate::session::{ResolvedBody,ResolvedDeclaration,ResolvedDefinitionId,ResolvedModule,ResolvedTypeShape,ResolvedTypeSlot,ResolvedUse,ResolvedUseRole,ResolvedUseTarget,ResolvedUses,};",
             "pubusecrate::test_candidates::{TestCandidate,TestCandidateInventory,TestCandidateOutcome,UnimportedTestFile,};",
             "pubusecrate::warm_fresh_parity::ParityObservation;",
-            "pubuserue_air::normalize_module_path;",
+            "pubuserue_air::{is_builtin_type_name,normalize_module_path};",
             "pubuserue_span::Span;",
             "pubusecrate::session::{ClosedDiscoveryContinuation,RootedCfgOutput,RootedCfgUnit,RootedParkOutcome,RootedPreOptimizationCfgOutput,RootedPreOptimizationCfgUnit,TrustedSuccessorDelta,};",
         ],
