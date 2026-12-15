@@ -14,12 +14,13 @@
 
 use super::db::{comments_before, extent_start};
 use super::fields::{
-    Default, Home, Items, Localised, SHOWN_SITES, Written, counted, diagnostics_of, file_changes,
-    label, listed, only_a_value, parse_sites, parse_type, path_of, policy_argument, type_in,
+    Default, Home, Items, Localised, SHOWN_SITES, Written, code, counted, diagnostics_of,
+    file_changes, label, listed, only_a_value, parse_sites, parse_type, path_of, policy_argument,
+    type_in,
 };
-use super::introduce::shadowing_binding;
-use super::list_text::{Element, List};
-use super::owned::Owned;
+use super::introduce::{descendants, first_on_line, shadowing_binding};
+use super::list_text::{Element, List, comma_after, line_end};
+use super::owned::{Owned, discarded};
 use super::*;
 use crate::edits::{Expectation, Introduced, Kept, Probe};
 use rue_compiler::unstable::ResolvedDeclaration;
@@ -218,38 +219,49 @@ struct Target<'a> {
 
 impl Target<'_> {
     /// Why dropping the argument for parameter `index` may run a destructor:
-    /// the function owns it, and its type has or holds one.
-    fn destructor(&self, items: &Items<'_>, index: usize) -> Option<String> {
+    /// its type has or holds one. Only of a parameter that is `lent`, or only
+    /// of one the function owns.
+    fn destructor(&self, items: &Items<'_>, index: usize, lent: bool) -> Option<String> {
         let parameter = child_nodes(self.node)
             .filter(|child| child.kind() == SyntaxKind::Param)
             .nth(index)?;
-        let lent = direct_tokens(parameter).any(|token| {
-            matches!(
-                token.kind(),
-                TokenKind::Borrow | TokenKind::Inout | TokenKind::Comptime
-            )
-        });
+        let mode = direct_tokens(parameter)
+            .map(|token| token.kind())
+            .find(|kind| {
+                matches!(
+                    kind,
+                    TokenKind::Borrow | TokenKind::Inout | TokenKind::Comptime
+                )
+            });
+        let wanted = lent.then_some(TokenKind::Borrow);
         let written = child_nodes(parameter).find(|child| child.kind() == SyntaxKind::Type)?;
-        (!lent)
+        (mode == wanted)
             .then(|| Owned::of(items, &self.info.logical, written).destructor(items))
             .flatten()
     }
 
-    /// The first two parameters that each run a destructor and change order:
-    /// a function drops its parameters last to first.
-    fn swapped(&self, items: &Items<'_>) -> Option<(&str, &str)> {
-        let owned = self
+    /// The first two parameters `which` holds for that change order.
+    fn swapped(&self, which: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
+        let chosen = self
             .order
             .iter()
             .filter_map(|slot| match slot {
-                Slot::Old(index) if self.destructor(items, *index).is_some() => Some(*index),
+                Slot::Old(index) if which(*index) => Some(*index),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        owned
+        chosen
             .windows(2)
             .find(|pair| pair[0] > pair[1])
-            .map(|pair| (self.parameters[pair[0]], self.parameters[pair[1]]))
+            .map(|pair| (pair[0], pair[1]))
+    }
+
+    /// Two parameters, for a message.
+    fn pair(&self, (one, other): (usize, usize)) -> String {
+        format!(
+            "`{}` and `{}` of `{}`",
+            self.parameters[one], self.parameters[other], self.handle
+        )
     }
 
     fn dropped(&self) -> impl Iterator<Item = usize> + '_ {
@@ -764,6 +776,8 @@ struct Passage {
     kept: Vec<(u32, u32, u32)>,
     /// Inserted names: offset, length, a label, and what it must mean.
     probes: Vec<(u32, u32, String, Option<ResolvedDefinitionId>)>,
+    /// Lists whose elements changed places but not all their comments.
+    loose: usize,
 }
 
 impl Passage {
@@ -783,6 +797,7 @@ impl Passage {
 
     /// Take over the records of `other`, whose text is at `at` in this one's.
     fn take(&mut self, other: &Self, at: u32) {
+        self.loose += other.loose;
         self.kept.extend(
             other
                 .kept
@@ -856,6 +871,68 @@ impl Parens {
         element.extent = element.extent.min(start);
         *slot = passage;
         Ok(())
+    }
+
+    /// Move the comments above each element, and after it on its line, to where
+    /// the element goes: `order` gives the element for each place from `first`
+    /// on. False, with nothing moved, when one cannot go along: it is about a
+    /// line of several elements, or has no room in its new place.
+    fn move_comments(&mut self, first: usize, order: &[usize]) -> Result<bool, Refusal> {
+        struct Beside<'t> {
+            above: &'t str,
+            /// The rest of the line.
+            rest: &'t str,
+            after: u32,
+            trailing: bool,
+        }
+        let text = self.text.clone();
+        let within = |from: u32, to: u32| &text[from as usize..to as usize];
+        let mut places = Vec::new();
+        for (index, (element, _)) in self.elements.iter().enumerate().skip(first) {
+            let after = comma_after(&text, element.end).unwrap_or(element.end);
+            let rest = within(after, line_end(&text, after));
+            let trailing = rest.trim_start().starts_with("//");
+            let shared =
+                index > 0 && !within(self.elements[index - 1].0.end, element.start).contains('\n');
+            if (trailing && shared) || within(element.end, after).contains("//") {
+                return Ok(false);
+            }
+            places.push(Beside {
+                above: within(element.extent, element.start),
+                rest,
+                after,
+                trailing,
+            });
+        }
+        let mut edits = Vec::new();
+        for (slot, from) in order.iter().enumerate() {
+            let (place, moved) = (&places[slot], &places[*from]);
+            let start = self.elements[first + slot].0.start;
+            let trailing = if moved.trailing { moved.rest } else { "" };
+            if (moved.trailing && !place.trailing && !place.rest.trim().is_empty())
+                || (!moved.above.is_empty() && !first_on_line(&text, start))
+            {
+                return Ok(false);
+            }
+            edits.push(TextEdit {
+                start: start - place.above.len() as u32,
+                end: start,
+                text: moved.above.to_owned(),
+            });
+            if place.trailing || moved.trailing {
+                edits.push(TextEdit {
+                    start: place.after,
+                    end: place.after + place.rest.len() as u32,
+                    text: trailing.to_owned(),
+                });
+            }
+        }
+        self.apply(&edits)?;
+        for (slot, from) in order.iter().enumerate() {
+            let element = &mut self.elements[first + slot].0;
+            element.extent = element.start - places[*from].above.len() as u32;
+        }
+        Ok(true)
     }
 
     fn remove(&mut self, index: usize) -> Result<(), Refusal> {
@@ -985,6 +1062,12 @@ impl Plan {
         for index in (0..olds).rev().filter(|index| !kept.contains(index)) {
             parens.remove(self.receiver + index)?;
         }
+        // Where each kept element is among those left.
+        let ranks = kept
+            .iter()
+            .map(|index| kept.iter().filter(|other| *other < index).count())
+            .collect::<Vec<_>>();
+        let loose = !ranks.is_sorted() && !parens.move_comments(self.receiver, &ranks)?;
         let receiver = (0..self.receiver).chain(kept.iter().map(|index| self.receiver + index));
         for (slot, element) in receiver.enumerate() {
             let (start, end, _) = self.elements[element];
@@ -995,7 +1078,9 @@ impl Plan {
                 parens.insert(self.receiver + position, self.added[*index].clone())?;
             }
         }
-        Ok(parens.finish())
+        let mut passage = parens.finish();
+        passage.loose += usize::from(loose);
+        Ok(passage)
     }
 }
 
@@ -1019,6 +1104,116 @@ fn simple_argument(text: &str) -> bool {
                 && !text[1..text.len() - 1].contains('"')))
 }
 
+/// A destructor a call runs for a value one of its arguments builds, beside
+/// those the function runs for what it owns.
+struct Built {
+    why: String,
+    /// The value is lent, so it is dropped after the call; otherwise only a
+    /// field of it is passed, and it is dropped before.
+    lent: bool,
+}
+
+/// What the arguments of the changed calls build and the calls drop, by
+/// target and parameter.
+#[derive(Default)]
+struct BuiltChanges {
+    added: BTreeMap<(usize, usize), String>,
+    removed: BTreeMap<(usize, usize), String>,
+    swapped: BTreeMap<usize, (usize, usize)>,
+}
+
+/// What `node`, written in `module`, builds for a parameter; `lent` says why
+/// dropping what is lent to it may run a destructor.
+fn built(
+    items: &Items<'_>,
+    module: &str,
+    node: SyntaxNode<'_>,
+    info: Option<&FileInfo>,
+    lent: Option<&str>,
+) -> Option<Built> {
+    if let Some(why) = lent.filter(|_| is_temporary(items, info, node)) {
+        return Some(Built {
+            why: why.to_owned(),
+            lent: true,
+        });
+    }
+    discarded(items, module, node).map(|why| Built { why, lent: false })
+}
+
+/// Whether lending `node` makes a value that is dropped after the call: it is
+/// not a literal and names nothing that outlives the call. `info` is the file
+/// it is in, when the compiler has seen it.
+fn is_temporary(items: &Items<'_>, info: Option<&FileInfo>, node: SyntaxNode<'_>) -> bool {
+    match node.kind() {
+        SyntaxKind::Path | SyntaxKind::Literal => false,
+        SyntaxKind::Paren | SyntaxKind::Unary | SyntaxKind::FieldAccess | SyntaxKind::Index => {
+            child_nodes(node)
+                .next()
+                .is_some_and(|inner| is_temporary(items, info, inner))
+        }
+        SyntaxKind::Call | SyntaxKind::MethodCall => !gives_place(items, info, node),
+        _ => true,
+    }
+}
+
+/// Whether what `call` calls is an accessor (`-> borrow T`), which gives a
+/// place. Where the compiler did not say what that is, every method of the
+/// name must be one.
+fn gives_place(items: &Items<'_>, info: Option<&FileInfo>, call: SyntaxNode<'_>) -> bool {
+    let Some((start, end)) = callee(call) else {
+        return false;
+    };
+    let accessor = |node: SyntaxNode<'_>| {
+        direct_tokens(node)
+            .skip_while(|token| token.kind() != TokenKind::RParen)
+            .any(|token| matches!(token.kind(), TokenKind::Borrow | TokenKind::Inout))
+    };
+    let resolved = info.and_then(|info| {
+        items
+            .analysis
+            .sites
+            .iter()
+            .find_map(|site| match &site.target {
+                ResolvedUseTarget::Definition(id)
+                    if site.exact && (site.file, site.start) == (info.file, start) =>
+                {
+                    items.node(items.declaration(id)?)
+                }
+                _ => None,
+            })
+    });
+    if let Some(node) = resolved {
+        return accessor(node);
+    }
+    let from = call.text_range().start;
+    let name = &code(call)[(start - from) as usize..(end - from) as usize];
+    let mut methods = items
+        .analysis
+        .files
+        .iter()
+        .filter_map(|info| info.tree())
+        .flat_map(|tree| descendants(tree.root()))
+        .filter(|node| node.kind() == SyntaxKind::Method)
+        .filter(|node| {
+            direct_tokens(*node)
+                .find(is_ident)
+                .is_some_and(|token| token.text() == name)
+        })
+        .peekable();
+    methods.peek().is_some() && methods.all(accessor)
+}
+
+/// The expression of the argument `element` of `call`, without its mode.
+fn argument_node<'t>(call: SyntaxNode<'t>, element: &Element) -> Option<SyntaxNode<'t>> {
+    let list = child_nodes(call)
+        .find(|child| child.kind() == SyntaxKind::ArgList)
+        .unwrap_or(call);
+    child_nodes(list).find(|node| {
+        let range = node.text_range();
+        element.start <= range.start && range.end == element.end
+    })
+}
+
 /// What the arguments for the added parameters are, call by call.
 struct Values<'a> {
     changes: &'a [Change],
@@ -1035,6 +1230,10 @@ struct Values<'a> {
     /// Names the callers give meaning to.
     foreign: BTreeSet<String>,
     decisions: Vec<Value>,
+    /// Why dropping what is lent to an added parameter may run a destructor,
+    /// by target and parameter.
+    lent: HashMap<(usize, usize), Option<String>>,
+    built: BuiltChanges,
 }
 
 impl<'a> Values<'a> {
@@ -1060,7 +1259,7 @@ impl<'a> Values<'a> {
                 chosen = Some(value);
             }
         }
-        let (value, module) = if let Some(value) = chosen {
+        let (value, (node, module)) = if let Some(value) = chosen {
             self.selected += 1;
             self.foreign.extend(
                 value
@@ -1120,10 +1319,22 @@ impl<'a> Values<'a> {
                 }
             }
         };
-        if !module
-            .0
-            .is_some_and(|node| only_a_value(items, module.1, node, true))
+        let key = (call.target, index);
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.lent.entry(key) {
+            let written = parse_type("type", &added.ty)?;
+            entry.insert(
+                type_in(&written)
+                    .filter(|_| added.mode == "borrow")
+                    .and_then(|ty| Owned::of(items, &target.info.logical, ty).destructor(items)),
+            );
+        }
+        if let Some(built) = node
+            .filter(|_| !self.built.added.contains_key(&key))
+            .and_then(|node| built(items, module, node, None, self.lent[&key].as_deref()))
         {
+            self.built.added.insert(key, built.why);
+        }
+        if !node.is_some_and(|node| only_a_value(items, module, node, true)) {
             *self.evaluated.entry(value.text.clone()).or_insert(0) += 1;
         }
         // Lines of its own follow the line the arguments are on.
@@ -1158,8 +1369,8 @@ impl<'a> Values<'a> {
         }
         Ok(Some(Passage {
             text,
-            kept: Vec::new(),
             probes,
+            ..Passage::default()
         }))
     }
 }
@@ -1192,12 +1403,14 @@ fn effects(target: &Target<'_>, arguments: &[&str]) -> (bool, bool) {
 }
 
 /// What the changes do to the destructors the functions run for their
-/// parameters, one line for each kind of change: functions own what is passed
-/// to them by value. Removing such a parameter needs `allowed`.
+/// parameters and the calls for what their arguments build, one line for each
+/// kind of change. Functions own what is passed to them by value. Removing a
+/// parameter with either needs `allowed`.
 fn destructor_changes(
     items: &Items<'_>,
     changes: &[Change],
     targets: &[Target<'_>],
+    built: &BuiltChanges,
     allowed: bool,
 ) -> Result<Vec<String>, Refusal> {
     let mut lines = Vec::new();
@@ -1214,9 +1427,12 @@ fn destructor_changes(
     };
     let removed = targets
         .iter()
-        .flat_map(|target| target.dropped().map(move |index| (target, index)))
-        .filter_map(|(target, index)| {
-            let why = target.destructor(items, index)?;
+        .enumerate()
+        .flat_map(|(at, target)| target.dropped().map(move |index| (at, target, index)))
+        .filter_map(|(at, target, index)| {
+            let why = target
+                .destructor(items, index, false)
+                .or_else(|| built.removed.get(&(at, index)).cloned())?;
             Some(format!(
                 "`{}` of `{}`: {why}",
                 target.parameters[index], target.handle
@@ -1240,13 +1456,21 @@ fn destructor_changes(
     let swapped = targets
         .iter()
         .filter_map(|target| {
-            let (one, other) = target.swapped(items)?;
-            Some(format!("`{one}` and `{other}` of `{}`", target.handle))
+            let owned = |index| target.destructor(items, index, false).is_some();
+            Some(target.pair(target.swapped(owned)?))
         })
         .collect();
     say(
         swapped,
         "both have or hold a destructor, and a function drops its parameters last to first, so they now run in another order",
+    );
+    say(
+        built
+            .swapped
+            .iter()
+            .map(|(target, pair)| targets[*target].pair(*pair))
+            .collect(),
+        "calls build and drop a value with a destructor for each, so those now run in another order",
     );
     let mut added = Vec::new();
     for target in targets {
@@ -1263,6 +1487,18 @@ fn destructor_changes(
     say(
         added,
         "each call now also drops that value, and one moved into it is no longer dropped by the caller",
+    );
+    say(
+        built
+            .added
+            .iter()
+            .map(|((target, index), why)| {
+                let target = &targets[*target];
+                let name = &changes[target.change].added[*index].name;
+                format!("`{name}` of `{}`: {why}", target.handle)
+            })
+            .collect(),
+        "calls now also build such a value for it and drop it",
     );
     Ok(lines)
 }
@@ -1334,9 +1570,6 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 ));
             }
         }
-
-        let allowed = arguments.get("allowDropChange") == Some(&json!(true));
-        let destructors = destructor_changes(&items, &changes, &targets, allowed)?;
 
         let calls = Calls::find(analysis, &paths, &targets)?;
         let mut left = calls.unknown.clone();
@@ -1424,8 +1657,11 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
             evaluated: BTreeMap::new(),
             foreign: BTreeSet::new(),
             decisions: Vec::new(),
+            lent: HashMap::new(),
+            built: BuiltChanges::default(),
         };
         let mut sites = Vec::new();
+        let mut lent = HashMap::new();
         let (mut reordered, mut dropped) = (0usize, 0usize);
         let included = calls.written.iter().filter(|_| policy == "include");
         for call in calls.resolved.iter().chain(included).copied() {
@@ -1456,6 +1692,35 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 .map(|index| values.at(target, index, call, &enclosing))
                 .collect::<Result<Option<Vec<_>>, _>>()?;
             let Some(added) = added else { continue };
+            let lent = lent.entry(call.target).or_insert_with(|| {
+                (0..elements.len())
+                    .map(|index| target.destructor(&items, index, true))
+                    .collect::<Vec<_>>()
+            });
+            let built = elements
+                .iter()
+                .zip(lent)
+                .map(|(element, lent)| {
+                    let node = argument_node(call.node, element)?;
+                    built(&items, &info.logical, node, Some(info), lent.as_deref())
+                })
+                .collect::<Vec<_>>();
+            for index in target.dropped() {
+                if let Some(built) = &built[index] {
+                    let removed = &mut values.built.removed;
+                    removed.insert((call.target, index), built.why.clone());
+                }
+            }
+            for lent in [true, false] {
+                let alike = |index: usize| {
+                    built[index]
+                        .as_ref()
+                        .is_some_and(|built| built.lent == lent)
+                };
+                if let Some(pair) = target.swapped(alike) {
+                    values.built.swapped.insert(call.target, pair);
+                }
+            }
             let plan = Plan {
                 close,
                 elements: elements
@@ -1530,6 +1795,10 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
             .with(json!({"count": count, "sites": values.decisions})));
         }
 
+        let allowed = arguments.get("allowDropChange") == Some(&json!(true));
+        let destructors = destructor_changes(&items, &changes, &targets, &values.built, allowed)?;
+
+        let mut loose = 0;
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut kept = Vec::new();
         let mut probes = Vec::new();
@@ -1542,6 +1811,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 if passage.text == source[open as usize..plan.close as usize] {
                     continue;
                 }
+                loose += passage.loose;
                 kept.extend(passage.kept.iter().map(|&(from, len, at)| Kept {
                     file,
                     from,
@@ -1574,6 +1844,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
         }
 
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
+        let unchanged = edits.is_empty();
         options.introduced = introduced;
         options.probes = probes;
         options.kept = kept;
@@ -1614,6 +1885,12 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
         if dropped > 0 {
             behaviour.push(format!(
                 "{dropped} call sites drop an argument that is not a literal, name or field path; it is no longer evaluated"
+            ));
+        }
+        if loose > 0 {
+            behaviour.push(format!(
+                "in {} a comment stayed where it was while the elements beside it changed places; check that it still fits",
+                counted(loose, "list")
             ));
         }
         for (text, count) in values.evaluated.iter().take(SHOWN_SITES) {
@@ -1660,6 +1937,10 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
             })
             .collect::<Vec<_>>();
         let mut result = json!({"functions": targets.len(), "calls": sites.len()});
+        if unchanged {
+            result["note"] =
+                json!("nothing to change: every function already has these parameters");
+        }
         if !matched_names.is_empty() {
             result["matched"] = json!(matched_names);
         }
@@ -1702,7 +1983,14 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
                 .iter()
                 .filter_map(|(file, start, ..)| {
                     let info = analysis.file(*file)?;
-                    Some(label(info, info.tree()?.token_at_offset(*start)?.parent()))
+                    let token = info.tree()?.token_at_offset(*start)?;
+                    let (line, column) = info.line_col(*start);
+                    let within = enclosing_items(token.parent()).pop();
+                    Some(format!(
+                        "{}:{line}:{column} {}",
+                        info.path,
+                        within.unwrap_or_default()
+                    ))
                 })
                 .collect();
             let mut affected = listed(labels);

@@ -3294,7 +3294,7 @@ def signature_tests():
     # skip leaves the calls the compiler did not resolve, and says where.
     result, after = change(program, glob, unverified="skip")
     assert result["calls"] == 4 and result["possiblyAffected"]["count"] == 4 and "includedUnverified" not in result, result
-    assert any(row.endswith(":8 unreached") for row in result["possiblyAffected"]["sites"]), result
+    assert any(row.endswith(":8:5 unreached") for row in result["possiblyAffected"]["sites"]), result
     assert "    short(w) + a.evaluate(w)\n" in after["main.rue"] and "    evaluate(2)\n" in after["sys_a.rue"], after
     assert "possiblyAffected" not in change(program, glob, unverified="include")[0]
 
@@ -3402,13 +3402,13 @@ def signature_tests():
     result, after = one(nested, "g", ["b"], remove=["a"], commit=False)
     assert any("no longer evaluated" in note for note in result["behaviour"]), result
 
-    # The layout of the list, and its comments, stay.
+    # The layout of the list stays, and comments go with what they are beside.
     laid = {"main.rue": "fn f(\n    a: i32, // first\n    b: i32,\n) -> i32 {\n    a - b\n}\n\nfn g() -> i32 { 1 }\n\nfn main() -> i32 {\n    f(\n        // one\n        1, // after\n        2,\n    ) + f(g(), g(),)\n}\n"}
     result, after = one(laid, "f", ["a", added("5", "m"), "b"])
     assert "    a: i32, // first\n    m: i32,\n    b: i32,\n)" in after, after
     assert "        // one\n        1, // after\n        5,\n        2,\n    ) + f(g(), 5, g(),)" in after, after
     result, after = change(laid, {"name": "g", "params": [added("5", "m")]}, {"name": "f", "params": ["b", "a"]})
-    assert "f(g(5), g(5),)" in after and "fn g(m: i32) -> i32 { 1 }" in after and "        2, // after\n        1,\n" in after, after
+    assert "f(g(5), g(5),)" in after and "fn g(m: i32) -> i32 { 1 }" in after and "        2,\n        // one\n        1, // after\n" in after, after
 
     # Where a name is written as a type or a length, it is called too.
     types = {"main.rue": "fn Pair(comptime T: type, comptime n: i32) -> type { struct { a: T, b: T } }\n\nconst P = Pair(i32, 1);\n\nfn size(comptime a: i32, comptime b: i32) -> i32 { a - b }\n\nfn mk(x: Pair(i32, 1)) -> i32 { x.a }\n\nfn main() -> i32 {\n    let xs: [i32; size(3, 1)] = [1, 2];\n    mk(P { a: 1, b: 2 }) + xs[0]\n}\n"}
@@ -3463,6 +3463,166 @@ fn main() -> i32 {
     generic = {"main.rue": "fn pick(comptime T: type, a: T, n: i32) -> i32 { n }\n\nfn main() -> i32 { pick(i32, 1, 0) }\n"}
     detail = refused(one(generic, "pick", ["T", "n"], remove=["a"]), "needs-decision")
     assert "`T` may hold" in detail["sites"][0], detail
+
+    # What a call builds only to lend it is dropped after the call, and what it
+    # takes a field of before it: the same changes run other destructors.
+    builds = {"main.rue": """const std = @import("std");
+
+struct D { n: i32 }
+
+drop fn D(self) { @dbg(self.n); }
+
+struct Holds { d: D, k: i32 }
+
+struct Cell {
+    d: D,
+
+    fn made(borrow self) -> D { make(53) }
+
+    fn place(borrow self) -> borrow D { yield self.d; }
+}
+
+fn make(n: i32) -> D { D { n: n } }
+
+fn held() -> Holds { Holds { d: make(55), k: 0 } }
+
+fn blend(borrow a: D, n: i32) -> i32 { @dbg(100); n }
+
+fn lent(borrow a: D, n: i32, borrow b: Holds) -> i32 { @dbg(100); n }
+
+fn mixed(borrow a: D, b: D) -> i32 { @dbg(100); 0 }
+
+fn plain(a: i32, b: i32) -> i32 { @dbg(100); 0 }
+
+fn places(borrow a: D, borrow b: D) -> i32 { @dbg(100); 0 }
+
+fn any(comptime T: type, borrow a: T, n: i32) -> i32 { n }
+
+fn main() -> i32 {
+    let d = D { n: 50 };
+    let h = Holds { d: D { n: 51 }, k: 0 };
+    let c = Cell { d: D { n: 52 } };
+    lent(borrow make(1), 0, borrow Holds { d: make(2), k: 0 });
+    mixed(borrow make(1), make(2));
+    plain(D { n: 1 }.n, (Holds { d: D { n: 2 }, k: 3 }).k);
+    places(borrow h.d, borrow (d));
+    blend(borrow make(1), D { n: 2 }.n);
+    places(borrow c.place(), borrow d);
+    let mut xs = std.arraybuf.ArrayBuf(D).new();
+    xs.push(D { n: 54 });
+    places(borrow xs.get_ref(0), borrow d);
+    any(i32, borrow 40, 0)
+}
+"""}
+    requested = "BEHAVIOUR CHANGE (requested): "
+    def changed(name, params, remove=None, **extra):
+        result, _ = one(builds, name, params, remove=remove, **extra)
+        assert "refused" not in result, result
+        assert result.get("behaviourChanged", False) is any(note.startswith(requested) for note in result.get("behaviour", [])), result
+        return [note[len(requested):] for note in result.get("behaviour", []) if note.startswith(requested)]
+    both = ["n", "a", "b"]
+    for mode, value, type_name in [("borrow", "D { n: 9 }", "D"), ("borrow", "make(9)", "D"), ("borrow", "{ make(9) }", "D"), ("borrow", "c.made()", "D"), ("borrow", "held().d", "D"), ("borrow", "(Holds { d: make(9), k: 0 }).d", "D"),
+                                   ("borrow", "Holds { d: make(9), k: 0 }", "Holds"), (None, "D { n: 9 }.n", "i32"), (None, "1 + (D { n: 9 }).n", "i32")]:
+        for at_site in (False, True):
+            extra = dict({"mode": mode} if mode else {}, **({"sites": [{"in": "main", "value": value}]} if at_site else {}))
+            lines = changed("plain", ["a", "b", added("d" if at_site and mode else "0" if at_site else value, "e", type_name, **extra)])
+            assert len(lines) == 1 and lines[0].startswith("`e` of `main.rue::plain`: `D` has a destructor") and "build" in lines[0], (mode, value, lines)
+    owned = changed("plain", ["a", "b", added("D { n: 9 }", "e", "D")])
+    assert len(owned) == 1 and "each call now also drops" in owned[0], owned
+    result, _ = one(builds, "plain", ["a", "b", added("D { n: 9 }.n", "e")])
+    assert any(note.startswith("`D { n: 9 }.n` is evaluated at each call") for note in result["behaviour"]), result
+    # Nothing is built: a place, a literal, or a struct without a destructor.
+    for mode, value, type_name in [("borrow", "d", "D"), ("borrow", "h.d", "D"), ("borrow", "c.place()", "D"), ("borrow", "(d)", "D"), ("borrow", "40", "i32"), (None, "h.d.n", "i32")]:
+        assert changed("plain", ["a", "b", added(value, "e", type_name, **({"mode": mode} if mode else {}))]) == [], value
+
+    for name, params, gone in [("lent", ["a", "n"], "b"), ("lent", ["n", "b"], "a"), ("plain", ["a"], "b"), ("plain", ["b"], "a"), ("mixed", ["b"], "a"), ("mixed", ["a"], "b")]:
+        before = dict(builds)
+        result, after = one(builds, name, params, remove=[gone])
+        detail = refused((result, after), "needs-decision")
+        assert detail["sites"] == [f"`{gone}` of `main.rue::{name}`: `D` has a destructor (`drop fn`)"] and "allowDropChange" in detail["message"], detail
+        assert after == before["main.rue"], after
+        lines = changed(name, params, remove=[gone], allowDropChange=True)
+        assert len(lines) == 1 and "no longer built or dropped" in lines[0], lines
+    for name, params, gone in [("places", ["a"], "b"), ("places", ["b"], "a"), ("any", ["T", "n"], "a")]:
+        assert changed(name, params, remove=[gone]) == [], name
+
+    for name, params, pair in [("lent", ["b", "n", "a"], "`b` and `a`"), ("plain", ["b", "a"], "`b` and `a`")]:
+        lines = changed(name, params)
+        assert len(lines) == 1 and lines[0].startswith(f"{pair} of `main.rue::{name}`; calls build and drop") and "another order" in lines[0], lines
+    # A lent value is dropped after what the function owns, in any order.
+    for name, params in [("lent", both), ("mixed", ["b", "a"]), ("places", ["b", "a"]), ("blend", ["n", "a"])]:
+        assert changed(name, params) == [], name
+
+    # A comment beside an argument or parameter goes where that goes.
+    beside = """fn f(
+    // the one
+    a: i32, // first
+    b: i32 // second
+) -> i32 { a - b }
+
+fn one() -> i32 { 1 }
+
+fn main() -> i32 {
+    f(
+        one(), // first
+        // the other
+        2
+    )
+}
+"""
+    for end in ["\n", "\r\n"]:
+        result, after = one({"main.rue": beside.replace("\n", end)}, "f", ["b", "a"])
+        assert after == """fn f(
+    b: i32, // second
+    // the one
+    a: i32 // first
+) -> i32 { a - b }
+
+fn one() -> i32 { 1 }
+
+fn main() -> i32 {
+    f(
+        // the other
+        2,
+        one() // first
+    )
+}
+""".replace("\n", end), after
+        assert not any("comment" in note for note in result["behaviour"]), result
+        result, after = one({"main.rue": beside.replace("\n", end)}, "f", [added("3", "c"), "b", "a"])
+        assert "        3,\n        // the other\n        2,\n        one() // first\n    )".replace("\n", end) in after, after
+    # One that cannot go along stays, and the result says so.
+    for call, moved in [("f(one(), // first\n        2)", "f(2, // first\n        one())"),
+                        ("f(\n        one(), 2, // both\n    )", "f(\n        2, one(), // both\n    )"),
+                        ("f(one(),\n        // second\n        2)", "f(2,\n        // second\n        one())"),
+                        ("f(one() // first\n        , 2)", "f(2 // first\n        , one())")]:
+        source = beside.replace("f(\n        one(), // first\n        // the other\n        2\n    )", call)
+        assert call in source
+        result, after = one({"main.rue": source}, "f", ["b", "a"])
+        assert moved in after and any(note.startswith("in 1 list a comment stayed") for note in result["behaviour"]), (result, after)
+        result, after = one({"main.rue": source}, "f", ["a", "b", added()])
+        assert not any("comment" in note for note in result.get("behaviour", [])), result
+
+    row = {"main.rue": "fn f(a: i32, b: i32, c: i32) -> i32 { a - b - c }\n\nfn main() -> i32 {\n    f(\n        1, 2, // both\n        3, // three\n    )\n}\n"}
+    result, after = one(row, "f", ["a", "c", "b"])
+    assert "        1, 3, // both\n        2, // three\n" in after and any("comment stayed" in note for note in result["behaviour"]), (result, after)
+
+    # A call that changes nothing says so.
+    result, after = one({"main.rue": beside}, "f", ["a", "b"])
+    assert result["note"].startswith("nothing to change") and result["edits"] == 0 and after == beside, result
+    assert "note" not in one({"main.rue": beside}, "f", ["b", "a"])[0]
+
+    # Places left alone are told apart on one line, and no changed call is one.
+    line = {"main.rue": "fn f(a: i32) -> i32 { a }\n\nfn dead(x: i32) -> i32 { x.f(1) + f(1) + x.f(1) }\n\nfn main() -> i32 { f(1) }\n"}
+    result, after = one(line, "f", ["a", added()], unverified="include")
+    assert [row.rsplit("/")[-1] for row in result["possiblyAffected"]["sites"]] == ["main.rue:3:28 dead", "main.rue:3:44 dead"] and "x.f(1) + f(1, 0) + x.f(1)" in after, (result, after)
+
+    # The last entry of `sites` that matches decides; `*` takes tests too, as a
+    # file name does, and other globs do not.
+    chosen = {"main.rue": "fn f(a: i32) -> i32 { a }\n\ntest \"adds\" { @assert(f(1) == 1); }\n\nfn main() -> i32 { f(1) }\n"}
+    for names, test, main in [(["*", "main"], 1, 2), (["main", "*"], 2, 2), (["*.rue::*"], 1, 1), (["*.rue"], 1, 1), (["*a*"], 0, 1), (["test a*"], 1, 0)]:
+        result, after = one(chosen, "f", ["a", added(sites=[{"in": name, "value": str(index + 1)} for index, name in enumerate(names)])])
+        assert f"@assert(f(1, {test}) == 1)" in after and f"{{ f(1, {main}) }}" in after, (names, after)
 
     # An argument of several lines is laid out where it goes.
     for end in ["\n", "\r\n"]:

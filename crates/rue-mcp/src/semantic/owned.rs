@@ -37,6 +37,18 @@ impl<'a> Owned<'a> {
         owned
     }
 
+    /// What the struct literal `node`, written in `module`, owns.
+    fn built(items: &Items<'a>, module: &str, node: SyntaxNode<'_>) -> Self {
+        let mut written = tokens_of(node);
+        let brace = written
+            .iter()
+            .position(|(kind, _)| *kind == TokenKind::LBrace);
+        written.truncate(brace.unwrap_or(0));
+        let mut owned = Self::default();
+        owned.add(items, module, &written);
+        owned
+    }
+
     pub(super) fn holds(&self, id: &ResolvedDefinitionId) -> bool {
         self.types.contains(id)
     }
@@ -273,6 +285,22 @@ impl<'a> Owned<'a> {
             }
         }
     }
+}
+
+/// The destructor that evaluating `node`, written in `module`, runs for a
+/// struct literal it takes a field of: `D { n: 1 }.n` drops the rest.
+pub(super) fn discarded(items: &Items<'_>, module: &str, node: SyntaxNode<'_>) -> Option<String> {
+    descendants(node)
+        .into_iter()
+        .filter(|node| node.kind() == SyntaxKind::FieldAccess)
+        .filter_map(|access| {
+            std::iter::successors(child_nodes(access).next(), |node| {
+                let inside = node.kind() == SyntaxKind::Paren;
+                inside.then(|| child_nodes(*node).next()).flatten()
+            })
+            .find(|node| node.kind() == SyntaxKind::StructLit)
+        })
+        .find_map(|literal| Owned::built(items, module, literal).destructor(items))
 }
 
 pub(super) fn is_linear(node: SyntaxNode<'_>) -> bool {
