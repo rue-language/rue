@@ -12,7 +12,7 @@
 
 use super::db::{Snippet, extent_start, parse_snippet};
 use super::introduce::{
-    block_tail, descendants, exact_sites, import_binding, line_ending, line_indent,
+    block_tail, bound_names, descendants, exact_sites, import_binding, line_ending, line_indent,
     shadowing_binding,
 };
 use super::list_text::{Element, List};
@@ -79,16 +79,24 @@ impl<'a> Items<'a> {
         &self,
         declaration: &'a ResolvedDeclaration,
     ) -> Option<&'a ResolvedDefinitionId> {
-        if declaration.id.kind == "struct" {
+        self.nominal(declaration, "struct")
+    }
+
+    /// The type of `kind`, a struct or an enum, that `declaration` is, or is
+    /// another name for.
+    pub(super) fn nominal(
+        &self,
+        declaration: &'a ResolvedDeclaration,
+        kind: &str,
+    ) -> Option<&'a ResolvedDefinitionId> {
+        if declaration.id.kind == kind {
             return Some(&declaration.id);
         }
         declaration
             .types
             .iter()
             .find_map(|(slot, shape)| match (slot, shape) {
-                (ResolvedTypeSlot::ConstValue, ResolvedTypeShape::Named(id))
-                    if id.kind == "struct" =>
-                {
+                (ResolvedTypeSlot::ConstValue, ResolvedTypeShape::Named(id)) if id.kind == kind => {
                     Some(id)
                 }
                 _ => None,
@@ -121,6 +129,38 @@ impl<'a> Items<'a> {
             (*known == name && matches!(declaration.id.kind, "struct" | "enum") && in_std())
                 .then_some(*declaration)
         })
+    }
+
+    /// Whether `path`, written at `at` of `info`, names the type `id`.
+    pub(super) fn spelled(
+        &self,
+        info: &FileInfo,
+        at: u32,
+        path: &[&str],
+        id: &ResolvedDefinitionId,
+    ) -> Spelled {
+        let named = path.last() == Some(&&*id.name);
+        let unknown = if named {
+            Spelled::Unknown
+        } else {
+            Spelled::Other
+        };
+        // A parameter or local of that name (`let model = other;`) is in
+        // front of the module's.
+        let hidden = info
+            .tree()
+            .is_none_or(|tree| shadowing_binding(tree, at, path[0]).is_some());
+        if hidden {
+            return unknown;
+        }
+        match self.path(&info.logical, path) {
+            Some((declaration, [])) => match self.nominal(declaration, id.kind) {
+                Some(found) if found == id => Spelled::This,
+                Some(_) => Spelled::Other,
+                None => unknown,
+            },
+            _ => unknown,
+        }
     }
 
     /// Whether `name` means the same thing in both modules: one declaration
@@ -194,7 +234,11 @@ fn head_range(node: SyntaxNode<'_>) -> (u32, u32) {
 }
 
 /// The elements of `kind` directly in a braced list.
-fn list_of<'t>(text: &'t str, node: SyntaxNode<'t>, kind: SyntaxKind) -> Option<List<'t>> {
+pub(super) fn list_of<'t>(
+    text: &'t str,
+    node: SyntaxNode<'t>,
+    kind: SyntaxKind,
+) -> Option<List<'t>> {
     let close = direct_tokens(node)
         .filter(|token| token.kind() == TokenKind::RBrace)
         .last()?;
@@ -272,11 +316,35 @@ struct Structure<'a> {
     unknown: Vec<Place<'a>>,
 }
 
-/// What a written path before a brace names.
-enum Spelled {
+/// What a written path names: the type a tool changes, or another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Spelled {
     This,
     Other,
     Unknown,
+}
+
+/// Whether the compiler checks `node`: it is in an analysed body, or in a
+/// module-level constant, which the check evaluates when it is used.
+pub(super) fn is_analysed(analysis: &Analysis, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
+    let range = node.text_range();
+    analysis
+        .resolved
+        .bodies
+        .iter()
+        .any(|body| body.file == info.file && body.start <= range.start && range.end <= body.end)
+        || std::iter::successors(Some(node), |node| node.parent())
+            .find(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::Function
+                        | SyntaxKind::Method
+                        | SyntaxKind::Test
+                        | SyntaxKind::DropFn
+                        | SyntaxKind::Const
+                )
+            })
+            .is_some_and(|node| node.kind() == SyntaxKind::Const)
 }
 
 impl<'a> Structure<'a> {
@@ -412,7 +480,7 @@ impl<'a> Structure<'a> {
                 let place = Place {
                     info,
                     node,
-                    analysed: self.is_analysed(info, node),
+                    analysed: is_analysed(self.analysis, info, node),
                 };
                 match self.spelled(info, node) {
                     Spelled::Other => {}
@@ -428,26 +496,6 @@ impl<'a> Structure<'a> {
             places.sort_by(|a, b| (&a.info.path, a.start()).cmp(&(&b.info.path, b.start())));
         }
         Ok(())
-    }
-
-    /// Whether the compiler checks `node`: it is in an analysed body, or in a
-    /// module-level constant, which the check evaluates when it is used.
-    fn is_analysed(&self, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
-        let range = node.text_range();
-        self.analysis.resolved.bodies.iter().any(|body| {
-            body.file == info.file && body.start <= range.start && range.end <= body.end
-        }) || std::iter::successors(Some(node), |node| node.parent())
-            .find(|node| {
-                matches!(
-                    node.kind(),
-                    SyntaxKind::Function
-                        | SyntaxKind::Method
-                        | SyntaxKind::Test
-                        | SyntaxKind::DropFn
-                        | SyntaxKind::Const
-                )
-            })
-            .is_some_and(|node| node.kind() == SyntaxKind::Const)
     }
 
     /// What the name written before `node`'s brace means.
@@ -467,28 +515,8 @@ impl<'a> Structure<'a> {
             });
             return if here { Spelled::This } else { Spelled::Other };
         }
-        let named = path.last() == Some(&self.name());
-        let unknown = if named {
-            Spelled::Unknown
-        } else {
-            Spelled::Other
-        };
-        // A parameter or local of that name (`let model = other;`) is in
-        // front of the module's.
-        let hidden = info
-            .tree()
-            .is_none_or(|tree| shadowing_binding(tree, node.text_range().start, path[0]).is_some());
-        if hidden {
-            return unknown;
-        }
-        match self.items.path(&info.logical, &path) {
-            Some((declaration, [])) => match self.items.structure(declaration) {
-                Some(id) if *id == self.id => Spelled::This,
-                Some(_) => Spelled::Other,
-                None => unknown,
-            },
-            _ => unknown,
-        }
+        self.items
+            .spelled(info, node.text_range().start, &path, &self.id)
     }
 
     /// The places to change under `policy`, and the labels of those left
@@ -817,38 +845,38 @@ impl<'a> Structure<'a> {
             _ => false,
         }
     }
-
-    /// `@size_of`, `@align_of` and `@offset_of` of the struct, by its name.
-    fn layout_uses(&self) -> Vec<String> {
-        self.analysis
-            .files
-            .iter()
-            .filter(|info| !info.is_std)
-            .filter_map(|info| Some((info, info.tree()?)))
-            .flat_map(|(info, tree)| {
-                descendants(tree.root())
-                    .into_iter()
-                    .filter(|node| node.kind() == SyntaxKind::Intrinsic)
-                    .map(move |node| (info, node))
-            })
-            .filter_map(|(info, node)| {
-                let tokens = node.tokens().map(|token| token.text()).collect::<Vec<_>>();
-                let name = ["size_of", "align_of", "offset_of"]
-                    .into_iter()
-                    .find(|name| {
-                        tokens
-                            .iter()
-                            .take(2)
-                            .any(|token| token.trim_start_matches('@') == *name)
-                    })?;
-                tokens
-                    .contains(&self.name())
-                    .then(|| format!("{}: @{name} of the struct", label(info, node)))
-            })
-            .collect()
-    }
 }
 
+/// `@size_of`, `@align_of` and `@offset_of` of a type, by its name: `what` is
+/// "struct" or "enum".
+pub(super) fn layout_uses(analysis: &Analysis, type_name: &str, what: &str) -> Vec<String> {
+    analysis
+        .files
+        .iter()
+        .filter(|info| !info.is_std)
+        .filter_map(|info| Some((info, info.tree()?)))
+        .flat_map(|(info, tree)| {
+            descendants(tree.root())
+                .into_iter()
+                .filter(|node| node.kind() == SyntaxKind::Intrinsic)
+                .map(move |node| (info, node))
+        })
+        .filter_map(|(info, node)| {
+            let tokens = node.tokens().map(|token| token.text()).collect::<Vec<_>>();
+            let name = ["size_of", "align_of", "offset_of"]
+                .into_iter()
+                .find(|name| {
+                    tokens
+                        .iter()
+                        .take(2)
+                        .any(|token| token.trim_start_matches('@') == *name)
+                })?;
+            tokens
+                .contains(&type_name)
+                .then(|| format!("{}: @{name} of the {what}", label(info, node)))
+        })
+        .collect()
+}
 /// `1 site`, `2 sites`.
 pub(super) fn counted(count: usize, what: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
@@ -930,7 +958,7 @@ impl Written {
                     SyntaxKind::LetPattern | SyntaxKind::PatternElement | SyntaxKind::For
                 )
             })
-            .filter_map(|node| node.tokens().find(is_ident))
+            .flat_map(bound_names)
             .map(|token| token.text())
             .collect::<BTreeSet<_>>();
         (0..tokens.len())
@@ -938,8 +966,10 @@ impl Written {
                 let token = &tokens[index];
                 let previous = index.checked_sub(1).map(|index| tokens[index].kind());
                 let next = tokens.get(index + 1).map(|token| token.kind());
-                let label = token.parent().kind() == SyntaxKind::FieldInit
-                    && next == Some(TokenKind::Colon);
+                let label = matches!(
+                    token.parent().kind(),
+                    SyntaxKind::FieldInit | SyntaxKind::StructPatternField
+                ) && next == Some(TokenKind::Colon);
                 let free = matches!(token.kind(), TokenKind::Ident(_))
                     && !matches!(previous, Some(TokenKind::Dot | TokenKind::At))
                     && !label
@@ -1152,6 +1182,9 @@ pub(super) struct Home<'a> {
 /// import of it.
 pub(super) struct Default {
     pub(super) written: Written,
+    /// Names each site itself binds, such as a pattern's: they stay as they
+    /// are.
+    bound: Vec<String>,
     /// The text for each file, with where its names are, or why a name does
     /// not reach.
     by_file: HashMap<u32, Result<Localised, String>>,
@@ -1172,8 +1205,14 @@ impl Default {
     pub(super) fn new(written: Written) -> Self {
         Self {
             written,
+            bound: Vec::new(),
             by_file: HashMap::new(),
         }
+    }
+
+    pub(super) fn binding(mut self, names: Vec<String>) -> Self {
+        self.bound = names;
+        self
     }
 
     fn localise(&self, home: Home<'_>, info: &FileInfo) -> Result<Localised, String> {
@@ -1183,6 +1222,9 @@ impl Default {
         let mut heads = Vec::new();
         let mut foreign = Vec::new();
         for (offset, name, _) in self.written.free_names() {
+            if self.bound.iter().any(|bound| bound == name) {
+                continue;
+            }
             text.push_str(&self.written.text[cursor..offset]);
             cursor = offset + name.len();
             let there = home.items.get(&home.info.logical, name);
@@ -1575,7 +1617,7 @@ pub(crate) fn add_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         if varies {
             review.extend(comparing);
         }
-        review.extend(structure.layout_uses());
+        review.extend(layout_uses(analysis, &name, "struct"));
 
         let mut behaviour = Vec::new();
         let destructor = owned.destructor(&structure.items);
@@ -1934,7 +1976,7 @@ pub(crate) fn remove_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         let mut review = structure.comparisons(&exact_sites(analysis));
         let comparisons = review.len();
-        review.extend(structure.layout_uses());
+        review.extend(layout_uses(analysis, &name, "struct"));
         behaviour.push(format!(
             "nothing reads `{field}`, so {}results stay the same except where whole `{name}` values are compared or measured",
             if destructor.is_some() { "other " } else { "" }

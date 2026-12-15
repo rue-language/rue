@@ -125,6 +125,29 @@ impl List<'_> {
         }
     }
 
+    /// The edits that take the elements at `positions` out.
+    pub(super) fn remove_all(&self, positions: &[usize]) -> Vec<TextEdit> {
+        // Neighbours go as one element, so that no two edits meet.
+        let mut elements: Vec<Element> = Vec::new();
+        let mut gone = Vec::new();
+        let mut before = false;
+        for (index, element) in self.elements.iter().enumerate() {
+            let removed = positions.contains(&index);
+            match elements.last_mut() {
+                Some(last) if removed && before => last.end = element.end,
+                _ => {
+                    if removed {
+                        gone.push(elements.len());
+                    }
+                    elements.push(*element);
+                }
+            }
+            before = removed;
+        }
+        let merged = List { elements, ..*self };
+        gone.into_iter().flat_map(|at| merged.remove(at)).collect()
+    }
+
     /// The edits that take element `at` out, with its comma, its line when it
     /// has one, and the comments attached to that line.
     pub(super) fn remove(&self, at: usize) -> Vec<TextEdit> {
