@@ -954,11 +954,11 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "extract-struct",
-        "Move fields into a new struct held in one field.",
+        "Move fields into a new struct in one field.",
     ),
     (
         "inline-struct",
-        "Put a struct's fields in place of the field that holds it.",
+        "Put a struct's fields in place of its field.",
     ),
     ("convert-to-method", "Make f(x, a) be x.f(a)."),
     ("convert-to-function", "Make x.m(a) be m(x, a)."),
@@ -974,7 +974,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("introduce-newtype", "Give a primitive value a named type."),
     (
         "split-field",
-        "Give one of two kinds of value in a field its own.",
+        "Split a field that holds two kinds of value.",
     ),
     ("script", "Many calls in one; its edits are all or nothing."),
     ("error-metadata", "All error codes (large)."),
