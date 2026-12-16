@@ -263,7 +263,7 @@ pub(super) const STEPS: usize = 8;
 
 /// Whether `value` is one that a program uses for no value: -1, or the
 /// largest there is.
-fn stands_for_none(ty: &str, value: &str) -> bool {
+pub(super) fn stands_for_none(ty: &str, value: &str) -> bool {
     let largest = match ty {
         "u8" => u64::from(u8::MAX),
         "u16" => u64::from(u16::MAX),
