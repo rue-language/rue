@@ -9,6 +9,7 @@
 use super::*;
 
 /// One place where a slot's value goes into another, or is compared with it.
+#[derive(Clone, Copy)]
 pub(super) struct Edge {
     pub(super) from: Slot,
     pub(super) to: Slot,
@@ -103,7 +104,10 @@ pub(super) fn edges(
             compared,
         }
     };
-    let mut edges = Vec::new();
+    let mut edges = match walker.lists {
+        Some(lists) => lists.shared(walker, files, flow),
+        None => Vec::new(),
+    };
     for (file, range, target) in &flow.flows {
         let node = walker
             .analysis
@@ -197,11 +201,11 @@ pub(super) fn reach(
 /// parameter or a variable. Naming a type or a test selects what is in it; a
 /// function's name is its result.
 fn names(analysis: &Analysis, slot: Slot) -> Option<(&FileInfo, Vec<String>)> {
-    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+    let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = slot;
     let info = analysis.file(file)?;
     let token = info.tree()?.token_at_offset(start)?;
     let mut names = enclosing_items(token.parent());
-    if matches!(slot, Slot::Decl(..)) {
+    if matches!(slot, Slot::Decl(..) | Slot::Elem(..)) {
         let owner = names.last().cloned().unwrap_or_default();
         if token.parent().kind() == SyntaxKind::Field {
             names.push(format!("{owner}.{}", token.text()));
@@ -224,7 +228,7 @@ pub(super) fn name(analysis: &Analysis, slot: Slot) -> String {
 
 /// A slot's name and place: `Entry.value (value.rue:3)`.
 fn label(analysis: &Analysis, slot: Slot) -> String {
-    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+    let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = slot;
     let name = name(analysis, slot);
     match analysis.file(file) {
         Some(info) => format!("{name} ({}:{})", info.path, info.line_col(start).0),
@@ -233,7 +237,7 @@ fn label(analysis: &Analysis, slot: Slot) -> String {
 }
 
 fn file_of(slot: Slot) -> u32 {
-    let (Slot::Decl(file, _) | Slot::Ret(file, _)) = slot;
+    let (Slot::Decl(file, _) | Slot::Ret(file, _) | Slot::Elem(file, _)) = slot;
     file
 }
 
@@ -286,6 +290,12 @@ pub(super) fn kept(
                 names(analysis, *slot).is_some_and(|(info, names)| selector.selects(info, &names))
             })
             .collect::<BTreeSet<_>>();
+        // A list's elements go by its name.
+        let elements = selected.iter().filter_map(|slot| match slot {
+            Slot::Decl(file, start) => Some(Slot::Elem(*file, *start)),
+            _ => None,
+        });
+        selected.extend(elements.collect::<Vec<_>>());
         let named = !selected.is_empty();
         selected.retain(|slot| !seeds.contains(slot));
         if selected.is_empty() {
