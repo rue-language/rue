@@ -895,6 +895,7 @@ fn script(flags: &[String]) -> i32 {
     // Each editing step commits to the copy, so the next one sees its
     // edits; its own check compares the errors with the state before it,
     // so a script whose steps all pass adds none to the start's.
+    crate::edits::writing(commit);
     let mut reports = Vec::new();
     let mut failed: Option<usize> = None;
     let mut failed_diagnostics = Vec::new();
