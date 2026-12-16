@@ -1573,6 +1573,7 @@ fn detailed_tools() -> Value {
                 "variants": {"type": "array", "items": {"type": "string"}, "description": "Variant names in constant order; by default the constant name without the common prefix, in CamelCase (KIND_HEADLINE becomes Headline)."},
                 "placeholder": {"type": "string", "description": "For the value that flows into the family but equals no constant (a placeholder default): a new variant name adds a variant and keeps behaviour; an existing variant merges the value into it, a requested behaviour change the tool does not check (reported as behaviourChanged)."},
                 "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "skip"], "description": "Places that may use what is retyped in functions the compiler cannot analyse: a generic nothing calls, or one with errors. Default refuse; skip leaves them, where they may no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1588,6 +1589,7 @@ fn detailed_tools() -> Value {
                 "field": {"type": "string", "description": "The wrapped field's name; default value."},
                 "keep": {"type": "array", "items": {"type": "string"}, "examples": [["Pool.*", "Entry.value"]], "description": "Slots that stay the plain type: T.field, f (its result), f(x) (a parameter or variable), a type or file.rue for all in it, or a glob (Pool.*, file.rue::*). The spread stops there, and values are wrapped or unwrapped where they cross."},
                 "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "skip"], "description": "Places that may use what is retyped in functions the compiler cannot analyse: a generic nothing calls, or one with errors. Default refuse; skip leaves them, where they may no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },

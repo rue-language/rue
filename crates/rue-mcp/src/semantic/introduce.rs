@@ -1071,7 +1071,9 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             format!("placeholder `{name}` is not an identifier"),
         ));
     }
-    with_program(root, |program, analysis, timing| {
+    let skip = leaves_unverified(arguments)?;
+    with_program(root, |program, reached, timing| {
+        let analysis = &everywhere(program, reached)?;
         // --- The constants -----------------------------------------------
         let ids: Vec<ResolvedDefinitionId> = match (&listed, &prefix) {
             (Some(names), _) => {
@@ -1786,6 +1788,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 .with(json!({"needsDecision": sites, "count": count, "more": more})));
         }
 
+        let undecided = undecided(analysis, &family_slots);
+        if !skip {
+            refuse_undecided(analysis, &undecided)?;
+        }
+
         // --- Matches -----------------------------------------------------
         // A new variant is never tested by a chain, so a final else stays.
         let all =
@@ -2015,6 +2022,11 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 });
             }
         }
+        let edited = edits.iter().flat_map(|(file, list)| {
+            let written = |edit: &&TextEdit| !edit.text.is_empty();
+            list.iter().filter(written).map(|edit| (*file, edit.start))
+        });
+        let unreached = unreached_changed(reached, analysis, &edited.collect::<Vec<_>>());
         let changes = edits
             .into_iter()
             .filter(|(_, list)| !list.is_empty())
@@ -2119,10 +2131,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             ));
         }
         if !keep_constants || visible_beyond_reachable(analysis, &family_slots) {
-            behaviour.push(format!(
-                "Only code reachable from this program's roots was checked; unreachable callers and other programs importing {} were not.",
-                home_info.path
-            ));
+            behaviour.push(not_checked(analysis, &home_info.path));
         }
         if keep_constants {
             behaviour.push(format!(
@@ -2149,6 +2158,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         if !behaviour.is_empty() {
             result["behaviour"] = json!(behaviour);
         }
+        outside_the_roots(&mut result, analysis, &undecided, unreached);
         if !unanalysed.is_empty() {
             let (sites, count, _) = grouped(
                 analysis,
@@ -2406,19 +2416,92 @@ fn visible_beyond_reachable(analysis: &Analysis, slots: &BTreeSet<Slot>) -> bool
     })
 }
 
-/// Functions the analysis did not reach, in editable files, that may use a
-/// retyped slot: they build a struct with a retyped field, read that field
-/// through a parameter or local written as the struct, or call a retyped
-/// function by name. Unreached code has no recorded resolution, so this is
-/// a guess by names and written types: `path:line name`, sorted, the first
-/// ten, then a count.
-fn unreachable_users(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Option<Value> {
-    let mut fields: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut functions = BTreeSet::new();
-    let fn_name = |function: SyntaxNode<'_>, text: &str| {
-        name_before(function, |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LParen))
-            .map(|(start, end)| text[start as usize..end as usize].to_owned())
+/// The analysis of every function, from which an introduce tool works, so
+/// that code no root reaches is followed, edited and checked like the rest.
+/// The roots' own where there is no such analysis.
+fn everywhere(program: &mut Program, analysis: &Arc<Analysis>) -> Result<Arc<Analysis>, Refusal> {
+    Ok(match program.everywhere(analysis)? {
+        Ok(whole) => Arc::new(whole),
+        Err(_) => Arc::clone(analysis),
+    })
+}
+
+/// What an introduce tool does about the places [`undecided`] finds.
+/// True to leave them: there is nothing it could change them to.
+fn leaves_unverified(arguments: &Map<String, Value>) -> Result<bool, Refusal> {
+    match super::fields::policy_argument(arguments)? {
+        "include" => Err(Refusal::new(
+            "bad-arguments",
+            "what this tool can work out of unreached code it changes without being asked; pass unverified: \"skip\" to leave the rest as it is",
+        )),
+        policy => Ok(policy == "skip"),
+    }
+}
+
+/// A place in code with no analysis that may use a retyped slot: its file and
+/// range, and which slot's name it has.
+type Undecided = (u32, u32, u32, String);
+
+/// The functions with a body that `analysis` has none of, as nodes: generic
+/// ones that nothing calls, ones with errors and, in an analysis of what the
+/// roots reach, the others.
+fn without_analysis<'a>(
+    analysis: &'a Analysis,
+) -> impl Iterator<Item = (&'a FileInfo, SyntaxNode<'a>)> {
+    let files = analysis.files.iter().filter(|info| info.editable);
+    files.flat_map(|info| {
+        let bodies = analysis.resolved.bodies.iter();
+        let bodies = bodies
+            .filter(|body| body.file == info.file)
+            .map(|body| (body.start, body.end))
+            .collect::<Vec<_>>();
+        let functions = info
+            .tree()
+            .map(|tree| descendants(tree.root()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| matches!(node.kind(), SyntaxKind::Function | SyntaxKind::Method))
+            .collect::<Vec<_>>();
+        let within = |(start, end): (u32, u32), node: &SyntaxNode<'_>| {
+            let range = node.text_range();
+            range.start <= start && end <= range.end
+        };
+        // A method that a type function writes has its own body in that of
+        // the function: a body is of the innermost one around it.
+        let analysed = bodies
+            .iter()
+            .filter_map(|body| {
+                let around = functions.iter().filter(|node| within(*body, node));
+                around
+                    .map(|node| node.text_range())
+                    .min_by_key(|range| range.end - range.start)
+                    .map(|range| (range.start, range.end))
+            })
+            .collect::<BTreeSet<_>>();
+        functions
+            .into_iter()
+            .filter(move |node| {
+                let range = node.text_range();
+                !analysed.contains(&(range.start, range.end))
+                    && child_nodes(*node).any(|child| child.kind() == SyntaxKind::Block)
+            })
+            .map(move |node| (info, node))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// The places in functions with no analysis that may use a slot of `slots`,
+/// by the names and types written there, since nothing in them is resolved: a
+/// call of a retyped function's name, an access or an initializer of a
+/// retyped field's, unless what is written says that it is another type's.
+fn undecided(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Vec<Undecided> {
+    use rue_lexer::TokenKind;
+    let before = |node: SyntaxNode<'_>, text: &str, stop: TokenKind| {
+        let stops = |child: &SyntaxElement<'_>| matches!(child, SyntaxElement::Token(token) if token.kind() == stop);
+        name_before(node, stops).map(|(start, end)| text[start as usize..end as usize].to_owned())
     };
+    let mut fields: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut functions = BTreeSet::new();
     for slot in slots {
         let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
         let Some(info) = analysis.file(file) else {
@@ -2427,106 +2510,236 @@ fn unreachable_users(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Option<Valu
         let Some(token) = info.tree().and_then(|tree| tree.token_at_offset(start)) else {
             continue;
         };
+        let around = token.parent().parent();
         match (slot, token.parent().kind()) {
             (Slot::Ret(..), _) => {
                 functions.insert(token.text().to_owned());
             }
             (_, SyntaxKind::Field) => {
-                let owner = token.parent().parent().and_then(|owner| {
-                    name_before(owner, |child| matches!(child, SyntaxElement::Token(token) if token.kind() == rue_lexer::TokenKind::LBrace))
-                        .map(|(start, end)| info.text()[start as usize..end as usize].to_owned())
-                });
-                if let Some(owner) = owner {
-                    fields.insert((owner, token.text().to_owned()));
-                }
+                let owner = around.and_then(|owner| before(owner, info.text(), TokenKind::LBrace));
+                let owners = fields.entry(token.text().to_owned()).or_default();
+                owners.extend(owner);
             }
             (_, SyntaxKind::Param) => {
-                if let Some(name) = token
-                    .parent()
-                    .parent()
-                    .and_then(|function| fn_name(function, info.text()))
-                {
-                    functions.insert(name);
-                }
+                functions.extend(
+                    around.and_then(|function| before(function, info.text(), TokenKind::LParen)),
+                );
             }
             _ => {}
         }
     }
-    // `name` appears in `text` as a whole word followed by `after`.
-    let uses = |text: &str, name: &str, after: &str| {
-        let wanted = format!("{name}{after}");
-        text.match_indices(&wanted).any(|(index, _)| {
-            !text[..index]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_')
-                && !text[..index].trim_end().ends_with("fn")
-        })
-    };
-    let mut users = analysis
-        .resolved
-        .declarations
-        .iter()
-        .filter(|declaration| {
-            !declaration.analysed
-                && matches!(
-                    declaration.id.kind,
-                    "function" | "method" | "associated-function"
-                )
-        })
-        .filter_map(|declaration| {
-            let (file, start, end) = declaration.location?;
-            let info = analysis.file(file).filter(|info| info.editable)?;
-            let text = &info.text()[start as usize..end as usize];
-            let tree = info.tree()?;
-            let function = node_at(tree, start, end).or_else(|| tree.covering_node(start..end))?;
-            // Parameters and locals written as each struct.
-            let typed = |owner: &str| {
-                descendants(function)
-                    .into_iter()
-                    .filter(|node| matches!(node.kind(), SyntaxKind::Param | SyntaxKind::Let))
-                    .filter(|node| {
-                        child_nodes(*node)
-                            .find(|child| child.kind() == SyntaxKind::Type)
-                            .is_some_and(|ty| ty.to_text().trim().rsplit('.').next() == Some(owner))
-                    })
-                    .filter_map(|node| {
-                        node.tokens()
-                            .find(is_ident)
-                            .map(|token| token.text().to_owned())
-                    })
-                    .collect::<Vec<_>>()
+    let mut found = BTreeSet::new();
+    for (info, function) in without_analysis(analysis) {
+        // A slot of its own, which a resolved call retypes: what it does with
+        // that is not known.
+        let range = function.text_range();
+        let name = |start: u32| info.tree().and_then(|tree| tree.token_at_offset(start));
+        found.extend(slots.iter().filter_map(|slot| {
+            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let name = name(start).filter(|_| file == info.file && range.contains(&start))?;
+            let what = format!(
+                "{} is retyped, and how it is used here is not known",
+                name.text()
+            );
+            Some((file, start, name.text_range().end, what))
+        }));
+        // The last name of the type that `name` is written with here.
+        let typed = |name: &str, at: SyntaxNode<'_>| {
+            if name == "self" {
+                let owner = std::iter::successors(Some(at), |node| node.parent())
+                    .find(|node| node.kind() == SyntaxKind::Struct)?;
+                return before(owner, info.text(), TokenKind::LBrace);
+            }
+            let binder = super::paths::local_at(at, name)?;
+            let holder = std::iter::successors(Some(binder.name.parent()), |node| node.parent())
+                .find(|node| matches!(node.kind(), SyntaxKind::Param | SyntaxKind::Let))?;
+            let ty = child_nodes(holder).find(|child| child.kind() == SyntaxKind::Type)?;
+            last_ident(ty).map(|(start, end)| info.text()[start as usize..end as usize].to_owned())
+        };
+        for node in descendants(function) {
+            let (name, owners, owner) = match node.kind() {
+                SyntaxKind::Call | SyntaxKind::MethodCall => {
+                    let name = name_before(node, is_arg_list);
+                    let name = name.map(|(start, end)| &info.text()[start as usize..end as usize]);
+                    let Some(name) = name
+                        .map(str::to_owned)
+                        .filter(|name| functions.contains(name))
+                    else {
+                        continue;
+                    };
+                    (name, None, None)
+                }
+                // A function passed as a value.
+                SyntaxKind::Path | SyntaxKind::FieldAccess
+                    if node.tokens().last().is_some_and(|last| {
+                        let called = info.tree().and_then(|tree| next_token(tree, last));
+                        functions.contains(last.text())
+                            && called.is_none_or(|next| next.kind() != TokenKind::LParen)
+                            && super::paths::local_at(node, last.text()).is_none()
+                    }) =>
+                {
+                    let name = node.tokens().last().map(|last| last.text().to_owned());
+                    (name.unwrap_or_default(), None, None)
+                }
+                SyntaxKind::FieldAccess => {
+                    let Some(name) = direct_tokens(node).filter(is_ident).last() else {
+                        continue;
+                    };
+                    let base = child_nodes(node).next();
+                    let base = base.filter(|base| base.tokens().count() == 1);
+                    let owner = base.and_then(|base| typed(base.tokens().next()?.text(), base));
+                    let Some(owners) = fields.get(name.text()) else {
+                        continue;
+                    };
+                    (name.text().to_owned(), Some(owners), owner)
+                }
+                SyntaxKind::FieldInit => {
+                    let Some((start, end)) = first_ident(node) else {
+                        continue;
+                    };
+                    let name = info.text()[start as usize..end as usize].to_owned();
+                    let literal = node.parent();
+                    let owner = literal.and_then(|it| before(it, info.text(), TokenKind::LBrace));
+                    let Some(owners) = fields.get(&name) else {
+                        continue;
+                    };
+                    (name, Some(owners), owner)
+                }
+                _ => continue,
             };
-            let builds_or_reads = fields.iter().any(|(owner, field)| {
-                uses(text, owner, " {")
-                    || typed(owner)
-                        .iter()
-                        .any(|name| uses(text, name, &format!(".{field}")))
-            });
-            let calls = functions
-                .iter()
-                .filter(|function| **function != *declaration.id.name)
-                .any(|function| uses(text, function, "("));
-            (builds_or_reads || calls).then(|| {
-                let (line, _) = info.line_col(start);
-                (info.path.clone(), line, declaration.id.name.to_string())
-            })
-        })
-        .collect::<Vec<_>>();
-    if users.is_empty() {
-        return None;
+            let elsewhere = match (&owners, &owner) {
+                (Some(owners), Some(owner)) => !owners.contains(owner),
+                _ => false,
+            };
+            if elsewhere {
+                continue;
+            }
+            let what = match owners {
+                Some(_) => format!("may use the retyped field {name}"),
+                None => format!("may be the retyped function {name}"),
+            };
+            let range = node.text_range();
+            found.insert((info.file, range.start, range.end, what));
+        }
     }
-    users.sort();
-    users.dedup();
-    let count = users.len();
-    let users = users
-        .into_iter()
-        .take(10)
-        .map(|(path, line, name)| format!("{path}:{line} {name}"))
-        .collect::<Vec<_>>();
-    Some(
-        json!({"count": count, "functions": users, "note": "a guess by names and written types, since code no root reaches has no recorded resolution; these were not updated and may no longer compile if they become reachable"}),
+    found.into_iter().collect()
+}
+
+/// [`undecided`] places as a result lists them.
+fn undecided_rows(analysis: &Analysis, places: &[Undecided]) -> Value {
+    const SHOWN: usize = 20;
+    let rows = places
+        .iter()
+        .take(SHOWN)
+        .filter_map(|(file, start, end, why)| {
+            let info = analysis.file(*file)?;
+            let (line, column) = info.line_col(*start);
+            let text = &info.text()[*start as usize..*end as usize];
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cut = text.chars().take(60).collect::<String>();
+            Some(format!("{}:{line}:{column} `{cut}` ({why})", info.path))
+        });
+    json!({
+        "count": places.len(),
+        "sites": rows.collect::<Vec<_>>(),
+        "more": places.len().saturating_sub(SHOWN),
+    })
+}
+
+/// Add to `result` what it says of the code that no root reaches: the places
+/// `left` as they are, which its `behaviour` names first, and the functions
+/// changed.
+fn outside_the_roots(
+    result: &mut Value,
+    analysis: &Analysis,
+    left: &[Undecided],
+    changed: Option<Value>,
+) {
+    if !left.is_empty() {
+        result["unverified"] = undecided_rows(analysis, left);
+        let first = json!(format!(
+            "NOT UPDATED, as asked: {} in functions the compiler cannot analyse, listed under unverified, which may no longer compile",
+            counted(left.len())
+        ));
+        match result["behaviour"].as_array_mut() {
+            Some(behaviour) => behaviour.insert(0, first),
+            None => result["behaviour"] = json!([first]),
+        }
+    }
+    if let Some(changed) = changed {
+        result["unreached"] = changed;
+    }
+}
+
+fn counted(places: usize) -> String {
+    match places {
+        1 => "1 place".to_owned(),
+        count => format!("{count} places"),
+    }
+}
+
+/// Which users of `path` the check did not see.
+fn not_checked(analysis: &Analysis, path: &str) -> String {
+    if analysis.everywhere {
+        format!(
+            "Every function of this program that can be checked was, called or not; other programs and test files that import {path} and that its root does not were not."
+        )
+    } else {
+        format!(
+            "Only code reachable from this program's roots was checked; unreachable callers and other programs importing {path} were not."
+        )
+    }
+}
+
+/// Refuse an edit that may leave the code at `places` not compiling.
+fn refuse_undecided(analysis: &Analysis, places: &[Undecided]) -> Result<(), Refusal> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "unverified-sites",
+        format!(
+            "{} in functions the compiler cannot analyse may use what is retyped, and would no longer compile: a generic function that nothing calls, or one that has errors. Nothing was changed. Call, fix or delete the function first, or pass unverified: \"skip\" to leave it as it is",
+            counted(places.len())
+        ),
     )
+    .with(undecided_rows(analysis, places)))
+}
+
+/// The functions that the roots, of which `reached` is the analysis, do not
+/// reach and that the edits at `places` of `analysis`' files change.
+fn unreached_changed(
+    reached: &Analysis,
+    analysis: &Analysis,
+    places: &[(u32, u32)],
+) -> Option<Value> {
+    const SHOWN: usize = 10;
+    let mut unreached: HashMap<&str, Vec<(std::ops::Range<u32>, String)>> = HashMap::new();
+    for (info, node) in without_analysis(reached) {
+        let Some(name) = direct_tokens(node).find(is_ident) else {
+            continue;
+        };
+        let (line, _) = info.line_col(name.text_range().start);
+        let label = format!("{}:{line} {}", info.path, name.text());
+        let functions = unreached.entry(&info.path).or_default();
+        functions.push((node.text_range(), label));
+    }
+    let mut changed = BTreeSet::new();
+    for (file, at) in places {
+        // Files are known by their paths: their numbers are an analysis's own.
+        let info = analysis.file(*file);
+        let around = info.and_then(|info| unreached.get(info.path.as_str()));
+        let around = around.into_iter().flatten();
+        let around = around.filter(|(range, _)| range.contains(at));
+        changed.extend(around.map(|(_, label)| label.clone()));
+    }
+    (!changed.is_empty()).then(|| {
+        json!({
+            "count": changed.len(),
+            "functions": changed.iter().take(SHOWN).collect::<Vec<_>>(),
+            "note": "no root reaches these; they were changed, and type-checked, with the rest",
+        })
+    })
 }
 
 /// Above this many needs-decision sites, look for a shared slot that

@@ -2157,7 +2157,7 @@ fn main() -> i32 {
 
 ENUM_UNANALYSED = """const lib = @import("lib.rue");
 
-fn never_called() -> u64 { lib.KIND_WEATHER() }
+fn never_called(comptime T: type) -> u64 { lib.KIND_WEATHER() }
 
 fn main() -> i32 {
     let k = lib.KIND_NEWS();
@@ -2235,14 +2235,15 @@ def introduce_enum_tests(process, directory):
     reasons = [row[3] for rows in result["detail"]["needsDecision"].values() for row in rows]
     assert any("cannot be edited" in reason for reason in reasons), reasons
 
-    # Uses in code no root reaches are reported, and the constants stay.
+    # Uses in code the compiler cannot analyse are reported, and the constants
+    # stay: a generic function that nothing calls.
     root = program("enum-unanalysed", ENUM_UNANALYSED)
     result = program_call(process, "enum-unanalysed", "introduce-enum", dict(arguments, root=str(root), commit=True))
     assert result["committed"] is True and result["constantsRemoved"] is False, result
     assert result["unanalysed"]["count"] == 1 and any("kept" in note for note in result["behaviour"]), result
     lib = (root.parent / "lib.rue").read_text(encoding="utf-8")
     assert "pub enum Kind { News, Sport, Weather }" in lib and "fn KIND_WEATHER()" in lib, lib
-    assert "fn never_called() -> u64 { lib.KIND_WEATHER() }" in root.read_text(encoding="utf-8")
+    assert "fn never_called(comptime T: type) -> u64 { lib.KIND_WEATHER() }" in root.read_text(encoding="utf-8")
 
     # Refusals.
     root = program("enum-refusals", ENUM_MAIN)
@@ -2722,9 +2723,9 @@ def introduce_newtype_review_tests(process, directory):
         assert compile_and_run(process, "newtype-review-run-{}".format(counter[0]), root) == expected, root.read_text(encoding="utf-8")
         return root, result
 
-    note = "Only code reachable from this program's roots was checked"
-    # B2: a retyped field is visible to other programs and to unreachable
-    # code, whatever the number of files.
+    note = "Every function of this program that can be checked was"
+    # B2: a retyped field is visible to other programs, whatever the number
+    # of files. Code no root reaches is retyped and checked with the rest.
     files = {"main.rue": 'const model = @import("model.rue");\n\nfn main() -> i32 { let u = model.U { id: 3 }; @intCast(u.id) }\n',
              "model.rue": "pub struct U { id: u64 }\n",
              "tool.rue": 'const model = @import("model.rue");\n\nfn main() -> i32 { let u = model.U { id: 4 }; @intCast(u.id + 1) }\n'}
@@ -2734,10 +2735,12 @@ def introduce_newtype_review_tests(process, directory):
               "fn other(v: V) -> u64 { v.id }\n\nfn twice_v(v: V) -> u64 { other(v) + 1 }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(u.id) }\n")
     root, result = runs_the_same(source)
     assert any(line.startswith(note) for line in result["behaviour"]), result
-    # A guess by names and written types: the reader and the builder of U,
-    # not the reader of V's same-named field or its caller.
-    names = [entry.split(" ")[-1] for entry in result["possiblyAffected"]["functions"]]
-    assert names == ["dead", "dead_builds"], result["possiblyAffected"]
+    # The reader and the builder of U, not the reader of V's same-named field
+    # or its caller.
+    names = [entry.split(" ")[-1] for entry in result["unreached"]["functions"]]
+    assert names == ["dead", "dead_builds"], result["unreached"]
+    text = root.read_text(encoding="utf-8")
+    assert "{ u.id.value + 1 }" in text and "U { id: Id { value: 9 } }" in text and "fn other(v: V) -> u64 { v.id }" in text, text
 
     # B3: a generic parameter never joins; the value is unwrapped into it.
     source = "@copy\nstruct U { id: u64 }\n\nfn idt(comptime T: type, x: T) -> T { x }\n\nfn main() -> i32 { let u = U { id: 3 }; @intCast(idt(u64, u.id)) }\n"
@@ -7647,6 +7650,148 @@ pub fn dest_len(borrow strings: pool.Pool, e: value.Entry) -> u64 { strings.text
 }
 
 
+UNREACHED_EVAL = {
+    "main.rue": """const tmpl = @import("tmpl.rue");
+fn main() -> i32 { let e = tmpl.Entry { value: tmpl.eval(2), line: 1 }; @intCast(e.value + e.line) }
+""",
+    "tmpl.rue": """pub struct Entry { value: u64, line: u64 }
+
+pub fn eval(call: u64) -> u64 { call * 2 }
+
+// Convenience: no root calls it.
+pub fn eval_source(src: u64, line: u64) -> u64 {
+    let call = src + line;
+    eval(call)
+}
+""",
+}
+
+UNREACHED_ENUM = """fn MODE_A() -> u64 { 1 }
+fn MODE_B() -> u64 { 2 }
+struct S { m: u64 }
+fn go(m: u64) -> i32 { if m == MODE_A() { 0 } else if m == MODE_B() { 1 } else { 2 } }
+fn main() -> i32 { let s = S { m: MODE_B() }; go(s.m) }
+"""
+
+
+def unreached_code_tests():
+    """The introduce tools retype, and check, functions that nothing calls,
+    and refuse what the compiler cannot analyse there."""
+    process = server()
+    count = itertools.count()
+    with tempfile.TemporaryDirectory(prefix="rue-unreached-") as directory:
+        def run(tool, files, **extra):
+            name = "u{}".format(next(count))
+            files = files if isinstance(files, dict) else {"main.rue": files}
+            base = write_program(directory, name, files)
+            result = program_call(process, name, tool, {"root": str(base / "main.rue"), "commit": True, **extra})
+            after = {file: (base / file).read_text() for file in files}
+            assert "refused" not in result or after == files, (extra, result)
+            return result, after, base
+
+        def newtype(files, **extra):
+            return run("introduce-newtype", files, **{"name": "ValueId", "seeds": ["eval"], **extra})
+
+        def sites(result):
+            assert result.get("refused") == "unverified-sites", result
+            return [site.split(":", 1)[1] for site in result["detail"]["sites"]]
+
+        # The shape an agent's program was left broken in: the body returns the
+        # new type and the signature said the old one. Only a test that is
+        # written later calls it.
+        result, after, base = newtype(UNREACHED_EVAL)
+        assert result.get("committed") is True and result["newDiagnostics"] == [] and result["checked"] == "full", result
+        assert "pub fn eval_source(src: u64, line: u64) -> ValueId {" in after["tmpl.rue"], after
+        assert result["unreached"]["count"] == 1 and result["unreached"]["functions"][0].endswith("tmpl.rue:6 eval_source"), result
+        assert "unverified" not in result and "possiblyAffected" not in result, result
+        test = """const tmpl = @import("tmpl.rue");
+fn main() -> i32 { 0 }
+test "source" { @assert(tmpl.eval_source(1, 2).value == 6); }
+"""
+        (base / "tests.rue").write_text(test, encoding="utf-8")
+        listed = subprocess.run([os.environ["RUE_BINARY"], "test", "tests.rue"], cwd=base, capture_output=True, text=True)
+        assert listed.returncode == 0, listed
+
+        # A field, an argument and a comparison there, in a method too; what
+        # is no value id stays as it is.
+        dead = """
+struct Row { entry: Entry, fn id(borrow self) -> u64 { self.entry.value } fn after(borrow self) -> u64 { self.entry.value + 1 } }
+fn build(n: u64) -> Entry { Entry { value: n, line: n } }
+fn same(borrow a: Entry, n: u64) -> bool { a.value == n }
+"""
+        files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + dead}
+        result, after, _ = newtype(files, seeds=["Entry.value"])
+        assert result.get("committed") is True, result
+        for line in ("fn id(borrow self) -> ValueId { self.entry.value }", "{ self.entry.value.value + 1 }",
+                     "Entry { value: ValueId { value: n }, line: n }", "{ a.value.value == n }"):
+            assert line in after["tmpl.rue"], (line, after)
+        assert result["unreached"]["count"] == 4, result
+
+        # What cannot be analysed by itself: a generic function, one with an
+        # error, and a method of a type that nothing builds. Another type's
+        # field of the same name is none of it.
+        for code, text in [
+            ("fn pick(comptime T: type, x: T, borrow e: Entry) -> u64 { e.value }\n", "`e.value` (may use the retyped field value)"),
+            ("fn pick(comptime T: type, x: T) -> Entry { Entry { line: 1, value: 2 } }\n", "`value: 2` (may use the retyped field value)"),
+            ("fn pick(borrow e: Entry) -> u64 { nope(e.value) }\n", "`e.value` (may use the retyped field value)"),
+            ("fn Box(comptime T: type) -> type { struct { v: T, fn look(borrow self, borrow e: Entry) -> u64 { e.value } } }\n", "`e.value` (may use the retyped field value)"),
+            ("fn bad(x: u64) -> u64 { nope(x) }\nfn calls(borrow e: Entry) -> u64 { bad(e.value) }\n", "`x` (x is retyped, and how it is used here is not known)"),
+            ("fn apply(f: fn(u64) -> u64, comptime T: type) -> u64 { f(1) }\nfn pick(comptime T: type) -> u64 { apply(eval, T) }\n", "`eval` (may be the retyped function eval)"),
+        ]:
+            files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + code}
+            result = newtype(files, seeds=["Entry.value", "eval"])[0]
+            assert result.get("refused") == "unverified-sites" and "nothing was changed" in result["message"].lower(), (code, result)
+            assert result["detail"]["count"] == 1 and sites(result)[0].endswith(text), (code, result)
+        code = "fn pick(comptime T: type, x: T, borrow e: Entry) -> u64 { eval(e.line) }\nstruct Other { value: u64 }\nfn other(comptime T: type, x: T, borrow o: Other) -> u64 { o.value }\n"
+        files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + code}
+        assert newtype(files, seeds=["Entry.value"])[0].get("committed") is True
+        result = newtype(files)[0]
+        assert [site.split(" ", 1)[1] for site in sites(result)] == ["`eval(e.line)` (may be the retyped function eval)"], result
+        # Left when asked, which comes first.
+        result, after, base = newtype(files, unverified="skip")
+        assert result.get("committed") is True and result["unverified"]["count"] == 1, result
+        assert result["behaviour"][0].startswith("NOT UPDATED, as asked: 1 place in functions"), result
+        assert code in after["tmpl.rue"], after
+        assert compile_and_run(process, "unreached-skip", base / "main.rue") == 5
+
+        # A method that a type function writes is analysed where it is called,
+        # and not where another one of the type is.
+        box = "fn Box(comptime T: type) -> type { struct { v: T, fn look(borrow self, borrow e: Entry) -> u64 { e.value } fn size(borrow self) -> u64 { 1 } } }\n"
+        for method, refused in [("look(borrow e)", None), ("size()", "unverified-sites")]:
+            code = box + "fn uses(borrow e: Entry) -> u64 { let B = Box(u64); let b = B { v: 1 }; let n = b.%s; 0 }\n" % method
+            files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + code}
+            result, after, _ = newtype(files, seeds=["Entry.value"])
+            assert result.get("refused") == refused, (method, result)
+            assert refused or "borrow e: Entry) -> ValueId { e.value }" in after["tmpl.rue"], after
+
+        # An error that was there before is no new one, and is not in the way.
+        files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + "fn broken() -> u64 { nope() }\n"}
+        result = newtype(files)[0]
+        assert result.get("committed") is True and result["newDiagnostics"] == [], result
+        # A check that finds an error in code no root reaches refuses.
+        files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + "fn parts(e: Entry) -> u64 { let Entry { value, line } = e; value + line }\n"}
+        result = newtype(files, seeds=["Entry.value"])[0]
+        assert result.get("refused") == "new-diagnostics" and len(result["detail"]["newDiagnostics"]) == 1, result
+        assert "E0206: type mismatch: expected ValueId, found u64" in result["detail"]["newDiagnostics"][0], result
+
+        # introduce-enum works from the same.
+        def enum(code, **extra):
+            return run("introduce-enum", UNREACHED_ENUM + code, **{"name": "Mode", "prefix": "MODE_", **extra})
+        result, after, base = enum("fn dead() -> S { S { m: MODE_B() } }\nfn is_a(borrow s: S) -> bool { s.m == MODE_A() }\n")
+        assert result.get("committed") is True and result["constantsRemoved"] is True, result
+        assert "{ S { m: Mode.B } }" in after["main.rue"] and "{ s.m == Mode.A }" in after["main.rue"], after
+        assert result["unreached"]["count"] == 2, result
+        assert compile_and_run(process, "unreached-enum", base / "main.rue") == 1
+        result = enum("fn dead(borrow s: S) -> u64 { s.m + 1 }\n")[0]
+        assert result.get("refused") == "needs-decision", result
+        generic = "fn is_a(comptime T: type, x: T, borrow s: S) -> bool { s.m == MODE_A() }\n"
+        result = enum(generic)[0]
+        assert result.get("refused") == "unverified-sites" and sites(result)[0].endswith("`s.m` (may use the retyped field m)"), result
+        result, after, _ = enum(generic, unverified="skip")
+        assert result.get("committed") is True and result["constantsRemoved"] is False and generic in after["main.rue"], result
+        assert result["unverified"]["count"] == 1 and result["behaviour"][0].startswith("NOT UPDATED"), result
+
+
 def newtype_spread_tests():
     """introduce-newtype says how the type got to a slot far from the seeds,
     before what went wrong there, and `keep` stops it at a slot."""
@@ -10153,6 +10298,7 @@ def main():
         json_text_tests()
         wide_edit_tests()
         newtype_spread_tests()
+        unreached_code_tests()
         return
     assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()

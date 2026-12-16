@@ -241,7 +241,9 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             "name the seeds: fields (T.field), functions (their result) or parameters (f(param)) that should hold the new type",
         ));
     }
-    with_program(root, |program, analysis, timing| {
+    let skip = leaves_unverified(arguments)?;
+    with_program(root, |program, reached, timing| {
+        let analysis = &everywhere(program, reached)?;
         let files = analysis
             .files
             .iter()
@@ -709,6 +711,13 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             return Err(explained(refusal, &causes));
         }
 
+        let undecided = undecided(analysis, &family_slots);
+        if !skip {
+            let causes = BTreeSet::new();
+            refuse_undecided(analysis, &undecided)
+                .map_err(|refusal| explained(refusal, &causes))?;
+        }
+
         // --- Imports and the declaration ----------------------------------
         let import_count = added_imports.len();
         for (file, (binding, path)) in std::mem::take(&mut added_imports) {
@@ -874,6 +883,8 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 )
             })
             .collect::<Vec<_>>();
+        let edited = inserted.iter().map(|(file, at, ..)| (*file, *at));
+        let unreached = unreached_changed(reached, analysis, &edited.collect::<Vec<_>>());
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, false);
         options.probes = probes;
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options).map_err(
@@ -899,10 +910,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             ));
         }
         if visible_beyond_reachable(analysis, &family_slots) {
-            behaviour.push(format!(
-                "Only code reachable from this program's roots was checked; unreachable callers and other programs importing {} were not.",
-                home_info.path
-            ));
+            behaviour.push(not_checked(analysis, &home_info.path));
         }
         let mut result = json!({
             "type": {"name": type_name, "module": home_info.path, "field": field, "wraps": wrapped, "public": public},
@@ -912,14 +920,12 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             "unwrapped": bounded(unwrapped),
             "behaviour": behaviour,
         });
+        outside_the_roots(&mut result, analysis, &undecided, unreached);
         if let Some(report) = spread.report(analysis, &edges, &seed_slots, &BTreeSet::new()) {
             result["spread"] = report.detail;
         }
         if !keep.is_empty() {
             result["kept"] = boundary(analysis, &plain, &files, &family_slots, &keep);
-        }
-        if let Some(users) = unreachable_users(analysis, &family_slots) {
-            result["possiblyAffected"] = users;
         }
         for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
             result[key] = value;

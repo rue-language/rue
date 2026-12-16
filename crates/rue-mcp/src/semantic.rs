@@ -146,6 +146,15 @@ impl Analysis {
         })
     }
 
+    /// Every error the analysis found, by what it was found from.
+    pub(crate) fn errors(&self) -> Vec<(&'static str, Vec<String>)> {
+        let mut errors = self.rejected.clone();
+        if !self.body_errors.is_empty() {
+            errors.push(("every function", self.body_errors.clone()));
+        }
+        errors
+    }
+
     /// The source revision this analysis was computed from.
     pub(crate) fn source_revision(&self) -> Option<&rue_compiler::SourceRevision> {
         self.revision.as_ref()
@@ -247,6 +256,12 @@ pub(crate) struct Analysis {
     /// Rejections of a root selection, with the selection's name. A rejected
     /// selection contributes no uses.
     pub(crate) rejected: Vec<(&'static str, Vec<String>)>,
+    /// Of an analysis of every function, the errors in their bodies, which
+    /// contribute no uses. No other analysis has any.
+    pub(crate) body_errors: Vec<String>,
+    /// Whether the analysis is of every function and not only of those the
+    /// roots reach: see [`Program::everywhere`].
+    pub(crate) everywhere: bool,
     pub(crate) files: Vec<FileInfo>,
     file_index: HashMap<u32, usize>,
     pub(crate) sites: Vec<Site>,
@@ -464,6 +479,42 @@ fn analyse(
         .into_iter()
         .map(|(name, errors)| (name, render_errors(&errors, &files, place.is_some())))
         .collect::<Vec<_>>();
+    let mut analysis = assemble(resolved, files, revision);
+    analysis.rejected = rejected;
+    analysis.analysed_ms = started.elapsed().as_millis();
+    Ok(analysis)
+}
+
+/// Analyse every function of `host`'s current revision, whether or not a root
+/// reaches it. `reached` is the analysis of what the roots reach. The errors
+/// are those that leave nothing to analyse.
+fn analyse_everywhere(
+    host: &mut FilesystemCompilerHost,
+    place: Option<Place<'_>>,
+    reached: &Analysis,
+) -> Result<Result<Analysis, Vec<String>>, Refusal> {
+    let revision = program::revision_of(host);
+    let outcome = host.unstable_resolved_uses_everywhere(&CompileOptions::default());
+    let files = files_of(host, place)?;
+    let (resolved, errors) = match outcome {
+        Ok(outcome) => outcome,
+        Err(errors) => return Ok(Err(render_errors(&errors, &files, place.is_some()))),
+    };
+    let body_errors = render_errors(&errors, &files, place.is_some());
+    let mut analysis = assemble(resolved, files, revision);
+    analysis.rejected = reached.rejected.clone();
+    analysis.body_errors = body_errors;
+    analysis.everywhere = true;
+    analysis.analysed_ms = reached.analysed_ms;
+    Ok(Ok(analysis))
+}
+
+/// The analysis that `resolved` gives of `files`.
+fn assemble(
+    resolved: ResolvedUses,
+    files: Vec<FileInfo>,
+    revision: Option<rue_compiler::SourceRevision>,
+) -> Analysis {
     let file_index = files
         .iter()
         .enumerate()
@@ -471,7 +522,9 @@ fn analyse(
         .collect::<HashMap<_, _>>();
     let mut analysis = Analysis {
         resolved,
-        rejected,
+        rejected: Vec::new(),
+        body_errors: Vec::new(),
+        everywhere: false,
         files,
         file_index,
         sites: Vec::new(),
@@ -486,8 +539,7 @@ fn analyse(
     add_type_sites(&mut analysis);
     add_module_qualifier_sites(&mut analysis);
     add_variant_qualifier_sites(&mut analysis);
-    analysis.analysed_ms = started.elapsed().as_millis();
-    Ok(analysis)
+    analysis
 }
 
 /// Merge a second selection's uses. Body indices are re-based.
