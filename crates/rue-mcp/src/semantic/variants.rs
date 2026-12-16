@@ -448,7 +448,7 @@ impl<'a> Enumeration<'a> {
         Err(Refusal::new(
             "unverified-sites",
             format!(
-                "code the compiler did not check, since no root reaches it or the program has errors, matches a `{}` at {}; pass unverified: \"include\" to change that too, or \"skip\" to leave it, where it no longer compiles",
+                "code the compiler could not check, such as a generic function nothing calls or one with errors, matches a `{}` at {}; pass unverified: \"include\" to change that too, or \"skip\" to leave it, where it no longer compiles",
                 self.name(),
                 counted(matches.len(), "site")
             ),

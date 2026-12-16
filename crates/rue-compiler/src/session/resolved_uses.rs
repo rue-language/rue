@@ -267,6 +267,9 @@ pub struct ResolvedDeclaration {
     pub location: Option<(u32, u32, u32)>,
     /// Whether at least one body of this declaration was analysed.
     pub analysed: bool,
+    /// Whether the executable or a test reaches one that was: an analysis of
+    /// every function has others.
+    pub reached: bool,
     /// For a module binding (`const m = @import("m.rue")`), the logical path
     /// of the module it binds.
     pub imports: Option<Arc<str>>,
@@ -298,6 +301,20 @@ pub struct ResolvedUses {
     pub local_types: Vec<(u32, u32, u32, ResolvedTypeShape)>,
 }
 
+/// The resolved uses of every function of a program that can be analysed, and
+/// the errors in the others, by what reaches them.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedUsesEverywhere {
+    pub uses: ResolvedUses,
+    /// Why the executable does not compile: the errors in what `main` and the
+    /// exports reach, or that there is no such `main`.
+    pub executable: CompileErrors,
+    pub tests: CompileErrors,
+    /// The errors in what neither reaches, each with the function it is in
+    /// where that is a declaration.
+    pub unreached: Vec<(Option<ResolvedDefinitionId>, crate::CompileError)>,
+}
+
 /// What a rooted request starts from besides its selection's own roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MoreRoots {
@@ -307,9 +324,10 @@ pub(super) enum MoreRoots {
     /// a time, so asking for the two in turn would drop the first one's bodies
     /// each time and analyse them again after every edit.
     Tests,
-    /// The body of every function that the program's own modules declare, as
-    /// far as it can be analysed by itself: without `comptime` arguments. The
-    /// bodies that have errors stand beside the others.
+    /// Every test and the body of every function that the program's own
+    /// modules declare, as far as it can be analysed by itself: without
+    /// `comptime` arguments. The bodies that have errors stand beside the
+    /// others.
     Functions,
 }
 
@@ -358,30 +376,75 @@ impl CompilerSession {
         let mut collector = Collector::default();
         let cancellation = rue_query::CancellationToken::new();
         for graph in self.rooted_body_graphs(options, selections, &cancellation)? {
-            self.collect_resolved_uses(&graph, &cancellation, &mut collector)?;
+            self.collect_resolved_uses(&graph, &cancellation, &|_| true, &mut collector)?;
         }
         Ok(collector.finish())
     }
 
-    /// Resolved uses of every function that can be analysed by itself, whether
-    /// or not anything calls it, and the tests; and the errors in the bodies
-    /// that have some, whose uses are absent.
+    /// Resolved uses of the executable, the tests and every other function that
+    /// can be analysed by itself, and the errors in the bodies that have some,
+    /// whose uses are absent. It fails on an error that no body has, since
+    /// what it stops is not known.
     pub(crate) fn resolved_uses_everywhere(
         &mut self,
         options: &CompileOptions,
-    ) -> Result<(ResolvedUses, CompileErrors), CompileErrors> {
+    ) -> Result<ResolvedUsesEverywhere, CompileErrors> {
+        const TEST: crate::StableDefinitionKind = crate::StableDefinitionKind::Test;
         let cancellation = rue_query::CancellationToken::new();
-        let mut options = options.clone();
-        options.root_selection = crate::RootSelection::Tests;
-        self.more_roots = MoreRoots::Functions;
-        let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
-        self.more_roots = MoreRoots::None;
-        let graph = graph.map_err(|control| {
-            super::rooted_projections::semantic_control_errors("resolved uses", control)
-        })?;
+        let (graph, no_executable) = self.body_graph_everywhere(options, &cancellation)?;
+        let exports = graph.c_export_roots.iter().map(|export| &export.key);
+        let exports = exports.collect::<BTreeSet<_>>();
+        let executable =
+            graph.reached_from(|key| graph.main.as_ref() == Some(key) || exports.contains(key));
+        let tests = graph.reached_from(|key| key.kind() == TEST);
         let mut collector = Collector::default();
-        self.collect_resolved_uses(&graph, &cancellation, &mut collector)?;
-        Ok((collector.finish(), graph.body_errors))
+        let reached = |instance: &_| executable.contains(instance) || tests.contains(instance);
+        self.collect_resolved_uses(&graph, &cancellation, &reached, &mut collector)?;
+        let errors_in = |wanted: &dyn Fn(&crate::FunctionInstanceKey) -> bool| {
+            let errors = graph.body_errors.iter();
+            let errors = errors.filter(|(body, _)| body.as_ref().is_some_and(wanted));
+            let errors = errors.map(|(_, error)| error.clone());
+            CompileErrors::from(super::rooted_projections::distinct_diagnostics(errors))
+        };
+        Ok(ResolvedUsesEverywhere {
+            executable: no_executable
+                .unwrap_or_else(|| errors_in(&|body| executable.contains(body))),
+            tests: errors_in(&|body| tests.contains(body)),
+            unreached: graph
+                .body_errors
+                .iter()
+                .filter_map(|(body, error)| Some((body.as_ref()?, error)))
+                .filter(|(body, _)| !reached(body))
+                .map(|(body, error)| {
+                    let key = crate::semantic_identity::function_base_definition(body);
+                    (key.map(ResolvedDefinitionId::from_key), error.clone())
+                })
+                .collect(),
+            uses: collector.finish(),
+        })
+    }
+
+    /// One body graph of the executable, the tests and every other function;
+    /// and why it is without an executable, where the program has none.
+    pub(super) fn body_graph_everywhere(
+        &mut self,
+        options: &CompileOptions,
+        cancellation: &rue_query::CancellationToken,
+    ) -> Result<(RootedBodyGraph, Option<CompileErrors>), CompileErrors> {
+        let mut graph = |selection| {
+            let mut options = options.clone();
+            options.root_selection = selection;
+            self.more_roots = MoreRoots::Functions;
+            let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
+            self.more_roots = MoreRoots::None;
+            graph.map_err(|control| {
+                super::rooted_projections::semantic_control_errors("resolved uses", control)
+            })
+        };
+        match graph(crate::RootSelection::Executable) {
+            Ok(graph) => Ok((graph, None)),
+            Err(errors) => Ok((graph(crate::RootSelection::Tests)?, Some(errors))),
+        }
     }
 
     /// The body graph of each of `selections`, or one of the executable and
@@ -441,6 +504,7 @@ impl CompilerSession {
         &self,
         graph: &RootedBodyGraph,
         cancellation: &rue_query::CancellationToken,
+        reached: &dyn Fn(&crate::FunctionInstanceKey) -> bool,
         out: &mut Collector,
     ) -> Result<(), CompileErrors> {
         let modules = graph
@@ -481,6 +545,7 @@ impl CompilerSession {
                     is_public: declaration.is_public,
                     location,
                     analysed: false,
+                    reached: false,
                     types: declaration_types(&declaration.payload),
                     imports: match &declaration.payload {
                         crate::durable_semantics::DurableDeclarationPayload::ModuleBinding {
@@ -520,6 +585,7 @@ impl CompilerSession {
                     .get_mut(&ResolvedDefinitionId::from_key(owner))
             {
                 declaration.analysed = true;
+                declaration.reached |= reached(&closure_body.key.instance);
             }
             let (base, end) = body.source_range(&locator);
             let resolved_body = ResolvedBody {

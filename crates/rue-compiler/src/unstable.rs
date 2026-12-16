@@ -23,7 +23,7 @@ pub use crate::import_discovery::{
 pub use crate::session::{
     BodyFacts, BodyType, PlaceAccess, PlaceUse, ResolvedBody, ResolvedDeclaration,
     ResolvedDefinitionId, ResolvedModule, ResolvedType, ResolvedTypeShape, ResolvedTypeSlot,
-    ResolvedUse, ResolvedUseRole, ResolvedUseTarget, ResolvedUses,
+    ResolvedUse, ResolvedUseRole, ResolvedUseTarget, ResolvedUses, ResolvedUsesEverywhere,
 };
 pub use crate::test_candidates::{
     TestCandidate, TestCandidateInventory, TestCandidateOutcome, UnimportedTestFile,
@@ -1514,17 +1514,19 @@ pub fn resolved_uses(
 }
 
 /// [`resolved_uses`] of every function that can be analysed by itself, whether
-/// or not a root reaches it, and the errors in the bodies that have some.
+/// or not a root reaches it, and the errors in the bodies that have some. It
+/// fails on an error that no one body has.
 pub fn resolved_uses_everywhere(
     session: &mut crate::CompilerSession,
     options: &crate::CompileOptions,
-) -> Result<(ResolvedUses, crate::CompileErrors), crate::CompileErrors> {
+) -> Result<ResolvedUsesEverywhere, crate::CompileErrors> {
     session.resolved_uses_everywhere(options)
 }
 
 /// The types and places in the analysed bodies that contain one of `places`,
-/// each a file and an offset. An analysis of the same `selections` that is at
-/// hand is used again. Unstable, like [`resolved_uses`].
+/// each a file and an offset, with no `selections` those of
+/// [`resolved_uses_everywhere`]. An analysis of the same that is at hand is
+/// used again. Unstable, like [`resolved_uses`].
 pub fn body_facts(
     session: &mut crate::CompilerSession,
     options: &crate::CompileOptions,

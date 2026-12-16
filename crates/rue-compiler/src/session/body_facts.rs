@@ -294,7 +294,8 @@ impl<'a> Nominals<'a> {
 
 impl CompilerSession {
     /// The facts of every analysed body that contains one of `places`, each a
-    /// file and an offset, under the analysis rooted by `selections`.
+    /// file and an offset, under the analysis rooted by `selections`, or with
+    /// none of [`Self::resolved_uses_everywhere`]'s.
     pub(crate) fn body_facts(
         &mut self,
         options: &CompileOptions,
@@ -303,7 +304,11 @@ impl CompilerSession {
     ) -> Result<Vec<BodyFacts>, CompileErrors> {
         let cancellation = rue_query::CancellationToken::new();
         let mut found: Vec<BodyFacts> = Vec::new();
-        for graph in self.rooted_body_graphs(options, selections, &cancellation)? {
+        let graphs = match selections {
+            [] => vec![self.body_graph_everywhere(options, &cancellation)?.0],
+            selections => self.rooted_body_graphs(options, selections, &cancellation)?,
+        };
+        for graph in graphs {
             let nominals = Nominals::new(&graph);
             for closure_body in graph.closure.bodies.iter() {
                 let rue_query::QueryOutcome::Success(bundle) = closure_body.bundle.outcome() else {

@@ -465,8 +465,9 @@ mod tests {
             rendered.starts_with(WORKER_SPAWN_MESSAGE_PREFIX),
             "a refusal must render with the contracted prefix: {rendered}"
         );
+        let mebibytes = REGISTERED_BATCH_WORKER_STACK_BYTES / (1024 * 1024);
         assert!(
-            rendered.ends_with("; 1 workers of 8 MiB stack were live"),
+            rendered.ends_with(&format!("; 1 workers of {mebibytes} MiB stack were live")),
             "a refusal must name the live worker budget: {rendered}"
         );
         assert_eq!(format!("{refused:?}"), rendered);

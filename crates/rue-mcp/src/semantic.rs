@@ -27,6 +27,7 @@ use rue_compiler::unstable::{
 };
 use rue_compiler::{CompileErrors, CompileOptions, CompilerSessionConfig, RootSelection};
 use rue_driver::{FilesystemCompilerHost, HostOpenRequest, HostPathContext};
+use rue_error::CompileError;
 use rue_parser::syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxTree};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -150,13 +151,10 @@ impl Analysis {
         })
     }
 
-    /// Every error the analysis found, by what it was found from.
-    pub(crate) fn errors(&self) -> Vec<(&'static str, Vec<String>)> {
-        let mut errors = self.rejected.clone();
-        if !self.body_errors.is_empty() {
-            errors.push(("every function", self.body_errors.clone()));
-        }
-        errors
+    /// Every error the analysis found, each once or more.
+    pub(crate) fn errors(&self) -> impl Iterator<Item = &String> {
+        let rejected = self.rejected.iter().flat_map(|(_, errors)| errors);
+        rejected.chain(self.unreached_errors.iter().map(|error| &error.text))
     }
 
     /// The source revision this analysis was computed from.
@@ -255,16 +253,25 @@ pub(crate) struct Site {
     pub(crate) named: bool,
 }
 
+/// An error that no root reaches: the function it is in, where the compiler
+/// knows one, and its text.
+pub(crate) struct UnreachedError {
+    pub(crate) body: Option<ResolvedDefinitionId>,
+    pub(crate) text: String,
+}
+
 pub(crate) struct Analysis {
     pub(crate) resolved: ResolvedUses,
-    /// Rejections of a root selection, with the selection's name. A rejected
-    /// selection contributes no uses.
+    /// The errors in what each root selection reaches, with its name. The
+    /// bodies that have them contribute no uses.
     pub(crate) rejected: Vec<(&'static str, Vec<String>)>,
-    /// Of an analysis of every function, the errors in their bodies, which
-    /// contribute no uses. No other analysis has any.
-    pub(crate) body_errors: Vec<String>,
-    /// Whether the analysis is of every function and not only of those the
-    /// roots reach: see [`Program::everywhere`].
+    /// The errors in the functions that no root reaches, whose bodies
+    /// contribute no uses either, or what kept all of those from being
+    /// analysed. The program compiles in spite of them.
+    pub(crate) unreached_errors: Vec<UnreachedError>,
+    /// Whether the analysis is of every function that can be analysed by
+    /// itself, and not only of those the roots reach, as it is where an error
+    /// is not in any one body.
     pub(crate) everywhere: bool,
     pub(crate) files: Vec<FileInfo>,
     file_index: HashMap<u32, usize>,
@@ -339,29 +346,23 @@ fn load_refusal(error: rue_driver::SourceLoadError) -> Refusal {
 /// Errors rendered per rejected root selection; results list fewer.
 const RENDERED_ERRORS: usize = 200;
 
-/// `errors`, each with its place. A file of an analysed copy (`copied`) is
-/// spelled as the real one is.
-fn render_errors(errors: &CompileErrors, files: &[FileInfo], copied: bool) -> Vec<String> {
-    errors
-        .iter()
-        .take(RENDERED_ERRORS)
-        .map(|error| {
-            let location = error
-                .span()
-                .and_then(|span| {
-                    let info = files.iter().find(|info| info.file == span.file_id.0)?;
-                    let (line, column) = info.line_col(span.start.min(info.text().len() as u32));
-                    let path = if copied && !info.is_std {
-                        info.path.clone()
-                    } else {
-                        display_path(Path::new(info.module.path()))
-                    };
-                    Some(format!("{path}:{line}:{column}: "))
-                })
-                .unwrap_or_default();
-            format!("{location}{}: {error}", error.kind.code())
+/// `error` with its place. A file of an analysed copy (`copied`) is spelled as
+/// the real one is.
+fn render_error(error: &CompileError, files: &[FileInfo], copied: bool) -> String {
+    let location = error
+        .span()
+        .and_then(|span| {
+            let info = files.iter().find(|info| info.file == span.file_id.0)?;
+            let (line, column) = info.line_col(span.start.min(info.text().len() as u32));
+            let path = if copied && !info.is_std {
+                info.path.clone()
+            } else {
+                display_path(Path::new(info.module.path()))
+            };
+            Some(format!("{path}:{line}:{column}: "))
         })
-        .collect()
+        .unwrap_or_default();
+    format!("{location}{}: {error}", error.kind.code())
 }
 
 /// Refuse a program whose imports do not all resolve.
@@ -446,7 +447,8 @@ fn files_of(
     Ok(files)
 }
 
-/// Analyse `host`'s current revision, reusing what earlier ones left.
+/// Analyse `host`'s current revision, reusing what earlier ones left: every
+/// function that can be analysed by itself, whether or not a root reaches it.
 fn analyse(
     host: &mut FilesystemCompilerHost,
     place: Option<Place<'_>>,
@@ -455,62 +457,68 @@ fn analyse(
     let revision = program::revision_of(host);
     refuse_open_imports(host)?;
     let options = CompileOptions::default();
-    // One analysis of both root selections where neither has errors. Where
-    // one has, each is asked for by itself, the executable's last: the
-    // compiler keeps the bodies of the last one, and it has the most.
-    let both = [RootSelection::Executable, RootSelection::Tests];
-    let mut failures = Vec::new();
-    let resolved = host
-        .unstable_resolved_uses(&options, &both)
-        .unwrap_or_else(|_| {
-            let mut resolved = ResolvedUses::default();
-            for (name, selection) in [
-                ("tests", RootSelection::Tests),
-                ("executable", RootSelection::Executable),
-            ] {
-                match host.unstable_resolved_uses(&options, &[selection]) {
-                    Ok(uses) => merge(&mut resolved, uses),
-                    Err(errors) => failures.insert(0, (name, errors)),
-                }
-            }
-            resolved
-        });
+    let whole = host.unstable_resolved_uses_everywhere(&options);
+    let everywhere = whole.is_ok();
+    // An error of no one body leaves what the roots reach, if not even that.
+    let (resolved, failures, unreached) = match whole {
+        Ok(found) => {
+            let roots = [("executable", found.executable), ("tests", found.tests)];
+            let failures = roots.into_iter().filter(|(_, errors)| !errors.is_empty());
+            (found.uses, failures.collect(), found.unreached)
+        }
+        Err(errors) => {
+            let (resolved, failures) = analyse_roots(host, &options);
+            let unreached = errors.iter().map(|error| (None, error.clone()));
+            (resolved, failures, unreached.collect())
+        }
+    };
     // Read the published syntax only after analysing: analysis acquires the
     // standard-library modules the program reaches, and they must be listed
     // (and classified) on the first call too.
     let files = files_of(host, place)?;
+    let render = |error: &CompileError| render_error(error, &files, place.is_some());
     let rejected = failures
-        .into_iter()
-        .map(|(name, errors)| (name, render_errors(&errors, &files, place.is_some())))
+        .iter()
+        .map(|(name, errors)| {
+            (
+                *name,
+                errors.iter().take(RENDERED_ERRORS).map(render).collect(),
+            )
+        })
         .collect::<Vec<_>>();
+    let unreached_errors = unreached
+        .into_iter()
+        .map(|(body, error)| UnreachedError {
+            body,
+            text: render(&error),
+        })
+        .collect();
     let mut analysis = assemble(resolved, files, revision);
     analysis.rejected = rejected;
+    analysis.unreached_errors = unreached_errors;
+    analysis.everywhere = everywhere;
     analysis.analysed_ms = started.elapsed().as_millis();
     Ok(analysis)
 }
 
-/// Analyse every function of `host`'s current revision, whether or not a root
-/// reaches it. `reached` is the analysis of what the roots reach. The errors
-/// are those that leave nothing to analyse.
-fn analyse_everywhere(
+/// The uses in what each root selection reaches, and the errors of those that
+/// have some, which contribute none.
+fn analyse_roots(
     host: &mut FilesystemCompilerHost,
-    place: Option<Place<'_>>,
-    reached: &Analysis,
-) -> Result<Result<Analysis, Vec<String>>, Refusal> {
-    let revision = program::revision_of(host);
-    let outcome = host.unstable_resolved_uses_everywhere(&CompileOptions::default());
-    let files = files_of(host, place)?;
-    let (resolved, errors) = match outcome {
-        Ok(outcome) => outcome,
-        Err(errors) => return Ok(Err(render_errors(&errors, &files, place.is_some()))),
-    };
-    let body_errors = render_errors(&errors, &files, place.is_some());
-    let mut analysis = assemble(resolved, files, revision);
-    analysis.rejected = reached.rejected.clone();
-    analysis.body_errors = body_errors;
-    analysis.everywhere = true;
-    analysis.analysed_ms = reached.analysed_ms;
-    Ok(Ok(analysis))
+    options: &CompileOptions,
+) -> (ResolvedUses, Vec<(&'static str, CompileErrors)>) {
+    let mut resolved = ResolvedUses::default();
+    let mut failures = Vec::new();
+    for (name, selection) in [
+        ("executable", RootSelection::Executable),
+        ("tests", RootSelection::Tests),
+    ] {
+        match host.unstable_resolved_uses(options, &[selection]) {
+            Ok(uses) => merge(&mut resolved, uses),
+            Err(errors) => failures.push((name, errors)),
+        }
+    }
+    (resolved, failures)
 }
 
 /// The analysis that `resolved` gives of `files`.
@@ -527,7 +535,7 @@ fn assemble(
     let mut analysis = Analysis {
         resolved,
         rejected: Vec::new(),
-        body_errors: Vec::new(),
+        unreached_errors: Vec::new(),
         everywhere: false,
         files,
         file_index,
@@ -559,7 +567,10 @@ fn merge(into: &mut ResolvedUses, from: ResolvedUses) {
             .iter_mut()
             .find(|known| known.id == declaration.id)
         {
-            Some(known) => known.analysed |= declaration.analysed,
+            Some(known) => {
+                known.analysed |= declaration.analysed;
+                known.reached |= declaration.reached;
+            }
             None => into.declarations.push(declaration),
         }
     }
@@ -1569,7 +1580,7 @@ fn select_target(
             "no-resolved-name",
             format!("the compiler records no resolved name at {path}:{offset} (token `{token}`)"),
         )
-        .with(json!({"hint": "named constants (inlined by analysis) and members of structs built by type functions are not resolved by these tools, and bodies no root reaches (not called from main or a test) have no resolution"})));
+        .with(json!({"hint": "named constants (inlined by analysis) and members of structs built by type functions are not resolved by these tools, and generic functions that nothing calls and bodies with errors have no resolution"})));
     }
     let name = arguments
         .get("name")

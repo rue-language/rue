@@ -581,7 +581,7 @@ impl CompilerSession {
             excluded_tests: Arc::clone(&self.excluded_test_roots),
             roots: root_identities,
             closure: closure.clone(),
-            body_errors: errors.into_errors(),
+            body_errors: errors.entries,
             work,
         })))
     }
@@ -3674,7 +3674,9 @@ fn semantic_diagnostic_input(
 /// is reported by each; one report per distinct diagnostic is enough.
 /// Attribution keeps every owner (`per_body`): a specialization whose
 /// diagnostics another one already reported has still failed.
-fn distinct_diagnostics(errors: impl IntoIterator<Item = CompileError>) -> Vec<CompileError> {
+pub(super) fn distinct_diagnostics(
+    errors: impl IntoIterator<Item = CompileError>,
+) -> Vec<CompileError> {
     let mut seen: AHashMap<Option<rue_span::Span>, Vec<usize>> = AHashMap::new();
     let mut distinct = Vec::new();
     for error in errors {
@@ -3707,16 +3709,16 @@ fn is_function_of_its_own(
         _ => false,
     };
     // An `extern` function is a candidate of another category, so it is not
-    // found here.
-    let written = || {
+    // found here, and what an interface requires has no body.
+    let body = || {
         let key = crate::revisioned_query_database::declaration_candidate_for_stable_key(
             &declaration.key,
         )?;
         let mut modules = program.modules_iter();
         let module = modules.find(|module| module.module_id() == declaration.key.module())?;
-        module.definitions().declaration_locator(&key)
+        module.definitions().producer_fragment_span(&key)
     };
-    runs && !declaration.key.module().is_trusted_standard_library() && written().is_some()
+    runs && !declaration.key.module().is_trusted_standard_library() && body().is_some()
 }
 
 /// A body graph, or the diagnostics that rejected the request that asked for it.
@@ -3830,54 +3832,88 @@ impl RootedBodyGraphRejection {
     /// whole run. Error printers are synthesized in full, so they carry no
     /// source diagnostic to attribute.
     fn call_edges(&self) -> BTreeMap<crate::FunctionInstanceKey, Vec<crate::FunctionInstanceKey>> {
-        let plans = self
-            .drop_glue_plans
-            .iter()
-            .map(|(ty, facts)| (ty, facts))
-            .collect::<BTreeMap<_, _>>();
-        let mut edges: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for body in self.bodies.iter() {
-            let rue_query::QueryOutcome::Success(bundle) = body.bundle.outcome() else {
-                continue;
-            };
-            let references = match &bundle.transaction {
-                crate::body_query::BodyTransaction::Success { references, .. }
-                | crate::body_query::BodyTransaction::DeterministicFailure { references, .. } => {
-                    references
-                }
-                crate::body_query::BodyTransaction::Control(_) => continue,
-            };
-            let callees = edges.entry(body.key.instance.clone()).or_default();
-            // A destroyed aggregate's glue destroys its parts, so the walk
-            // follows `nested` to reach a destructor several layers down. The
-            // visited set is over the plan graph the closure already
-            // terminated on, so it cannot cycle further than that did.
-            let mut pending = Vec::new();
-            let mut visited = BTreeSet::new();
-            for reference in references.0.iter() {
-                match reference {
-                    crate::body_query::BodyReference::Callable(callable) => {
-                        callees.push(callable.clone());
-                    }
-                    crate::body_query::BodyReference::DropGlue(ty) => pending.push(ty),
-                    crate::body_query::BodyReference::Definition(_)
-                    | crate::body_query::BodyReference::Type(_) => {}
-                }
+        call_edges(&self.bodies, &self.drop_glue_plans)
+    }
+}
+
+/// [`RootedBodyGraphRejection::call_edges`] of the closure of these `bodies`.
+fn call_edges(
+    bodies: &[crate::body_query::BodyClosureBody],
+    drop_glue_plans: &[(crate::TypeInstanceKey, crate::type_queries::DropGlueFacts)],
+) -> BTreeMap<crate::FunctionInstanceKey, Vec<crate::FunctionInstanceKey>> {
+    let plans = drop_glue_plans
+        .iter()
+        .map(|(ty, facts)| (ty, facts))
+        .collect::<BTreeMap<_, _>>();
+    let mut edges: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for body in bodies {
+        let rue_query::QueryOutcome::Success(bundle) = body.bundle.outcome() else {
+            continue;
+        };
+        let references = match &bundle.transaction {
+            crate::body_query::BodyTransaction::Success { references, .. }
+            | crate::body_query::BodyTransaction::DeterministicFailure { references, .. } => {
+                references
             }
-            while let Some(ty) = pending.pop() {
-                if !visited.insert(ty) {
-                    continue;
+            crate::body_query::BodyTransaction::Control(_) => continue,
+        };
+        let callees = edges.entry(body.key.instance.clone()).or_default();
+        // A destroyed aggregate's glue destroys its parts, so the walk
+        // follows `nested` to reach a destructor several layers down. The
+        // visited set is over the plan graph the closure already
+        // terminated on, so it cannot cycle further than that did.
+        let mut pending = Vec::new();
+        let mut visited = BTreeSet::new();
+        for reference in references.0.iter() {
+            match reference {
+                crate::body_query::BodyReference::Callable(callable) => {
+                    callees.push(callable.clone());
                 }
-                let Some(facts) = plans.get(ty) else {
-                    continue;
-                };
-                if let Some(destructor) = &facts.destructor {
-                    callees.push(destructor.clone());
-                }
-                pending.extend(facts.nested.iter());
+                crate::body_query::BodyReference::DropGlue(ty) => pending.push(ty),
+                crate::body_query::BodyReference::Definition(_)
+                | crate::body_query::BodyReference::Type(_) => {}
             }
         }
-        edges
+        while let Some(ty) = pending.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            let Some(facts) = plans.get(ty) else {
+                continue;
+            };
+            if let Some(destructor) = &facts.destructor {
+                callees.push(destructor.clone());
+            }
+            pending.extend(facts.nested.iter());
+        }
+    }
+    edges
+}
+
+impl RootedBodyGraph {
+    /// The bodies that the roots `selected` picks reach, and the checks of
+    /// bounded functions, which every selection makes.
+    pub(super) fn reached_from(
+        &self,
+        selected: impl Fn(&crate::StableDefinitionKey) -> bool,
+    ) -> BTreeSet<crate::FunctionInstanceKey> {
+        let edges = call_edges(&self.closure.bodies, &self.closure.demanded_drop_glue_plans);
+        let mut reached = BTreeSet::new();
+        let mut pending = self
+            .roots
+            .iter()
+            .filter(|root| match root {
+                crate::FunctionInstanceKey::Definition(key) => selected(key),
+                root => crate::skolem::instance_is_skolem_check(root),
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        while let Some(instance) = pending.pop() {
+            if reached.insert(instance.clone()) {
+                pending.extend(edges.get(&instance).into_iter().flatten().cloned());
+            }
+        }
+        reached
     }
 }
 

@@ -6,7 +6,9 @@
 //! only for one check, so the directory is removed on every path out of
 //! it. The caller's files are never touched by a dry run.
 
-use crate::semantic::{Analysis, FileInfo, Program, Refusal, TextEdit, analyse_once, display_path};
+use crate::semantic::{
+    Analysis, FileInfo, Program, Refusal, TextEdit, UnreachedError, analyse_once, display_path,
+};
 use rue_compiler::unstable::{BodyFacts, ResolvedType, ResolvedUseTarget};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -106,8 +108,6 @@ fn diff(path: &str, old: &str, edits: &[TextEdit], new: bool) -> String {
 }
 
 /// Diagnostics without their positions, so moved but unchanged diagnostics
-/// do not count as new.
-/// Diagnostics without their positions, so moved but unchanged diagnostics
 /// do not count as new. The executable and test analyses share most bodies,
 /// so a diagnostic both report counts once: the count is the larger of the
 /// two, not their sum.
@@ -137,6 +137,84 @@ pub(crate) fn diagnostic_keys(
         }
     }
     keys
+}
+
+/// The diagnostics of `after` that `before` has none of, or fewer, by their
+/// keys, and how many more. The program compiles in spite of what is wrong in
+/// a function that no root reaches, so such an error is not excused by one of
+/// what they do, but it is by one of the same function before the edit: what
+/// did not compile may be renamed, moved and rewritten and still not compile.
+fn introduced(before: &Analysis, after: &Analysis) -> BTreeMap<String, usize> {
+    let known = diagnostic_keys(&before.rejected);
+    let mut more = diagnostic_keys(&after.rejected);
+    for (key, count) in &mut more {
+        *count = count.saturating_sub(known.get(key).copied().unwrap_or(0));
+    }
+    // What is wrong there shows only now that every function is analysed.
+    if after.everywhere && !before.everywhere {
+        more.retain(|_, count| *count > 0);
+        return more;
+    }
+    // How many functions of each name have errors, whatever module they are in.
+    let broken = |analysis: &Analysis| {
+        let errors = analysis.unreached_errors.iter();
+        let bodies = errors.filter_map(|error| error.body.clone());
+        let mut broken: HashMap<_, usize> = HashMap::new();
+        for body in bodies.collect::<BTreeSet<_>>() {
+            *broken.entry((body.owner, body.name)).or_default() += 1;
+        }
+        broken
+    };
+    let (was_broken, is_broken) = (broken(before), broken(after));
+    let excused = |error: &UnreachedError| {
+        let name = error.body.as_ref();
+        name.map(|body| (body.owner.clone(), body.name.clone()))
+            .is_some_and(|name| is_broken[&name] <= was_broken.get(&name).copied().unwrap_or(0))
+    };
+    let message = |key: &str| {
+        key.split_once(": ")
+            .map_or(key, |(_, rest)| rest)
+            .to_owned()
+    };
+    // The errors there were, by their messages, less those that are still
+    // there: one that moved or whose function has another name is among the
+    // rest, and the same mistake made once more is not.
+    let mut left: HashMap<String, usize> = HashMap::new();
+    for (key, count) in &known {
+        *left.entry(message(key)).or_default() += count;
+    }
+    for error in &before.unreached_errors {
+        *left
+            .entry(message(&diagnostic_key(&error.text)))
+            .or_default() += 1;
+    }
+    let mut still = |key: &str, count: usize| {
+        let left = left.entry(message(key)).or_default();
+        let found = count.min(*left);
+        *left -= found;
+        found
+    };
+    for (key, count) in diagnostic_keys(&after.rejected) {
+        still(&key, count);
+    }
+    let errors = after.unreached_errors.iter();
+    let (old, others): (Vec<_>, Vec<_>) = errors.partition(|error| excused(error));
+    for error in old {
+        still(&diagnostic_key(&error.text), 1);
+    }
+    let mut unreached: BTreeMap<String, usize> = BTreeMap::new();
+    for error in others {
+        let key = diagnostic_key(&error.text);
+        if still(&key, 1) == 0 {
+            *unreached.entry(key).or_default() += 1;
+        }
+    }
+    for (key, count) in unreached {
+        let known = more.entry(key).or_default();
+        *known = (*known).max(count);
+    }
+    more.retain(|_, count| *count > 0);
+    more
 }
 
 pub(crate) fn common_base(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -852,25 +930,6 @@ fn check_in_overlay(
     if let Ok(after) = &check {
         crate::semantic::note_check_analysis(after);
     }
-    // An edit made from an analysis of every function is checked by one.
-    let check = check.and_then(|after| {
-        if !analysis.everywhere {
-            return Ok(after);
-        }
-        let program = once.as_mut().unwrap_or(&mut *program);
-        match program.everywhere(&after)? {
-            Ok(after) => Ok(std::sync::Arc::new(after)),
-            // What is wrong is wrong of the roots' code too.
-            Err(_) if !after.rejected.is_empty() => Ok(after),
-            Err(errors) => Err(Refusal::new(
-                "not-checked",
-                "the functions no root reaches were not analysed",
-            )
-            .with(json!(
-                errors.iter().take(SHOWN_DIAGNOSTICS).collect::<Vec<_>>()
-            ))),
-        }
-    });
     // A retained program answers for the edit only if it has read it.
     let check = check.and_then(|after| {
         let read = |(physical, _, text): &(PathBuf, String, String)| {
@@ -908,15 +967,10 @@ fn check_in_overlay(
             .collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
-    let after = match &check {
-        Ok(after) => diagnostic_keys(&after.errors()),
-        Err(refusal) => {
-            let mut keys = BTreeMap::new();
-            keys.insert(refusal.clone().into_value().to_string(), 1);
-            keys
-        }
+    let introduced = match &check {
+        Ok(after) => introduced(analysis, after),
+        Err(refusal) => BTreeMap::from([(refusal.clone().into_value().to_string(), 1)]),
     };
-    let before = diagnostic_keys(&analysis.errors());
     let overlay_prefix = overlay_dir.to_string_lossy().into_owned();
     let spelling = analysis
         .files
@@ -939,10 +993,8 @@ fn check_in_overlay(
     let located = match &check {
         Ok(after) => {
             let mut seen = BTreeSet::new();
-            let errors = after.errors();
-            errors
-                .iter()
-                .flat_map(|(_, errors)| errors)
+            after
+                .errors()
                 .filter(|error| seen.insert(error.as_str()))
                 .map(|error| {
                     // A mirror's analysis spells a file as the program's
@@ -979,10 +1031,9 @@ fn check_in_overlay(
         }
         Err(_) => Vec::new(),
     };
-    let new_diagnostics = after
+    let new_diagnostics = introduced
         .iter()
-        .flat_map(|(key, count)| {
-            let extra = count.saturating_sub(before.get(key).copied().unwrap_or(0));
+        .flat_map(|(key, &extra)| {
             let unlocated = key.replace(&overlay_prefix, "");
             let relative = unlocated.trim_start_matches('/');
             let mut matching = located
@@ -1544,7 +1595,7 @@ struct Unknowable {
 
 /// Pre-existing tokens spelled like a name the edit binds, inside that
 /// binding's scope, that had no resolved meaning before the edit (a named
-/// constant's use, a pattern binding, a body no root analyses). The gate
+/// constant's use, a pattern binding, a body that could not be analysed). The gate
 /// cannot tell whether the new binding captures them, so the edit is refused.
 fn unknowable_tokens(
     analysis: &Analysis,
@@ -1789,7 +1840,7 @@ pub(crate) struct ApplyOptions {
     /// Commit even though the program already had errors, so that the
     /// check covered only part of it.
     pub(crate) allow_unchecked: bool,
-    /// Commit although edited functions no root reaches were not
+    /// Commit although some edited functions could not be
     /// type-checked (`edit` only).
     pub(crate) allow_unreached: bool,
     /// Refuse an edit that changes what an existing name refers to.
@@ -1804,8 +1855,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) relocated: Vec<Relocated>,
     /// Files of the program the edit removes, by their paths in the analysis.
     pub(crate) removed: Vec<PathBuf>,
-    /// Functions the edit writes. After the check, those the edited program's
-    /// roots do not reach are reported as `unchecked`, and block a commit
+    /// Functions the edit writes. After the check, those the compiler could not
+    /// type-check are reported as `unchecked`, and block a commit
     /// unless `allow_unreached`.
     pub(crate) touched: Vec<Touched>,
     /// Refuse a dry run as well when the edit brings new diagnostics.
@@ -1930,9 +1981,6 @@ pub(crate) fn check_and_apply(
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         preserve_resolution.hash(&mut hasher);
         analysis.source_revision().hash(&mut hasher);
-        // What a check of the reached functions alone found says nothing of
-        // the others.
-        analysis.everywhere.hash(&mut hasher);
         for info in &analysis.files {
             (&info.physical, info.text()).hash(&mut hasher);
             // What is on disk now, so a file deleted or replaced since the
@@ -2083,7 +2131,7 @@ pub(crate) fn check_and_apply(
                 String::new()
             } else {
                 format!(
-                    "; edited functions no root reaches are also not type-checked ({}), which needs allowUnreached: true as well",
+                    "; some edited functions could also not be type-checked ({}), which needs allowUnreached: true as well",
                     not_checked.join(", ")
                 )
             };
@@ -2104,7 +2152,7 @@ pub(crate) fn check_and_apply(
         if !not_checked.is_empty() && !allow_unreached {
             return Err(Refusal::new(
                 "unreached",
-                "some edited functions are not reached from main or a test, so the compiler did not type-check them; nothing was written. Pass allowUnreached: true to write them anyway",
+                "some edited functions could not be type-checked, as generic ones that nothing calls and ones that had errors already; nothing was written. Pass allowUnreached: true to write them anyway",
             )
             .with(Value::Object(
                 change_summary(true, changed_lines, &diffs, &new_diagnostics)

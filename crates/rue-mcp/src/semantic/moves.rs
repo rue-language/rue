@@ -1504,7 +1504,7 @@ pub(crate) fn move_tool(arguments: &Map<String, Value>) -> ToolResult {
             return Err(Refusal::new(
                 "unverified-sites",
                 format!(
-                    "code the compiler did not check, since no root reaches it or the program has errors, uses what moves at {}; pass unverified: \"include\" to change that too, or \"skip\" to leave it, where it no longer compiles",
+                    "code the compiler could not check, such as a generic function nothing calls or one with errors, uses what moves at {}; pass unverified: \"include\" to change that too, or \"skip\" to leave it, where it no longer compiles",
                     counted(left.len(), "site")
                 ),
             )
@@ -1634,7 +1634,7 @@ pub(crate) fn move_tool(arguments: &Map<String, Value>) -> ToolResult {
             .collect::<Vec<_>>();
         if !unreached.is_empty() {
             review.push(format!(
-                "no root reaches {}, so the compiler checks neither the old body nor the new one",
+                "the compiler can check neither the old body nor the new one of {}: generic and called by nothing, or with errors",
                 naming(unreached.into_iter())
             ));
         }

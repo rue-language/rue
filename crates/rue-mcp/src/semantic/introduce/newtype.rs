@@ -249,8 +249,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         ));
     }
     let skip = leaves_unverified(arguments)?;
-    with_program(root, |program, reached, timing| {
-        let analysis = &everywhere(program, reached)?;
+    with_program(root, |program, analysis, timing| {
         let files = analysis
             .files
             .iter()
@@ -986,7 +985,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             })
             .collect::<Vec<_>>();
         let edited = inserted.iter().map(|(file, at, ..)| (*file, *at));
-        let unreached = unreached_changed(reached, analysis, &edited.collect::<Vec<_>>());
+        let unreached = unreached_changed(analysis, &edited.collect::<Vec<_>>());
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, false);
         options.probes = probes;
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options).map_err(

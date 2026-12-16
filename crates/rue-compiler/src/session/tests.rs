@@ -7725,7 +7725,8 @@ fn resolved_uses_everywhere_analyses_functions_that_no_root_reaches() {
         preview_features: PreviewFeatures::from([PreviewFeature::CFfi]),
         ..CompileOptions::default()
     };
-    let (uses, errors) = session.resolved_uses_everywhere(&options).unwrap();
+    let found = session.resolved_uses_everywhere(&options).unwrap();
+    let uses = found.uses;
     let analysed = uses
         .declarations
         .iter()
@@ -7756,17 +7757,119 @@ fn resolved_uses_everywhere_analyses_functions_that_no_root_reaches() {
             .count(),
         2
     );
-    let codes = errors
-        .iter()
-        .map(|error| error.kind.code().to_string())
-        .collect::<Vec<_>>();
-    assert_eq!(codes.len(), 2, "{codes:?}");
+    assert!(
+        uses.declarations
+            .iter()
+            .all(|declaration| !declaration.reached)
+    );
+    // Without a `main` there is no executable, and that is all that is wrong
+    // with it.
+    let executable = found.executable.iter().map(|error| &error.kind);
+    assert!(matches!(
+        executable.collect::<Vec<_>>()[..],
+        [ErrorKind::NoMainFunction]
+    ));
+    assert!(found.tests.is_empty());
+    let unreached = found.unreached.iter();
+    let unreached = unreached.map(|(body, _)| body.as_ref().map(|body| &*body.name));
+    assert_eq!(
+        unreached.collect::<BTreeSet<_>>(),
+        BTreeSet::from([Some("bad"), Some("worse")])
+    );
 
     // Asking for the roots again gives what they reach, and their errors.
     let tests = [crate::RootSelection::Tests];
     let uses = session.resolved_uses(&options, &tests).unwrap();
     let mut declarations = uses.declarations.iter();
     assert!(declarations.all(|declaration| !declaration.analysed));
+}
+
+/// What `main` and a test reach, what neither does, and an error in each.
+#[test]
+fn resolved_uses_everywhere_tells_what_the_roots_reach() {
+    const SOURCE: &str = r#"fn main() -> i32 { shared() + for_main() }
+fn shared() -> i32 { 1 }
+fn for_main() -> i32 { nope(1) }
+fn for_test() -> i32 { nope(2) }
+fn dead() -> i32 { deader() }
+fn deader() -> i32 { nope(3) }
+fn fine() -> i32 { shared() }
+test "t" { @assert(shared() == for_test()); }
+"#;
+    let mut session = CompilerSession::new();
+    let source = snapshot(&[(1, "/p/main.rue", "main.rue", SOURCE)], 1);
+    publish_with_test_imports(&mut session, &source);
+    let options = CompileOptions::default();
+    let found = session.resolved_uses_everywhere(&options).unwrap();
+    let line = |error: &crate::CompileError| {
+        let span = error.span().expect("a place");
+        SOURCE[..span.start as usize].lines().count()
+    };
+    let at = |errors: &crate::CompileErrors| errors.iter().map(line).collect::<Vec<_>>();
+    assert_eq!(at(&found.executable), [3]);
+    assert_eq!(at(&found.tests), [4]);
+    let [(body, error)] = &found.unreached[..] else {
+        panic!("{:?}", found.unreached);
+    };
+    assert_eq!((&*body.as_ref().unwrap().name, line(error)), ("deader", 6));
+    let named = |wanted: fn(&ResolvedDeclaration) -> bool| {
+        let declarations = found.uses.declarations.iter();
+        let mut names = declarations
+            .filter(|declaration| wanted(declaration))
+            .map(|declaration| &*declaration.id.name)
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        named(|declaration| declaration.analysed),
+        ["dead", "fine", "main", "shared", "t"]
+    );
+    assert_eq!(
+        named(|declaration| declaration.reached),
+        ["main", "shared", "t"]
+    );
+
+    // Facts of what no root reaches are asked for without a selection.
+    let dead = SOURCE.find("deader()").unwrap() as u32;
+    let facts = session.body_facts(&options, &[], &[(1, dead)]).unwrap();
+    assert_eq!(facts.len(), 1);
+}
+
+/// The roots reach what they destroy, what is exported and what a bounded
+/// function's own check is of, besides what they call.
+#[test]
+fn resolved_uses_everywhere_follows_more_than_calls() {
+    const SOURCE: &str = r#"interface Sized { fn size(borrow self) -> i32; }
+struct Outer { inner: Inner }
+struct Inner { x: i32 }
+struct Alone { x: i32 }
+drop fn Outer(self) { of_outer(); }
+drop fn Inner(self) { of_inner(); }
+drop fn Alone(self) { of_alone(); }
+fn of_outer() { nope(8); }
+fn of_inner() { nope(9); }
+fn of_alone() { nope(10); }
+fn bounded(comptime T: Sized, borrow value: T) -> i32 { nope(11) }
+pub extern "C" fn exported() -> i32 { nope(12) }
+fn main() -> i32 { let outer = Outer { inner: Inner { x: 1 } }; 0 }
+"#;
+    let mut session = CompilerSession::new();
+    let source = snapshot(&[(1, "/p/main.rue", "main.rue", SOURCE)], 1);
+    publish_with_test_imports(&mut session, &source);
+    let options = CompileOptions {
+        preview_features: PreviewFeatures::from([PreviewFeature::CFfi, PreviewFeature::Interfaces]),
+        ..CompileOptions::default()
+    };
+    let found = session.resolved_uses_everywhere(&options).unwrap();
+    let line = |error: &crate::CompileError| {
+        let span = error.span().expect("a place");
+        SOURCE[..span.start as usize].lines().count()
+    };
+    let lines = found.executable.iter().map(line).collect::<BTreeSet<_>>();
+    assert_eq!(lines, BTreeSet::from([8, 9, 11, 12]));
+    let unreached = found.unreached.iter().map(|(_, error)| line(error));
+    assert_eq!(unreached.collect::<Vec<_>>(), [10]);
 }
 
 #[test]
