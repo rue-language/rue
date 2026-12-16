@@ -369,7 +369,8 @@ The tools are:
   name in its place. In a match arm without a block the arm gets one.
   - **`all: true`** does so for each place that is written the same and has the
     same value: nothing the expression reads may change in between. `left` lists
-    the others with the reason.
+    every other place with that text and the reason, such as that a name in it
+    is another variable there.
   - **Effects** are looked up through calls, so `v.len()` is known to only read
     `v`. Where the compiler does not say which method a call means, the call is
     taken to do what any method of that name does.
@@ -388,9 +389,11 @@ The tools are:
     `evaluated-again` and `not-always-evaluated` say why not.
   - **Refused** as well: a variable that gets another value or is lent `inout`
     (`assigned`), and a value with a name that is a different local at the use
-    (`capture`).
-  - A value that nothing uses goes, or stays as a statement when it does
-    something.
+    (`capture`). `not-a-place` is a value whose method borrows it, and
+    `needs-type` one whose type only the `let` says.
+  - A value that nothing uses goes. It stays as a statement when it does
+    something, calls what may trap, or has a destructor. `behaviour` says so
+    when arithmetic that goes might have trapped.
 - Both compare the types of what is left in the function before and after the
   edit. A number is of the type that the code around it says, so
   `let d: u8 = 200; let e = d + d;` would become a sum of `i32`s: that is refused

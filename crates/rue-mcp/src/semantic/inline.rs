@@ -280,7 +280,7 @@ fn names_in<'a>(tree: &SyntaxTree, node: SyntaxNode<'a>) -> BTreeSet<&'a str> {
 }
 
 /// Whether evaluating `node` reads values and computes, and changes nothing.
-fn computes(node: SyntaxNode<'_>) -> bool {
+pub(super) fn computes(node: SyntaxNode<'_>) -> bool {
     descendants(node).into_iter().all(|node| {
         matches!(
             node.kind(),

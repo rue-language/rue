@@ -17,7 +17,7 @@ use super::fields::{
     Items, SHOWN_SITES, code, counted, file_changes, first_line, listed, parse_type,
 };
 use super::inline::{
-    ends_early, literal_of, needs_parens, says_type, shape, shorthand, starts_statement,
+    computes, ends_early, literal_of, needs_parens, says_type, shape, shorthand, starts_statement,
 };
 use super::introduce::{descendants, first_on_line, line_indent, shadowing_binding};
 use super::paths::{is_use, local_at};
@@ -101,6 +101,28 @@ impl<'a> Within<'a> {
         !says
     }
 
+    /// Whether `node` is arithmetic on literals alone that cannot trap.
+    fn is_constant(&self, node: SyntaxNode<'a>) -> bool {
+        let range = |name: &str| {
+            let bits = name.get(1..)?.parse::<u32>().ok()?;
+            match (name.as_bytes()[0], bits) {
+                (b'i', 8 | 16 | 32 | 64) => Some((-(1_i128 << (bits - 1)), (1 << (bits - 1)) - 1)),
+                (b'u', 8 | 16 | 32 | 64) => Some((0, (1_i128 << bits) - 1)),
+                _ => None,
+            }
+        };
+        let types = self.facts.expression(node).unwrap_or_default();
+        let ranges = types.iter().map(|ty| match &ty.ty {
+            ResolvedType::Builtin(name) => range(name),
+            _ => None,
+        });
+        let ranges = ranges.collect::<Option<Vec<_>>>().unwrap_or_default();
+        !ranges.is_empty()
+            && ranges
+                .into_iter()
+                .all(|(low, high)| constant(node, low, high).is_some())
+    }
+
     fn options(&self, arguments: &Map<String, Value>) -> crate::edits::ApplyOptions {
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
         options.clean = true;
@@ -142,6 +164,27 @@ impl<'a> Within<'a> {
         });
         options.relocated.extend(pieces);
     }
+}
+
+/// What literals and the arithmetic on them come to, when every step is in
+/// the range of the type.
+fn constant(node: SyntaxNode<'_>, low: i128, high: i128) -> Option<i128> {
+    let operand = |index: usize| constant(child_nodes(node).nth(index)?, low, high);
+    let operator = direct_tokens(node).next().map(|token| token.text());
+    let value = match node.kind() {
+        SyntaxKind::Literal => code(node).replace('_', "").parse().ok()?,
+        SyntaxKind::Paren => operand(0)?,
+        SyntaxKind::Unary if operator == Some("-") => -operand(0)?,
+        SyntaxKind::Binary => match operator? {
+            "+" => operand(0)? + operand(1)?,
+            "-" => operand(0)? - operand(1)?,
+            "*" => operand(0)?.checked_mul(operand(1)?)?,
+            "/" => operand(0)?.checked_div(operand(1)?)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (low <= value && value <= high).then_some(value)
 }
 
 /// Check and write `edits`, and add what came of it to `result`.
@@ -368,23 +411,47 @@ impl<'a> Extraction<'a> {
     /// for, and where its `let` must be for them.
     fn gather(&mut self) {
         let wanted = spelled(self.node);
+        // What each name in it that is no field is declared by, if a local.
         let bound = |node: SyntaxNode<'a>| {
             let uses = local_uses(self.within.tree, &[node]);
-            uses.iter().map(LocalUse::bound_at).collect::<Vec<_>>()
+            // One the expression declares itself is where it is in that.
+            let range = node.text_range();
+            let place = |at: u32| match range.contains(&at) {
+                true => (at - range.start, true),
+                false => (at, false),
+            };
+            let uses = uses
+                .iter()
+                .map(|used| (used.start(), place(used.bound_at())));
+            let uses = uses.collect::<HashMap<_, _>>();
+            node.tokens()
+                .map(|token| (token.text(), uses.get(&token.text_range().start).copied()))
+                .collect::<Vec<_>>()
         };
         let mine = bound(self.node);
         let at = self.node.text_range();
         let body = body_of(self.within.function).expect("has one");
         let others = descendants(body)
             .into_iter()
-            .filter(|node| node.kind() == self.node.kind() && node.text_range().start >= at.end)
-            .filter(|node| same_code(*node, &wanted) && bound(*node) == mine)
-            .filter(|node| around(*node, is_function) == Some(self.within.function))
-            .filter(|node| Anchor::of(*node).is_some())
+            .filter(|node| node.kind() == self.node.kind() && node.text_range() != at)
+            .filter(|node| same_code(*node, &wanted))
             .map(|node| (node.text_range().start, node))
             .collect::<BTreeMap<_, _>>();
         for node in others.into_values() {
-            if let Err(why) = self.join(node) {
+            let theirs = bound(node);
+            let other = mine.iter().zip(&theirs).find(|(mine, its)| mine != its);
+            let joined = if node.text_range().start < at.start {
+                Err("it comes before the first that was replaced".to_owned())
+            } else if around(node, is_function) != Some(self.within.function) {
+                Err("it is in another function".to_owned())
+            } else if let Some(((name, _), _)) = other {
+                Err(format!("`{name}` is another variable there"))
+            } else if Anchor::of(node).is_none() {
+                Err("it is part of a type or a pattern".to_owned())
+            } else {
+                self.join(node)
+            };
+            if let Err(why) = joined {
                 self.left.push((node, why));
             }
         }
@@ -952,6 +1019,24 @@ pub(crate) fn inline_variable_tool(arguments: &Map<String, Value>) -> ToolResult
                     ),
                 ));
             }
+            [] => {
+                return Err(Refusal::new(
+                    "not-found",
+                    format!(
+                        "no `let` on line {} of {} declares `{name}`; `{written}` declares it on {}",
+                        line.unwrap_or_default(),
+                        info.path,
+                        match lines.as_slice() {
+                            [one] => format!("line {}", one[0]),
+                            many => format!(
+                                "lines {}",
+                                many.iter().take(SHOWN_SITES).map(|one| one[0].to_string()).collect::<Vec<_>>().join(", ")
+                            ),
+                        }
+                    ),
+                )
+                .with(json!({"count": lines.len(), "lines": lines.iter().take(SHOWN_SITES).collect::<Vec<_>>()})));
+            }
             _ => {
                 return Err(Refusal::new(
                     "ambiguous",
@@ -1087,7 +1172,26 @@ impl<'a> Variable<'a> {
         // The `let`, with its line when nothing else is on it.
         let whole = self.statement.text_range();
         let mut behaviour = Vec::new();
-        let kept = self.uses.is_empty() && (self.own.acts || self.own.traps);
+        let drops = self.within.facts.drops(self.value);
+        let shown = first_line(code(self.value));
+        // Arithmetic that nothing uses goes, also when it might have trapped;
+        // a call that may trap is there to check something.
+        let calm = computes(self.value);
+        let unused = self.uses.is_empty();
+        let kept =
+            unused && (self.own.acts || self.own.traps && !calm || drops && !is_place(self.value));
+        if unused && !kept {
+            if self.own.traps && !self.within.is_constant(self.value) {
+                self.notes.insert(format!(
+                    "MAY CHANGE: if `{shown}` stopped the program, as by an overflow or an index out of bounds, it no longer does"
+                ));
+            }
+            if drops {
+                self.notes.insert(format!(
+                    "MAY CHANGE: the value has a destructor; it stays in `{shown}` and is dropped with that, not at the end of the block"
+                ));
+            }
+        }
         if kept {
             edits.push(TextEdit {
                 start: whole.start,
@@ -1098,7 +1202,7 @@ impl<'a> Variable<'a> {
                 "nothing uses the variable, and its value does something, so that is still done"
                     .to_owned(),
             );
-            if self.within.facts.drops(self.value) {
+            if drops {
                 self.notes.insert(
                     "MAY CHANGE: the value has a destructor, which now runs at once, not at the end of the block".to_owned(),
                 );
@@ -1146,6 +1250,55 @@ impl<'a> Variable<'a> {
             "behaviour": behaviour,
             "behaviourMayChange": may_change,
         });
-        apply(program, &self.within, edits, options, result)
+        apply(program, &self.within, edits, options, result).map_err(|refusal| {
+            match refusal.reason {
+                "new-diagnostics" => self.rejected(refusal),
+                _ => refusal,
+            }
+        })
+    }
+
+    /// Say why the compiler does not take the value where the variable was.
+    fn rejected(&self, refusal: Refusal) -> Refusal {
+        let Within { facts, info, .. } = &self.within;
+        let shown = first_line(code(self.value));
+        let line = |used: &LocalUse<'_>| info.line_col(used.start()).0;
+        let lent = self.uses.iter().find(|used| {
+            let accesses = facts.accesses(used.start());
+            let is = |access: &PlaceAccess| *access == PlaceAccess::Borrow;
+            let receiver = with_parens(used.token.parent())
+                .parent()
+                .is_some_and(|outer| outer.kind() == SyntaxKind::MethodCall);
+            receiver && accesses.iter().any(|(access, _)| is(access))
+        });
+        let untyped = facts
+            .expression(self.value)
+            .is_some_and(|types| self.within.needs_type(self.value, &types));
+        let says = child_nodes(self.statement).any(|node| node.kind() == SyntaxKind::Type);
+        let (reason, why) = match (lent, self.uses.first()) {
+            (Some(used), _) if !is_place(self.value) => (
+                "not-a-place",
+                format!(
+                    "line {} calls a method that borrows it, and only a variable, a field or an element can be borrowed there, not `{shown}`",
+                    line(used)
+                ),
+            ),
+            (_, Some(_)) if untyped && says => (
+                "needs-type",
+                format!(
+                    "its `let` says which type `{shown}` is of, and nothing does where it is used"
+                ),
+            ),
+            (_, Some(used)) => (
+                "new-diagnostics",
+                format!(
+                    "the compiler does not take `{shown}` where it is used, first on line {}",
+                    line(used)
+                ),
+            ),
+            (_, None) => return refusal,
+        };
+        Refusal::new(reason, format!("`{}` cannot be inlined: {why}", self.name))
+            .with(refusal.detail)
     }
 }
