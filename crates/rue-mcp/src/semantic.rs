@@ -749,6 +749,24 @@ fn field_name(node: SyntaxNode<'_>, position: u32, of: u32) -> Option<(u32, u32)
     names.get(after as usize).copied()
 }
 
+/// The call in `if f(x) { NAME }`, which is reported with the block's range
+/// too: the braces read as a struct literal's before they read as a block.
+fn condition_call(tree: &SyntaxTree, start: u32, end: u32) -> Option<SyntaxNode<'_>> {
+    fn within(node: SyntaxNode<'_>, start: u32, end: u32) -> Option<SyntaxNode<'_>> {
+        let range = node.text_range();
+        if range.start == start
+            && range.end < end
+            && matches!(node.kind(), SyntaxKind::Call | SyntaxKind::MethodCall)
+        {
+            return Some(node);
+        }
+        child_nodes(node)
+            .find(|child| child.text_range().contains(&start))
+            .and_then(|child| within(child, start, end))
+    }
+    within(tree.covering_node(start..end)?, start, end)
+}
+
 /// The place an assignment starting at `start` writes: its first child.
 fn assignment_place(tree: &SyntaxTree, start: u32, end: u32) -> Option<SyntaxNode<'_>> {
     let mut node = tree.covering_node(start..end)?;
@@ -776,7 +794,10 @@ fn narrow(
     {
         return field_name(place, position, of).map(|r| (r.0, r.1, false));
     }
-    let node = node_at(tree, start, end)?;
+    let node = match node_at(tree, start, end) {
+        None if role == ResolvedUseRole::Call => condition_call(tree, start, end)?,
+        node => node?,
+    };
     match role {
         ResolvedUseRole::Call | ResolvedUseRole::FunctionReference => {
             callee_name(node).map(|r| (r.0, r.1, false))
