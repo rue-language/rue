@@ -381,13 +381,75 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         let edges = spread::edges(&walker, &files, &flow, false);
         let spread = spread::reach(&edges, &seed_slots, false, None);
         let family_slots = spread.order.iter().copied().collect::<BTreeSet<_>>();
+        // The same flows with nothing kept out, for what is left plain.
+        let around = std::cell::OnceCell::new();
+        let around = || {
+            around.get_or_init(|| {
+                let mut flow = Flow::new();
+                build_flow(&plain, &files, &mut flow, false);
+                let edges = spread::edges(&plain, &files, &flow, false);
+                (flow, edges)
+            })
+        };
+        let retypable = |slot: Slot| !kept.contains(&slot) && joinable(slot);
+        let chosen = named
+            .iter()
+            .map(|constant| constant.value.clone())
+            .collect::<Vec<_>>();
+        let constant = |info: &FileInfo, node: SyntaxNode<'_>| {
+            constants::known(&items, info, node, constants::STEPS).map(|known| known.value)
+        };
+        let mixed = || {
+            let (flow, edges) = around();
+            let mut often: BTreeMap<String, usize> = BTreeMap::new();
+            let mut seeded = BTreeSet::new();
+            for (file, range, target) in &flow.flows {
+                let info = analysis
+                    .file(*file)
+                    .filter(|_| family_slots.contains(target));
+                let node = info
+                    .and_then(FileInfo::tree)
+                    .and_then(|tree| node_at(tree, range.start, range.end));
+                for value in node.into_iter().flat_map(spread::values) {
+                    if let Some(value) = info.and_then(|info| constant(info, value)) {
+                        if seed_slots.contains(target) {
+                            seeded.insert(value.clone());
+                        }
+                        *often.entry(value).or_default() += 1;
+                    }
+                }
+            }
+            let most = often.iter().max_by_key(|(_, count)| **count);
+            let ordinary = |value: &str| {
+                most.is_some_and(|(most, _)| most == value)
+                    || seeded.contains(value)
+                    || chosen.iter().any(|chosen| chosen == value)
+                    || constants::stands_for_none(&wrapped, value)
+            };
+            let leftover = spread::Leftover {
+                walker: &plain,
+                files: &files,
+                edges,
+                family: &family_slots,
+                replaced: &BTreeSet::new(),
+            };
+            leftover.mixed(flow, &seed_slots, &retypable, &constant, &ordinary)
+        };
         // A refusal that a slot far from the seeds caused says first how the
         // type got there, since that is what the caller can change.
         let explained = |mut refusal: Refusal, causes: &BTreeSet<Slot>| {
-            if let Some(report) = spread.report(analysis, &edges, &seed_slots, causes, &keep) {
-                if let Some(headline) = report.headline {
-                    refusal.message = format!("{headline}; {}", refusal.message);
-                }
+            let mixed = mixed();
+            if let Some(report) = spread.report(
+                analysis,
+                &edges,
+                &seed_slots,
+                causes,
+                &keep,
+                &type_name,
+                &mixed,
+            ) {
+                let said = [report.headline, Some(refusal.message), report.question];
+                refusal.message = said.into_iter().flatten().collect::<Vec<_>>().join("; ");
                 if refusal.detail.is_null() {
                     refusal.detail = json!({});
                 }
@@ -1031,11 +1093,19 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // What to pass to get a better edit. The keys of a result are sorted,
         // so it comes before all else.
         let mut advice = Vec::new();
-        if let Some(report) = spread.report(analysis, &edges, &seed_slots, &BTreeSet::new(), &keep)
-        {
+        let mixed = mixed();
+        let causes = BTreeSet::new();
+        if let Some(report) = spread.report(
+            analysis,
+            &edges,
+            &seed_slots,
+            &causes,
+            &keep,
+            &type_name,
+            &mixed,
+        ) {
             // Once something is kept, how far it goes is the caller's choice.
-            let far = report.lasting && keep.is_empty();
-            advice.extend(report.headline.filter(|_| far));
+            advice.extend(report.question.filter(|_| keep.is_empty()));
             result["spread"] = report.detail;
         }
         let advises_keep = !advice.is_empty();
@@ -1069,25 +1139,20 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // While the type goes further than it should, what feeds it there is
         // no slot to retype too.
         if !advises_keep {
-            let mut flow = Flow::new();
-            build_flow(&plain, &files, &mut flow, false);
-            let plain_edges = spread::edges(&plain, &files, &flow, false);
+            let (_, plain_edges) = around();
             let leftover = spread::Leftover {
                 walker: &plain,
                 files: &files,
-                edges: &plain_edges,
+                edges: plain_edges,
                 family: &family_slots,
                 replaced: &replaced,
             };
-            let rows = leftover.rows(
-                &|slot| !kept.contains(&slot) && joinable(slot),
-                &|info, node| constants::known(&items, info, node, constants::STEPS).is_some(),
-            );
+            let rows = leftover.rows(&retypable, &|info, node| constant(info, node).is_some());
             if !rows.is_empty() {
                 result["alsoConsider"] = json!(rows);
             }
             if !keep.is_empty() {
-                result["kept"] = boundary(analysis, &plain_edges, &family_slots, &keep);
+                result["kept"] = boundary(analysis, plain_edges, &family_slots, &keep);
             }
         }
         for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {

@@ -601,21 +601,27 @@ The tools are:
   literal in any spelling, a named constant and a function that returns only a
   literal (`model.NONE()`) are the same. `constants` in the result counts each
   one's places; a value that no place holds is not declared, and the row says
-  so. `advice` is the first thing in a result and is ready to paste: the `keep`
-  that holds back the most when the type spread to other files and nothing is
-  kept yet, and `constants` for a value wrapped at three places or
+  so. `advice` is the first thing in a result: a question about one slot that
+  may hold something else (below), while nothing is kept yet, and `constants`,
+  ready to paste, for a value wrapped at three places or
   more, with the count and what holds that value now. `alsoConsider` lists up to
   eight fields, parameters and results that are still plain though everything
   they hold goes into a retyped slot, or is compared with a constant; adding
   them to `seeds` retypes them. It also lists a constant function that nothing
-  uses any more, and it is left out while `advice` says to keep something. The tool does not retype these itself, since that moves the
+  uses any more, and it is left out while `advice` asks about a slot to keep. The tool does not retype these itself, since that moves the
   wrapping to their callers.
 
   When the type reaches slots outside the seeds' modules, `spread`
   says so: `slots` counts them by file, `why` has the shortest chain of flows
   from each back to a seed (`Pool.text_len(id) (pool.rue:5) <- links.rue:6
   e.value <- main.rue:8 id <- add_value`, twelve, nearest first, then a
-  count), and `stops` names the slots that would hold back the most others. A
+  count), and `mixed` lists up to three slots that a value of another kind goes
+  into too: one that is worked out or cast first, then a literal other than
+  one that stands for none, then one out of a slot that is also used for other things. Each
+  says how the type got there, what else goes in and where that comes from,
+  and how many slots are left when it is kept plain. It is a question, not advice to follow: keep
+  the slot only if it does not hold what the new type is for. Nothing is asked
+  about a slot that only values of this kind go into, however far it is. A
   refusal starts with how far the type spread, before its own reason, and
   explains first the slots that caused it. `keep` lists slots that stay the
   plain type: `T.field`, `f` (its result), `f(x)` (a parameter or variable),
@@ -1220,7 +1226,13 @@ A handle names a declaration with the syntax the `name` argument of
 every handle it returns works in `show`, `edit` and those tools. `Type.name`
 names a field or variant, and a method when no field or variant has the name;
 when one does, the method is `Type::name`, which names methods and variants
-only. Handles are names: they stay valid across every edit that does not
+only. Every tool also takes a name as code writes it, through a module:
+`model.NONE`, `model.Type.method`, `model.f(param)`, in any argument that
+names a declaration and in the steps of a script. The module is one that the
+root imports under that name, an import inside such a module, or the file
+`model.rue`. Where it means more than one declaration, or a type of the same
+name has that member too, it is refused as `ambiguous` with the handles to
+choose from. Results print the handle. Handles are names: they stay valid across every edit that does not
 rename. Standard-library declarations are left out unless `includeStd: true`,
 and `edit` never changes them. Tests and destructors have no handle.
 
