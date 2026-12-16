@@ -8690,6 +8690,16 @@ fn main() -> i32 { match next(4) { R.Ok(v) => v, R.Err(e) => e } }
     for wrap in ["1", "$value + $value", "S { $value: 1 }", "\"$value\"", "$value; 2", "x.$value", "$valued"]:
         refused(tiny, {"name": "f", "type": "i32", "wrap": wrap}, "bad-arguments")
     refused(tiny, {"name": "f", "type": "i32 }"}, "bad-arguments")
+    # Only code has holes, and a function that returned nothing needs none.
+    nothing = "fn g() { println(\"g\"); }\nfn f(x: i32) {\n    if x == 1 { return; }\n    if x == 2 { return g(); }\n    println(\"f\")\n}\nfn main() -> i32 { f(1); f(2); f(3); 0 }\n"
+    for wrap, bare, given, last in [
+        ("7", "7", "{ g(); 7 }", "7"),
+        ("x * 2", "x * 2", "{ g(); x * 2 }", "x * 2"),
+        ("{ $value; 7 }", "{ (); 7 }", "{ g(); 7 }", "{ (); 7 }"),
+    ]:
+        change(nothing, {"name": "f", "type": "i32", "wrap": wrap}, [f"    if x == 1 {{ return {bare}; }}", f"    if x == 2 {{ return {given}; }}", "    println(\"f\");", f"    {last}"])
+    change(nothing, {"name": "f", "type": "str", "wrap": "\"$value \\\" $value\""}, ["    if x == 1 { return \"$value \\\" $value\"; }"])
+    change(tiny, {"name": "f", "type": "str", "wrap": "{ let _n = $value; \"$value\" }", "call": "if $call == \"$call\" { 0 } else { 1 }"}, ["fn f() -> str { { let _n = 1; \"$value\" } }"])
     result, _ = run_on_files(process, "change-return-type", tiny, {"name": "f", "type": "i32"}, commit=False)
     assert "nothing to change" in result["note"], result
     dead = tiny + "fn dead() -> i32 { f() }\n"
