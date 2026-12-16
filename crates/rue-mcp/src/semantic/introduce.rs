@@ -15,8 +15,10 @@ use super::*;
 
 mod constants;
 mod newtype;
+mod split;
 mod spread;
 pub(crate) use newtype::introduce_newtype_tool;
+pub(crate) use split::split_field_tool;
 
 /// One constant of the family: a function whose body is an integer literal.
 struct Constant {
@@ -1714,7 +1716,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                         Some(Slot::Ret(*file, *start))
                     })
                     .collect::<Vec<_>>();
-                let reached = spread::reach(&edges, &origins, true, None);
+                let reached = spread::reach(&edges, &origins, &|_| true, None);
                 (edges, reached)
             });
             let why = |slot: Slot| {

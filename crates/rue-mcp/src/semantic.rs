@@ -68,7 +68,7 @@ pub(crate) use fields::{
 pub(crate) use files::move_file_tool;
 pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
 pub(crate) use inline::inline_function_tool;
-pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
+pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool, split_field_tool};
 pub(crate) use moves::move_tool;
 pub(crate) use names::canonical;
 pub(crate) use paths::Values;
