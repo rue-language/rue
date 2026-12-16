@@ -653,7 +653,7 @@ fn check_in_overlay(
                     .push(physical.clone());
             }
         }
-        let check = program.reanalyse();
+        let check = program.reanalyse(edited.len());
         (None, base.clone(), check)
     } else if let Some(check) = program.with_edits(
         &edited
@@ -713,6 +713,9 @@ fn check_in_overlay(
         let overlay_dir = overlay.path().to_path_buf();
         (Some(overlay), overlay_dir, check)
     };
+    if let Ok(after) = &check {
+        crate::semantic::note_check_analysis(after);
+    }
     // A retained program answers for the edit only if it has read it.
     let check = check.and_then(|after| {
         let read = |(physical, _, text): &(PathBuf, String, String)| {
@@ -1861,7 +1864,9 @@ pub(crate) fn check_and_apply(
         let cached = json!({"probed": probed, "unreached": not_checked});
         program.last_check = Some((key, new_diagnostics.clone(), cached));
     }
-    let check_ms = started.elapsed().as_millis();
+    let check = started.elapsed();
+    let check_ms = check.as_millis();
+    crate::semantic::note_check(check);
 
     // When a root does not analyse, its errors can hide what the edit
     // breaks: the check is partial, and committing on it must be explicit.
@@ -1942,6 +1947,7 @@ pub(crate) fn check_and_apply(
         // In place, the check already wrote the edits to the script's private
         // copy.
         if !in_place {
+            let writing = Instant::now();
             let root = std::fs::canonicalize(program.root_path())
                 .unwrap_or_else(|_| program.root_path().to_path_buf());
             // The check's verdict rests on every file of the program, not
@@ -1963,6 +1969,7 @@ pub(crate) fn check_and_apply(
                 &crate::claim_current_request,
                 &crate::commit::signalled,
             )?;
+            crate::semantic::note_write(writing.elapsed());
         }
         committed = true;
     }

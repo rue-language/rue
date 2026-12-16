@@ -1199,7 +1199,7 @@ def argument_validation_tests(process, directory):
         "bigmodel.rue": "pub fn one() -> i32 { 1 }\n",
     }) / "main.rue"
     for request_id, name, arguments in [
-        ("line-type", "definition", {"root": str(root), "path": str(root), "line": "4"}),
+        ("line-type", "definition", {"root": str(root), "path": str(root), "line": "four"}),
         ("offset-range", "definition", {"root": str(root), "path": str(root), "offset": 2 ** 32}),
         ("negative-line", "references", {"root": str(root), "path": str(root), "line": -1}),
         ("rules-type", "find", {"root": str(root), "rules": "one()"}),
@@ -2883,7 +2883,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "bindings", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def listed_schema_tests(process):
@@ -6430,7 +6430,15 @@ def retained_program_tests():
         assert dry["newDiagnostics"] == [] and calls() == ["f"], dry
         done = ask("edit", ops=[{"op": "replace-body", "handle": "main", "body": "{ b.f() + unused() }"}], commit=True)
         assert done["committed"] is True and done["reusedCheck"] is True, done
+        # An edit says where its time went, and no other call does.
+        for edit, checked in [(dry, True), (done, False)]:
+            time, phases = edit["time"], edit["time"]["phases"]
+            assert sorted(phases) == ["analysis", "check", "plan", "read", "write"], time
+            assert 0 <= time["ms"] - sum(phases.values()) <= len(phases), time
+            assert phases["analysis"] == time["analysisMs"] and time["checkAnalysisMs"] <= phases["check"], time
+            assert (time["checkAnalysisMs"] > 0) == checked and (phases["write"] > 0) <= edit["committed"], time
         shown = ask("show", handles=["main"])
+        assert "phases" not in shown["time"], shown
         assert reused(shown) and shown["declarations"][0]["calls"] == ["f", "unused"], shown
         # What is wrong is said of the program's own files.
         bad = ask("edit", ops=[{"op": "insert", "module": "sub/b.rue", "source": "pub fn h() -> i32 { nothing }"}, {"op": "replace-body", "handle": "main", "body": "{ b.h() }"}])
@@ -7453,6 +7461,144 @@ def splice_tests():
                  dict(op, path=main_path, start=at + 1, end=at + 2, old="n", new="m")]
         result, _ = handle_call(process, "edit", {"root": root, "ops": twice})
         assert result.get("refused") == "overlap", result
+    close(process)
+
+
+def wide_edit_tests():
+    """An edit of many files is checked by a compiler that starts over, and what
+    comes after it, in the server and in a script, sees the program as it is."""
+    process = server()
+    names = ["m{}".format(index) for index in range(30)]
+    files = {"main.rue": 'const a = @import("a.rue");\n' + "".join('const {0} = @import("{0}.rue");\n'.format(name) for name in names)
+             + "fn main() -> i32 { a.f()" + "".join(" + {}.g()".format(name) for name in names) + " }\n",
+             "a.rue": "pub fn f() -> i32 { 1 }\n",
+             **{name + ".rue": 'const a = @import("a.rue");\npub fn g() -> i32 {{ a.f() + {} }}\n'.format(index) for index, name in enumerate(names)}}
+    with tempfile.TemporaryDirectory() as directory:
+        base = write_program(directory, "app", files)
+        root = str(base / "main.rue")
+
+        def call(tool, **arguments):
+            return handle_call(process, tool, {"root": root, **arguments})[0]
+
+        def now():
+            return {name: (base / name).read_text() for name in files}
+
+        def uses(name):
+            found = call("references", name=name)
+            return found.get("refused") or found["count"]
+
+        before = uses("a.rue::f")
+        wide = {"name": "a.rue::f", "newName": "h"}
+        assert call("rename", **wide)["newDiagnostics"] == [] and now() == files
+        # The program is still itself, and one edit of it is checked as one.
+        assert uses("a.rue::f") == before and uses("a.rue::h") == "not-found"
+        one = call("edit", ops=[{"op": "patch", "handle": "a.rue::f", "old": "1", "new": "true"}])
+        assert one["newDiagnostics"] and now() == files, one
+        # One that does not parse, or does not fit, is refused, and then forgotten.
+        ops = [{"op": "patch", "handle": name + ".rue::g", "old": "a.f()", "new": "a.f("} for name in names]
+        refused = call("edit", ops=ops, commit=True)
+        assert "refused" in refused and directory not in json.dumps(refused).replace(str(base), ""), refused
+        ops = [dict(op, new="a.none()") for op in ops]
+        refused = call("edit", ops=ops, commit=True)
+        assert "refused" in refused and "/rue-mcp-program-" not in json.dumps(refused), refused
+        assert now() == files and uses("a.rue::f") == before
+        done = call("rename", commit=True, **wide)
+        assert done["committed"] is True and done["newDiagnostics"] == [], done
+        after = now()
+        assert "a.h() + 29" in after["m29.rue"] and "a.h()" in after["main.rue"], after
+        # What was checked is what the next call works on.
+        found = call("references", name="a.rue::h")
+        assert found["count"] == before and found["time"]["reusedAnalysis"] is True, found
+
+        # Two wide steps of a script, each seen by the next.
+        steps = [{"tool": "rename", "name": "a.rue::h", "newName": "k"}, {"tool": "references", "name": "a.rue::k"},
+                 {"tool": "rename", "name": "a.rue::k", "newName": "f"}, {"tool": "references", "name": "a.rue::f"}]
+        result = call("script", steps=steps, commit=True)
+        assert result["committed"] is True, result
+        assert [result["steps"][at]["result"]["count"] for at in (1, 3)] == [before, before], result
+        assert now() == files
+    close(process)
+
+
+def json_text_tests():
+    """A list or an object sent as its JSON text is taken as what it says,
+    wherever a schema asks for one; text that a schema asks for stays text."""
+    process = server()
+    files = {"main.rue": 'const a = @import("a.rue");\nfn main() -> i32 { let b = 1; a.f() + a.g() + b }\n',
+             "a.rue": "pub fn f() -> i32 { 1 }\npub fn g() -> i32 { 2 }\n"}
+
+    def move(**extra):
+        return run_on_tree(process, "move", files, {"name": "f", "to": "b.rue", **extra})
+
+    plain = move(bindings={"b.rue": "bee"})[1]
+    assert "bee.f() + a.g() + b" in plain["main.rue"], plain
+    assert move(bindings='{"b.rue": "bee"}')[1] == plain
+    assert move(bindings=' {"b.rue": "bee"}\n')[1] == plain
+    # Where one name or a list may stand, and a list alone.
+    both = move(name=["f", "g"], bindings={"b.rue": "bee"})[1]
+    assert "bee.f() + bee.g() + b" in both["main.rue"], both
+    assert move(name='["f", "g"]', bindings={"b.rue": "bee"})[1] == both
+    assert move(bindings={"b.rue": "bee"}, **{"with": '["g"]'})[1] == both
+
+    # In a list, in what a list holds, and in a script's steps. A default is
+    # Rue, whatever it looks like.
+    grown = {"name": "a.rue::f", "params": [{"name": "xs", "type": "[i32; 2]", "default": "[1, 2]"}]}
+    called = run_on_files(process, "change-signature", files, {"changes": [grown]})[1]
+    assert "a.f([1, 2])" in called["main.rue"], called
+    inner = dict(grown, params=json.dumps(grown["params"]))
+    deeper = dict(grown, params=[json.dumps(grown["params"][0])])
+    for changes in [json.dumps([grown]), [json.dumps(grown)], [inner], [deeper], json.dumps([inner])]:
+        assert run_on_files(process, "change-signature", files, {"changes": changes})[1] == called, changes
+    with tempfile.TemporaryDirectory() as directory:
+        step = {"tool": "move", "name": "f", "to": str(pathlib.Path(directory) / "app" / "b.rue"), "bindings": '{"b.rue": "bee"}'}
+        for steps in [[step], json.dumps([step]), [json.dumps(step)]]:
+            write_program(directory, "app", files)
+            (pathlib.Path(directory) / "app" / "b.rue").unlink(missing_ok=True)
+            result, _ = handle_call(process, "script", {"root": str(pathlib.Path(directory) / "app" / "main.rue"), "steps": steps, "commit": True})
+            assert result["committed"] is True, (steps, result)
+            assert (pathlib.Path(directory) / "app" / "main.rue").read_text() == plain["main.rue"], steps
+
+    # A boolean and an integer, in a call, in a list and in a script's step.
+    # `commit: "false"` is a dry run, and an option that takes text is text.
+    shown = run_on_tree(process, "rename", files, {"name": "a.rue::f", "newName": "h", "diff": True}, commit=False)[0]
+    assert "diff" in shown, shown
+    for diff, commit in [("true", False), (True, "false"), ("true", "false")]:
+        result, after = run_on_tree(process, "rename", files, {"name": "a.rue::f", "newName": "h", "diff": diff, "commit": commit}, commit=False)
+        assert result["diff"] == shown["diff"] and after == files, (diff, commit, result)
+    assert "diff" not in run_on_tree(process, "rename", files, {"name": "a.rue::f", "newName": "h", "diff": "false"}, commit=False)[0]
+    assert "h()" in run_on_files(process, "rename", files, {"name": "a.rue::f", "newName": "h"}, commit="true")[1]["a.rue"]
+    truth = {"name": "a.rue::f", "params": [{"name": "on", "type": "bool", "default": "true"}, {"name": "n", "type": "i32", "default": "3"}]}
+    assert "a.f(true, 3)" in run_on_files(process, "change-signature", files, {"changes": [truth]})[1]["main.rue"]
+    lines = {"main.rue": "fn main() -> i32 {\n    let a = 1;\n    let b = a + 1;\n    b\n}\n"}
+    extracted = run_on_files(process, "extract-function", lines, {"in": "main", "name": "h", "lines": [2, 3]})
+    assert extracted[0]["committed"] is True, extracted
+    for given in [["2", "3"], '["2", 3]', "[2, 3]"]:
+        assert run_on_files(process, "extract-function", lines, {"in": "main", "name": "h", "lines": given})[1] == extracted[1], given
+    with tempfile.TemporaryDirectory() as directory:
+        root = write_program(directory, "app", files) / "main.rue"
+        step = {"tool": "rename", "name": "a.rue::f", "newName": "h"}
+        result, _ = handle_call(process, "script", {"root": str(root), "steps": [dict(step, diff="true")], "commit": "false"})
+        assert result["committed"] is False and "diff" in result["steps"][0]["result"], result
+        assert root.read_text() == files["main.rue"]
+
+    # Text of another kind, or of none, is refused with what is wanted.
+    for tool, arguments, message in [
+        ("move", {"name": "f", "to": "b.rue", "bindings": "b.rue=bee"}, 'arguments.bindings must be an object: {"routing.rue":"r"}; see help move'),
+        ("move", {"name": "f", "to": "b.rue", "bindings": '["bee"]'}, 'arguments.bindings must be an object: {"routing.rue":"r"}; see help move'),
+        ("move", {"name": "f", "to": "b.rue", "bindings": '{"b.rue": "bee"'}, "arguments.bindings must be an object"),
+        ("move", {"name": "f", "to": "b.rue", "with": "g"}, 'arguments.with must be an array: ["a", ...]; see help move'),
+        ("extract-function", {"in": "main", "name": "h", "lines": '{"first": 2}'}, "arguments.lines must be an array: [1, ...]; see help extract-function"),
+        ("find", {"rules": '{"pattern": "f()"}'}, "arguments.rules must be an array: [{pattern, template?}]; see help find"),
+        ("rename", {"name": "f", "newName": "h", "diff": "yes"}, "arguments.diff must be a boolean: true or false; see help rename"),
+        ("rename", {"name": "f", "newName": "h", "diff": "1"}, "arguments.diff must be a boolean: true or false"),
+        ("rename", {"name": "f", "newName": "h", "diff": 1}, "arguments.diff must be a boolean: true or false"),
+        ("extract-function", {"in": "main", "name": "h", "lines": ["two", "3"]}, "arguments.lines[0] must be an integer, such as 1"),
+        ("extract-function", {"in": "main", "name": "h", "lines": ["2.0", "3"]}, "arguments.lines[0] must be an integer, such as 1"),
+        ("change-signature", {"changes": ["f"]}, "arguments.changes[0] must be an object: {name, params, remove?}; see help change-signature"),
+    ]:
+        response = raw_call(process, tool, {"root": "main.rue", **arguments})
+        assert_rpc_error(response, -32602)
+        assert message in response["error"]["message"], (arguments, response)
     close(process)
 
 
@@ -9354,8 +9500,7 @@ fn add(mut_d: D, by: i32) -> i32 { let mut d = d; d.n += by; d.n }
 
     fn give(self) -> Self { Self { n: self.n + 1 } }
 }
-""", """struct E { n: i32,
-}
+""", """struct E { n: i32 }
 
 fn give(e: E) -> E { E { n: e.n + 1 } }
 """).replace("E { n: 1 }.give()", "give(E { n: 1 })"))
@@ -9553,6 +9698,12 @@ fn main() -> i32 { @dbg(at(1, 1)); at(0, 7) }
     result, _ = run_on_files(process, "extract-struct", body.replace("VALUE", "-z"), grouped)
     assert result["behaviourMayChange"] is True and any("`y: -z` is now evaluated before" in line for line in result["behaviour"]), result
     silent("extract-struct", body.replace("VALUE", "z"), grouped)
+    # Negating a float never does.
+    floats = body.replace("y: i32 }", "y: f64 }").replace("b.x + b.m + b.y +", "b.x + b.m +")
+    for declared in ["let w = 1.5;", "let w: f64 = 1.5;"]:
+        source = floats.replace("let a = [1, 2];", "let a = [1, 2]; " + declared).replace("VALUE", "-w")
+        result, _ = run_on_files(process, "extract-struct", source, grouped)
+        assert result["behaviourMayChange"] is (declared == "let w = 1.5;"), result
     # The same for a `let` that is made or goes.
     two = "fn f(a: i32, b: i32) -> i32 { (2147483647 + a) / (10 / b) }\nfn main() -> i32 { @dbg(f(0, 1)); f(1, 0) }\n"
     noted("extract-variable", two, {"in": "f", "snippet": "10 / b", "name": "d"}, "is now evaluated before the rest of its statement, so if both")
@@ -9577,6 +9728,22 @@ def moved_comment_tests():
         return after
 
     grouped = {"type": "Body", "fields": ["x", "y"], "into": "Point", "name": "at"}
+    # A comment goes with the last of the fields on its line.
+    changed("extract-struct", """struct Body { id: i32, x: i32, // about x
+    m: i32, y: i32, // about y
+}
+fn main() -> i32 { let b = Body { id: 1, x: 2, m: 3, y: 4 }; b.id + b.x + b.m + b.y }
+""", grouped, """@copy
+struct Point {
+    x: i32, // about x
+    y: i32, // about y
+}
+
+struct Body { id: i32, at: Point,
+    m: i32,
+}
+fn main() -> i32 { let b = Body { id: 1, at: Point { x: 2, y: 4 }, m: 3 }; b.id + b.at.x + b.m + b.at.y }
+""")
     changed("extract-struct", """struct Body {
     x: i32, // across
     m: i32, // mass
@@ -9673,6 +9840,14 @@ fn main() -> i32 {
 }
 """)
     changed("convert-to-method", there, {"name": "sum"}, back)
+    # A struct of one line is one again, and what stands in front of the brace
+    # does not get a blank line above it.
+    line = "struct T { v: i32 }\n\nfn sum(borrow t: T) -> i32 { t.v }\n\nfn main() -> i32 { let t = T { v: 1 }; sum(borrow t) }\n"
+    method = "struct T { v: i32,\n\n    fn sum(borrow self) -> i32 { self.v }\n}\n\nfn main() -> i32 { let t = T { v: 1 }; t.sum() }\n"
+    changed("convert-to-method", line, {"name": "sum"}, method)
+    changed("convert-to-function", method, {"name": "T.sum"}, line)
+    _, after = run_on_files(process, "convert-to-function", method.replace("self.v }\n}", "self.v }\n    // before brace\n}"), {"name": "T.sum"})
+    assert after.startswith("struct T { v: i32,\n    // before brace\n}\n"), after
     # A comment with a blank line behind it is not the function's.
     apart = there.replace("// Adds.\n", "// Adds.\n\n")
     _, after = run_on_files(process, "convert-to-method", apart, {"name": "sum"})
@@ -9806,6 +9981,8 @@ def main():
         moved_comment_tests()
         converted_refusal_tests()
         module_alias_tests()
+        json_text_tests()
+        wide_edit_tests()
         return
     assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()

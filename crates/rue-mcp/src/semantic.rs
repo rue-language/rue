@@ -66,8 +66,8 @@ pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
 pub(crate) use paths::Values;
 pub(crate) use program::{
-    Program, analyse_once, bad_arguments, end, in_background, outlive_background_panic,
-    program_sources, warm, with_program, with_sources,
+    Program, analyse_once, bad_arguments, end, in_background, note_check, note_check_analysis,
+    note_write, outlive_background_panic, program_sources, warm, with_program, with_sources,
 };
 pub(crate) use results::change_return_type_tool;
 pub(crate) use selector::{SiteSelector, enclosing_items};

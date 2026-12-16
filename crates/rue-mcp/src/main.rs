@@ -1017,6 +1017,7 @@ fn without_detail(schema: &Value, naming: bool) -> Value {
         "pattern",
         "uniqueItems",
         "additionalProperties",
+        "examples",
     ];
     // One or a list: the list form stands for both.
     if let Some(list) = schema["anyOf"]
@@ -1096,7 +1097,6 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "allowTypeChange",
     "includeStd",
     "unverified",
-    "bindings",
     "with",
     "verbose",
     "limit",
@@ -1332,7 +1332,7 @@ fn detailed_tools() -> Value {
                 "to": {"type": "string", "description": "The module's file, relative to the working directory like every path. A file that does not exist is created, in a directory that does."},
                 "with": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "More declarations to take along, such as the private helpers a result suggests."},
                 "makePub": {"type": "boolean", "description": "Make pub what the moved code uses and could not reach from the new directory."},
-                "bindings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Names for added imports, by module: {\"routing.rue\": \"r\"}. Default the file's name."},
+                "bindings": {"type": "object", "additionalProperties": {"type": "string"}, "examples": [{"routing.rue": "r"}], "description": "Names for added imports, by module: {\"routing.rue\": \"r\"}. Default the file's name."},
                 "after": {"type": "string", "description": "The declaration of the target to put them after. Default last, before any tests."},
                 "before": {"type": "string", "description": "Or the declaration to put them before."},
                 "commit": {"type": "boolean"},
@@ -1354,7 +1354,7 @@ fn detailed_tools() -> Value {
                 "lines": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Or [first, last]: the file's line numbers of whole statements."},
                 "name": {"type": "string", "description": "The new function's name."},
                 "pub": {"type": "boolean", "description": "Make it pub."},
-                "types": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Types the tool cannot write, by local, and result for the result: {\"x\": \"T\"}."},
+                "types": {"type": "object", "additionalProperties": {"type": "string"}, "examples": [{"x": "T"}], "description": "Types the tool cannot write, by local, and result for the result: {\"x\": \"T\"}."},
                 "commit": {"type": "boolean"},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
@@ -1866,6 +1866,7 @@ fn dispatch_tool(
     control: &Arc<RequestControl>,
     shutting_down: &AtomicBool,
 ) -> Value {
+    let arguments = decoded(name, arguments);
     match name {
         "primer" => match validate_arguments(name, &arguments) {
             Ok(()) => text_result(PRIMER),
@@ -2907,6 +2908,130 @@ fn validate_arguments(tool: &str, arguments: &Map<String, Value>) -> Result<(), 
     validate_value(&Value::Object(arguments.clone()), &schema, "arguments")
 }
 
+/// `arguments` of `tool` with the values that were sent as their JSON text.
+/// A client that does not know an argument's type sends one so:
+/// `bindings: "{\"a.rue\": \"a\"}"`, `diff: "true"`.
+pub(crate) fn decoded(tool: &str, arguments: Map<String, Value>) -> Map<String, Value> {
+    // Most calls hold nothing to look at.
+    let plain = |value: &Value| match value {
+        Value::String(text) => json_text(text).is_none() && scalar_text(text).is_none(),
+        Value::Array(_) | Value::Object(_) => false,
+        _ => true,
+    };
+    if arguments.values().all(plain) {
+        return arguments;
+    }
+    let tools = detailed_tools();
+    let mut tools = tools["tools"].as_array().into_iter().flatten();
+    let Some(entry) = tools.find(|candidate| candidate["name"] == tool) else {
+        return arguments;
+    };
+    let mut arguments = Value::Object(arguments);
+    decode(&mut arguments, &entry["inputSchema"]);
+    match arguments {
+        Value::Object(arguments) => arguments,
+        _ => unreachable!("an object stays one"),
+    }
+}
+
+/// The list or object that `text` is the JSON of.
+fn json_text(text: &str) -> Option<Value> {
+    text.trim_start()
+        .starts_with(['[', '{'])
+        .then(|| serde_json::from_str(text).ok())
+        .flatten()
+}
+
+/// The boolean or the decimal integer that `text` is.
+fn scalar_text(text: &str) -> Option<Value> {
+    match text {
+        "true" => return Some(json!(true)),
+        "false" => return Some(json!(false)),
+        _ => {}
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let signed = text.parse::<i64>().ok().map(Value::from);
+    signed.or_else(|| text.parse::<u64>().ok().map(Value::from))
+}
+
+/// Put the list, object, boolean or integer where `value` holds its text and
+/// `schema` takes it. A text that is none of these, or of another kind,
+/// stays, and the validation refuses it. Where the schema takes text too,
+/// only a list or an object is read from it: `"true"` and `"3"` are text.
+fn decode(value: &mut Value, schema: &Value) {
+    let forms = match schema.get("anyOf").and_then(Value::as_array) {
+        Some(forms) => forms.as_slice(),
+        None => std::slice::from_ref(schema),
+    };
+    let form = |kind: &str| forms.iter().find(|form| form["type"] == kind);
+    if let Value::String(text) = value {
+        match json_text(text) {
+            Some(list @ Value::Array(_)) if form("array").is_some() => *value = list,
+            Some(object @ Value::Object(_)) if form("object").is_some() => *value = object,
+            _ => {
+                match scalar_text(text).filter(|_| form("string").is_none()) {
+                    Some(flag @ Value::Bool(_)) if form("boolean").is_some() => *value = flag,
+                    Some(number @ Value::Number(_)) if form("integer").is_some() => *value = number,
+                    _ => {}
+                }
+                return;
+            }
+        }
+    }
+    match value {
+        Value::Array(items) => {
+            if let Some(schema) = form("array").and_then(|form| form.get("items")) {
+                items.iter_mut().for_each(|item| decode(item, schema));
+            }
+        }
+        Value::Object(fields) => {
+            let properties = form("object").and_then(|form| form.get("properties"));
+            for (key, field) in fields {
+                if let Some(schema) = properties.and_then(|properties| properties.get(key)) {
+                    decode(field, schema);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How the list or object that `schema` takes at `at` is written.
+fn shape(schema: &Value, at: &str) -> String {
+    let key = at.rsplit('.').next().unwrap_or(at);
+    if let Some((_, shape)) = SHAPES.iter().find(|(shaped, _)| *shaped == key) {
+        return (*shape).to_owned();
+    }
+    if let Some(example) = schema["examples"].get(0) {
+        return example.to_string();
+    }
+    match schema["type"].as_str() {
+        Some("array") => format!("[{}, ...]", shape(&schema["items"], "")),
+        Some("object") => match schema["properties"].as_object() {
+            Some(properties) => {
+                let required = schema["required"].as_array();
+                let needed = |key: &String| {
+                    required.is_some_and(|required| required.iter().any(|one| one == key))
+                };
+                let mut keys = properties
+                    .keys()
+                    .map(|key| format!("{key}{}", if needed(key) { "" } else { "?" }))
+                    .collect::<Vec<_>>();
+                if schema["additionalProperties"] != json!(false) {
+                    keys.push("...".to_owned());
+                }
+                format!("{{{}}}", keys.join(", "))
+            }
+            None => "{...}".to_owned(),
+        },
+        Some("integer") => "1".to_owned(),
+        _ => "\"a\"".to_owned(),
+    }
+}
+
 fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String> {
     if let Some(alternatives) = schema.get("anyOf").and_then(Value::as_array) {
         // The first alternative of the value's JSON type explains a miss.
@@ -2942,13 +3067,14 @@ fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String>
     match kind {
         "string" if value.is_string() => Ok(()),
         "boolean" if value.is_boolean() => Ok(()),
+        "boolean" => Err(format!("{at} must be a boolean: true or false")),
         "integer" => {
             let Some(number) = value
                 .as_i64()
                 .map(i128::from)
                 .or(value.as_u64().map(i128::from))
             else {
-                return Err(format!("{at} must be an integer"));
+                return Err(format!("{at} must be an integer, such as 1"));
             };
             let bound = |key| schema.get(key).and_then(Value::as_u64).map(i128::from);
             if bound("minimum").is_some_and(|minimum| number < minimum)
@@ -2966,7 +3092,7 @@ fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String>
         "array" => {
             let items = value
                 .as_array()
-                .ok_or_else(|| format!("{at} must be an array"))?;
+                .ok_or_else(|| format!("{at} must be an array: {}", shape(schema, at)))?;
             if let Some(item) = schema.get("items") {
                 for (index, element) in items.iter().enumerate() {
                     validate_value(element, item, &format!("{at}[{index}]"))?;
@@ -2977,7 +3103,7 @@ fn validate_value(value: &Value, schema: &Value, at: &str) -> Result<(), String>
         "object" => {
             let object = value
                 .as_object()
-                .ok_or_else(|| format!("{at} must be an object"))?;
+                .ok_or_else(|| format!("{at} must be an object: {}", shape(schema, at)))?;
             let properties = schema.get("properties").and_then(Value::as_object);
             for required in schema
                 .get("required")

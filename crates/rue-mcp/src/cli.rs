@@ -259,9 +259,13 @@ fn arguments(tool: &str, flags: &[String]) -> Result<Map<String, Value>, String>
             }
         };
         if property.get("type").and_then(Value::as_str) == Some("array") {
-            let item = typed(&property["items"], &text);
+            // One item, or the whole list as JSON.
+            let given = match crate::json_text(&text) {
+                Some(Value::Array(list)) => list,
+                _ => vec![typed(&property["items"], &text)],
+            };
             match out.entry(key).or_insert_with(|| json!([])) {
-                Value::Array(items) => items.push(item),
+                Value::Array(items) => items.extend(given),
                 _ => return Err(format!("--{name} is given both as a list and as a value")),
             }
         } else if out.insert(key, typed(&property, &text)).is_some() {
@@ -452,10 +456,12 @@ pub(crate) fn step(
             .entry("root".to_owned())
             .or_insert_with(|| json!(root));
     }
+    // What checks a step before it runs sees the arguments the tool gets.
+    let arguments = crate::decoded(&tool, object);
     Ok(Step {
         line,
         tool,
-        arguments: object,
+        arguments,
     })
 }
 
@@ -1418,6 +1424,12 @@ mod tests {
         assert_eq!(
             arguments("rewrite", &flags).unwrap()["exclude"],
             json!(["a.rue", "b.rue"])
+        );
+        // A list may also be given whole.
+        let flags = ["--exclude", r#"["a.rue", "b.rue"]"#, "--exclude=c.rue"].map(str::to_owned);
+        assert_eq!(
+            arguments("rewrite", &flags).unwrap()["exclude"],
+            json!(["a.rue", "b.rue", "c.rue"])
         );
         // Malformed input is a usage error, never a panic.
         for bad in [

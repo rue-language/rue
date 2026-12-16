@@ -40,6 +40,15 @@ fn alone(text: &str, element: &Element) -> bool {
     first_on_line(text, element.start) && last_on_line(text, after)
 }
 
+/// The comment behind an element that shares its line with those before it,
+/// with the space in front: it is about this one, the last of them.
+fn behind(text: &str, element: &Element) -> Option<(u32, u32)> {
+    let after = comma_after(text, element.end).unwrap_or(element.end);
+    let end = line_end(text, after);
+    let shared = !first_on_line(text, element.start) && last_on_line(text, after);
+    (shared && !text[after as usize..end as usize].trim().is_empty()).then_some((after, end))
+}
+
 /// The comments above the element and behind it, where it has its lines to
 /// itself.
 fn comments(text: &str, element: &Element) -> Vec<String> {
@@ -180,7 +189,8 @@ impl<'a> Grouping<'a, '_> {
         };
         let elements = self.group.iter().map(|index| list.elements[*index]);
         let elements = elements.collect::<Vec<_>>();
-        let lines = on_lines && elements.iter().any(|element| alone(text, element));
+        let own = |element: &Element| alone(text, element) || behind(text, element).is_some();
+        let lines = on_lines && elements.iter().any(own);
         for (index, element) in elements.iter().enumerate() {
             if !lines {
                 moved.text.push_str(if index == 0 { " " } else { ", " });
@@ -194,6 +204,8 @@ impl<'a> Grouping<'a, '_> {
                 let after = comma_after(text, element.end).unwrap_or(element.end);
                 let range = (element.extent, line_end(text, after));
                 moved.add(text, range, &indent, &changes);
+            } else if let Some((_, end)) = behind(text, element) {
+                moved.add(text, (element.start, end), &indent, &changes);
             } else {
                 moved.add(text, (element.start, element.end), &indent, &changes);
                 moved.text.push(',');
@@ -213,12 +225,22 @@ impl<'a> Grouping<'a, '_> {
         }
         self.out.moved(info, at, 0, &moved.pieces);
         self.out.insert(info.file, at, moved.text);
-        let edits = replaced(
+        let mut edits = replaced(
             &list,
             &self.group,
             &format!("{}: {}", self.field, self.into),
         );
         self.out.gone(info, edits[0].start);
+        for (start, end) in elements.iter().filter_map(|element| behind(text, element)) {
+            let gone = |edit: &TextEdit| edit.start < end && start < edit.end;
+            if lines && !edits.iter().any(gone) {
+                edits.push(TextEdit {
+                    start,
+                    end,
+                    text: String::new(),
+                });
+            }
+        }
         self.out.edits.entry(info.file).or_default().extend(edits);
         Ok(shown)
     }

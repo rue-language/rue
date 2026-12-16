@@ -264,6 +264,7 @@ pub(crate) fn with_sources<T>(
         started,
         cold,
         reused: true,
+        ready: Instant::now(),
     };
     work(&sources, timing)
 }
@@ -378,10 +379,29 @@ impl Mirror {
         })
     }
 
-    /// Make the mirror hold `wanted` and nothing else.
+    /// Make the mirror hold `wanted` and nothing else, and the compiler, when
+    /// it has read it before, see that.
     fn hold(&mut self, wanted: &Wanted<'_>) -> Result<(), Refusal> {
+        let changed = self.write(wanted)?;
+        if better_fresh(changed, wanted.len()) {
+            self.host = None;
+        }
+        match &mut self.host {
+            Some(host) => host.reobserve().map_err(load_refusal),
+            None => {
+                let root = self.tree.join(&self.layout.root);
+                self.host = Some(open_host(&root.to_string_lossy())?);
+                Ok(())
+            }
+        }
+    }
+
+    /// Write what `wanted` has otherwise, and count the files.
+    fn write(&mut self, wanted: &Wanted<'_>) -> Result<usize, Refusal> {
+        let mut changed = 0;
         for gone in self.held.iter().filter(|path| !wanted.contains_key(*path)) {
             std::fs::remove_file(self.tree.join(gone)).map_err(io)?;
+            changed += 1;
         }
         self.held.retain(|path| wanted.contains_key(path));
         for (path, (_, _, text)) in wanted {
@@ -396,18 +416,14 @@ impl Mirror {
                 std::fs::write(&target, text)
             })?;
             self.held.insert(path.clone());
+            changed += 1;
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// Analyse `wanted`, with every path in the outcome the real one.
     fn analyse(&mut self, wanted: &Wanted<'_>) -> Result<Analysis, Refusal> {
-        self.hold(wanted)?;
-        let root = self.tree.join(&self.layout.root);
-        let outcome = match &mut self.host {
-            Some(host) => host.reobserve().map_err(load_refusal),
-            None => open_host(&root.to_string_lossy()).map(|host| self.host = Some(host)),
-        };
+        let outcome = self.hold(wanted);
         let tree = self.tree.clone();
         let place = |physical: &Path| {
             let (real, shown, _) = wanted.get(&plain(physical.strip_prefix(&tree).ok()?))?;
@@ -479,6 +495,16 @@ fn wanted<'a>(
         }
     }
     wanted
+}
+
+/// Whether a compiler that has analysed a program of `files` files does better
+/// to start over than to take in that `changed` of them are others now. What
+/// it keeps costs more to bring up to date, a file, than to make again: on
+/// 803 files it took 1.5 s for 20 of them, 2.2 s for 60, 4.2 s for 150 and 12 s
+/// for 678, and 2.8 s afresh.
+fn better_fresh(changed: usize, files: usize) -> bool {
+    const FEW: usize = 16;
+    changed > FEW && changed * 10 > files
 }
 
 /// Whether `analysis` is of these files as they are.
@@ -599,7 +625,9 @@ pub(crate) fn with_program<T>(
         started,
         cold: !fits,
         reused,
+        ready: Instant::now(),
     };
+    SPENT.set(None);
     work(program, &analysis, timing)
 }
 
@@ -680,10 +708,12 @@ impl Program {
             }
         }
         let host = match &mut self.engine {
-            Engine::InPlace(host) => host.as_mut(),
+            Engine::InPlace(host) => {
+                host.reobserve().map_err(load_refusal)?;
+                host.as_mut()
+            }
             Engine::Mirror(mirror) => mirror.host.as_mut().expect("opened"),
         };
-        host.reobserve().map_err(load_refusal)?;
         let ids = |host: &FilesystemCompilerHost| {
             let modules = host.syntax().map(|syntax| {
                 let modules = syntax.modules();
@@ -755,10 +785,18 @@ impl Program {
         Ok(at_hand)
     }
 
-    /// Read again the files of a script's private copy, which an edit has
-    /// changed, and analyse them as they are now.
-    pub(crate) fn reanalyse(&mut self) -> Result<Arc<Analysis>, Refusal> {
-        self.follow_in_place(true, None)?;
+    /// Read again the files of a script's private copy, `changed` of which an
+    /// edit has changed, and analyse them as they are now.
+    pub(crate) fn reanalyse(&mut self, changed: usize) -> Result<Arc<Analysis>, Refusal> {
+        let files = self.analysis.as_ref().map_or(0, |analysis| {
+            let own = analysis.files.iter().filter(|info| !info.is_std);
+            own.count()
+        });
+        let fresh = better_fresh(changed, files);
+        if fresh {
+            self.engine = Engine::InPlace(Box::new(open_host(&self.root.to_string_lossy())?));
+        }
+        self.follow_in_place(!fresh, None)?;
         Ok(self.analysis.clone().expect("analysed"))
     }
 }
@@ -886,25 +924,80 @@ pub(crate) fn program_sources(root: &str) -> Result<Vec<PathBuf>, Refusal> {
     Ok(sources)
 }
 
+/// What checking and writing an edit took.
+#[derive(Clone, Copy, Default)]
+struct Spent {
+    check: Duration,
+    /// The part of `check` that was the analysis of the edited program.
+    analysis_ms: u128,
+    write: Duration,
+}
+
+thread_local! {
+    /// Of the edit this thread's call has checked, if it has.
+    static SPENT: Cell<Option<Spent>> = const { Cell::new(None) };
+}
+
+fn spend(change: impl FnOnce(&mut Spent)) {
+    let mut spent = SPENT.get().unwrap_or_default();
+    change(&mut spent);
+    SPENT.set(Some(spent));
+}
+
+/// The check of an edit took this long.
+pub(crate) fn note_check(took: Duration) {
+    spend(|spent| spent.check += took);
+}
+
+/// `analysis` was made to check an edit.
+pub(crate) fn note_check_analysis(analysis: &Analysis) {
+    spend(|spent| spent.analysis_ms += analysis.analysed_ms);
+}
+
+/// Writing an edit's files took this long.
+pub(crate) fn note_write(took: Duration) {
+    spend(|spent| spent.write += took);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
     started: Instant,
     cold: bool,
     reused: bool,
+    /// When the program was read and analysed, and the tool's own work began.
+    ready: Instant,
 }
 
 impl Timing {
+    /// Of an edit, also where the time went: `phases` add up to `ms`, but
+    /// for rounding.
     pub(crate) fn value(&self, analysis: &Analysis) -> Value {
-        self.with(if self.reused { 0 } else { analysis.analysed_ms })
+        let analysis_ms = if self.reused { 0 } else { analysis.analysed_ms };
+        let now = Instant::now();
+        let mut time = self.with(now, analysis_ms);
+        if let Some(spent) = SPENT.get() {
+            let before = self.ready.duration_since(self.started).as_millis();
+            let own = now.duration_since(self.ready);
+            time["phases"] = json!({
+                // Waiting for a background analysis counts as reading.
+                "read": before.saturating_sub(analysis_ms),
+                "analysis": analysis_ms,
+                "plan": own.saturating_sub(spent.check + spent.write).as_millis(),
+                "check": spent.check.as_millis(),
+                "write": spent.write.as_millis(),
+            });
+            time["checkAnalysisMs"] = json!(spent.analysis_ms);
+        }
+        time
     }
 
     /// For a call that needs no analysis.
     pub(crate) fn unanalysed(&self) -> Value {
-        self.with(0)
+        self.with(Instant::now(), 0)
     }
 
-    fn with(&self, analysis_ms: u128) -> Value {
-        json!({"ms": self.started.elapsed().as_millis(), "analysisMs": analysis_ms, "cold": self.cold, "reusedAnalysis": self.reused})
+    fn with(&self, now: Instant, analysis_ms: u128) -> Value {
+        json!({"ms": now.duration_since(self.started).as_millis(), "analysisMs": analysis_ms, "cold": self.cold, "reusedAnalysis": self.reused})
     }
 }
 
@@ -929,6 +1022,12 @@ mod tests {
 
     /// The mirrors of one process are removed once, when it ends: after that,
     /// what the background still does leaves nothing.
+    #[test]
+    fn only_a_wide_edit_starts_the_compiler_afresh() {
+        assert!(better_fresh(678, 803) && better_fresh(81, 803) && better_fresh(17, 17));
+        assert!(!better_fresh(80, 803) && !better_fresh(16, 16) && !better_fresh(0, 0));
+    }
+
     #[test]
     fn nothing_is_written_once_the_server_ends() {
         let layout = || Layout {

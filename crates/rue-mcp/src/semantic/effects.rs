@@ -80,6 +80,24 @@ impl Effects {
     }
 }
 
+/// Whether `node` is a parameter or local that is written to be a float,
+/// whose arithmetic never traps.
+fn is_float(node: SyntaxNode<'_>) -> bool {
+    let name = node.first_token();
+    let local = (node.kind() == SyntaxKind::Path && node.tokens().count() == 1)
+        .then(|| super::paths::local_at(node, name.text()))
+        .flatten();
+    let written = local.and_then(|local| {
+        let holder = local.name.parent();
+        match holder.kind() {
+            SyntaxKind::LetPattern => super::bodies::written_type(holder.parent()?),
+            SyntaxKind::Param => super::bodies::written_type(holder),
+            _ => None,
+        }
+    });
+    written.is_some_and(|ty| matches!(super::fields::code(ty), "f32" | "f64"))
+}
+
 impl Swap {
     /// What to say of code that now runs in the other order, if it may stop
     /// the program.
@@ -386,7 +404,9 @@ impl<'a> Judge<'a> {
                     let literal = child_nodes(node)
                         .next()
                         .is_some_and(|inner| inner.kind() == SyntaxKind::Literal);
-                    does.traps |= node.first_token().text() == "-" && !literal;
+                    does.traps |= node.first_token().text() == "-"
+                        && !literal
+                        && !child_nodes(node).all(is_float);
                 }
                 SyntaxKind::Binary => {
                     does.traps |= direct_tokens(node).any(|token| {

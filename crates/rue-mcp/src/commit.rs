@@ -91,6 +91,8 @@ pub(crate) fn commit_files(
         let file = prepare(path, contents).map_err(|error| io(path, &error, "nothing was"))?;
         prepared.push((*path, file));
     }
+    flush_drives(prepared.iter().map(|(_, file)| file.as_file()))
+        .map_err(|error| io(root_dir, &error, "nothing was"))?;
     if interrupted() {
         return Err(abandoned());
     }
@@ -171,7 +173,7 @@ fn prepare(path: &Path, contents: &[u8]) -> std::io::Result<tempfile::NamedTempF
     }
     let mut temporary = builder.tempfile_in(directory)?;
     temporary.write_all(contents)?;
-    temporary.as_file().sync_all()?;
+    to_drive(temporary.as_file())?;
     if let Ok(metadata) = std::fs::metadata(path) {
         std::fs::set_permissions(temporary.path(), metadata.permissions())?;
         #[cfg(unix)]
@@ -187,6 +189,48 @@ fn prepare(path: &Path, contents: &[u8]) -> std::io::Result<tempfile::NamedTempF
         }
     }
     Ok(temporary)
+}
+
+/// Have the system hand `file` to its drive. Where that is not yet to say
+/// that the drive has stored it, [`flush_drives`] sees to the rest.
+fn to_drive(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: the descriptor is open for as long as `file` is.
+            if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Have the drives store what [`to_drive`] gave them, before any of it is
+/// renamed over a file. On macOS `sync_all` empties the drive's whole cache,
+/// which takes milliseconds: once for each drive does for all its files.
+fn flush_drives<'a>(files: impl Iterator<Item = &'a std::fs::File>) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut flushed = BTreeSet::new();
+        for file in files {
+            if flushed.insert(file.metadata()?.dev()) {
+                file.sync_all()?;
+            }
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = files;
+    Ok(())
 }
 
 /// Hold the commit lock of `directory`, the directory of a program's root:
