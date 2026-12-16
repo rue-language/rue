@@ -2218,7 +2218,8 @@ pub(crate) fn check_and_apply(
     let writable = new_diagnostics.is_empty()
         && (allow_unchecked || analysis.rejected.is_empty())
         && (allow_unreached || not_checked.is_empty());
-    if !commit && !in_place && writable && !(edited.is_empty() && removed.is_empty()) {
+    let changes = !edited.is_empty() || !removed.is_empty();
+    if !commit && !in_place && writable && changes {
         let held = |std: bool| {
             let files = analysis.files.iter();
             let files = files.filter(move |info| info.is_std == std);
