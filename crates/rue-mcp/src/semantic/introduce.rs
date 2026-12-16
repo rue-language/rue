@@ -15,6 +15,8 @@ use super::*;
 
 mod constants;
 mod containers;
+mod guards;
+mod kinds;
 mod newtype;
 mod split;
 mod spread;

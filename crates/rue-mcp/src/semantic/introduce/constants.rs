@@ -71,6 +71,48 @@ pub(super) fn known(
     })
 }
 
+/// [`known`], and the value of arithmetic with such values, when no step of it
+/// leaves the range of `ty`.
+pub(super) fn worked_out(
+    items: &Items<'_>,
+    info: &FileInfo,
+    node: SyntaxNode<'_>,
+    ty: &str,
+) -> Option<String> {
+    let mut sides = child_nodes(node);
+    match node.kind() {
+        SyntaxKind::Paren => return worked_out(items, info, sides.next()?, ty),
+        SyntaxKind::Binary => {}
+        _ => return known(items, info, node, STEPS).map(|known| known.value),
+    }
+    let mut side = || {
+        worked_out(items, info, sides.next()?, ty)?
+            .parse::<i128>()
+            .ok()
+    };
+    let (left, right) = (side()?, side()?);
+    let value = match operator(node).as_deref()? {
+        "+" => left.checked_add(right),
+        "-" => left.checked_sub(right),
+        "*" => left.checked_mul(right),
+        "/" => left.checked_div(right),
+        "%" => left.checked_rem(right),
+        _ => None,
+    }?;
+    let (least, most) = match ty {
+        "u8" => (0, u8::MAX as i128),
+        "u16" => (0, u16::MAX as i128),
+        "u32" => (0, u32::MAX as i128),
+        "u64" | "usize" => (0, u64::MAX as i128),
+        "i8" => (i8::MIN as i128, i8::MAX as i128),
+        "i16" => (i16::MIN as i128, i16::MAX as i128),
+        "i32" => (i32::MIN as i128, i32::MAX as i128),
+        "i64" | "isize" => (i64::MIN as i128, i64::MAX as i128),
+        _ => return None,
+    };
+    (least..=most).contains(&value).then(|| value.to_string())
+}
+
 fn analysis_file<'a>(
     items: &Items<'a>,
     declaration: &rue_compiler::unstable::ResolvedDeclaration,
@@ -91,7 +133,7 @@ fn only_value(function: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
 
 /// The value a literal's text, with a `-` or without, is: one spelling for
 /// every way to write a number.
-fn written_value(text: &str) -> Option<String> {
+pub(super) fn written_value(text: &str) -> Option<String> {
     let text = text.trim();
     if matches!(text, "true" | "false") {
         return Some(text.to_owned());

@@ -453,9 +453,16 @@ impl Containers {
                 let fine = match parent.kind() {
                     SyntaxKind::MethodCall if child_nodes(parent).next() == Some(child) => {
                         let method = self.called(walker, info.file, parent);
+                        // `let _ = names.pop();`
+                        let dropped = consumer(parent).is_some_and(|(parent, _)| {
+                            parent.kind() == SyntaxKind::ExprStatement
+                                || parent.kind() == SyntaxKind::Let
+                                    && child_nodes(parent)
+                                        .next()
+                                        .is_some_and(|pattern| code(pattern) == "_")
+                        });
                         method.is_some_and(|(_, method)| {
-                            method.result != Part::Other
-                                && method.result != Part::List
+                            (dropped || !matches!(method.result, Part::Other | Part::List))
                                 && !method.parameters.contains(&Part::Other)
                         })
                     }

@@ -19,319 +19,21 @@ use super::super::fields::{
 };
 use super::super::list_text::{Element, List};
 use super::super::signature::{arguments_of, parenthesised};
+use super::kinds::{
+    Choice, Fate, Flows, Given, Inflow, Kinds, MOVES, NONE, Outcome, Split, carried, holder, short,
+};
 use super::newtype::seed_slot;
 use super::*;
 use crate::edits::{Expectation, Introduced, Probe};
 use rue_lexer::TokenKind;
 
-/// What is known of the kinds of the values that a slot or an expression has.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Kinds {
-    /// The kind that gets the new field.
-    moves: bool,
-    /// Any other.
-    stays: bool,
-    /// Something that is not followed, such as an element of a list.
-    unsure: bool,
-}
-
-const NONE: Kinds = Kinds {
-    moves: false,
-    stays: false,
-    unsure: false,
-};
-const MOVES: Kinds = Kinds {
-    moves: true,
-    ..NONE
-};
-const STAYS: Kinds = Kinds {
-    stays: true,
-    ..NONE
-};
-const BOTH: Kinds = Kinds {
-    moves: true,
-    ..STAYS
-};
-const UNSURE: Kinds = Kinds {
-    unsure: true,
-    ..NONE
-};
-
-impl Kinds {
-    fn with(self, other: Self) -> Self {
-        Self {
-            moves: self.moves || other.moves,
-            stays: self.stays || other.stays,
-            unsure: self.unsure || other.unsure,
-        }
-    }
-
-    fn is_mixed(self) -> bool {
-        self.moves && self.stays
-    }
-}
-
-/// A value that goes into a slot: the expression and, for a shorthand
-/// initializer, whose one token is a field's name too, the variable it reads.
-#[derive(Clone, Copy)]
-struct Inflow<'a> {
-    info: &'a FileInfo,
-    node: SyntaxNode<'a>,
-    shorthand: Option<Slot>,
-}
-
-/// The caller's choice of the field for the uses in some place.
-struct Choice {
-    selector: SiteSelector,
-    moves: bool,
-}
-
-/// What the two fields are called and which slots hold which kind.
-struct Split<'a> {
-    walker: &'a Walker<'a>,
-    items: &'a super::super::fields::Items<'a>,
-    field: Slot,
-    seeds: &'a [Slot],
-    /// The field's type.
-    ty: &'a str,
-    /// Where each value goes, by its place.
-    goes: HashMap<(u32, u32, u32), Vec<Slot>>,
-    /// The slots that hold only the kind that moves.
-    kin: BTreeSet<Slot>,
-    /// The slots whose values only go to the field, and what comes into each.
-    through: BTreeMap<Slot, Vec<Inflow<'a>>>,
-    kinds: BTreeMap<Slot, Kinds>,
-    choices: Vec<Choice>,
-}
-
 /// What becomes of a value that is put into the field, or into a parameter
-/// that is split.
+/// that is split, and how the part for the new field is written.
 enum Write {
     Moves,
     Stays,
-    /// It holds both, and this is how the part for the new field is written.
     Both(String),
     Refused(String),
-}
-
-impl<'a> Split<'a> {
-    fn chosen(&self, info: &FileInfo, node: SyntaxNode<'_>) -> Option<bool> {
-        let items = enclosing_items(node);
-        let mut choices = self.choices.iter().rev();
-        choices
-            .find(|choice| choice.selector.selects(info, &items))
-            .map(|choice| choice.moves)
-    }
-
-    fn is_constant(&self, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
-        constants::known(self.items, info, node, constants::STEPS).is_some()
-    }
-
-    fn of_slot(&self, slot: Slot) -> Kinds {
-        if slot == self.field {
-            BOTH
-        } else if self.kin.contains(&slot) {
-            MOVES
-        } else if self.through.contains_key(&slot) {
-            self.kinds.get(&slot).copied().unwrap_or_default()
-        } else {
-            STAYS
-        }
-    }
-
-    /// The slot that one value is read from, if it is.
-    fn read(&self, info: &FileInfo, value: SyntaxNode<'_>) -> Option<Slot> {
-        match self.walker.leaves(info.file, value).as_slice() {
-            [Leaf::Slot(slot)] => Some(*slot),
-            _ => None,
-        }
-    }
-
-    /// The kinds of one value. A constant says nothing: either kind may have
-    /// one.
-    fn of_one(&self, info: &FileInfo, value: SyntaxNode<'_>) -> Kinds {
-        if self.is_constant(info, value) {
-            return NONE;
-        }
-        match self.read(info, value) {
-            Some(slot) => self.of_slot(slot),
-            // A call that is not followed, or what it returns a part of.
-            None if matches!(
-                value.kind(),
-                SyntaxKind::Call
-                    | SyntaxKind::MethodCall
-                    | SyntaxKind::FieldAccess
-                    | SyntaxKind::Index
-                    | SyntaxKind::Path
-            ) =>
-            {
-                UNSURE
-            }
-            None => STAYS,
-        }
-    }
-
-    fn of_inflow(&self, inflow: &Inflow<'_>) -> Kinds {
-        match inflow.shorthand {
-            Some(slot) => self.of_slot(slot),
-            None => spread::values(inflow.node)
-                .into_iter()
-                .map(|value| self.of_one(inflow.info, value))
-                .fold(NONE, Kinds::with),
-        }
-    }
-
-    /// Work out what the slots that only lead to the field hold. Each only
-    /// ever gains a kind, so this ends.
-    fn settle(&mut self) {
-        loop {
-            let mut changed = false;
-            for (slot, inflows) in &self.through {
-                let known = self.kinds.get(slot).copied().unwrap_or_default();
-                let choice = |inflow: &Inflow<'_>| {
-                    let chosen = is_parameter(self.walker.analysis, *slot)
-                        .then(|| self.chosen(inflow.info, inflow.node));
-                    match chosen.flatten() {
-                        Some(true) => MOVES,
-                        Some(false) => STAYS,
-                        None => self.of_inflow(inflow),
-                    }
-                };
-                let found = inflows.iter().map(choice).fold(known, Kinds::with);
-                if found != known {
-                    self.kinds.insert(*slot, found);
-                    changed = true;
-                }
-            }
-            if !changed {
-                return;
-            }
-        }
-    }
-
-    /// Whether what is done with the value of `node`, which goes into no slot,
-    /// leaves open which kind it is: it is shown, handed to code that is not
-    /// followed, or compared with a value that stands for none or that is not
-    /// known either.
-    fn says_nothing(&self, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
-        let Some((parent, child)) = consumer(node) else {
-            return true;
-        };
-        if parent.kind() != SyntaxKind::Binary {
-            return is_shown(node) || matches!(parent.kind(), SyntaxKind::ArrayLit);
-        }
-        if !matches!(operator(parent).as_deref(), Some("==" | "!=")) {
-            return false;
-        }
-        let other = child_nodes(parent).find(|side| *side != child);
-        other.is_some_and(|other| {
-            match constants::known(self.items, info, other, constants::STEPS) {
-                Some(known) => {
-                    known.value == "0" || constants::stands_for_none(self.ty, &known.value)
-                }
-                None => self.of_one(info, other) == UNSURE,
-            }
-        })
-    }
-
-    /// Whether `slot` is a variable and nothing done with it says which kind
-    /// it holds. `steps` bounds the variables that it goes on to.
-    fn is_vague(&self, slot: Slot, steps: usize) -> bool {
-        let Some((info, name)) = holder(self.walker.analysis, slot) else {
-            return false;
-        };
-        let around = std::iter::successors(Some(name), |node| node.parent()).find(|node| {
-            matches!(
-                node.kind(),
-                SyntaxKind::Function | SyntaxKind::Method | SyntaxKind::Test | SyntaxKind::DropFn
-            )
-        });
-        let (SyntaxKind::LetPattern, Some(around), Some(steps)) =
-            (name.kind(), around, steps.checked_sub(1))
-        else {
-            return false;
-        };
-        descendants(around)
-            .into_iter()
-            .filter(|node| node.kind() == SyntaxKind::Path && self.read(info, *node) == Some(slot))
-            .all(|node| {
-                let range = node.text_range();
-                match self.goes.get(&(info.file, range.start, range.end)) {
-                    Some(into) => into.iter().all(|slot| self.is_vague(*slot, steps)),
-                    None => self.says_nothing(info, node),
-                }
-            })
-    }
-
-    /// What becomes of a value put into the field or a split parameter.
-    /// `renamed` is how a read of a slot that holds both is written for the
-    /// new field.
-    fn write(
-        &self,
-        inflow: &Inflow<'_>,
-        renamed: &dyn Fn(&FileInfo, SyntaxNode<'_>, Slot) -> Result<String, String>,
-    ) -> Write {
-        match self.chosen(inflow.info, inflow.node) {
-            Some(true) => return Write::Moves,
-            Some(false) => return Write::Stays,
-            None => {}
-        }
-        match self.of_inflow(inflow) {
-            MOVES => return Write::Moves,
-            NONE | STAYS => return Write::Stays,
-            kinds if kinds.unsure => {
-                return Write::Refused(
-                    "nothing says which kind of value this is; say which field it is for with sites"
-                        .to_owned(),
-                );
-            }
-            _ => {}
-        }
-        let whole = match inflow.shorthand {
-            Some(slot) => Some((inflow.node, slot)),
-            None => match spread::values(inflow.node).as_slice() {
-                [value] => self.read(inflow.info, *value).map(|slot| (*value, slot)),
-                _ => None,
-            },
-        };
-        if let Some((value, slot)) = whole {
-            return match renamed(inflow.info, value, slot) {
-                Ok(text) => Write::Both(text),
-                Err(reason) => Write::Refused(reason),
-            };
-        }
-        let values = spread::values(inflow.node);
-        let one = |wanted: fn(Kinds) -> bool| {
-            let found = values
-                .iter()
-                .find(|value| wanted(self.of_one(inflow.info, **value)));
-            found.map_or_else(String::new, |value| short(code(*value)))
-        };
-        Write::Refused(format!(
-            "this is of either kind, `{}` or `{}`; write each in its own branch",
-            one(|kinds| kinds.moves),
-            one(|kinds| kinds.stays),
-        ))
-    }
-}
-
-fn is_parameter(analysis: &Analysis, slot: Slot) -> bool {
-    holder(analysis, slot).is_some_and(|(_, node)| node.kind() == SyntaxKind::Param)
-}
-
-/// The node that a slot's name is written in.
-fn holder(analysis: &Analysis, slot: Slot) -> Option<(&FileInfo, SyntaxNode<'_>)> {
-    let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = slot;
-    let info = analysis.file(file)?;
-    Some((info, info.tree()?.token_at_offset(start)?.parent()))
-}
-
-fn short(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() > 40 {
-        return text.chars().take(40).collect::<String>() + "…";
-    }
-    text
 }
 
 /// Whether reading `node` again gives the same and does nothing else.
@@ -458,7 +160,9 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         };
         choices.push(Choice {
             selector: SiteSelector::parse(text("in"))?,
+            lines: lines_of(index, site)?,
             moves,
+            used: Default::default(),
         });
     }
 
@@ -496,20 +200,47 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 ),
             ));
         }
+        // The constants to declare, by the value that each names.
+        let mut named = super::constants::wanted(arguments, &field_type)?;
+        let items = &structure.items;
+        let module = &structure.info.logical;
+        let value_of = |written: &Written| {
+            constants::worked_out(items, structure.info, written.node()?, &field_type)
+        };
         for (what, filler) in ["default", "rest"].iter().zip(&fillers) {
             let plain = filler.node().is_some_and(|node| {
-                only_a_value(&structure.items, &structure.info.logical, node, false)
+                only_a_value(items, module, node, false) || value_of(filler).is_some()
             });
-            if !plain {
+            let declared = named.iter().any(|constant| constant.name == filler.text);
+            if !plain && !declared {
                 return Err(Refusal::new(
                     "bad-arguments",
                     format!(
-                        "{what} is written at every place that has no value for a field, so it must be a constant: a literal, a constant's name or a call of a function that only returns one, not `{}`",
+                        "{what} is written at every place that has no value for a field, so it must be a constant: a literal, arithmetic that fits a {field_type}, a constant's name or a call of a function that only returns one, not `{}`. constants: {{\"0\": \"NONE\"}} declares a name for a value",
                         filler.text
                     ),
                 ));
             }
         }
+        for constant in &named {
+            if items.get(module, &constant.name).is_some() {
+                return Err(Refusal::new(
+                    "name-taken",
+                    format!(
+                        "constants: {} already declares `{}`; pass that name as default or rest",
+                        structure.info.path, constant.name
+                    ),
+                ));
+            }
+        }
+        // The name to declare for a filler, by its value or by itself.
+        let name_of = |written: &Written| {
+            let value = value_of(written);
+            named.iter().position(|constant| {
+                constant.name == written.text || Some(&constant.value) == value.as_ref()
+            })
+        };
+        let names = [name_of(&fillers[0]), name_of(&fillers[1])];
         for (index, choice) in choices.iter().enumerate() {
             if !choice.selector.names_something(analysis) {
                 return Err(Refusal::new(
@@ -578,7 +309,6 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let direct = spread::edges(&walker, &files, &flow, false);
         let only_field = BTreeSet::from([field]);
         let nothing = BTreeSet::new();
-        let items = &structure.items;
         let constant = |info: &FileInfo, node: SyntaxNode<'_>| {
             constants::known(items, info, node, constants::STEPS).is_some()
         };
@@ -586,7 +316,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             let (Slot::Decl(file, _) | Slot::Ret(file, _) | Slot::Elem(file, _)) = slot;
             analysis.file(file).is_some_and(|info| info.editable)
         };
-        let leading = spread::Leftover {
+        let mut through = spread::Leftover {
             walker: &walker,
             files: &files,
             edges: &direct,
@@ -598,103 +328,33 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             &|slot| editable(slot) && !seed_slots.contains(&slot) && !kept.contains(&slot),
             &constant,
         );
-        let apart = |slot: &Slot| *slot == field || leading.contains(slot) || kept.contains(slot);
-        let mut edges = spread::edges(&walker, &files, &flow, true);
+        through.remove(&field);
+        let flows = Flows::find(&walker, items, &files, &flow);
+        let filler = |at: usize| match names[at] {
+            Some(name) => Some(named[name].value.clone()),
+            None => value_of(&fillers[at]),
+        };
+        let filler_values = [filler(0), filler(1)];
         // A function that stands for a constant (`NONE()`) is called where
         // either kind is missing, so it joins nothing.
-        let returns_constant = |slot: Slot| spread::returns_constant(analysis, slot, &constant);
-        let joins = |slot: Slot| !apart(&slot) && !returns_constant(slot);
-        edges.retain(|edge| joins(edge.from) && joins(edge.to));
-        // The kind is what the seeds' values go into or are compared with,
-        // and whatever gives what it holds to nothing else. What gives it to
-        // something else too, as a transaction's number that is also the
-        // subject of an error message, is not known to be.
-        let mut origins = seed_slots.clone();
-        let kin = loop {
-            let found = spread::reach(&edges, &origins, &|edge| edge.compared, None);
-            let found = found.order.into_iter().collect::<BTreeSet<_>>();
-            let like = |info: &FileInfo, node: SyntaxNode<'_>| {
-                constant(info, node)
-                    || matches!(walker.leaves(info.file, node).as_slice(), [Leaf::Slot(slot)] if found.contains(slot))
-            };
-            let fed = spread::Leftover {
-                walker: &walker,
-                files: &files,
-                edges: &direct,
-                family: &found,
-                replaced: &nothing,
-                idle: &is_shown,
-            }
-            .leading(
-                &|slot| editable(slot) && !apart(&slot) && !returns_constant(slot),
-                &like,
-            );
-            if fed.len() == found.len() {
-                break found;
-            }
-            origins.extend(fed.difference(&found));
-        };
-        let reach = spread::reach(
-            &edges,
-            &seed_slots,
-            &|edge| kin.contains(&edge.from) && kin.contains(&edge.to),
-            None,
-        );
-        let mut through = leading
-            .iter()
-            .filter(|slot| **slot != field)
-            .map(|slot| (*slot, Vec::new()))
-            .collect::<BTreeMap<_, Vec<Inflow<'_>>>>();
-        // Where each value goes, by its place.
-        let mut goes: HashMap<(u32, u32, u32), Vec<Slot>> = HashMap::new();
-        for (file, range, into) in &flow.flows {
-            let Some(info) = analysis.file(*file) else {
-                continue;
-            };
-            let node = info
-                .tree()
-                .and_then(|tree| node_at(tree, range.start, range.end));
-            let Some(node) = node else { continue };
-            for value in spread::values(node) {
-                let range = value.text_range();
-                let at = (*file, range.start, range.end);
-                goes.entry(at).or_default().push(*into);
-            }
-            if let Some(inflows) = through.get_mut(into) {
-                inflows.push(Inflow {
-                    info,
-                    node,
-                    shorthand: None,
-                });
-            }
-        }
-        for info in &files {
-            let nodes = info.tree().map(|tree| descendants(tree.root()));
-            for node in nodes.into_iter().flatten() {
-                if let Some((variable, Some(into))) = spread::shorthand(&walker, info.file, node)
-                    && let Some(inflows) = through.get_mut(&into)
-                {
-                    inflows.push(Inflow {
-                        info,
-                        node,
-                        shorthand: variable,
-                    });
-                }
-            }
-        }
-        let mut split = Split {
-            walker: &walker,
-            items,
+        let neutral = |slot| spread::returns_constant(analysis, slot, &constant);
+        let given = Given {
             field,
             seeds: &seed_slots,
+            kept: &kept,
+            neutral: &neutral,
             ty: &field_type,
-            goes,
-            kin,
+            fillers: filler_values.clone(),
             through,
-            kinds: BTreeMap::new(),
             choices,
         };
-        split.settle();
+        let split = Split::solved(&flows, given);
+        let reach = spread::reach(
+            &flows.edges,
+            &seed_slots,
+            &|edge| split.kin.contains(&edge.from) && split.kin.contains(&edge.to),
+            None,
+        );
 
         // --- The parameters that bring both kinds --------------------------
         let mut decisions = Vec::new();
@@ -709,10 +369,11 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         };
         // The name of each one's second parameter.
         let mut parameters: BTreeMap<Slot, String> = BTreeMap::new();
-        for (slot, inflows) in &split.through {
+        for slot in &split.through {
             if !split.of_slot(*slot).is_mixed() {
                 continue;
             }
+            let inflows = flows.inflows.get(slot).map_or(&[][..], Vec::as_slice);
             let Some((info, node)) = holder(analysis, *slot) else {
                 continue;
             };
@@ -763,7 +424,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
         }
         // How a read of both is written for the new field.
-        let renamed = |_: &FileInfo, value: SyntaxNode<'_>, slot: Slot| {
+        let renamed = |value: SyntaxNode<'_>, slot: Slot| {
             if slot == field {
                 return other_field(value, new)
                     .filter(|_| is_place(value))
@@ -777,19 +438,63 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 .ok_or_else(|| format!("`{}` holds both kinds", spread::name(analysis, slot)))
         };
 
+        let write = of_inflows(|inflow| match split.outcome(inflow) {
+            Outcome::Moves => Write::Moves,
+            Outcome::Stays => Write::Stays,
+            Outcome::Refused(reason) => Write::Refused(reason),
+            Outcome::Both(value, slot) => match renamed(value, slot) {
+                Ok(text) => Write::Both(text),
+                Err(reason) => Write::Refused(reason),
+            },
+        });
+
         // --- Writing the fillers --------------------------------------------
+        let default_value = filler_values[0].clone();
+        let texts = [0, 1].map(|at| match names[at] {
+            Some(name) => named[name].name.clone(),
+            None => fillers[at].text.clone(),
+        });
         let [default, rest] = fillers;
-        let default_value = default
-            .node()
-            .and_then(|node| constants::known(items, structure.info, node, constants::STEPS))
-            .map(|known| known.value);
         let home = Home {
             items,
             info: structure.info,
             open: false,
         };
-        let mut default = Filler::new(default);
-        let mut rest = Filler::new(rest);
+        let mut fillers = [Filler::new(default), Filler::new(rest)];
+        // The filler for the new field (0) or for the old one as it is written
+        // at `offset` of `info`.
+        let mut filler_at = |at: usize, info: &FileInfo, offset: u32| {
+            let Some(index) = names[at] else {
+                return fillers[at].at(home, info, offset);
+            };
+            let name = &named[index].name;
+            let binding = match info.file == structure.info.file {
+                true => None,
+                false => {
+                    let binding = import_binding(analysis, info.file, &structure.info.physical);
+                    Some(binding.ok_or_else(|| {
+                        format!(
+                            "`{name}` will be declared in {}, which this file does not import",
+                            structure.info.path
+                        )
+                    })?)
+                }
+            };
+            let head = binding.as_ref().unwrap_or(name);
+            let hidden = info
+                .tree()
+                .and_then(|tree| shadowing_binding(tree, offset, head));
+            let taken = binding.is_none() && items.get(&info.logical, name).is_some();
+            if hidden.is_some() || taken {
+                return Err(format!("`{head}` means something else here"));
+            }
+            let text = match &binding {
+                Some(binding) => format!("{binding}.{name}"),
+                None => name.clone(),
+            };
+            named[index].wrapped += 1;
+            Ok(Localised::verbatim(&text))
+        };
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut probes: Vec<Probe> = Vec::new();
         let edit = |start: u32, end: u32, text: &str| TextEdit {
@@ -887,6 +592,19 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         // --- Writes ------------------------------------------------------------
         let mut moved = Vec::new();
         let mut stayed = Vec::new();
+        // Constants that stay, by what is said of them in each function.
+        let mut plain: BTreeMap<(String, String), Vec<Row>> = BTreeMap::new();
+        let mut stays = |inflow: &Inflow<'_>, node: SyntaxNode<'_>, what: &str| {
+            let of = enclosing_items(node).pop().unwrap_or_default();
+            let of = format!("{}:{of}", inflow.info.path);
+            // One that is no constant is alone under its place.
+            let alone = match split.of_inflow(inflow) == NONE {
+                true => String::new(),
+                false => node.text_range().start.to_string(),
+            };
+            let group = plain.entry((of, format!("{what}{alone}"))).or_default();
+            group.push(row(inflow.info, node, what));
+        };
         let mut both = Vec::new();
         // The places that now give one of the fields something else than the
         // value that was there.
@@ -905,10 +623,10 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             let of = |slot: Slot| format!("from {}", spread::name(analysis, slot));
             match inflow.shorthand {
                 Some(slot) => of(slot),
-                None => spread::values(inflow.node)
+                None => carried(inflow.node)
                     .into_iter()
                     .filter(|value| split.of_one(inflow.info, *value) == MOVES)
-                    .find_map(|value| split.read(inflow.info, value))
+                    .find_map(|value| flows.read(inflow.info, value))
                     .map_or_else(|| "as sites says".to_owned(), of),
             }
         };
@@ -952,10 +670,10 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 node: child_nodes(node).last().unwrap_or(node),
                 shorthand: shorthand.and_then(|(variable, _)| variable),
             };
-            let write = split.write(&inflow, &renamed);
+            let write = write(&inflow);
             let file = edits.entry(place.info.file).or_default();
             match write {
-                Write::Moves => match rest.at(home, place.info, place.start()) {
+                Write::Moves => match filler_at(1, place.info, place.start()) {
                     Ok(filler) => {
                         let filled = format!("{old}: ");
                         // One edit, since the one token is two names.
@@ -974,7 +692,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     }
                     Err(reason) => decide(place.info, node, reason),
                 },
-                Write::Stays => match default.at(home, place.info, place.start()) {
+                Write::Stays => match filler_at(0, place.info, place.start()) {
                     Ok(filler) => {
                         file.extend(insert(
                             place.info,
@@ -984,11 +702,8 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                             &filler,
                         ));
                         unlike[1] += usize::from(differs(&inflow));
-                        stayed.push(row(
-                            place.info,
-                            node,
-                            &format!("and {new} is {}", filler.text),
-                        ));
+                        let what = format!("and {new} is {}", filler.text);
+                        stays(&inflow, node, &what);
                     }
                     Err(reason) => decide(place.info, node, reason),
                 },
@@ -1016,7 +731,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                         let (Some(place), Some(value)) = (children.next(), children.next()) else {
                             continue;
                         };
-                        let slot = split.read(info, place);
+                        let slot = flows.read(info, place);
                         if slot.is_some_and(|slot| parameters.contains_key(&slot)) {
                             decide(info, node, "a parameter that holds both kinds is assigned here; assign to a variable of its own".to_owned());
                         }
@@ -1034,7 +749,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                             shorthand: None,
                         };
                         let file = edits.entry(info.file).or_default();
-                        match split.write(&inflow, &renamed) {
+                        match write(&inflow) {
                             Write::Moves => {
                                 assigned += 1;
                                 file.push(member(info, range));
@@ -1086,8 +801,8 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                             let file = edits.entry(info.file).or_default();
                             let start = node.text_range().start;
                             let into = spread::name(analysis, *slot);
-                            match split.write(&inflow, &renamed) {
-                                Write::Moves => match rest.at(home, info, start) {
+                            match write(&inflow) {
+                                Write::Moves => match filler_at(1, info, start) {
                                     Ok(filler) => {
                                         file.extend(insert(info, &list, at, "", &filler));
                                         unlike[0] += 1;
@@ -1099,15 +814,13 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                                     }
                                     Err(reason) => decide(info, node, reason),
                                 },
-                                Write::Stays => match default.at(home, info, start) {
+                                Write::Stays => match filler_at(0, info, start) {
                                     Ok(filler) => {
                                         file.extend(insert(info, &list, at + 1, "", &filler));
                                         unlike[1] += usize::from(differs(&inflow));
-                                        stayed.push(row(
-                                            info,
-                                            value,
-                                            &format!("to {into}, and {new} is {}", filler.text),
-                                        ));
+                                        let what =
+                                            format!("to {into}, and {new} is {}", filler.text);
+                                        stays(&inflow, value, &what);
                                     }
                                     Err(reason) => decide(info, node, reason),
                                 },
@@ -1130,14 +843,62 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
         }
 
+        let uses_of = named.iter().map(|constant| constant.wrapped);
+        let declared = named
+            .iter()
+            .zip(uses_of.collect::<Vec<_>>())
+            .filter(|(_, uses)| *uses > 0)
+            .map(|(constant, _)| constant)
+            .collect::<Vec<_>>();
+        if !declared.is_empty() {
+            let text = structure.info.text();
+            let range = structure.node.text_range();
+            let at = doc_start(text, range.start);
+            let end = line_ending(text, at);
+            let indent = line_indent(text, at);
+            // As public as the struct: whoever builds one needs the name.
+            let visible = match items.declaration(&structure.id) {
+                Some(declaration) if declaration.is_public => "pub ",
+                _ => "",
+            };
+            let lines = declared.iter().map(|constant| {
+                format!(
+                    "{visible}const {}: {field_type} = {};{end}{end}{indent}",
+                    constant.name, constant.value
+                )
+            });
+            edits.entry(structure.info.file).or_default().push(edit(
+                at,
+                at,
+                &lines.collect::<String>(),
+            ));
+        }
+
         // --- Reads ---------------------------------------------------------------
+        let alike = plain.values().map(|group| group.len() - 1).sum::<usize>();
+        stayed.extend(plain.into_iter().map(|((_, what), mut group)| {
+            group.sort();
+            let count = group.len();
+            let (path, start, text) = group.swap_remove(0);
+            if count == 1 {
+                return (path, start, text);
+            }
+            let first = text.split('`').next().unwrap_or_default().to_owned();
+            (
+                path,
+                start,
+                format!("{first}and on: {count} constants {what}"),
+            )
+        }));
         let mut why = BTreeSet::new();
+        // The reads that take one field, and whether that is the new one.
+        let mut reads_of = Vec::new();
         for info in &files {
             let nodes = info.tree().map(|tree| descendants(tree.root()));
             for node in nodes.into_iter().flatten() {
                 // A parameter's only uses are those that were split with it.
                 if node.kind() == SyntaxKind::Path
-                    && let Some(slot) = split.read(info, node)
+                    && let Some(slot) = flows.read(info, node)
                     && parameters.contains_key(&slot)
                     && !copied.contains(&place_of(info, node))
                 {
@@ -1161,7 +922,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     continue;
                 }
                 let chosen = split.chosen(info, node);
-                match split.read(info, node) {
+                match flows.read(info, node) {
                     Some(slot) if slot == field => {}
                     Some(_) => continue,
                     None => {
@@ -1190,8 +951,8 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 if copied.contains(&place_of(info, node)) {
                     continue;
                 }
-                let used = use_of(&split, &edges, info, node);
-                let moves = match (chosen, used) {
+                let tagged = split.verdict(info, node);
+                let moves = match (chosen, tagged) {
                     (Some(moves), _) => {
                         (if moves { &mut moved } else { &mut stayed }).push(row(
                             info,
@@ -1202,25 +963,34 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     }
                     // It goes on to the field, or to a split parameter, and
                     // is decided about there.
-                    (None, Use::Onward) => continue,
-                    (None, Use::Unclear(reason)) => {
-                        decide(info, node, reason);
-                        continue;
-                    }
-                    (None, Use::Kin(slot, what)) => {
-                        why.insert(slot);
-                        moved.push(row(
+                    (None, _) if goes_on(&split, info, node) => continue,
+                    (None, Some((moves, what))) => {
+                        (if moves { &mut moved } else { &mut stayed }).push(row(
                             info,
                             node,
-                            &format!("{what} {}", spread::name(analysis, slot)),
+                            &format!("where {what}"),
                         ));
-                        true
+                        moves
                     }
-                    (None, Use::Other(what)) => {
-                        stayed.push(row(info, node, &what));
-                        false
-                    }
+                    (None, None) => match used(&split, info, node) {
+                        Err(reason) => {
+                            decide(info, node, reason);
+                            continue;
+                        }
+                        Ok(Some((slot, what))) => {
+                            why.insert(slot);
+                            let into = spread::name(analysis, slot);
+                            moved.push(row(info, node, &format!("{what} {into}")));
+                            true
+                        }
+                        Ok(None) => {
+                            let what = split.fate_of(info, node).number;
+                            stayed.push(row(info, node, &what.unwrap_or_default()));
+                            false
+                        }
+                    },
                 };
+                reads_of.push((info, node, moves));
                 if moves {
                     edits
                         .entry(info.file)
@@ -1228,6 +998,25 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                         .push(member(info, range));
                 }
             }
+        }
+        let unused = split
+            .choices
+            .iter()
+            .position(|choice| choice.lines.is_some() && !choice.used.get());
+        if let Some(index) = unused {
+            let choice = &split.choices[index];
+            let (first, last) = choice.lines.unwrap_or_default();
+            return Err(Refusal::new(
+                "no-such-site",
+                format!(
+                    "sites[{index}]: `{}` does not use `{name}.{old}` on line{}; no file was changed, so the lines are those of the files as they are",
+                    choice.selector.written(),
+                    match first == last {
+                        true => format!(" {first}"),
+                        false => format!("s {first} to {last}"),
+                    }
+                ),
+            ));
         }
         // The old field stays, so a use that was missed would still compile.
         for site in analysis.sites.iter().filter(|site| site.target == target) {
@@ -1281,11 +1070,16 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             return Err(Refusal::new(
                 "needs-decision",
                 format!(
-                    "{count} {} the tool cannot give to one field; change them first, or say which field the uses in a function take with sites: [{{in, value: \"{new}\"}}]; nothing was changed",
+                    "{count} {} the tool cannot give to one field. No file was changed: answer all in one retry with `sites` below, setting each value to \"{old}\" or \"{new}\", or change the code first",
                     if count == 1 { "site" } else { "sites" }
                 ),
             )
-            .with(json!({"needsDecision": sites, "count": count, "more": more})));
+            .with(json!({
+                "needsDecision": sites,
+                "count": count,
+                "more": more,
+                "sites": skeleton(analysis, &decisions, &format!("{old} or {new}")),
+            })));
         }
         // The chains that say what the reads have to do with the seeds.
         let chains = {
@@ -1294,7 +1088,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             order
                 .filter(|slot| why.contains(slot))
                 .filter_map(|slot| {
-                    let hops = reach.hops(analysis, &edges, slot)?;
+                    let hops = reach.hops(analysis, &flows.edges, slot)?;
                     Some(format!("{} {hops}", spread::name(analysis, slot)))
                 })
                 .take(CHAINS)
@@ -1333,20 +1127,51 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             "`{name}.{new}` takes the values of the kind of {}, `{old}` keeps the others: {} moved, {} stayed, {} on both",
             seeds.join(", "),
             counted(moved.len(), "use"),
-            stayed.len(),
+            stayed.len() + alike,
             both.len()
         )];
         let [emptied, filled] = unlike;
-        if emptied + filled > 0 {
+        // The reads that may find the other field written.
+        let unproven = reads_of
+            .iter()
+            .filter(|(info, node, moves)| !split.is_proven(info, *node, *moves))
+            .map(|(info, node, moves)| {
+                row(
+                    info,
+                    *node,
+                    &format!("now {}", if *moves { new } else { old }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let by = split.tags.iter().map(|tag| format!("`{}`", tag.name));
+        let by = by.collect::<Vec<_>>().join(" or ");
+        let written_apart = emptied + filled + assigned > 0;
+        let tagged = unproven.len() < reads_of.len();
+        if written_apart && unproven.is_empty() {
+            behaviour.push(format!(
+                "each read takes the field that was written, as {by} says at every write and around every read"
+            ));
+        } else if written_apart && tagged {
+            behaviour.push(format!(
+                "MAY CHANGE: {} of {} not proven by {by} to take the field that was written (see unproven). If one does not, `{new}` gives it `{}` and `{old}` gives `{}`",
+                unproven.len(),
+                match reads_of.len() {
+                    1 => "1 read is".to_owned(),
+                    count => format!("{count} reads are"),
+                },
+                texts[0],
+                texts[1],
+            ));
+        } else if emptied + filled > 0 {
             behaviour.push(format!(
                 "MAY CHANGE: a `{name}` has one of the two values now. Where `{old}` was written and `{new}` is read, the read gets `{}` ({}); the other way round it gets `{}` ({}). Check that code reads only the field that fits the `{name}` it has",
-                default.written.text,
+                texts[0],
                 counted(filled, "write"),
-                rest.written.text,
+                texts[1],
                 counted(emptied, "write"),
             ));
         }
-        if assigned > 0 {
+        if assigned > 0 && !unproven.is_empty() {
             behaviour.push(format!(
                 "MAY CHANGE: {} as it was",
                 match assigned {
@@ -1372,16 +1197,30 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         options.probes = probes;
         let changes = super::super::fields::file_changes(analysis, edits);
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
-        let may_change = emptied + filled + assigned + measured > 0;
+        let may_change = written_apart && !unproven.is_empty() || measured > 0;
+        let mut stayed = rows(stayed);
+        if alike > 0 {
+            stayed["count"] = json!(stayed["count"].as_u64().unwrap_or_default() + alike as u64);
+        }
         let mut result = json!({
             "field": format!("{name}.{new}"),
             "behaviour": behaviour,
             "behaviourMayChange": may_change,
             "moved": rows(moved),
-            "stayed": rows(stayed),
+            "stayed": stayed,
         });
         if !both.is_empty() {
             result["both"] = rows(both);
+        }
+        if written_apart && tagged && !unproven.is_empty() {
+            result["unproven"] = rows(unproven);
+        }
+        if !split.tags.is_empty() {
+            result["tags"] = split.tag_table(old, new);
+        }
+        if !declared.is_empty() {
+            let names = declared.iter().map(|constant| constant.name.clone());
+            result["constants"] = names.collect();
         }
         if !chains.is_empty() {
             result["why"] = json!(chains);
@@ -1439,103 +1278,123 @@ fn position(list: &List<'_>, node: SyntaxNode<'_>) -> Option<usize> {
         .position(|element| element.start <= range.start && range.end <= element.end)
 }
 
-/// What becomes of a value that is read from the field.
-enum Use {
-    /// It goes into, or is compared with, a slot of the kind that moves.
-    Kin(Slot, &'static str),
-    Other(String),
-    /// It goes back into the field, by a way that is decided about itself.
-    Onward,
-    Unclear(String),
-}
-
-fn use_of(split: &Split<'_>, edges: &[spread::Edge], info: &FileInfo, node: SyntaxNode<'_>) -> Use {
-    let analysis = split.walker.analysis;
-    let range = node.text_range();
-    let into = split.goes.get(&(info.file, range.start, range.end));
-    if let Some(into) = into {
-        if into
-            .iter()
-            .all(|slot| *slot == split.field || split.through.contains_key(slot))
-        {
-            return Use::Onward;
-        }
-        if let Some(slot) = into.iter().find(|slot| split.kin.contains(slot)) {
-            return Use::Kin(*slot, "into");
-        }
-        let onward = spread::reach(edges, into, &|_| false, None);
-        if let Some(met) = onward.order.iter().find(|slot| split.kin.contains(slot)) {
-            let stop = if split.seeds.contains(met) {
-                String::new()
-            } else {
-                let name = spread::full_name(analysis, *met);
-                format!(", or stop there with keep: [\"{name}\"]")
-            };
-            return Use::Unclear(format!(
-                "its value goes to something of that kind, {} {}, and to others; say which field it is with sites{stop}",
-                spread::name(analysis, *met),
-                onward.hops(analysis, edges, *met).unwrap_or_default(),
-            ));
-        }
-        if into.iter().all(|slot| split.is_vague(*slot, 4)) {
-            return Use::Unclear(format!(
-                "goes into `{}`, and nothing done with that says which kind of value it is; say which field it is with sites",
-                spread::name(analysis, into[0]),
-            ));
-        }
-        let names = into.iter().map(|slot| spread::name(analysis, *slot));
-        return Use::Other(format!("into {}", names.collect::<Vec<_>>().join(", ")));
-    }
-    let Some((parent, child)) = consumer(node) else {
-        return Use::Other(String::new());
+/// The first and the last line that `site`, the one at `index` of `sites`, is
+/// for.
+fn lines_of(index: usize, site: &Value) -> Result<Option<(u32, u32)>, Refusal> {
+    let bad = || {
+        Refusal::new(
+            "bad-arguments",
+            format!(
+                "sites[{index}]: line is a line number, and lines the first and the last, [3, 9]"
+            ),
+        )
     };
-    if parent.kind() == SyntaxKind::Binary
-        && matches!(operator(parent).as_deref(), Some("==" | "!="))
-        && let Some(other) = child_nodes(parent).find(|side| *side != child)
-    {
-        let slots = split.walker.leaves(info.file, other);
-        let slots = slots.into_iter().filter_map(|leaf| match leaf {
-            Leaf::Slot(slot) => Some(slot),
-            _ => None,
-        });
-        let slots = slots.collect::<Vec<_>>();
-        if slots.contains(&split.field) {
-            return Use::Unclear(
-                "compares the field of two values, of either kind; say which with sites".to_owned(),
-            );
+    let number = |value: &Value| {
+        let line = value.as_u64().and_then(|line| u32::try_from(line).ok());
+        line.filter(|line| *line > 0).ok_or_else(bad)
+    };
+    match (site.get("line"), site.get("lines")) {
+        (None, None) => Ok(None),
+        (Some(line), None) => {
+            let line = number(line)?;
+            Ok(Some((line, line)))
         }
-        if let Some(slot) = slots.iter().find(|slot| split.kin.contains(slot)) {
-            return Use::Kin(*slot, "compared with");
-        }
-        if !split.says_nothing(info, node) {
-            return Use::Other(format!("compared with `{}`", short(code(other))));
-        }
+        (None, Some(lines)) => match lines.as_array().map(Vec::as_slice) {
+            Some([first, last]) => {
+                let lines = (number(first)?, number(last)?);
+                (lines.0 <= lines.1).then_some(Some(lines)).ok_or_else(bad)
+            }
+            _ => Err(bad()),
+        },
+        (Some(_), Some(_)) => Err(bad()),
     }
-    if split.says_nothing(info, node) {
-        return Use::Unclear(
-            "nothing here says which kind of value this is; say which field it is with sites"
-                .to_owned(),
-        );
-    }
-    let what = numeric_use(parent, child);
-    Use::Other(format!("({})", what.unwrap_or_default()))
 }
 
-/// Whether a value is only printed or handed to code that is not followed,
-/// which either kind may be.
-fn is_shown(node: SyntaxNode<'_>) -> bool {
-    consumer(node).is_some_and(|(parent, _)| match parent.kind() {
-        SyntaxKind::ArgList | SyntaxKind::ExprStatement => {
-            let call = parent.parent();
-            call.is_none_or(|call| call.kind() != SyntaxKind::Intrinsic || is_print(call))
-        }
-        SyntaxKind::Intrinsic => is_print(parent),
-        _ => false,
+/// Whether a value read from the field only goes back into it, or into a
+/// parameter that leads there.
+fn goes_on(split: &Split<'_>, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
+    let into = split.flows.into(info, node);
+    into.is_some_and(|into| {
+        into.iter()
+            .all(|slot| *slot == split.field || split.through.contains(slot))
     })
 }
 
-fn is_print(intrinsic: SyntaxNode<'_>) -> bool {
-    let name = intrinsic.tokens().take(2);
-    name.map(|token| token.text().trim_start_matches('@').to_owned())
-        .any(|name| matches!(name.as_str(), "dbg" | "to_string"))
+/// What the uses of a value read from the field say: the slot of the kind
+/// that moves that it goes into, with how, or nothing for the other kind; or
+/// why they do not say it.
+fn used<'a>(
+    split: &Split<'a>,
+    info: &'a FileInfo,
+    node: SyntaxNode<'a>,
+) -> Result<Option<(Slot, &'static str)>, String> {
+    let analysis = split.flows.walker.analysis;
+    let Fate {
+        kin, number, open, ..
+    } = split.fate_of(info, node);
+    let into = split.flows.into(info, node);
+    let chain = |slot: Slot| {
+        let into = into.map_or(&[][..], Vec::as_slice);
+        let onward = spread::reach(&split.flows.edges, into, &|_| false, None);
+        let hops = onward.hops(analysis, &split.flows.edges, slot);
+        format!(
+            "{}{}",
+            spread::name(analysis, slot),
+            hops.map_or_else(String::new, |hops| format!(" {hops}"))
+        )
+    };
+    let ask = "say which field it is with sites";
+    match (kin, number, open) {
+        (Some(kin), None, None) => Ok(Some(kin)),
+        (None, Some(_), None) => Ok(None),
+        (Some((slot, _)), other, open) => Err(format!(
+            "its value goes to something of that kind, {}, and to others ({}); {ask}",
+            chain(slot),
+            other.or(open).unwrap_or_default(),
+        )),
+        (None, Some(number), Some(open)) => Err(format!(
+            "its value is a number in one place ({number}) and {open} in another; {ask}"
+        )),
+        (None, None, open) => Err(match (into, open) {
+            (Some(into), open) => format!(
+                "goes into `{}`, and nothing done with that says which kind of value it is{}; {ask}",
+                spread::name(analysis, into[0]),
+                open.map_or_else(String::new, |open| format!(" (it {open})")),
+            ),
+            (None, Some(open)) => {
+                format!("nothing here says which kind of value this is: it {open}; {ask}")
+            }
+            (None, None) => format!("nothing here says which kind of value this is; {ask}"),
+        }),
+    }
+}
+
+/// `sites` for what is left to decide, one for each line, to be filled in.
+fn skeleton(analysis: &Analysis, decisions: &[Decision], value: &str) -> Value {
+    const SHOWN: usize = 40;
+    let mut sites = BTreeMap::new();
+    for decision in decisions {
+        let Some(info) = analysis.file(decision.file) else {
+            continue;
+        };
+        let node = info
+            .tree()
+            .and_then(|tree| tree.covering_node(decision.start..decision.end));
+        let own = node.and_then(|node| enclosing_items(node).pop());
+        let within = match own {
+            Some(own) => format!("{}::{own}", info.path),
+            None => info.path.clone(),
+        };
+        sites.insert((decision.file, info.line_col(decision.start).0), within);
+    }
+    let sites = sites.into_iter().take(SHOWN);
+    sites
+        .map(|((_, line), within)| json!({"in": within, "line": line, "value": value}))
+        .collect()
+}
+
+/// `each` for the inflows of one program, which a closure alone would be asked
+/// to take of any.
+fn of_inflows<'a, T, F: Fn(&Inflow<'a>) -> T>(each: F) -> F {
+    each
 }
