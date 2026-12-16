@@ -271,6 +271,50 @@ pub(super) fn advice(
         .collect()
 }
 
+/// A constant that is only there for want of a value of the new type.
+pub(super) struct StandIn {
+    pub(super) value: String,
+    /// Where it is, and its text.
+    pub(super) label: String,
+}
+
+/// How to write one name for "none" where other constants stand in for it.
+pub(super) fn fallback_advice(
+    type_name: &str,
+    ty: &str,
+    named: &[Wanted],
+    found: &[StandIn],
+) -> Option<String> {
+    const SHOWN: usize = 5;
+    if matches!(ty, "bool" | "f32" | "f64") {
+        return None;
+    }
+    let none = named
+        .iter()
+        .find(|constant| stands_for_none(ty, &constant.value));
+    let (constants, name) = match none {
+        Some(constant) => (String::new(), constant.name.clone()),
+        None => {
+            let value = largest(ty);
+            let name = suggested(type_name, ty, &value);
+            (format!("constants: {{\"{value}\": \"{name}\"}} and "), name)
+        }
+    };
+    let sites = found.iter().take(SHOWN).map(|one| one.label.as_str());
+    let sites = sites.collect::<Vec<_>>().join(", ");
+    let more = match found.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    Some(format!(
+        "{} only where there is no {type_name}, as the default of get_or or the other arm of an if: {sites}{more}; pass {constants}fallback: \"{name}\" to write that instead, which changes what is found there",
+        match found.len() {
+            1 => "a constant is wrapped".to_owned(),
+            count => format!("{count} constants are wrapped"),
+        }
+    ))
+}
+
 /// `model.rue::NONE`.
 pub(super) fn place(
     items: &Items<'_>,
@@ -306,13 +350,18 @@ pub(super) const STEPS: usize = 8;
 /// Whether `value` is one that a program uses for no value: -1, or the
 /// largest there is.
 pub(super) fn stands_for_none(ty: &str, value: &str) -> bool {
-    let largest = match ty {
-        "u8" => u64::from(u8::MAX),
-        "u16" => u64::from(u16::MAX),
-        "u32" => u64::from(u32::MAX),
-        _ => u64::MAX,
-    };
-    value == "-1" || value == largest.to_string()
+    value == "-1" || value == largest(ty)
+}
+
+/// The value of `ty` that stands for none: the largest, or -1.
+fn largest(ty: &str) -> String {
+    match ty {
+        "u8" => u8::MAX.to_string(),
+        "u16" => u16::MAX.to_string(),
+        "u32" => u32::MAX.to_string(),
+        signed if signed.starts_with('i') => "-1".to_owned(),
+        _ => u64::MAX.to_string(),
+    }
 }
 
 /// `NO_STR_ID` for the value that stands for none, else `STR_ID_7`.
