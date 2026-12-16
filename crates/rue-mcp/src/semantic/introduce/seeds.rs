@@ -118,10 +118,15 @@ impl Seeds {
         let mut globs = Vec::new();
         if single.len() < seeds.len() {
             let declared = files.iter().flat_map(|info| spread::declared(info));
-            let declared = declared
+            let mut declared = declared
                 .filter(|slot| fits(*slot) && is_open(analysis, *slot))
                 .filter_map(|slot| Some((slot, written_type(analysis, lists, slot)?)))
                 .collect::<Vec<_>>();
+            declared.sort_by_key(|(slot, _)| {
+                let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) =
+                    slot;
+                (*file, *start)
+            });
             for seed in seeds.iter().filter(|seed| is_glob(seed)) {
                 let selector = SiteSelector::parse(seed)?;
                 let matched = declared.iter().filter(|(slot, _)| {
@@ -244,12 +249,16 @@ impl Likely {
     pub(super) fn find(
         flows: &Flows<'_>,
         family: &BTreeSet<Slot>,
+        kept: &BTreeSet<Slot>,
         plain: &dyn Fn(Slot) -> bool,
         constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
     ) -> Self {
         let walker = flows.walker;
         let analysis = walker.analysis;
+        // What is kept plain is where the new type ends.
+        let stops = |edge: &&spread::Edge| kept.contains(&edge.from) || kept.contains(&edge.to);
         let edges = flows.edges.iter().filter(|edge| !edge.compared);
+        let edges = edges.filter(|edge| !stops(edge));
         let edges = edges.copied().collect::<Vec<_>>();
         let from = family.iter().copied().collect::<Vec<_>>();
         let reached = spread::reach(&edges, &from, &|_| false, None).order;
@@ -414,7 +423,11 @@ fn is_open(analysis: &Analysis, slot: Slot) -> bool {
         .file(file)
         .and_then(FileInfo::tree)
         .and_then(|tree| tree.token_at_offset(start));
-    let function = token.and_then(|token| enclosing_function(token.parent()));
+    // A result is named in its function itself.
+    let function = token.and_then(|token| match token.parent() {
+        node if matches!(slot, Slot::Ret(..)) => Some(node),
+        node => enclosing_function(node),
+    });
     function.is_some_and(|function| {
         child_nodes(function)
             .filter(|child| child.kind() == SyntaxKind::Param)

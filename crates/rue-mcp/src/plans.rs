@@ -5,21 +5,22 @@
 //! held. `commit {root, plan}` writes that when no source changed since, so
 //! the caller need not repeat the call and nothing is checked again.
 //!
-//! Plans are files in a directory that only this user can open, so that the
-//! server, the scripts it runs and one `rue-tool` call after another share
-//! them. Where that directory cannot be used, a dry run has no plan.
+//! The server holds its plans in memory, and they go with it. One
+//! `rue-tool` call after another shares them as files in a directory that
+//! only this user can open; where it cannot be used, a dry run has no plan. A
+//! script that the server runs leaves its own in the directory it is given,
+//! from which the server takes it.
 
 use crate::semantic::{Refusal, ToolResult, display_path, string_arg, with_sources};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-/// Where the plans are, for a process whose temporary directory is not its
-/// parent's: a script of the server's.
+/// Where a script of the server's is to leave its plan.
 pub(crate) const DIRECTORY: &str = "RUE_TOOL_PLANS";
 
 /// How many plans of a program are kept.
@@ -53,8 +54,8 @@ pub(crate) fn digest(text: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The directory of the plans, as this process first found it: a script
-/// moves its own temporary directory later.
+/// The directory of the plans of command-line calls, as this process first
+/// found it: a script moves its own temporary directory later.
 pub(crate) fn directory() -> &'static Path {
     static FOUND: OnceLock<PathBuf> = OnceLock::new();
     FOUND.get_or_init(|| {
@@ -121,8 +122,50 @@ fn id_of(text: &str) -> String {
     id
 }
 
-/// Remove what is too old, and all but the newest plans of one program.
-fn prune(directory: &Path, prefix: &str) {
+/// The plans of the server, by the prefix of their program, oldest first.
+static HELD: Mutex<BTreeMap<String, Vec<(String, String)>>> = Mutex::new(BTreeMap::new());
+
+fn held() -> MutexGuard<'static, BTreeMap<String, Vec<(String, String)>>> {
+    HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Keep the newest plans of a program in memory.
+fn hold(prefix: &str, id: String, text: String) {
+    let mut held = held();
+    let own = held.entry(prefix.to_owned()).or_default();
+    own.retain(|(known, _)| *known != id);
+    own.push((id, text));
+    let extra = own.len().saturating_sub(KEPT);
+    own.drain(..extra);
+    // Those of other programs go first where they take too much room.
+    let size =
+        |plans: &Vec<(String, String)>| plans.iter().map(|(_, text)| text.len()).sum::<usize>();
+    if held.values().map(size).sum::<usize>() > 2 * LARGEST {
+        held.retain(|known, _| known == prefix);
+    }
+}
+
+/// Take the plan that a script of the server's left in `directory`.
+pub(crate) fn adopt(directory: &Path) {
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((program, id)) = name.split_once('-')
+            && let Ok(text) = std::fs::read_to_string(entry.path())
+            && id_of(&text) == id
+        {
+            hold(&format!("{program}-"), id.to_owned(), text);
+        }
+    }
+}
+
+/// Keep a plan as a file, with the newest of its program and none too old.
+fn save(directory: &Path, prefix: &str, id: &str, text: &str) -> Option<()> {
+    if !is_private(directory) {
+        return None;
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory).ok()?;
+    file.write_all(text.as_bytes()).ok()?;
+    file.persist(directory.join(format!("{prefix}{id}"))).ok()?;
     let mut own = Vec::new();
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
         let Some(at) = entry.metadata().ok().and_then(|it| it.modified().ok()) else {
@@ -139,15 +182,36 @@ fn prune(directory: &Path, prefix: &str) {
     for (_, path) in own.into_iter().take(extra) {
         let _ = std::fs::remove_file(path);
     }
+    Some(())
+}
+
+fn find(prefix: &str, id: &str) -> Option<String> {
+    let text = if crate::cli::active() {
+        let directory = directory();
+        let file = directory.join(format!("{prefix}{id}"));
+        std::fs::read_to_string(file)
+            .ok()
+            .filter(|_| is_private(directory))
+    } else {
+        let held = held();
+        let own = held.get(prefix)?;
+        let found = own.iter().find(|(known, _)| known == id);
+        found.map(|(_, text)| text.clone())
+    };
+    text.filter(|text| id_of(text) == id)
+}
+
+fn forget(prefix: &str, id: &str) {
+    if crate::cli::active() {
+        let _ = std::fs::remove_file(directory().join(format!("{prefix}{id}")));
+    } else if let Some(own) = held().get_mut(prefix) {
+        own.retain(|(known, _)| known != id);
+    }
 }
 
 impl Plan {
     /// Keep the plan, and say what it is called. None when it cannot be kept.
     pub(crate) fn keep(&self) -> Option<String> {
-        let directory = directory();
-        if !is_private(directory) {
-            return None;
-        }
         let spelled = |path: &Path| absolute(path).to_str().map(str::to_owned);
         let hashed = |files: &[(PathBuf, u64)]| {
             let rows = files.iter();
@@ -173,10 +237,11 @@ impl Plan {
         }
         let id = id_of(&text);
         let prefix = prefix(&self.root);
-        let mut file = tempfile::NamedTempFile::new_in(directory).ok()?;
-        file.write_all(text.as_bytes()).ok()?;
-        file.persist(directory.join(format!("{prefix}{id}"))).ok()?;
-        prune(directory, &prefix);
+        if crate::cli::active() {
+            save(directory(), &prefix, &id, &text)?;
+        } else {
+            hold(&prefix, id.clone(), text);
+        }
         Some(id)
     }
 }
@@ -227,12 +292,8 @@ pub(crate) fn commit_tool(arguments: &Map<String, Value>) -> ToolResult {
     }
     with_sources(given, |sources, timing| {
         let root = canonical(Path::new(given));
-        let stored = directory().join(format!("{}{id}", prefix(&root)));
-        let text = is_private(directory()).then(|| std::fs::read_to_string(&stored));
-        let text = text
-            .and_then(Result::ok)
-            .filter(|text| id_of(text) == id)
-            .ok_or_else(|| unknown(id, given))?;
+        let program = prefix(&root);
+        let text = find(&program, id).ok_or_else(|| unknown(id, given))?;
         let plan: Value = serde_json::from_str(&text).map_err(|_| unknown(id, given))?;
         if plan["root"].as_str() != root.to_str() {
             return Err(unknown(id, given));
@@ -313,7 +374,7 @@ pub(crate) fn commit_tool(arguments: &Map<String, Value>) -> ToolResult {
             &crate::claim_current_request,
             &crate::commit::signalled,
         )?;
-        let _ = std::fs::remove_file(&stored);
+        forget(&program, id);
 
         let files = changes.iter().map(|(path, _)| display_path(path));
         let mut result = json!({

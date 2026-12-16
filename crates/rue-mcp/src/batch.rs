@@ -370,6 +370,7 @@ fn run(
         directory.path().join("steps.jsonl"),
         directory.path().join("stderr"),
     );
+    let plans = directory.path().join("plans");
     let mut lines = String::new();
     for step in steps {
         let mut line = step.arguments.clone();
@@ -387,7 +388,7 @@ fn run(
         .arg(format!("--root={}", root.unwrap_or_default()))
         .arg("--results")
         .env("TMPDIR", directory.path())
-        .env(crate::plans::DIRECTORY, crate::plans::directory())
+        .env(crate::plans::DIRECTORY, &plans)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(std::fs::File::create(&errors).map_err(failed)?);
@@ -459,6 +460,7 @@ fn run(
     let _ = child.wait();
     drop(running);
     drop(writing);
+    crate::plans::adopt(&plans);
     match state {
         Run::Cancelled => return Ok(None),
         Run::TimedOut => {

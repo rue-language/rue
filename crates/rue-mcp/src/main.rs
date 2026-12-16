@@ -1619,12 +1619,12 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
-        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return); a list whose elements are all such values gets the type for them. A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there; advice asks about a slot that something of another kind goes into too; if that is a field, split-field gives each kind its own first. constants in advice is ready to pass; alsoConsider lists slots left plain that hold only such values. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
+        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return); a list whose elements are all such values gets the type for them. A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there; advice asks about a slot that something of another kind goes into too; if that is a field, split-field gives each kind its own first. constants in advice is ready to pass; alsoConsider lists slots left plain that hold only such values. likelyAlso lists parameters that get such values only through a cast, where the retyping stops: add those that hold one to seeds. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "name": {"type": "string", "description": "The new type's name."},
-                "seeds": {"type": "array", "items": {"type": "string"}, "description": "T.field, f (its result) or f(param): the slots that should hold the new type; all written as the same primitive."},
+                "seeds": {"type": "array", "items": {"type": "string"}, "description": "T.field, f (its result) or f(param): the slots that should hold the new type; all written as the same primitive. A glob takes every parameter and result of that type whose name fits: Pool.* (all of Pool's), Pool.*(id), pool.rue::*; *.name takes fields; seeded in the result says what each took, and keep leaves some out."},
                 "field": {"type": "string", "description": "The wrapped field's name; default value."},
                 "constants": {"type": "object", "additionalProperties": {"type": "string"}, "examples": [{"18446744073709551615": "NO_STR"}], "description": "Values to name, each with its name: {\"0\": \"NONE\"} declares const NONE: Name beside the type and writes it wherever a 0 would be wrapped or compared, as a literal or through a constant."},
                 "fallback": {"type": "string", "examples": ["NO_STR"], "description": "One of the names in constants, written also for any other constant that is there only for want of a value: the default of ids.get_or(i, 0), the other arm of if found { id } else { 0 }, or what a variable starts as. What is found there changes; fallbacks lists the places."},
@@ -1644,7 +1644,7 @@ fn detailed_tools() -> Value {
                 "type": {"type": "string", "description": "The struct."},
                 "field": {"type": "string", "description": "Its field that holds both kinds."},
                 "into": {"type": "string", "description": "The new field's name."},
-                "seeds": {"type": "array", "items": {"type": "string"}, "minItems": 1, "examples": [["Pool.intern", "Pool.text(id)"]], "description": "What holds only the kind of value that moves: T.field, f (its result) or f(param)."},
+                "seeds": {"type": "array", "items": {"type": "string"}, "minItems": 1, "examples": [["Pool.intern", "Pool.text(id)"]], "description": "What holds only the kind of value that moves: T.field, f (its result) or f(param), or a glob of these, as in introduce-newtype: Pool.*(id)."},
                 "default": {"type": "string", "description": "A constant expression or a constant's name, as written in the struct's module: the new field's value where the old one keeps its own."},
                 "rest": {"type": "string", "description": "The old field's value where its own moves. Default: the same as default."},
                 "constants": {"type": "object", "additionalProperties": {"type": "string"}, "examples": [{"18446744073709551615": "NO_NAME"}], "description": "Names to declare beside the struct and write for default or rest, each by its value."},
@@ -1657,7 +1657,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "type", "field", "into", "seeds", "default"],
             "additionalProperties": false
         })),
-        tool("commit", "Write what a dry run checked, without repeating the call. Every dry run that would be written (a tool's, or a script's) gives a short plan; commit {root, plan} writes exactly that, at once, since nothing is checked again. Refused as stale, with the files, when any source of the program or its standard library changed since, and as no-such-plan when the plan was written already or is not among the 8 newest of the program, kept for a day: then repeat the call itself with commit: true. Plans outlive the server: rue-tool commit --root main.rue --plan p3k8x2qa writes one too. Example: {root, plan: \"p3k8x2qa\"}.", json!({
+        tool("commit", "Write what a dry run checked, without repeating the call. Every dry run that would be written (a tool's, or a script's) gives a short plan; commit {root, plan} writes exactly that, at once, since nothing is checked again. Refused as stale, with the files, when any source of the program or its standard library changed since, and as no-such-plan when the plan was written already or is not among the 8 newest of the program, kept while the server runs, or for a day after a rue-tool call: then repeat the call itself with commit: true. Example: {root, plan: \"p3k8x2qa\"}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -3454,7 +3454,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 11_870,
+            listed.len() <= 12_110,
             "tools/list is {} bytes",
             listed.len()
         );

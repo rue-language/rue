@@ -553,7 +553,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         let likely = || {
             likely.get_or_init(|| {
                 let flows = kinds::Flows::find(&plain, &items, &files, &around().0);
-                seeds::Likely::find(&flows, &family_slots, &retypable, &|info, node| {
+                seeds::Likely::find(&flows, &family_slots, &kept, &retypable, &|info, node| {
                     constant(info, node).is_some()
                 })
             })
@@ -1032,6 +1032,8 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 .iter()
                 .position(|constant| constant.value == known.value);
             let stands = wraps && standing.contains(&(file, start, end));
+            // What stands for none already is no stand-in for it.
+            let stands = stands && !constants::stands_for_none(&wrapped, &known.value);
             if found.is_none() && stands {
                 stand_ins.push(StandIn {
                     value: known.value.clone(),
