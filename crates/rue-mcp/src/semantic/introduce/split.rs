@@ -953,6 +953,12 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     continue;
                 }
                 let tagged = split.verdict(info, node);
+                let tagged = tagged.or_else(|| {
+                    let (moves, what) = split.asked(info, node)?;
+                    let used = used(&split, info, node).ok();
+                    // What is done with it has the last word.
+                    (used.is_none_or(|used| used.is_some() == moves)).then_some((moves, what))
+                });
                 let moves = match (chosen, tagged) {
                     (Some(moves), _) => {
                         (if moves { &mut moved } else { &mut stayed }).push(row(
