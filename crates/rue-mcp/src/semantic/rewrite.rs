@@ -240,6 +240,60 @@ impl Rewrite {
         names
     }
 
+    /// Refuse edits that would lose a comment: one that is in the text they
+    /// replace has to be in what they write.
+    pub(super) fn keeps_comments(&self, analysis: &Analysis) -> Result<(), Refusal> {
+        let mut gone = Vec::new();
+        let (mut old, mut new) = (String::new(), String::new());
+        for (file, edits) in &self.edits {
+            let Some(info) = analysis.file(*file) else {
+                continue;
+            };
+            let Some(tree) = info.tree() else { continue };
+            let text = info.text();
+            let mut edits = edits.clone();
+            edits.sort_by_key(|edit| (edit.start, edit.end));
+            for edit in &edits {
+                let mut at = edit.start;
+                while let Some(found) = text[at as usize..edit.end as usize].find("//") {
+                    let start = at + found as u32;
+                    // Two slashes in a string are none.
+                    let inside = tree
+                        .token_at_offset(start)
+                        .filter(|token| token.text_range().contains(&start));
+                    at = match inside {
+                        Some(token) => token.text_range().end,
+                        None => {
+                            let end = line_end(text, start);
+                            let comment = text[start as usize..end as usize].trim_end();
+                            gone.push((info, start, comment));
+                            end
+                        }
+                    }
+                    .min(edit.end);
+                }
+            }
+            old.push_str(text);
+            new.push_str(&crate::edits::apply(text, &edits)?);
+        }
+        let lost = gone
+            .into_iter()
+            .find(|(_, _, comment)| new.matches(comment).count() < old.matches(comment).count());
+        let Some((info, start, comment)) = lost else {
+            return Ok(());
+        };
+        let (line, column) = info.line_col(start);
+        Err(Refusal::new(
+            "needs-decision",
+            format!(
+                "the comment `{}` in {}:{line} has no place in the new code; move it to a line of its own outside of this code, or take it out, first; nothing was written",
+                first_line(comment),
+                info.path
+            ),
+        )
+        .with(json!([info.path, [line, column, info.line_text(line, column)]])))
+    }
+
     fn before_item(&mut self, info: &FileInfo, at: u32, lines: &str, eol: &str) {
         self.insert(info.file, at, format!("{lines}{eol}{eol}"));
     }
@@ -252,10 +306,20 @@ impl Rewrite {
     }
 }
 
+/// One step of indentation, as the file has it.
+pub(super) fn unit_of(text: &str) -> &'static str {
+    if super::db::uses_tabs(text) {
+        "\t"
+    } else {
+        "    "
+    }
+}
+
 /// What it changes to evaluate some code before other code that came first.
 pub(super) enum Sooner {
     Nothing,
-    /// Which of two traps comes first; what to say of each.
+    /// What has happened, or which trap comes first, when the program stops;
+    /// what to say of each.
     Trap(Vec<String>),
     /// It can show, as the reason says.
     Order(String),
@@ -318,11 +382,12 @@ pub(super) fn sooner<'a>(
         let does = |node| judge.of(info, &facts, &[node]);
         match does(one).swap(&does(other)) {
             Swap::Nothing => {}
-            Swap::Trap => traps.push(format!(
-                "MAY CHANGE: {}: `{}` is now evaluated before `{}`, so if one of them stops the program, the other may or may not have run",
+            swap @ (Swap::Trap | Swap::Traps) => traps.push(format!(
+                "MAY CHANGE: {}: `{}` is now evaluated before `{}`, {}",
                 label(info, one),
                 first_line(code(one)),
-                first_line(code(other))
+                first_line(code(other)),
+                swap.if_stopped()
             )),
             Swap::Order => return Ok(Sooner::Order(shown((one, other)))),
         }

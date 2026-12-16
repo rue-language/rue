@@ -992,6 +992,15 @@ pub(super) fn counted(count: usize, what: &str) -> String {
     format!("{count} {what}{plural}")
 }
 
+/// Where the first of `decisions` is, and why it is one.
+pub(super) fn first_reason(decisions: &[Value]) -> String {
+    let text = |key: &str| {
+        let first = decisions.first();
+        first.and_then(|first| first[key].as_str()).unwrap_or("")
+    };
+    format!("{}: {}", text("site"), text("reason"))
+}
+
 /// Labels as a result shows them: the count, the first ones, how many more.
 pub(super) fn listed(rows: Vec<String>) -> Value {
     let count = rows.len();
@@ -1162,7 +1171,19 @@ pub(super) fn only_a_value(
         | SyntaxKind::FieldInit
         | SyntaxKind::ArrayLit
         | SyntaxKind::ArgList => true,
-        SyntaxKind::Unary => code(node).starts_with(['-', '!']),
+        // Negating the least integer traps, which no literal is.
+        SyntaxKind::Unary => {
+            let literal = |mut inner: SyntaxNode<'_>| {
+                while inner.kind() == SyntaxKind::Paren
+                    && let Some(within) = child_nodes(inner).next()
+                {
+                    inner = within;
+                }
+                inner.kind() == SyntaxKind::Literal
+            };
+            code(node).starts_with('!')
+                || code(node).starts_with('-') && child_nodes(node).all(literal)
+        }
         SyntaxKind::Path | SyntaxKind::FieldAccess => {
             places || path_of(node).is_some_and(|path| names_constant(items, module, &path))
         }
@@ -1277,7 +1298,7 @@ fn declared_position(
     }
 }
 
-fn is_copy(node: SyntaxNode<'_>) -> bool {
+pub(super) fn is_copy(node: SyntaxNode<'_>) -> bool {
     child_nodes(node)
         .filter(|child| child.kind() == SyntaxKind::Directive)
         .any(|directive| code(directive).trim_start_matches('@').trim() == "copy")

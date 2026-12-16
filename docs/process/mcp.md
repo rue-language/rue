@@ -164,8 +164,8 @@ The tools are:
   where the first of them was.
   - **Uses.** `t.x` becomes `t.at.x` wherever it is read, written or lent. A
     literal gets `at: Point { .. }` around those fields, in its own layout. A
-    literal that copies all of them from one value gets `at: t.at`, when the
-    new struct can be copied. A struct pattern takes `at`, and a second `let`
+    literal that copies all of them from one variable, or a field of one, gets
+    `at: t.at`, when the new struct can be copied. A struct pattern takes `at`, and a second `let`
     after it, or at the start of the match arm, takes that apart.
   - **The new struct** is declared in front of the old one, with the fields'
     comments. It is `pub` if the old one is, and `@copy` if the old one is or
@@ -174,11 +174,14 @@ The tools are:
     import only that.
   - **Order.** Fields that are apart in a literal are put next to each other,
     so some are evaluated sooner. It is refused as `needs-decision` where that
-    could show, and `behaviour` has a `MAY CHANGE:` line where only which of
-    two traps comes first differs. The same line says when fields with
+    could show, and `behaviour` has a `MAY CHANGE:` line where it differs only
+    when one of them stops the program: which of two traps comes first, or what
+    has been done by then. The same line says when fields with
     destructors are dropped in another order, and when some code measures the
     layout. A failed `@assert_eq` of the struct prints its fields in their new
     place, which `behaviour` says where the program has one.
+  - A field's comments, above it and at the end of its line, go with it in the
+    declaration, a literal and a pattern.
   - `@offset_of` of a field that moves, generic code that reads a field of that
     name of several types, and a local that hides the name a literal would need
     are `needs-decision`. A struct with `@repr` is `not-supported`.
@@ -191,7 +194,12 @@ The tools are:
   - A method that takes `borrow self` or `inout self` is called on a place
     (spec 6.4:27), so a call that lends a temporary is `needs-decision`. So is
     one where the argument was not the first and evaluating it before the
-    others could show.
+    others could show. Where that differs only when one of them stops the
+    program, `behaviour` has a `MAY CHANGE:` line.
+  - The comments directly above the function go with it, and one behind its
+    `}`. Where a comment would be lost, in a call too, it is `needs-decision`.
+  - A function with a type parameter is refused as `comptime-parameter`: the
+    compiler cannot build a method with one of its own yet (RUE-2706).
   - A function used as a value is refused as `function-reference`. Constants
     that only give the function another name are removed and listed in
     `removedNames`.

@@ -4205,6 +4205,9 @@ fn main() -> i32 { let s = S { a: 0, b: %s }; s.a%s }
     for value in ["calls()", "1 + 1", "{ 1 }"]:
         result = refused(remove(gone % (value, "")), "needs-decision")
         assert value in result["sites"][0]["reason"], result
+    # Negating a variable can trap.
+    result = refused(remove((gone % ("-k", "")).replace("let s =", "let k = 1; let s =")), "needs-decision")
+    assert "-k" in result["sites"][0]["reason"], result
     refused(remove(gone % ("1", ""), field="S"), "not-a-field")
     hidden = (gone % ("1", "")) + "fn unused(borrow s: S) -> i32 { s.b }\n"
     refused(remove(hidden), "unverified-sites")
@@ -7576,8 +7579,8 @@ def codemod_tests():
         assert "fn value(borrow self) -> i32 { self.n }" in shapes, shapes
 
 
-def program_output(files, *options):
-    """What a program prints, and its exit code."""
+def program_output(files, *options, errors=False):
+    """What a program prints, and its exit code; with `errors`, also what stopped it."""
     files = files if isinstance(files, dict) else {"main.rue": files}
     with tempfile.TemporaryDirectory() as directory:
         base = pathlib.Path(directory)
@@ -7587,7 +7590,7 @@ def program_output(files, *options):
         built = subprocess.run([os.environ["RUE_BINARY"], *options, "main.rue", str(base / "out")], cwd=base, capture_output=True, text=True)
         assert built.returncode == 0, (files, built.stderr)
         done = subprocess.run([str(base / "out")], capture_output=True, text=True, timeout=60)
-        return done.stdout, done.returncode
+        return (done.stdout, done.returncode, done.stderr) if errors else (done.stdout, done.returncode)
 
 
 def refactored(process, tool, files, arguments):
@@ -9225,6 +9228,7 @@ fn main() -> i32 {
     depth: i32,
     at: [i32; 2],
 
+    // Counts.
     /// How deep it is.
     /// And more.
     fn sum(borrow self, n: i32) -> i32 {
@@ -9235,7 +9239,6 @@ fn main() -> i32 {
 }
 struct Pair { tree: Tree, n: i32 }
 
-// Counts.
 fn grow(by: i32, inout tree: Tree) { tree.depth += by; }
 fn pair(tree: Tree, n: i32) -> Pair { Pair { tree, n } }
 fn main() -> i32 {
@@ -9502,6 +9505,241 @@ fn main() -> i32 { T { a: 4 }.f() }
     close(process)
 
 
+def reordered_trap_tests():
+    """Two things that can each stop the program do not change places unsaid."""
+    process = server()
+
+    def noted(tool, source, arguments, line):
+        result, after = run_on_files(process, tool, source, arguments)
+        assert "refused" not in result and result["behaviourMayChange"] is True, (source, result)
+        assert any(one.startswith("MAY CHANGE: ") and line in one for one in result["behaviour"]), result
+        assert program_output(source, errors=True) != program_output(after, errors=True), after
+
+    def silent(tool, source, arguments):
+        result, after = run_on_files(process, tool, source, arguments)
+        assert "refused" not in result and result["behaviourMayChange"] is False, (source, result)
+        assert program_output(source, errors=True) == program_output(after, errors=True), after
+
+    sums = """struct T { v: i32 }
+fn sum(a: i32, t: T) -> i32 { t.v + a }
+fn mk(v: i32) -> T { T { v: 100 / v } }
+fn go(z: i32) -> i32 { sum(2147483647 + z, mk(z - 1)) }
+fn main() -> i32 { @dbg(go(0)); @dbg(go(1)); 0 }
+"""
+    noted("convert-to-method", sums, {"name": "sum"}, "main.rue:4 go: `mk(z - 1)` is now evaluated before `2147483647 + z`, so if both would stop")
+    # One of them cannot stop it.
+    silent("convert-to-method", sums.replace("2147483647 + z", "z"), {"name": "sum"})
+    # What is lent looks its index up.
+    lent = """struct T { v: i32 }
+fn sum(a: i32, borrow t: T) -> i32 { t.v + a }
+fn go(z: i32, i: u64) -> i32 { let ts = [T { v: 1 }, T { v: 2 }]; sum(10 / z, borrow ts[i]) }
+fn main() -> i32 { @dbg(go(1, 1)); go(0, 9) }
+"""
+    result, _ = run_on_files(process, "convert-to-method", lent, {"name": "sum"}, commit=False)
+    assert result["behaviourMayChange"] is True, result
+    body = """struct Body { x: i32, m: i32, y: i32 }
+fn pure(n: i32) -> i32 { @assert(n > 0); n }
+fn at(z: i32, i: u64) -> i32 {
+    let a = [1, 2];
+    let b = Body { x: 1, m: 10 / z, y: VALUE };
+    b.x + b.m + b.y + a[0] + pure(1)
+}
+fn main() -> i32 { @dbg(at(1, 1)); at(0, 7) }
+"""
+    grouped = {"type": "Body", "fields": ["x", "y"], "into": "Point", "name": "at"}
+    for value in ["pure(z)", "a[i]", "0 - (2147483641 + @intCast(i))"]:
+        noted("extract-struct", body.replace("VALUE", value), grouped, f"`y: {value}` is now evaluated before `m: 10 / z`, so if both")
+    # Negating the least integer is a trap too.
+    result, _ = run_on_files(process, "extract-struct", body.replace("VALUE", "-z"), grouped)
+    assert result["behaviourMayChange"] is True and any("`y: -z` is now evaluated before" in line for line in result["behaviour"]), result
+    silent("extract-struct", body.replace("VALUE", "z"), grouped)
+    # The same for a `let` that is made or goes.
+    two = "fn f(a: i32, b: i32) -> i32 { (2147483647 + a) / (10 / b) }\nfn main() -> i32 { @dbg(f(0, 1)); f(1, 0) }\n"
+    noted("extract-variable", two, {"in": "f", "snippet": "10 / b", "name": "d"}, "is now evaluated before the rest of its statement, so if both")
+    late = "fn f(a: i32, b: i32) -> i32 { let d = 10 / b; let e = 2147483647 + a; e / d }\nfn main() -> i32 { @dbg(f(0, 1)); f(1, 0) }\n"
+    noted("inline-variable", late, {"in": "f", "name": "d"}, "where the value is used")
+    # Used again it has been evaluated.
+    silent("inline-variable", late.replace("let e = 2147483647 + a; e / d", "d * 2 + d"), {"in": "f", "name": "d"})
+    close(process)
+
+
+def moved_comment_tests():
+    """What moves takes its comments along, and no comment is lost."""
+    process = server()
+
+    def changed(tool, source, arguments, wanted, *options):
+        # The tool does not see a program that needs a preview checked.
+        unseen = {"unverified": "include", "allowUnchecked": True} if options else {}
+        result, after = run_on_files(process, tool, source, {**arguments, **unseen})
+        assert "refused" not in result, (source, result)
+        assert after == wanted, after
+        assert program_output(source, *options) == program_output(after, *options), after
+        return after
+
+    grouped = {"type": "Body", "fields": ["x", "y"], "into": "Point", "name": "at"}
+    changed("extract-struct", """struct Body {
+    x: i32, // across
+    m: i32, // mass
+    // up
+    y: i32 // and down
+}
+fn main() -> i32 {
+    let b = Body {
+        x: 1, // one
+        m: 5, // five
+        // more
+        y: 7, // seven
+    };
+    let c = Body { x: 1, m: 2,
+        y: 3 // three
+    };
+    let Body {
+        x, // first
+        m,
+        y: up, // last
+    } = c;
+    b.x + b.m + b.y + x + m + up
+}
+""", grouped, """@copy
+struct Point {
+    x: i32, // across
+    // up
+    y: i32 // and down
+}
+
+struct Body {
+    at: Point,
+    m: i32 // mass
+}
+fn main() -> i32 {
+    let b = Body {
+        at: Point {
+            x: 1, // one
+            // more
+            y: 7, // seven
+        },
+        m: 5, // five
+    };
+    let c = Body { at: Point { x: 1,
+        y: 3, // three
+    }, m: 2
+    };
+    let Body {
+        at,
+        m,
+    } = c;
+    let Point {
+        x, // first
+        y: up, // last
+    } = at;
+    b.at.x + b.m + b.at.y + x + m + up
+}
+""", "--preview", "struct_patterns")
+    # There and back again, byte for byte.
+    back = """struct T {
+    v: i32,
+
+    // Adds.
+    /// The sum.
+    // Of two.
+    fn sum(borrow self, a: i32) -> i32 {
+        // It may trap.
+        self.v + a
+    } // end of sum
+}
+
+// Where it starts.
+fn main() -> i32 {
+    let t = T { v: 1 };
+    t.sum(2)
+}
+"""
+    there = changed("convert-to-function", back, {"name": "T.sum"}, """struct T {
+    v: i32,
+}
+
+// Adds.
+/// The sum.
+// Of two.
+fn sum(borrow t: T, a: i32) -> i32 {
+    // It may trap.
+    t.v + a
+} // end of sum
+
+// Where it starts.
+fn main() -> i32 {
+    let t = T { v: 1 };
+    sum(borrow t, 2)
+}
+""")
+    changed("convert-to-method", there, {"name": "sum"}, back)
+    # A comment with a blank line behind it is not the function's.
+    apart = there.replace("// Adds.\n", "// Adds.\n\n")
+    _, after = run_on_files(process, "convert-to-method", apart, {"name": "sum"})
+    assert "}\n\n// Adds.\n\n// Where it starts." in after and "\n    /// The sum.\n    // Of two.\n" in after, after
+    # One in the part of a call that goes has no place.
+    called = there.replace("sum(borrow t, 2)", "sum( // both\n        borrow t, // it\n        2)")
+    result, after = run_on_files(process, "convert-to-method", called, {"name": "sum"})
+    refused_as(result, "needs-decision")
+    assert "the comment `// " in result["message"] and after == called, result
+    close(process)
+
+
+def converted_refusal_tests():
+    """What the conversions cannot do is said in terms of the call."""
+    process = server()
+    method, function = "convert-to-method", "convert-to-function"
+    typed = """struct T { v: i32 }
+fn sz(comptime X: type, borrow t: T) -> i32 { t.v }
+fn main() -> i32 { let t = T { v: 1 }; @dbg(sz(i32, borrow t)); 0 }
+"""
+    result, after = run_on_files(process, method, typed, {"name": "sz"})
+    refused_as(result, "comptime-parameter")
+    assert "`comptime X: type`" in result["message"] and after == typed, result
+    # A comptime value is no such thing.
+    valued = typed.replace("X: type", "N: i32").replace("t.v }", "t.v + N }").replace("sz(i32,", "sz(4,")
+    result, after = run_on_files(process, method, valued, {"name": "sz"})
+    assert "t.sz(4)" in after and program_output(after) == program_output(valued), (result, after)
+    # A field and a method of one name.
+    named = "struct U { get: i32, fn get(borrow self) -> i32 { self.get } }\nfn main() -> i32 { let u = U { get: 3 }; u.get() }\n"
+    result, after = run_on_files(process, function, named, {"name": "U.get"})
+    assert "get(borrow u)" in after and program_output(after) == program_output(named), (result, after)
+    result, _ = run_on_files(process, function, named, {"name": "U.get", "self": "U"})
+    refused_as(result, "name-taken")
+    # Given away before it is read.
+    given = "struct U { v: i32 }\nfn sum(a: i32, u: U) -> i32 { a + u.v }\nfn main() -> i32 { let u = U { v: 3 }; sum(u.v, u) }\n"
+    result, _ = run_on_files(process, method, given, {"name": "sum"})
+    detail = refused_as(result, "needs-decision")
+    assert "`u` would be evaluated before `u.v`, and given away" in detail["sites"][0]["reason"] and "given away" in result["message"], result
+    # A copy can be read again.
+    result, after = run_on_files(process, method, "@copy\n" + given, {"name": "sum"})
+    assert "u.sum(u.v)" in after and program_output(after) == program_output(given), (result, after)
+    hidden = "struct T { a: i32, b: i32 }\nfn main() -> i32 { let N = 1; let t = T { a: N, b: 2 }; t.a + t.b }\n"
+    result, _ = run_on_files(process, "extract-struct", hidden, {"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"})
+    refused_as(result, "needs-decision")
+    assert "`N` is the local declared on line 2" in result["message"], result
+    close(process)
+
+
+def module_alias_tests():
+    """A name behind what may be a module is no member of a value."""
+    process = server()
+    used = "fn main() -> i32 { let t = \"abc\"; let n = t.len(); u.size() + @intCast(n) }\n"
+    for dead, taken in [
+        ("fn dead2() -> i32 { let a = u; let b = a; b.len() }\n", True),
+        ("fn dead3(comptime M: type) -> i32 { M.len() }\n", True),
+        ("fn dead4() -> i32 { for a in [u] { a.len(); } 0 }\n", True),
+        ("fn dead5() -> i32 { let a = thing(); a.len() }\n", True),
+        ("fn dead6(a: str) -> u64 { let b = a; b.len() }\n", False),
+        ("struct S { s: str }\nfn dead7() -> u64 { let a = S { s: \"a\" }; let S { s } = a; s.len() }\n", False),
+    ]:
+        files = {"main.rue": "const u = @import(\"u.rue\");\n" + used + dead, "u.rue": "pub fn size() -> i32 { 1 }\n"}
+        result, after = run_on_files(process, "rename", files, {"name": "u.rue::size", "newName": "len"})
+        assert (result.get("refused") == "capture") is taken, (dead, result)
+        assert taken or "u.len()" in after["main.rue"], (dead, result, after)
+    close(process)
+
+
 def extract_inline_round_trip_tests():
     """Extracting any one part and inlining it again leaves the program as it was."""
     process = server()
@@ -9564,6 +9802,10 @@ def main():
         # `rue-tool run` compiles Rue programs with the (debug) compiler.
         splice_tests()
         codemod_tests()
+        reordered_trap_tests()
+        moved_comment_tests()
+        converted_refusal_tests()
+        module_alias_tests()
         return
     assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()
