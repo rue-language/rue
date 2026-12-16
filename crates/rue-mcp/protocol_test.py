@@ -11578,6 +11578,10 @@ def filler_tests():
     for body in ["let v = if n > 2 { intern(n) } else { 4 };", "let v = if n > 2 { intern(n) } else { 0 }; if v == 0 { @dbg(1); }", "let v = if n > 2 { intern(n) } else { 0 }; @dbg(v + 1);"]:
         result, after = split(body)
         assert body in after and "fillers" not in result, (body, result, after)
+    # Nor one that the caller says the place of.
+    body = "let v = if n > 2 { intern(n) } else { 0 };"
+    result, after = split(body, sites=[{"in": "word", "value": "name"}])
+    assert body in after and "fillers" not in result, (result, after)
 
     # introduce-newtype keeps what is there, and says how to change it.
     listed = FILLED.replace("BODY", "let mut ids = U64s.new(); ids.push(intern(n)); text(ids.get_or(0, 0)); if ids.get_or(7, 0) == ids.get_or(8, 1) { @dbg(9); }\n    let v = if n > 2 { intern(n) } else { 0 };").replace("value: v }", "value: 0 }").replace("if v == 0 { NUMBER } else { WORD }", "known").replace("    Token { kind: known", "    let known = if text2(v) { NUMBER } else { WORD };\n    Token { kind: known").replace("fn word(", "fn text2(id: u64) -> bool { id == NONE }\nfn word(").replace("text(t.value)", "@dbg(t.value)")
@@ -11594,6 +11598,9 @@ def filler_tests():
     assert result["behaviourMayChange"] is True and result["fallbacks"]["count"] == 4 and any(line.startswith("MAY CHANGE: where there is no Id, 4 places now give NO_ID, not 0 or 1") for line in result["behaviour"]), result
     assert "Token { value" not in after and "advice" not in result, (result, after)
     refused_as(run_on_files(process, "introduce-newtype", listed, {**named, "fallback": "NO"})[0], "bad-arguments")
+    # What a variable starts as, where something else goes into it later.
+    result, after = run_on_files(process, "introduce-newtype", "const NONE: u64 = 18446744073709551615;\nfn intern(n: u64) -> u64 { n }\nfn text(id: u64) -> bool { id == NONE }\nfn main() -> i32 { let mut v = 0; if text(intern(3)) { v = intern(4); } let w = 5; @dbg(text(v)); @dbg(text(w)); 0 }\n", {**named, "seeds": ["intern", "text(id)"], "fallback": "NO_ID"})
+    assert "let mut v = NO_ID;" in after and "5 }" in after and result["fallbacks"]["count"] == 1, (result, after)
     # A constant that is a value by itself is no fallback.
     result, after = refactored(process, "introduce-newtype", "fn text(id: u64) -> u64 { id }\nfn main() -> i32 { @intCast(text(7) + text(7)) }\n", {"name": "Id", "seeds": ["text(id)"], "constants": {"18446744073709551615": "NO_ID"}, "fallback": "NO_ID"})
     assert "text(Id { value: 7 }).value + text(Id { value: 7 }).value" in after and "fallbacks" not in result, (result, after)
@@ -11624,6 +11631,7 @@ struct Heap {
 }
 fn called(name: u64) -> bool { name == 14 }
 fn measured(width: u64) -> u64 { width + 1 }
+fn either(n: u64) -> bool { n == 4 }
 fn wide(size: u32) -> u32 { size }
 fn main() -> i32 {
     let p = pool.Pool.new();
@@ -11633,6 +11641,7 @@ fn main() -> i32 {
     if p.same(@intCast(a.data), @intCast(a.data)) { @dbg(1); }
     if heap.at(@intCast(b.data)) { @dbg(2); }
     if called(@intCast(a.data)) { @dbg(3); }
+    if either(@intCast(a.data)) || either(p.count) { @dbg(4); }
     @dbg(measured(@intCast(a.data)));
     @dbg(p.size(p.intern(4)) + p.count);
     @dbg(p.far(9, 8));
@@ -11675,7 +11684,8 @@ def seed_glob_tests():
         assert result["refused"] == "bad-seed" and why in result["message"], result
 
     # Parameters that get the values only through a cast: not one that is
-    # calculated with, and not where the type's own ids go into the same field.
+    # calculated with, not one that gets a count too, and not where the type's
+    # own ids go into the same field.
     result, _ = newtype(seeds=["Pool.intern"])
     rows = result["likelyAlso"]
     assert [row.split(" ")[0] for row in rows] == ["pool.rue::Pool.same(left)", "pool.rue::Pool.same(right)", "main.rue::called(name)"], result
@@ -11782,8 +11792,8 @@ def plan_tests():
             plans = [ask("rename", name="lib.rue::one", newName="n%d" % number)["plan"] for number in range(9)]
             refused_as(ask("commit", plan=plans[0]), "no-such-plan")
             assert ask("commit", plan=plans[1])["committed"] is True and "fn n1()" in now()["lib.rue"], now()
-            for plan in ["", "../x", "p0000000"]:
-                assert ask("commit", plan=plan)["refused"] in ("bad-arguments", "no-such-plan"), plan
+            for plan, reason in [("", "bad-arguments"), ("../x", "bad-arguments"), ("p0000000", "no-such-plan")]:
+                refused_as(ask("commit", plan=plan), reason)
         # A root of another spelling, and another program.
         fresh()
         dry = through_server("rename", **rename)
