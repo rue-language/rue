@@ -22,6 +22,7 @@ const WRAPPABLE: &[&str] = &[
 pub(super) fn seed_slot(
     analysis: &Analysis,
     walker: &Walker<'_>,
+    lists: &containers::Containers,
     seed: &str,
 ) -> Result<Slot, Refusal> {
     let (name, param) = match seed.strip_suffix(')').and_then(|rest| rest.split_once('(')) {
@@ -44,6 +45,7 @@ pub(super) fn seed_slot(
         }
         _ => None,
     }
+    .map(|slot| lists.elements(slot).unwrap_or(slot))
     .ok_or_else(|| {
         Refusal::new(
             "bad-seed",
@@ -126,8 +128,11 @@ fn addable_import(analysis: &Analysis, file: u32, target: &Path) -> Option<(Stri
 }
 
 /// The written type of a slot, as text.
-fn written_type(analysis: &Analysis, slot: Slot) -> Option<String> {
-    let (Slot::Decl(file, _) | Slot::Ret(file, _)) = slot;
+fn written_type(analysis: &Analysis, lists: &containers::Containers, slot: Slot) -> Option<String> {
+    if let (Slot::Elem(..), Some(list)) = (slot, lists.get(slot)) {
+        return Some(list.element.clone());
+    }
+    let (Slot::Decl(file, _) | Slot::Ret(file, _) | Slot::Elem(file, _)) = slot;
     let tree = analysis.file(file)?.tree()?;
     slot_type(tree, slot).map(|ty| ty.to_text().trim().to_owned())
 }
@@ -174,6 +179,8 @@ enum Inserted {
     Field,
     /// One of `constants`, by its place among them.
     Constant(usize),
+    /// A list of the new type, by its place among those declared.
+    List(usize),
 }
 
 /// Where values go between the family and the slots `keep` holds plain, and
@@ -213,6 +220,153 @@ fn boundary(
         result["stoppedNothing"] = json!(idle);
     }
     result
+}
+
+/// An alias for a list of the new type, beside one for a list of the plain.
+struct NewList {
+    old: ResolvedDefinitionId,
+    name: String,
+    /// How many places name it instead of the old one.
+    uses: usize,
+}
+
+impl NewList {
+    /// Declare it after the old one, or in its place when nothing else in the
+    /// program can name that.
+    fn declare(
+        &self,
+        items: &fields::Items<'_>,
+        lists: &containers::Containers,
+        edits: &mut BTreeMap<u32, Vec<TextEdit>>,
+        spelling: &mut dyn FnMut(u32, (u32, u32)) -> Option<String>,
+    ) {
+        let declaration = items.declaration(&self.old);
+        let element = lists.element_of(&self.old);
+        let (Some(declaration), Some((file, start, end))) = (declaration, element) else {
+            return;
+        };
+        let (Some(node), Some(info)) = (items.node(declaration), items.analysis.file(file)) else {
+            return;
+        };
+        let Some(spelled) = spelling(file, (start, end)) else {
+            return;
+        };
+        let Some((name_start, name_end)) = first_ident(node) else {
+            return;
+        };
+        let nodes = info.tree().map(|tree| tree.root().tokens());
+        let named = nodes.into_iter().flatten();
+        let named = named
+            .filter(|token| token.text() == &*self.old.name)
+            .count();
+        let text = info.text();
+        let list = edits.entry(file).or_default();
+        if !declaration.is_public && named == self.uses + 1 {
+            list.push(TextEdit {
+                start: name_start - 1,
+                end: name_end,
+                text: format!(" {}", self.name),
+            });
+            list.push(TextEdit {
+                start,
+                end,
+                text: spelled,
+            });
+            return;
+        }
+        let range = node.text_range();
+        let at = |offset: u32| (offset - range.start) as usize;
+        let written = &text[range.start as usize..range.end as usize];
+        let declared = format!(
+            "{}{}{}{}{}{}",
+            line_ending(text, range.end),
+            &written[..at(name_start)],
+            self.name,
+            &written[at(name_end)..at(start)],
+            spelled,
+            &written[at(end)..],
+        );
+        list.push(TextEdit {
+            start: range.end,
+            end: range.end,
+            text: declared,
+        });
+    }
+}
+
+/// `edges` without those into the elements of a list that something else than
+/// the new type's values goes into as well, with a place for each such list.
+fn only_whole_lists(
+    walker: &Walker<'_>,
+    flow: &Flow,
+    mut edges: Vec<spread::Edge>,
+    seeds: &[Slot],
+    constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
+) -> (Vec<spread::Edge>, BTreeMap<Slot, String>) {
+    let analysis = walker.analysis;
+    let is_elements = |slot: &Slot| matches!(slot, Slot::Elem(..));
+    let mut whole = seeds
+        .iter()
+        .copied()
+        .filter(is_elements)
+        .collect::<BTreeSet<_>>();
+    loop {
+        let blocked = |slot: &Slot| is_elements(slot) && !whole.contains(slot);
+        let open = edges
+            .iter()
+            .filter(|edge| !blocked(&edge.from) && !blocked(&edge.to));
+        let open = open.copied().collect::<Vec<_>>();
+        let family = spread::reach(&open, seeds, &|_| false, None);
+        let family = family.order.into_iter().collect::<BTreeSet<_>>();
+        let mut foreign = BTreeMap::new();
+        let mut found = false;
+        let entered = edges
+            .iter()
+            .filter(|edge| blocked(&edge.to) && family.contains(&edge.from))
+            .map(|edge| edge.to)
+            .collect::<BTreeSet<_>>();
+        for slot in entered {
+            // The lists that share its elements.
+            let shared = |edge: &spread::Edge| is_elements(&edge.from) && is_elements(&edge.to);
+            let sharing = edges.iter().filter(|edge| shared(edge));
+            let sharing = sharing.copied().collect::<Vec<_>>();
+            let group = spread::reach(&sharing, &[slot], &|_| false, None).order;
+            let other = flow
+                .flows
+                .iter()
+                .filter(|(.., target)| group.contains(target))
+                .find_map(|(file, range, _)| {
+                    let info = analysis.file(*file)?;
+                    let node = node_at(info.tree()?, range.start, range.end)?;
+                    spread::values(node).into_iter().find_map(|value| {
+                        let fits = constant(info, value)
+                            || matches!(walker.leaves(*file, value).as_slice(), [Leaf::Slot(from)] if family.contains(from) || group.contains(from));
+                        let at = value.text_range();
+                        (!fits).then(|| {
+                            format!("it also gets {}", site_label(analysis, *file, at.start, at.end, "not such a value"))
+                        })
+                    })
+                });
+            match other {
+                Some(other) => {
+                    foreign.insert(slot, other);
+                }
+                None => {
+                    found = true;
+                    whole.extend(group);
+                }
+            }
+        }
+        if !found {
+            edges.retain(|edge| {
+                !foreign.contains_key(&edge.to) && {
+                    let blocked = |slot: &Slot| is_elements(slot) && !whole.contains(slot);
+                    !blocked(&edge.to) && !blocked(&edge.from)
+                }
+            });
+            return (edges, foreign);
+        }
+    }
 }
 
 pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -265,6 +419,8 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             .map(|(target, (file, start, _))| (target, (*file, *start)))
             .collect::<HashMap<_, _>>();
         let sites = exact_sites(analysis);
+        let items = fields::Items::new(analysis);
+        let lists = containers::Containers::find(&items, &files);
         // Seeds are resolved with a walker that blocks nothing.
         let plain = Walker {
             analysis,
@@ -273,10 +429,11 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             constants: &[],
             blocked: None,
             wide_fields: wide_field_sites(analysis),
+            lists: Some(&lists),
         };
         let mut seed_slots = Vec::new();
         for seed in &seeds {
-            seed_slots.push(seed_slot(analysis, &plain, seed)?);
+            seed_slots.push(seed_slot(analysis, &plain, &lists, seed)?);
         }
         if let Some(index) = seed_slots.iter().position(|slot| is_main(analysis, *slot)) {
             return Err(Refusal::new(
@@ -287,9 +444,9 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 ),
             ));
         }
-        let wrapped = written_type(analysis, seed_slots[0]).unwrap_or_default();
+        let wrapped = written_type(analysis, &lists, seed_slots[0]).unwrap_or_default();
         for (seed, slot) in seeds.iter().zip(&seed_slots) {
-            let ty = written_type(analysis, *slot).unwrap_or_default();
+            let ty = written_type(analysis, &lists, *slot).unwrap_or_default();
             if !WRAPPABLE.contains(&ty.as_str()) || ty != wrapped {
                 return Err(Refusal::new(
                     "bad-seed",
@@ -301,7 +458,9 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             }
         }
         let (home, seed_start) = match seed_slots[0] {
-            Slot::Decl(file, start) | Slot::Ret(file, start) => (file, start),
+            Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start) => {
+                (file, start)
+            }
         };
         let home_info = analysis.file(home).expect("file of a seed");
         let home_module = analysis
@@ -322,7 +481,6 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             ));
         }
 
-        let items = fields::Items::new(analysis);
         let mut named = constants::wanted(arguments, &wrapped)?;
         for constant in &named {
             if constant.name == type_name || items.get(&home_info.logical, &constant.name).is_some()
@@ -341,8 +499,30 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // Only a slot the tool can retype joins: editable, written as the
         // wrapped type (or an unannotated local), and not main's result,
         // which is the exit code.
+        // The same flows with nothing kept out, for what is left plain.
+        let around = std::cell::OnceCell::new();
+        let around = || {
+            around.get_or_init(|| {
+                let mut flow = Flow::new();
+                build_flow(&plain, &files, &mut flow, false);
+                let edges = spread::edges(&plain, &files, &flow, false);
+                (flow, edges)
+            })
+        };
+        let unknown = std::cell::OnceCell::new();
+        let unknown = || {
+            unknown.get_or_init(|| {
+                let (flow, edges) = around();
+                lists.unknown(&plain, &files, flow, edges)
+            })
+        };
         let joinable = |slot: Slot| {
-            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+            if let Slot::Elem(..) = slot {
+                return lists.get(slot).is_some_and(|list| list.element == wrapped)
+                    && lists.retypable(analysis, slot)
+                    && !unknown().contains_key(&slot);
+            }
+            let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = slot;
             let Some(info) = analysis.file(file) else {
                 return false;
             };
@@ -367,7 +547,8 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             .iter()
             .flat_map(|(_, slots)| slots.iter().copied())
             .collect::<BTreeSet<_>>();
-        let blocked = |slot: Slot| kept.contains(&slot) || !joinable(slot);
+        let blocked =
+            |slot: Slot| kept.contains(&slot) || !joinable(slot) && lists.elements(slot).is_none();
         let walker = Walker {
             analysis,
             sites,
@@ -375,6 +556,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             constants: &[],
             blocked: Some(&blocked),
             wide_fields: wide_field_sites(analysis),
+            lists: Some(&lists),
         };
         let mut flow = Flow::new();
         build_flow(&walker, &files, &mut flow, false);
@@ -383,26 +565,22 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // where it enters rather than pulling its source in, so a helper's
         // unrelated callers and a function's other numbers stay plain.
         let edges = spread::edges(&walker, &files, &flow, false);
+        let constant = |info: &FileInfo, node: SyntaxNode<'_>| {
+            constants::known(&items, info, node, constants::STEPS).map(|known| known.value)
+        };
+        // A list is retyped only when nothing else goes into it: the elements
+        // that are wrapped one by one would each have to be told apart.
+        let (edges, mixed_lists) =
+            only_whole_lists(&walker, &flow, edges, &seed_slots, &|info, node| {
+                constant(info, node).is_some()
+            });
         let spread = spread::reach(&edges, &seed_slots, &|_| false, None);
         let family_slots = spread.order.iter().copied().collect::<BTreeSet<_>>();
-        // The same flows with nothing kept out, for what is left plain.
-        let around = std::cell::OnceCell::new();
-        let around = || {
-            around.get_or_init(|| {
-                let mut flow = Flow::new();
-                build_flow(&plain, &files, &mut flow, false);
-                let edges = spread::edges(&plain, &files, &flow, false);
-                (flow, edges)
-            })
-        };
         let retypable = |slot: Slot| !kept.contains(&slot) && joinable(slot);
         let chosen = named
             .iter()
             .map(|constant| constant.value.clone())
             .collect::<Vec<_>>();
-        let constant = |info: &FileInfo, node: SyntaxNode<'_>| {
-            constants::known(&items, info, node, constants::STEPS).map(|known| known.value)
-        };
         let mixed = || {
             let (flow, edges) = around();
             let mut often: BTreeMap<String, usize> = BTreeMap::new();
@@ -502,12 +680,18 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         };
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
         let mut inserted: Vec<(u32, u32, String, Inserted)> = Vec::new();
+        let mut mentions = BTreeSet::new();
         for slot in &family_slots {
-            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) =
+                *slot;
             let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
                 continue;
             };
             sake.insert((file, start), *slot);
+            if matches!(slot, Slot::Elem(..)) {
+                mentions.extend(lists.mentions(analysis, &flow, *slot));
+                continue;
+            }
             if let Some(ty) = slot_type(tree, *slot)
                 && let Some(spelled) = spelling(file, &mut decisions, (start, start))
             {
@@ -520,6 +704,61 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                     text: spelled,
                 });
             }
+        }
+        let mut new_lists: Vec<NewList> = Vec::new();
+        for mention in mentions {
+            let Some(alias) = &mention.alias else {
+                if let Some(spelled) =
+                    spelling(mention.file, &mut decisions, (mention.start, mention.end))
+                {
+                    inserted.push((mention.file, mention.start, spelled.clone(), Inserted::Type));
+                    edits.entry(mention.file).or_default().push(TextEdit {
+                        start: mention.start,
+                        end: mention.end,
+                        text: spelled,
+                    });
+                }
+                continue;
+            };
+            let known = new_lists.iter().position(|list| list.old == *alias);
+            let index = match known {
+                Some(index) => index,
+                None => {
+                    let free = [format!("{type_name}s"), format!("{type_name}List")];
+                    let free = free.into_iter().find(|name| {
+                        items.get(&alias.module, name).is_none()
+                            && !named.iter().any(|constant| constant.name == *name)
+                    });
+                    new_lists.push(NewList {
+                        old: alias.clone(),
+                        name: free.unwrap_or_else(|| format!("{type_name}Elements")),
+                        uses: 0,
+                    });
+                    new_lists.len() - 1
+                }
+            };
+            new_lists[index].uses += 1;
+            let name = new_lists[index].name.clone();
+            inserted.push((
+                mention.file,
+                mention.start,
+                name.clone(),
+                Inserted::List(index),
+            ));
+            // With the character before it, since this is no renaming: the
+            // name means something else now.
+            let text = analysis.file(mention.file).map_or("", FileInfo::text);
+            let from = mention.start - 1;
+            edits.entry(mention.file).or_default().push(TextEdit {
+                start: from,
+                end: mention.end,
+                text: format!("{}{name}", &text[from as usize..mention.start as usize]),
+            });
+        }
+        for list in &new_lists {
+            list.declare(&items, &lists, &mut edits, &mut |file, at| {
+                spelling(file, &mut decisions, at)
+            });
         }
         // Unwraps go before wraps so that, where both insert at one offset,
         // `.value` lands inside the construction.
@@ -618,11 +857,10 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                     SyntaxKind::ArgList => {
                         let followed = parent
                             .parent()
-                            .and_then(|call| walker.callee(file, call))
-                            .and_then(|target| callee_params(analysis, target))
+                            .and_then(|call| walker.parameters(file, call))
                             .and_then(|params| {
                                 let position = child_nodes(parent).position(|arg| arg == child)?;
-                                params.get(position).copied()
+                                params.get(position).copied()?
                             })
                             .is_some_and(|param| family_slots.contains(&param));
                         (!followed).then(|| "passed where a plain value is expected".to_owned())
@@ -1010,8 +1248,8 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             .iter()
             .map(|(file, offset, text, what)| crate::edits::Probe {
                 file: *file,
-                edit_start: *offset,
-                offset: 0,
+                edit_start: offset - u32::from(matches!(what, Inserted::List(_))),
+                offset: u32::from(matches!(what, Inserted::List(_))),
                 len: text.len() as u32,
                 label: text.clone(),
                 expect: Some(crate::edits::Expectation {
@@ -1021,6 +1259,13 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                             owner: struct_id.clone(),
                             index: 0,
                         },
+                        Inserted::List(index) => {
+                            let list = &new_lists[*index];
+                            ResolvedUseTarget::Definition(ResolvedDefinitionId {
+                                name: Arc::from(list.name.as_str()),
+                                ..list.old.clone()
+                            })
+                        }
                         Inserted::Constant(index) => {
                             ResolvedUseTarget::Definition(ResolvedDefinitionId {
                                 kind: "const",
@@ -1156,6 +1401,31 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             let rows = leftover.rows(&retypable, &|info, node| constant(info, node).is_some());
             if !rows.is_empty() {
                 result["alsoConsider"] = json!(rows);
+            }
+            let lists = mixed_lists.iter().map(|(slot, foreign)| {
+                format!(
+                    "{}: its elements stay {wrapped}; {foreign}",
+                    spread::full_name(analysis, *slot)
+                )
+            });
+            let untold = around().1.iter().filter(|edge| {
+                family_slots.contains(&edge.from) && unknown().contains_key(&edge.to)
+            });
+            let untold = untold.map(|edge| edge.to).collect::<BTreeSet<_>>();
+            let untold = untold.into_iter().map(|slot| {
+                let (file, start) = unknown()[&slot];
+                let info = analysis.file(file);
+                let place = info.map_or_else(String::new, |info| {
+                    format!("{}:{}", info.path, info.line_col(start).0)
+                });
+                format!(
+                    "{}: its elements stay {wrapped}; what becomes of it at {place} is not followed",
+                    spread::full_name(analysis, slot)
+                )
+            });
+            let lists = lists.chain(untold).collect::<Vec<_>>();
+            if !lists.is_empty() {
+                result["lists"] = json!(lists);
             }
             if !keep.is_empty() {
                 result["kept"] = boundary(analysis, plain_edges, &family_slots, &keep);

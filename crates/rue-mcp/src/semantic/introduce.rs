@@ -14,6 +14,7 @@
 use super::*;
 
 mod constants;
+mod containers;
 mod newtype;
 mod split;
 mod spread;
@@ -31,11 +32,13 @@ struct Constant {
 }
 
 /// Where a value can live: a declaration's name token (parameter, local or
-/// field), or a function's result.
+/// field), a function's result, or the elements of the list that a
+/// declaration holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Slot {
     Decl(u32, u32),
     Ret(u32, u32),
+    Elem(u32, u32),
 }
 
 /// What an expression's value comes from.
@@ -167,6 +170,8 @@ struct Walker<'a> {
     /// Field reads whose name the narrowing could not isolate (on a call
     /// result, `mk().a.id`), by the whole expression's range.
     wide_fields: HashMap<(u32, u32, u32), &'a Site>,
+    /// The lists whose elements are followed, if any are.
+    lists: Option<&'a containers::Containers>,
 }
 
 /// Sites narrowed to their name token, by token.
@@ -324,6 +329,23 @@ impl<'a> Walker<'a> {
             .then_some(&site.target)
     }
 
+    /// The slots that a call's arguments go into, in order: the parameters,
+    /// or the elements of the list it is called on.
+    fn parameters(&self, file: u32, node: SyntaxNode<'_>) -> Option<Vec<Option<Slot>>> {
+        let list = self
+            .lists
+            .and_then(|lists| lists.parameters(self, file, node));
+        if list.is_some() {
+            return list;
+        }
+        let target = self.callee(file, node)?;
+        if self.seed(target).is_some() {
+            return None;
+        }
+        let params = callee_params(self.analysis, target)?;
+        Some(params.into_iter().map(Some).collect())
+    }
+
     fn seed(&self, target: &ResolvedUseTarget) -> Option<usize> {
         let ResolvedUseTarget::Definition(id) = target else {
             return None;
@@ -343,6 +365,13 @@ impl<'a> Walker<'a> {
                 end: range.end,
             }]
         };
+        let element = self.lists.and_then(|lists| lists.read(self, file, node));
+        if let Some(slot) = element {
+            return match self.joins(slot) {
+                true => vec![Leaf::Slot(slot)],
+                false => unknown(),
+            };
+        }
         match node.kind() {
             SyntaxKind::Paren => child_nodes(node)
                 .next()
@@ -423,7 +452,7 @@ impl<'a> Walker<'a> {
                 }
                 base.and_then(|base| self.written_slot(file, base))
                     .and_then(|slot| {
-                        let (Slot::Decl(base_file, _) | Slot::Ret(base_file, _)) = slot;
+                        let (Slot::Decl(base_file, _) | Slot::Ret(base_file, _) | Slot::Elem(base_file, _)) = slot;
                         let tree = self.analysis.file(base_file)?.tree()?;
                         let written = slot_type(tree, slot)?.to_text();
                         let owner = written.trim().rsplit('.').next()?.to_owned();
@@ -577,11 +606,11 @@ pub(super) fn import_binding(analysis: &Analysis, file: u32, target: &Path) -> O
 
 /// The type node a slot's declaration writes, if it writes one.
 fn slot_type<'t>(tree: &'t SyntaxTree, slot: Slot) -> Option<SyntaxNode<'t>> {
-    let (Slot::Decl(_, start) | Slot::Ret(_, start)) = slot;
+    let (Slot::Decl(_, start) | Slot::Ret(_, start) | Slot::Elem(_, start)) = slot;
     let owner = tree.token_at_offset(start)?.parent();
     match slot {
         Slot::Ret(..) => child_nodes(owner).find(|child| child.kind() == SyntaxKind::Type),
-        Slot::Decl(..) => {
+        Slot::Decl(..) | Slot::Elem(..) => {
             let holder = if owner.kind() == SyntaxKind::LetPattern {
                 owner.parent()?
             } else {
@@ -1314,6 +1343,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             constants: &constants,
             blocked: None,
             wide_fields: wide_field_sites(analysis),
+            lists: None,
         };
         let mut flow = Flow::new();
         let files = analysis
@@ -1373,7 +1403,8 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             };
         let primitive = return_type.clone().unwrap_or_default();
         for slot in &family_slots {
-            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) =
+                *slot;
             let Some(info) = analysis.file(file) else {
                 continue;
             };
@@ -2194,7 +2225,8 @@ fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
     let mut labels = slots
         .iter()
         .filter_map(|slot| {
-            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) =
+                *slot;
             let info = analysis.file(file)?;
             let tree = info.tree()?;
             let token = tree.token_at_offset(start)?;
@@ -2218,6 +2250,10 @@ fn retyped_slots(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Value {
                     format!("{owner}.{name}")
                 }
                 _ => format!("let {name}"),
+            };
+            let label = match slot {
+                Slot::Elem(..) => format!("elements of {label}"),
+                _ => label,
             };
             let (line, _) = info.line_col(start);
             Some((info.path.clone(), line, label))
@@ -2306,13 +2342,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                     }
                 }
                 SyntaxKind::Call | SyntaxKind::MethodCall => {
-                    let Some(target) = walker.callee(file, node) else {
-                        continue;
-                    };
-                    if walker.seed(target).is_some() {
-                        continue;
-                    }
-                    let Some(params) = callee_params(walker.analysis, target) else {
+                    let Some(params) = walker.parameters(file, node) else {
                         continue;
                     };
                     let Some(args) =
@@ -2325,7 +2355,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
                         continue;
                     }
                     for (arg, param) in args.into_iter().zip(params) {
-                        if walker.joins(param) {
+                        if let Some(param) = param.filter(|param| walker.joins(*param)) {
                             let mut leaves = walker.leaves(file, arg);
                             leaves.push(Leaf::Slot(param));
                             flow.flows.push((file, arg.text_range(), param));
@@ -2408,7 +2438,7 @@ fn build_flow(walker: &Walker<'_>, files: &[&FileInfo], flow: &mut Flow, join_eq
 /// a field, a parameter or a function result, unlike a local.
 fn visible_beyond_reachable(analysis: &Analysis, slots: &BTreeSet<Slot>) -> bool {
     slots.iter().any(|slot| {
-        let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+        let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = *slot;
         matches!(slot, Slot::Ret(..))
             || analysis
                 .file(file)
@@ -2494,7 +2524,7 @@ fn undecided(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Vec<Undecided> {
     let mut fields: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut functions = BTreeSet::new();
     for slot in slots {
-        let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+        let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = *slot;
         let Some(info) = analysis.file(file) else {
             continue;
         };
@@ -2526,7 +2556,8 @@ fn undecided(analysis: &Analysis, slots: &BTreeSet<Slot>) -> Vec<Undecided> {
         let range = function.text_range();
         let name = |start: u32| info.tree().and_then(|tree| tree.token_at_offset(start));
         found.extend(slots.iter().filter_map(|slot| {
-            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) =
+                *slot;
             let name = name(start).filter(|_| file == info.file && range.contains(&start))?;
             let what = format!(
                 "{} is retyped, and how it is used here is not known",
@@ -2792,7 +2823,8 @@ fn mixed_slots(
         .copied()
         .filter(|slot| foreign.contains(slot))
         .filter(|slot| {
-            let (Slot::Decl(file, start) | Slot::Ret(file, start)) = *slot;
+            let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) =
+                *slot;
             analysis
                 .file(file)
                 .and_then(FileInfo::tree)
@@ -2815,6 +2847,7 @@ fn mixed_slots(
                 constants: walker.constants,
                 blocked: Some(&blocked),
                 wide_fields: walker.wide_fields.clone(),
+                lists: None,
             };
             let mut flow = Flow::new();
             build_flow(&cut, files, &mut flow, true);
