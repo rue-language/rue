@@ -7575,6 +7575,113 @@ def wide_edit_tests():
     close(process)
 
 
+DOTTED = {
+    "main.rue": 'const model = @import("lib/model.rue");\nconst hub = @import("hub.rue");\nconst other = @import("sub/other.rue");\nfn main() -> i32 { let p = model.P { a: model.one(), b: 2, u: 3 }; let e = model.E.X; p.sum() + model.NONE + hub.model.two(1) + other.only(e) }\ntest "m" { @assert(model.one() == 1); }\n',
+    "hub.rue": 'pub const model = @import("lib/model.rue");\n',
+    "lib/model.rue": "pub const NONE: i32 = 0;\npub struct P {\n    a: i32,\n    b: i32,\n    u: i32,\n    fn sum(borrow self) -> i32 { self.a + self.b }\n}\npub enum E { X, Y }\npub fn one() -> i32 { 1 }\npub fn two(n: i32) -> i32 { let m = 1; n + m }\npub struct In { z: i32 }\npub struct Out { i: In }\npub fn free(p: P) -> i32 { p.a }\npub fn K_A() -> u64 { 1 }\npub fn K_B() -> u64 { 2 }\npub fn id_of(id: u64) -> u64 { id }\n",
+    "sub/other.rue": 'const model = @import("../lib/model.rue");\nfn aid() -> i32 { 0 }\npub fn only(e: model.E) -> i32 { let n = model.two(aid()) - model.one(); match e { model.E.X => n, model.E.Y => 1 } }\n',
+}
+
+
+def dotted_name_tests():
+    """`model.one`, as code writes it, is `lib/model.rue::one` wherever a tool
+    takes the name of a declaration."""
+    process = server()
+
+    def run(tool, files=DOTTED, **arguments):
+        """The result of a dry run, the paths in it as they are in `files`."""
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in files.items():
+                path = pathlib.Path(directory, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            arguments = {key: directory + "/" + value if key == "to" else value for key, value in arguments.items()}
+            result, _ = handle_call(process, tool, {"root": directory + "/main.rue", **arguments})
+            for spent in ("time", "checkMs"):
+                result.pop(spent, None)
+            return json.loads(json.dumps(result).replace(os.path.realpath(directory) + "/", "").replace(directory + "/", "")), None
+
+    MODEL = "lib/model.rue::"
+    sites = lambda name: [{"in": name, "value": "7"}]
+    for tool, dotted in [
+        ("definition", {"name": "model.one"}),
+        ("references", {"name": "model.P.sum"}),
+        ("references", {"name": "model::P::sum"}),
+        ("references", {"name": "model.P.a"}),
+        ("impact", {"name": ["model.NONE", "model.E.X"]}),
+        ("rename", {"name": "model.P.b", "newName": "c"}),
+        ("change-signature", {"changes": [{"name": "model.two", "params": ["n", {"name": "k", "type": "i32", "default": "0", "sites": sites("other.only")}]}]}),
+        ("add-field", {"type": "model.P", "field": "c", "fieldType": "i32", "default": "0"}),
+        ("remove-field", {"field": "model.P.u"}),
+        ("add-variant", {"type": "model.E", "variant": "Z", "default": "0", "sites": sites("other.only")}),
+        ("remove-variant", {"variant": "model.E.Y"}),
+        ("set-visibility", {"name": "model.free", "pub": False}),
+        ("move", {"name": "model.free", "to": "sub/other.rue", "after": "other.only"}),
+        ("move", {"name": "other.only", "to": "lib/model.rue", "with": ["other.aid"], "before": "model.o*"}),
+        ("extract-function", {"in": "model.two", "name": "more", "snippet": "n + m"}),
+        ("inline-function", {"name": "model.one", "sites": ["other.*"]}),
+        ("extract-variable", {"in": "model.two", "name": "more", "snippet": "n + m"}),
+        ("inline-variable", {"in": "model.two", "name": "m"}),
+        ("change-return-type", {"name": "model.one", "type": "i64", "wrap": "@intCast($value)", "call": "@intCast($call)"}),
+        ("extract-struct", {"type": "model.P", "fields": ["a"], "into": "A", "name": "at"}),
+        ("inline-struct", {"field": "model.Out.i"}),
+        ("convert-to-method", {"name": "model.free"}),
+        ("convert-to-function", {"name": "model.P.sum"}),
+        ("outline", {"name": "model.o"}),
+        ("show", {"handles": ["model.NONE", "model.P.sum", "hub.model.two"]}),
+        ("edit", {"ops": [{"op": "replace-body", "handle": "model.one", "body": "{ 2 }"}, {"op": "insert", "after": "model.two", "source": "fn x() {}"}, {"op": "patch", "handle": "model.free", "old": "p.a", "new": "p.b"}]}),
+        ("find", {"rules": [{"pattern": "$a + $b"}], "in": ["model.two", "model.P"]}),
+        ("rewrite", {"rules": [{"pattern": "$a + m", "template": "m + $a"}], "in": "model.*"}),
+        ("introduce-enum", {"name": "K", "constants": ["model.K_A", "model.K_B"]}),
+        ("introduce-newtype", {"name": "Id", "seeds": ["model.id_of(id)"], "keep": ["model.id_of"]}),
+    ]:
+        text = json.dumps(dotted)
+        for module, canonical in [("hub.model.", MODEL), ("model.", MODEL), ("model::", MODEL), ("other.", "sub/other.rue::")]:
+            text = text.replace('"' + module, '"' + canonical)
+        assert text != json.dumps(dotted), tool
+        wanted, _ = run(tool, **json.loads(text))
+        result, _ = run(tool, **dotted)
+        assert result == wanted and "refused" not in result, (tool, result, wanted)
+        assert '"model.' not in json.dumps(result), (tool, result)
+    # A step of a script, and the source text of a patch is not a name.
+    result, _ = run("script", steps=[{"tool": "show", "handles": ["model.NONE"]}, {"tool": "edit", "ops": [{"op": "patch", "handle": "model.two", "after": "n + m", "new": " + 0"}]}, {"tool": "show", "handles": ["model.two"]}])
+    assert "n + m + 0" in json.dumps(result["steps"][2]), result
+
+    # What it may be, when that is not one thing.
+    files = {**DOTTED, "sub/other.rue": DOTTED["sub/other.rue"] + 'pub const inner = @import("model.rue");\n', "sub/model.rue": "pub fn one() -> i32 { 3 }\npub fn three() -> i32 { 3 }\n"}
+    for tool, arguments in [("show", {"handles": ["model.one"]}), ("rename", {"name": "model.one", "newName": "uno"}), ("find", {"rules": [{"pattern": "$a + 1"}], "in": "model.one"})]:
+        result, _ = run(tool, files, **arguments)
+        assert result["refused"] == "ambiguous" and result["detail"] == ["lib/model.rue::one", "sub/model.rue::one"], result
+        assert "lib/model.rue::one, sub/model.rue::one" in result["message"], result
+    # Only one of them has it.
+    for name, found in [("model.two", MODEL), ("model.three", "sub/model.rue::"), ("other.inner.one", "sub/model.rue::")]:
+        result, _ = run("definition", files, name=name)
+        assert result["definition"]["path"].endswith(found.removesuffix("::")), (name, result)
+    # A type of that name comes first where no module has it, and one of the
+    # two where both do.
+    files = {"main.rue": 'const pair = @import("pair.rue");\nstruct pair2 { x: i32 }\nfn main() -> i32 { let p = pair2 { x: 1 }; p.x + pair.x() + pair.y() }\n', "pair.rue": "pub fn x() -> i32 { 1 }\npub fn y() -> i32 { 1 }\n"}
+    result, _ = run("references", files, name="pair2.x")
+    assert result["count"] == 2, result
+    files["pair2.rue"] = files["pair.rue"]
+    files["main.rue"] = files["main.rue"].replace('"pair.rue"', '"pair2.rue"')
+    result, _ = run("references", files, name="pair2.x")
+    assert result["refused"] == "ambiguous" and result["detail"] == ["main.rue::pair2.x", "pair2.rue::x"], result
+    result, _ = run("references", files, name="pair2.y")
+    assert result["count"] == 1, result
+    # What nothing has is refused as it is written, and an import cycle ends.
+    result, _ = run("show", handles=["model.none"])
+    assert "model.none" in json.dumps(result) and "not-found" in json.dumps(result), result
+    cycle = {"main.rue": 'const a = @import("a.rue");\nfn main() -> i32 { a.f() }\n', "a.rue": 'pub const a = @import("a.rue");\npub fn f() -> i32 { 1 }\n'}
+    result, _ = run("definition", cycle, name="a." * 30 + "f")
+    assert result["refused"] == "not-found", result
+    result, _ = run("definition", cycle, name="a.a.f")
+    assert result["definition"]["path"].endswith("a.rue"), result
+    # The standard library, through its import.
+    result, _ = run("references", {"main.rue": 'const std = @import("std");\nfn main() -> i32 { std.cmp.min(i32, 1, 2) }\n'}, name="std.cmp.min")
+    assert result["target"]["module"].endswith("cmp.rue") and result["count"] == 1, result
+    close(process)
+
+
 def move_file_tests():
     """move-file: the file, and every import of it and in it."""
     process = server()
@@ -10987,6 +11094,7 @@ def main():
         unreached_code_tests()
         unreached_edit_tests()
         move_file_tests()
+        dotted_name_tests()
         return
     assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()

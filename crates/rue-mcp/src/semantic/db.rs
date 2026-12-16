@@ -694,7 +694,7 @@ fn kind_selects(wanted: &str, kind: &str) -> bool {
 
 /// Whether `name` contains `wanted`, or matches it whole when `wanted` has
 /// `*` (any text) or `?` (one character). Case is ignored.
-fn name_matches(wanted: &str, name: &str) -> bool {
+pub(super) fn name_matches(wanted: &str, name: &str) -> bool {
     let (wanted, name) = (wanted.to_lowercase(), name.to_lowercase());
     if wanted.contains(['*', '?']) {
         glob(&wanted, &name)
