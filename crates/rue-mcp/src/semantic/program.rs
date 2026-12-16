@@ -98,8 +98,12 @@ pub(crate) struct Sources {
     pub(crate) files: Vec<FileInfo>,
     /// What the files' imports resolved to.
     imports: rue_compiler::ImportDiscoveryView,
-    declarations: OnceLock<Vec<Declared>>,
+    declarations: OnceLock<(Vec<Declared>, Bindings)>,
 }
+
+/// The module that each constant that stands for one does, by the module and
+/// the name of the constant.
+type Bindings = HashMap<(String, String), String>;
 
 /// A declaration of a program that is not analysed: its file, by position,
 /// its identity, and its source range.
@@ -116,13 +120,28 @@ impl Sources {
     pub(super) fn declarations(
         &self,
     ) -> impl Iterator<Item = (&FileInfo, &ResolvedDefinitionId, (u32, u32))> {
-        let declared = self.declarations.get_or_init(|| self.find_declarations());
-        declared
+        self.declared()
+            .0
             .iter()
             .map(|(file, id, range)| (&self.files[*file], id, *range))
     }
 
-    fn find_declarations(&self) -> Vec<Declared> {
+    fn declared(&self) -> &(Vec<Declared>, Bindings) {
+        self.declarations.get_or_init(|| self.find_declarations())
+    }
+
+    /// The module that the constant `name` of `module` stands for.
+    pub(super) fn imported(&self, module: &str, name: &str) -> Option<&str> {
+        let key = (module.to_owned(), name.to_owned());
+        self.declared().1.get(&key).map(String::as_str)
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn find_declarations(&self) -> (Vec<Declared>, Bindings) {
+        let mut bindings = Bindings::new();
         let mut declared = Vec::new();
         let mut constants = HashMap::new();
         for (index, info) in self.files.iter().enumerate() {
@@ -137,11 +156,14 @@ impl Sources {
             }
         }
         for (_, id, _) in &mut declared {
-            if id.kind == "const" && self.binds(&constants, &id.module, &id.name, 0).is_some() {
+            if id.kind == "const"
+                && let Some(target) = self.binds(&constants, &id.module, &id.name, 0)
+            {
+                bindings.insert((id.module.to_string(), id.name.to_string()), target);
                 id.kind = "module";
             }
         }
-        declared
+        (declared, bindings)
     }
 
     /// The module that the constant `name` of `module` stands for, directly
