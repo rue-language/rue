@@ -22,18 +22,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, TryLockError};
 use std::time::Duration;
 
-/// What is kept for each root, by its path. Each has its own lock, so that
-/// work on one program never waits for another's.
-type ByRoot<T> = OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Option<T>>>>>>;
+/// What is kept for a root. Each has its own lock, so that work on one
+/// program never waits for another's.
+type Kept<T> = Arc<Mutex<Option<T>>>;
+
+/// What is kept for the roots last asked for, by their paths, the latest
+/// last.
+type ByRoot<T> = OnceLock<Mutex<Vec<(PathBuf, Kept<T>)>>>;
+
+/// How many roots something is kept for. A program holds the threads of a
+/// compiler and its memory for as long as it is kept, and a process can have
+/// only so many: without a limit every analysis failed after some 900 roots.
+const ROOTS: usize = 8;
 
 /// Retained programs. A request holds its program's lock for its whole run:
 /// a compiler session is not shareable between threads.
 static PROGRAMS: ByRoot<Program> = OnceLock::new();
 
-fn of_root<T>(all: &ByRoot<T>, root: &Path) -> Arc<Mutex<Option<T>>> {
+fn of_root<T>(all: &ByRoot<T>, root: &Path) -> Kept<T> {
     let all = all.get_or_init(Mutex::default);
     let mut all = all.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    Arc::clone(all.entry(root.to_path_buf()).or_default())
+    let known = all.iter().position(|(path, _)| path == root);
+    let own = match known {
+        Some(index) => all.remove(index),
+        None => (root.to_path_buf(), Kept::default()),
+    };
+    let kept = Arc::clone(&own.1);
+    all.push(own);
+    // One that a request is at work on stays.
+    let idle = |(_, kept): &(PathBuf, Kept<T>)| Arc::strong_count(kept) == 1;
+    let mut gone = Vec::new();
+    while all.len() > ROOTS
+        && let Some(index) = all.iter().position(idle)
+    {
+        gone.push(all.remove(index));
+    }
+    drop(all);
+    kept
 }
 
 /// The root whose background analysis panicked, in which case it holds that
