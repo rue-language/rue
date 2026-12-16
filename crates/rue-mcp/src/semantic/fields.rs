@@ -331,11 +331,11 @@ pub(super) fn label(info: &FileInfo, node: SyntaxNode<'_>) -> String {
 /// apart.
 pub(super) struct Structure<'a> {
     analysis: &'a Analysis,
-    items: Items<'a>,
-    id: ResolvedDefinitionId,
-    info: &'a FileInfo,
-    node: SyntaxNode<'a>,
-    fields: Vec<&'a str>,
+    pub(super) items: Items<'a>,
+    pub(super) id: ResolvedDefinitionId,
+    pub(super) info: &'a FileInfo,
+    pub(super) node: SyntaxNode<'a>,
+    pub(super) fields: Vec<&'a str>,
     pub(super) literals: Vec<Place<'a>>,
     pub(super) patterns: Vec<Place<'a>>,
     /// Literals and patterns written with the struct's name that may mean
@@ -389,7 +389,7 @@ pub(super) struct Copied<'a> {
 }
 
 impl<'a> Structure<'a> {
-    fn find(analysis: &'a Analysis, name: &str) -> Result<Self, Refusal> {
+    pub(super) fn find(analysis: &'a Analysis, name: &str) -> Result<Self, Refusal> {
         let items = Items::new(analysis);
         let target = items.select(name, "struct")?;
         let ResolvedUseTarget::Definition(id) = &target else {
@@ -449,7 +449,7 @@ impl<'a> Structure<'a> {
     }
 
     /// What to say of code that is not in this program.
-    fn beyond(&self) -> Option<String> {
+    pub(super) fn beyond(&self) -> Option<String> {
         let public = self
             .items
             .declaration(&self.id)
@@ -575,7 +575,7 @@ impl<'a> Structure<'a> {
 
     /// The places to change under `policy`, and the labels of those left
     /// alone.
-    fn choose(&self, policy: &str) -> Result<(Vec<Place<'a>>, Vec<Place<'a>>), Refusal> {
+    pub(super) fn choose(&self, policy: &str) -> Result<(Vec<Place<'a>>, Vec<Place<'a>>), Refusal> {
         let (analysed, others): (Vec<Place<'_>>, Vec<Place<'_>>) = self
             .literals
             .iter()
@@ -748,7 +748,7 @@ impl<'a> Structure<'a> {
     /// `==`, `!=`, `@assert_eq` and `@assert_ne` of values the struct is, or
     /// is part of: they compare every field. An operand whose type is not
     /// written anywhere the tool looks is not found.
-    fn comparisons(&self, sites: &HashMap<(u32, u32), Vec<&Site>>) -> Vec<String> {
+    pub(super) fn comparisons(&self, sites: &HashMap<(u32, u32), Vec<&Site>>) -> Vec<String> {
         let mut found = Vec::new();
         for info in self.analysis.files.iter().filter(|info| !info.is_std) {
             let Some(tree) = info.tree() else { continue };
@@ -1547,7 +1547,12 @@ enum Copying {
 /// Whether the type that `written`, in `module`, writes is known to be copied,
 /// not moved: a plain one, a pointer, a `@copy` struct or an enum that holds
 /// only those. `depth` bounds an enum that holds itself.
-fn copies_freely(items: &Items<'_>, module: &str, written: SyntaxNode<'_>, depth: u32) -> bool {
+pub(super) fn copies_freely(
+    items: &Items<'_>,
+    module: &str,
+    written: SyntaxNode<'_>,
+    depth: u32,
+) -> bool {
     let text = code(written);
     if super::inline::PLAIN.contains(&text) || text.starts_with("ptr ") {
         return true;
