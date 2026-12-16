@@ -161,6 +161,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         choices.push(Choice {
             selector: SiteSelector::parse(text("in"))?,
             lines: lines_of(index, site)?,
+            column: column_of(index, site)?,
             moves,
             used: Default::default(),
         });
@@ -1015,9 +1016,10 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 format!(
                     "sites[{index}]: `{}` does not use `{name}.{old}` on line{}; no file was changed, so the lines are those of the files as they are",
                     choice.selector.written(),
-                    match first == last {
-                        true => format!(" {first}"),
-                        false => format!("s {first} to {last}"),
+                    match (choice.column, first == last) {
+                        (Some(column), _) => format!(" {first}, column {column}"),
+                        (None, true) => format!(" {first}"),
+                        (None, false) => format!("s {first} to {last}"),
                     }
                 ),
             ));
@@ -1071,7 +1073,10 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
             let count = decisions.len();
             let (sites, _, more) = grouped_decisions(analysis, &decisions, SHOWN_SITES);
-            let (mut skeleton, cut) = skeleton(analysis, &decisions, &format!("{old} or {new}"));
+            let uses = analysis.sites.iter().filter(|site| site.target == target);
+            let uses = uses.map(|site| (site.file, site.start)).collect();
+            let (mut skeleton, cut) =
+                skeleton(analysis, &decisions, uses, &format!("{old} or {new}"));
             if cut > 0 {
                 skeleton.push(json!(format!("and {}", counted(cut, "more line"))));
             }
@@ -1324,6 +1329,23 @@ fn lines_of(index: usize, site: &Value) -> Result<Option<(u32, u32)>, Refusal> {
     }
 }
 
+/// The column an entry of `sites` is for, which is one of its line.
+fn column_of(index: usize, site: &Value) -> Result<Option<u32>, Refusal> {
+    let Some(column) = site.get("column") else {
+        return Ok(None);
+    };
+    let column = column
+        .as_u64()
+        .and_then(|column| u32::try_from(column).ok());
+    match column.filter(|column| *column > 0 && site.get("line").is_some()) {
+        Some(column) => Ok(Some(column)),
+        None => Err(Refusal::new(
+            "bad-arguments",
+            format!("sites[{index}]: column says which use of its line an entry is for"),
+        )),
+    }
+}
+
 /// Whether a value read from the field only goes back into it, or into a
 /// parameter that leads there.
 fn goes_on(split: &Split<'_>, info: &FileInfo, node: SyntaxNode<'_>) -> bool {
@@ -1370,6 +1392,11 @@ fn used<'a>(
             "its value is a number in one place ({number}) and {open} in another; {ask}"
         )),
         (None, None, open) => Err(match (into, open) {
+            (Some(into), Some(open))
+                if open.starts_with(&format!("goes into {},", spread::name(analysis, into[0]))) =>
+            {
+                format!("{open}, so nothing says which kind this is; {ask}")
+            }
             (Some(into), open) => format!(
                 "goes into `{}`, and nothing done with that says which kind of value it is{}; {ask}",
                 spread::name(analysis, into[0]),
@@ -1383,10 +1410,21 @@ fn used<'a>(
     }
 }
 
-/// `sites` for what is left to decide, one for each line, to be filled in, and
-/// how many lines are left out.
-fn skeleton(analysis: &Analysis, decisions: &[Decision], value: &str) -> (Vec<Value>, usize) {
+/// `sites` for what is left to decide, to be filled in, and how many are left
+/// out: one for each line, but by columns where a line has more of `uses`, the
+/// uses of the field.
+fn skeleton(
+    analysis: &Analysis,
+    decisions: &[Decision],
+    uses: Vec<(u32, u32)>,
+    value: &str,
+) -> (Vec<Value>, usize) {
     const SHOWN: usize = 40;
+    let line_of = |(file, start): (u32, u32)| Some((file, analysis.file(file)?.line_col(start).0));
+    let mut crowd: BTreeMap<_, usize> = BTreeMap::new();
+    for line in uses.into_iter().filter_map(line_of) {
+        *crowd.entry(line).or_default() += 1;
+    }
     let mut sites = BTreeMap::new();
     for decision in decisions {
         let Some(info) = analysis.file(decision.file) else {
@@ -1400,13 +1438,19 @@ fn skeleton(analysis: &Analysis, decisions: &[Decision], value: &str) -> (Vec<Va
             Some(own) => format!("{}::{own}", info.path),
             None => info.path.clone(),
         };
-        sites.insert((decision.file, info.line_col(decision.start).0), within);
+        let (line, column) = info.line_col(decision.start);
+        let mut site = json!({"in": within, "line": line, "value": value});
+        let column = crowd
+            .get(&(decision.file, line))
+            .filter(|uses| **uses > 1)
+            .map(|_| column);
+        if let Some(column) = column {
+            site["column"] = json!(column);
+        }
+        sites.insert((decision.file, line, column), site);
     }
     let cut = sites.len().saturating_sub(SHOWN);
-    let sites = sites.into_iter().take(SHOWN);
-    let shown =
-        sites.map(|((_, line), within)| json!({"in": within, "line": line, "value": value}));
-    (shown.collect(), cut)
+    (sites.into_values().take(SHOWN).collect(), cut)
 }
 
 /// `each` for the inflows of one program, which a closure alone would be asked
