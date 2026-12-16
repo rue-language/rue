@@ -8456,7 +8456,7 @@ def extract_variable_tests():
     assert same and result["replaced"] == 1 and "where the first may not be" in result["left"]["sites"][0], result
     # Something else of that name, and effects.
     result, same = extract("let x = 1;\nlet a = x + 1;\n{ let x = 5; @dbg(x + 1); }\na", "x + 1", "let x = 1;\nlet d = x + 1;\nlet a = d;\n{ let x = 5; @dbg(x + 1); }\na", all=True)
-    assert same and "left" not in result, result
+    assert same and result["left"]["sites"] == ["4:23 `x` is another variable there"], result
     result, same = extract("say(1) + say(1)", "say(1)", "let d = say(1);\nd + say(1)", SAY, all=True)
     assert same and "not the same as each time" in result["left"]["sites"][0], result
     result, same = extract("eat(G { x: 1 }) + eat(G { x: 1 })", "G { x: 1 }", "let d = G { x: 1 };\neat(d) + eat(G { x: 1 })", GUARD, all=True)
@@ -8482,6 +8482,31 @@ def extract_variable_tests():
     refused("let x = 3;\nx + x", "x + 5", "no-match")
     refused("let x = 3;\nx * 2 + x * 2", "x * 2", "ambiguous")
     refused("let x = 3;\nlet y = 4;\nx + y", "let x = 3;\nlet y = 4;", "not-an-expression")
+    # `left` has every other place that is written the same, and why.
+    source = """fn tick(n: i32) -> i32 { n }
+fn main() -> i32 {
+    let b = tick(1);
+    @dbg(b + 1);
+    let x = b + 1;
+    { let b = tick(2); @dbg(b + 1); }
+    for b in [1, 2] { @dbg(b + 1); }
+    let m = match x { 2 => b + 1, _ => 0 };
+    let T = struct { v: i32, fn g(borrow self) -> i32 { let b = 7; b + 1 } };
+    let t = T { v: 1 };
+    m + t.g() + { let c = 1; c + b } + { let c = 1; c + b }
+}
+"""
+    result, after = refactored(process, "extract-variable", source, {"in": "main", "snippet": "b + 1", "name": "d", "all": True, "line": 5})
+    assert result["replaced"] == 2 and "let d = b + 1;\n    let x = d;" in after and "2 => d," in after, after
+    assert result["left"] == {"count": 4, "sites": [
+        "4:10 it comes before the first that was replaced",
+        "6:29 `b` is another variable there",
+        "7:28 `b` is another variable there",
+        "9:68 it is in another function",
+    ]}, result
+    # A variable that the expression declares itself is no other one.
+    result, _ = refactored(process, "extract-variable", source, {"in": "main", "snippet": "{ let c = 1; c + b }", "name": "d", "all": True})
+    assert result["replaced"] == 2 and "left" not in result, result
     close(process)
 
 
@@ -8755,6 +8780,29 @@ def inline_variable_tests():
     assert len(refused(twice, "ambiguous")["lines"]) == 2
     inline(twice, "{ let d = 3; @dbg(d); }\n2", line=2)
     inline(twice, "let d = 2;\n{ @dbg(3); }\nd", line=3)
+    elsewhere, _ = run_on_files(process, "inline-variable", in_main(twice), {"in": "main", "name": "d", "line": 4})
+    assert len(refused_as(elsewhere, "not-found")["lines"]) == 2 and "declares it on lines 2, 3" in elsewhere["message"], elsewhere
+
+    # A value that nothing uses goes when it only computes something.
+    for value in ["3 + 4", "-(3 * 4) / 5"]:
+        result, _ = inline(f"let d = {value};\n0", "0")
+        assert not result["behaviourMayChange"], result
+    for value in ["x + 4", "[1, 2][x]", "2147483647 + x - 1"]:
+        result, _ = inline(f"let x = 1;\nlet d = {value};\n0", "let x = 1;\n0" if "[" not in value else "let x = 1;\n[1, 2][x];\n0")
+        assert result["behaviourMayChange"] == ("[" not in value), result
+    inline("let d = sure(1);\n0", "sure(1);\n0", "fn sure(n: i32) -> i32 { @assert(n > 0); n }\n")
+    result, same = inline("let d = G { x: 1 };\n@dbg(3);\n0", "G { x: 1 };\n@dbg(3);\n0", GUARD)
+    assert not same and result["behaviourMayChange"], result
+    result, same = inline("let g = make(1);\n{ let d = g; }\n@dbg(3);\n0", "let g = make(1);\n{ }\n@dbg(3);\n0", GUARD)
+    assert not same and "stays in `g`" in result["behaviour"][1], result
+
+    # What the compiler would not take is said in terms of the variable.
+    detail = refused("let d = P { a: 3 };\nd.get()", "not-a-place", "struct P { a: i32, fn get(borrow self) -> i32 { self.a } }\n")
+    assert "E0427" in detail["newDiagnostics"][0], detail
+    refused("let x = 3;\nlet d: u8 = @intCast(x);\n@dbg(d);\n0", "needs-type")
+    result, _ = run_on_files(process, "inline-variable", in_main("let a = [1, 2];\nlet d = 5;\nif a[0] == 2 { a[d] } else { 0 }"), {"in": "main", "name": "d"})
+    refused_as(result, "new-diagnostics")
+    assert "does not take `5` where it is used, first on line 4" in result["message"], result
 
     # Dropped, or trapping, at another time.
     result, same = inline("let d = make(1);\nlet a = peek(borrow d);\n@dbg(50);\na", "let a = peek(borrow make(1));\n@dbg(50);\na", GUARD)
