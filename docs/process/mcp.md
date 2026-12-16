@@ -1101,7 +1101,7 @@ whose process no longer runs and that are over a minute old.
 `change-return-type`, `extract-struct`, `convert-to-method`,
 `convert-to-function`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
-so a call after the first re-observes the files and reuses the session's
+for the eight roots last asked for, so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`. An edit's `time`
 also says where it went, in milliseconds: `phases` is `read` (reading and
 parsing the files, and waiting for an analysis that runs ahead), `analysis`,
@@ -1123,7 +1123,7 @@ Four things keep the calls short:
   lock, so one that takes long does not hold up a call on another.
 - **An edit is checked in the retained analysis.** The server analyses a
   private copy of the program, its mirror, which is removed when the server
-  ends. The check writes the edited files there and analyses again, so what
+  ends or no longer keeps the program. The check writes the edited files there and analyses again, so what
   the edit leaves alone is reused, and a commit's next call finds the edited
   program analysed. A program that reaches a file through a symbolic link or
   has a standard library of its own cannot be laid out elsewhere. It is
