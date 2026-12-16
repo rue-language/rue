@@ -204,37 +204,47 @@ The tools are:
     the layout. The inner struct stays declared.
   - `name-taken` says that both structs have a field of one name. A struct with
     `@repr`, a destructor of its own or `linear` is `not-supported`.
-- `split-field {root, type, field, into, seeds, default, rest, sites, keep}`:
-  split a field that holds two kinds of value, such as a token's `value` that
-  is a number or the id of a name, and move every use of one kind to the new
-  field `into`.
+- `split-field {root, type, field, into, seeds, default, rest, constants, sites,
+  keep}`: split a field that holds two kinds of value, such as a token's
+  `value` that is a number or the id of a name, and move every use of one kind
+  to the new field `into`.
   - **Which uses move.** `seeds` name what holds only the kind that moves, as
-    for `introduce-newtype`. A slot is of that kind when a value from a seed
-    goes into it or is compared with it, or when nothing but such slots gets
-    what it holds. A write moves when its value comes from there, a read when
-    its value goes there. A number that is calculated with, or that goes into
-    a slot that is not known to be of the kind, stays. A constant that is
-    written says nothing, and stays. `moved`, `stayed` and `both` list the
+    for `introduce-newtype`. Values are followed from them both ways, through
+    `@intCast`, parentheses and the elements of lists too. A write moves when
+    its value comes from there, a read when its value goes there. A number
+    that is calculated with, or is written or compared as one, stays. A
+    constant says nothing, and stays. `moved`, `stayed` and `both` list the
     uses with the reason, `why` the chains back to a seed, the longest first.
+  - **Tags.** A field beside the split one, such as `kind`, may tell the kinds
+    apart. What is written with each of its values is worked out through
+    variables, parameters and calls; `tags` says which field each is for. A
+    read under `if t.kind == INT`, its `else`, a `match` on it, or after a
+    branch that leaves, is given the field of the values that are left. The
+    tag has to be set only where the struct is made.
   - **Parameters.** One that brings both kinds to the field, as in
     `push(kind, value)`, is split like the field: it gets a second one after
     it, and each call passes the value for one and a filler for the other.
     A copy of the field from one value to another copies both.
   - **Fillers.** `default` is what the new field gets where the value stays,
     `rest` what the old one gets where it moves (`default` if left out). Both
-    are constants, written as in the struct's module.
+    are constant expressions, written as in the struct's module. `constants:
+    {"0": "NO_NAME"}` declares a name for one beside the struct.
   - **Refused.** `needs-decision` lists what is of both kinds (a variable, an
     `if` whose branches differ, the field of two values compared, a value that
-    goes on to both) or has no sign of either (one that is only printed, put
-    in a list or compared with 0). `sites: [{in, value: "name"}]` says which
-    field the uses in a function take. `keep` is a slot where values of another
-    kind join, which is not followed. `nothing-moves` and `one-kind` say that
-    the field does not hold two kinds by these seeds. The old field stays and
-    would hide a use that was missed, so one in code that is not analysed is
-    `unverified-sites`.
-  - `behaviour` has a `MAY CHANGE:` line for the reads of one field that now
-    see the filler, with how many writes put it there. To give the kind a type
-    next, call `introduce-newtype` with the seed `T.into`.
+    goes on to both) or has no sign of either (one that is only printed or
+    compared with 0, or goes where it is not followed). Nothing is changed, and
+    a read is never left on the old field without being listed. The refusal has
+    `sites: [{in, line, value}]` with an entry for each line: set each `value`
+    to a field and pass them back. `lines: [first, last]` takes a range, and an
+    entry with neither a whole function. `keep` is a slot where values of
+    another kind join, which is not followed. `nothing-moves` and `one-kind`
+    say that the field does not hold two kinds by these seeds. The old field
+    stays and would hide a use that was missed, so one in code that is not
+    analysed is `unverified-sites`.
+  - `behaviour` says whether a tag proves that each read takes the field that
+    was written. If not, it has a `MAY CHANGE:` line, with how many writes put
+    a filler there, and `unproven` lists the reads to look at. To
+    give the kind a type next, call `introduce-newtype` with the seed `T.into`.
 - `convert-to-method {root, name, self}`: make a function a method of the
   struct that its parameter `self` is of (default the first such parameter),
   and every call `f(borrow x, a)` a call `x.f(a)`. `convert-to-function {root,
@@ -623,6 +633,14 @@ The tools are:
   in scope is refused up front as `name-taken`. The result lists retyped
   slots, wrap sites and unwrap sites with reasons (twenty each, then a
   count).
+
+  A list (`ArrayBuf(u64)` and other types with one type parameter) gets the
+  type for its elements when every element that is put in is of it and all
+  that is done with the list is followed. If its type is written through an
+  alias, `const U64s = ArrayBuf(u64);`, a private alias that nothing else uses
+  is renamed, and otherwise one is declared after it. A list that holds other
+  values too, or goes where it is not followed, stays plain: `lists` says what
+  else goes in, or what is not followed, and where.
 
   `constants: {"18446744073709551615": "NO_STR"}` names values that mean
   something of their own, several if wanted: each is declared beside the type
