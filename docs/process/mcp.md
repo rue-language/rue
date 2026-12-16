@@ -192,6 +192,18 @@ The tools are:
   - `@offset_of` of a field that moves, generic code that reads a field of that
     name of several types, and a local that hides the name a literal would need
     are `needs-decision`. A struct with `@repr` is `not-supported`.
+- `inline-struct {root, field}`: put the fields of a struct in the place of the
+  one field that holds it, the reverse of `extract-struct`.
+  - **Uses.** `t.at.x` becomes `t.x`. A literal's `at: Point { .. }` becomes
+    those fields, in their order and with their comments. Where the value is
+    used whole, one is built from the fields if its struct is `@copy`.
+    Otherwise it is `needs-decision`, as is a method called on it, a loan of
+    it, an assignment to it and a pattern that binds it.
+  - The fields go where the one was, so nothing is evaluated or dropped in
+    another order. `behaviour` has a `MAY CHANGE:` line when some code measures
+    the layout. The inner struct stays declared.
+  - `name-taken` says that both structs have a field of one name. A struct with
+    `@repr`, a destructor of its own or `linear` is `not-supported`.
 - `convert-to-method {root, name, self}`: make a function a method of the
   struct that its parameter `self` is of (default the first such parameter),
   and every call `f(borrow x, a)` a call `x.f(a)`. `convert-to-function {root,

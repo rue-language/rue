@@ -51,7 +51,7 @@ fn behind(text: &str, element: &Element) -> Option<(u32, u32)> {
 
 /// The comments above the element and behind it, where it has its lines to
 /// itself.
-fn comments(text: &str, element: &Element) -> Vec<String> {
+pub(super) fn comments(text: &str, element: &Element) -> Vec<String> {
     if !alone(text, element) {
         return Vec::new();
     }
@@ -689,7 +689,7 @@ impl<'a> Grouping<'a, '_> {
 }
 
 /// `@offset_of(T, x)` of a field that moves, which is then two offsets.
-fn offsets<'a>(structure: &Structure<'a>, names: &[&str]) -> Vec<Place<'a>> {
+pub(super) fn offsets<'a>(structure: &Structure<'a>, names: &[&str]) -> Vec<Place<'a>> {
     let mut found = Vec::new();
     for info in structure.analysis.files.iter().filter(|info| !info.is_std) {
         let Some(tree) = info.tree() else { continue };
