@@ -8790,6 +8790,9 @@ def inline_variable_tests():
     for value in ["x + 4", "[1, 2][x]", "2147483647 + x - 1"]:
         result, _ = inline(f"let x = 1;\nlet d = {value};\n0", "let x = 1;\n0" if "[" not in value else "let x = 1;\n[1, 2][x];\n0")
         assert result["behaviourMayChange"] == ("[" not in value), result
+    # A constant that does not fit stops the program on the way.
+    result, same = inline("let d = 2147483647 + 1 - 1;\n0", "0")
+    assert not same and result["behaviourMayChange"], result
     inline("let d = sure(1);\n0", "sure(1);\n0", "fn sure(n: i32) -> i32 { @assert(n > 0); n }\n")
     result, same = inline("let d = G { x: 1 };\n@dbg(3);\n0", "G { x: 1 };\n@dbg(3);\n0", GUARD)
     assert not same and result["behaviourMayChange"], result
