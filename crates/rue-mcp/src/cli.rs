@@ -401,6 +401,10 @@ const NOT_IN_SCRIPTS: &[(&str, &str)] = &[
         "`compile` writes outside the program, so a script cannot run it; run it after the script",
     ),
     ("script", "a script cannot run another"),
+    (
+        "commit",
+        "a script commits as a whole, with commit: true, or by the plan that its dry run gives",
+    ),
 ];
 
 /// Arguments a script refuses: files the script's copy does not hold.
@@ -989,6 +993,7 @@ fn script(flags: &[String]) -> i32 {
     if let Some(refusal) = ended.commit_refusal.clone() {
         result["commit"] = refusal;
     }
+    ended.offer(&mut result);
     let mut text = ended.session_outward(&serde_json::to_string(&result).unwrap_or_default());
     if results && let Ok(mut result) = serde_json::from_str::<Value>(&text) {
         // Cut once the paths are the real ones, which differ in length.
@@ -1029,6 +1034,7 @@ impl Session {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        crate::plans::directory();
         let directory = tempfile::tempdir().map_err(io_refusal)?;
         // The steps' own temporary files (a `check` build) go inside the copy,
         // so that removing the copy removes them too.
@@ -1126,6 +1132,38 @@ impl Session {
         self.copy.changed()
     }
 
+    /// Keep what the steps changed, for a later commit.
+    fn plan(&self) -> Option<String> {
+        let copy = &self.copy;
+        let changes = copy.changed().ok()?.into_iter();
+        let changes = changes.map(|(real, bytes)| Some((real, String::from_utf8(bytes).ok()?)));
+        let digest = |bytes: &[u8]| crate::plans::digest(bytes);
+        let library = crate::semantic::with_program(&self.step_root, |_, analysis, _| {
+            let library = analysis.files.iter().filter(|info| info.is_std);
+            Ok(library
+                .map(|info| (canonical(&info.physical), digest(info.text().as_bytes())))
+                .collect::<Vec<_>>())
+        });
+        let library = library.ok()?;
+        // The copy holds the standard library where the program names it.
+        let own = |real: &PathBuf| !library.iter().any(|(path, _)| path == real);
+        let sources = copy.files.iter().filter(|(real, ..)| own(real));
+        let sources = sources.map(|(real, _, before)| (real.clone(), digest(before)));
+        let sources = sources.collect();
+        crate::plans::Plan {
+            root: std::fs::canonicalize(self.cwd.join(&self.root)).ok()?,
+            changes: changes.collect::<Option<_>>()?,
+            removed: copy
+                .removed()
+                .iter()
+                .map(|(real, _)| real.to_path_buf())
+                .collect(),
+            sources,
+            library,
+        }
+        .keep()
+    }
+
     /// Leave the copy: name the files the steps changed and, when they all
     /// `succeeded` and `commit` is asked for, write them.
     pub(crate) fn end(self, succeeded: bool, commit: bool, confirm: bool) -> Result<Ended, Value> {
@@ -1136,6 +1174,9 @@ impl Session {
         } else {
             Default::default()
         };
+        let plan = (succeeded && !commit && !spelled.is_empty())
+            .then(|| self.plan())
+            .flatten();
         crate::edits::check_in_place(false);
         let _ = std::env::set_current_dir(&self.cwd);
         let changed = match self.copy.changed() {
@@ -1184,6 +1225,7 @@ impl Session {
             committed,
             changed,
             commit_refusal,
+            plan,
             session: self,
         })
     }
@@ -1195,6 +1237,8 @@ pub(crate) struct Ended {
     /// The changed files, as the tools spell them.
     pub(crate) changed: Vec<String>,
     pub(crate) commit_refusal: Option<Value>,
+    /// What a dry run's changes can be committed by.
+    plan: Option<String>,
     session: Session,
 }
 
@@ -1204,6 +1248,20 @@ impl Ended {
             "count": self.changed.len(),
             "names": self.changed.iter().take(SHOWN_FILES).collect::<Vec<_>>(),
         })
+    }
+
+    /// Say in `result` how to write what the dry run did.
+    pub(crate) fn offer(&self, result: &mut Value) {
+        let Some(id) = &self.plan else { return };
+        for (key, value) in crate::plans::offered(id) {
+            result[key] = value;
+        }
+        // `writeIt` says it better.
+        if let Some(message) = result["message"].as_str()
+            && let Some((message, _)) = message.split_once("; run again with")
+        {
+            result["message"] = json!(message);
+        }
     }
 
     pub(crate) fn session_outward(&self, text: &str) -> String {

@@ -378,6 +378,7 @@ pub(crate) fn run(flags: &[String]) -> i32 {
             "dry run: the codemod succeeded and nothing was written; run again with --commit to write",
         (None, true, true) => "the codemod succeeded and the changed files were written",
     });
+    ended.offer(&mut result);
     if let Some(refusal) = ended.commit_refusal.clone() {
         result["commit"] = refusal;
     }

@@ -15,6 +15,7 @@ mod codemod;
 mod commit;
 mod edits;
 mod pattern;
+mod plans;
 mod semantic;
 
 use rue_error::{ErrorCode, VERSION, error_code_explanation, error_code_metadata};
@@ -848,7 +849,7 @@ fn valid_annotations(annotations: &Value) -> bool {
 }
 
 /// What an agent needs before its first call.
-const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Before a change: impact (source, uses, tests), not grep. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Read declarations with outline and show, not files; change them with edit, op patch if small. Tools only check unless commit: true; use newDiagnostics, not compile-and-fix. Batch in one `script`. help {tool}: full docs.";
+const INSTRUCTIONS: &str = "Rue tools. Read `primer` once before writing Rue: it differs from Rust (`.` not `::`). Rename, change a signature or add a field with rename / change-signature / add-field, not text edits. Before a change: impact, not grep. Similar sites: find, then rewrite, with $holes. Constant family to enum: introduce-enum. Primitive to a named type: introduce-newtype. Read declarations with outline and show, not files; change them with edit, op patch if small. Tools only check; `commit` the plan, or pass commit: true. Use newDiagnostics, not compile-and-fix. Batch in one `script`. help {tool}: full docs.";
 
 fn discover_result() -> Value {
     json!({
@@ -976,6 +977,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "split-field",
         "Split a field that holds two kinds of value.",
     ),
+    ("commit", "Write what a dry run checked, by its plan."),
     ("script", "Many calls in one; its edits are all or nothing."),
     ("error-metadata", "All error codes (large)."),
     ("spec", "Spec rules by section, specId, errorCode or query."),
@@ -1517,7 +1519,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
-        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
+        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Without a filter, a program whose outline is over 8 KB is summed up: names with their lines by module and kind, and where that is too much as well, kinds counted in omitted or per module; terse: false gives every row. Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1655,6 +1657,15 @@ fn detailed_tools() -> Value {
             "required": ["root", "type", "field", "into", "seeds", "default"],
             "additionalProperties": false
         })),
+        tool("commit", "Write what a dry run checked, without repeating the call. Every dry run that would be written (a tool's, or a script's) gives a short plan; commit {root, plan} writes exactly that, at once, since nothing is checked again. Refused as stale, with the files, when any source of the program or its standard library changed since, and as no-such-plan when the plan was written already or is not among the 8 newest of the program, kept for a day: then repeat the call itself with commit: true. Plans outlive the server: rue-tool commit --root main.rue --plan p3k8x2qa writes one too. Example: {root, plan: \"p3k8x2qa\"}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "plan": {"type": "string", "examples": ["p3k8x2qa"], "description": "The plan of a dry run's result."}
+            },
+            "required": ["root", "plan"],
+            "additionalProperties": false
+        })),
         tool("script", "Run many tool calls on one program in one call: several outline filters, shows, references and finds together, or reads and edits in order. Example: {root, steps: [{tool: \"outline\", name: \"Route\"}, {tool: \"references\", name: \"Scenario.demands\"}]}. Each step's own result comes back under steps. If no step edits, a failed step does not stop the others. With an editing step the script is all or nothing: steps run in order on a private copy, each sees the edits before it, a failed step ends the script, and the files are written once, only with commit: true. Results over 24 KB together are cut, longest first; a cut step has `truncated`, and …cut marks what is left out. Not for compile.", json!({
             "type": "object",
             "properties": {
@@ -1788,10 +1799,11 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
             | "split-field"
             | "rue"
             | "edit"
+            | "commit"
             | "script"
     );
     // A script's steps take it themselves.
-    if edits_source && !matches!(name, "rue" | "script") {
+    if edits_source && !matches!(name, "rue" | "commit" | "script") {
         input_schema["properties"]["verbose"] = json!({"type": "boolean", "description": "With commit: list the changed places again, as the dry run does, not only how many."});
     }
     json!({
@@ -1799,7 +1811,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "inline-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "split-field" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "inline-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "split-field" | "rue" | "edit" | "commit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1991,6 +2003,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "outline" => semantic::outline_tool,
         "show" => semantic::show_tool,
         "edit" => semantic::edit_tool,
+        "commit" => plans::commit_tool,
         _ => return None,
     })
 }
@@ -3430,6 +3443,7 @@ mod tests {
                 "introduce-enum",
                 "introduce-newtype",
                 "split-field",
+                "commit",
                 "script",
                 "spec",
                 "primer",
