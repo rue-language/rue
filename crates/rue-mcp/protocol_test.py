@@ -11172,6 +11172,205 @@ fn main() -> i32 {
     close(process)
 
 
+# A token whose field is a number or the id of a name by its kind, an emitter
+# that takes either through a cast, and a list of ids.
+TAGGED = {
+    "main.rue": """const std = @import("std");
+const lex = @import("lex.rue");
+const pool = @import("pool.rue");
+const U64s = std.arraybuf.ArrayBuf(u64);
+const CONST: u64 = 1;
+const CONST_STR: u64 = 2;
+const LOAD: u64 = 3;
+
+struct Out {
+    names: U64s,
+    sum: i64,
+
+    fn emit(inout self, op: u64, data: i64) { @dbg(op); @dbg(data); self.sum += data; }
+    fn slot(inout self, name: u64) -> u64 {
+        let mut i: u64 = 0;
+        while i < self.names.len() {
+            if self.names.get_or(i, 18446744073709551615) == name { return i; }
+            i += 1;
+        }
+        self.names.push(name);
+        i
+    }
+}
+
+fn primary(inout out: Out, borrow names: pool.Pool, t: lex.Token) {
+    if t.kind == lex.INT { out.emit(CONST, @intCast(t.value)); return; }
+    if t.kind == lex.STRING { out.emit(CONST_STR, @intCast(t.value)); return; }
+    if t.kind == lex.IDENT {
+        names.show(t.value);
+        let slot = out.slot(t.value);
+        out.emit(LOAD, @intCast(slot));
+    }
+}
+
+fn render(borrow names: pool.Pool, t: lex.Token) {
+    let kind = t.kind;
+    if kind == lex.INT || kind == lex.STRING { @dbg(t.line); }
+    if kind != lex.STRING && kind != lex.IDENT { @dbg(t.value); } else { names.show(t.value); }
+}
+
+fn main() -> i32 {
+    let mut names = pool.Pool.new();
+    let mut lexer = lex.Lexer.new();
+    let mut out = Out { names: U64s.new(), sum: 0 };
+    lexer.word(inout names, true, "greeting");
+    primary(inout out, borrow names, lexer.last);
+    render(borrow names, lexer.last);
+    lexer.word(inout names, false, "total");
+    primary(inout out, borrow names, lexer.last);
+    lexer.word(inout names, false, "sum");
+    primary(inout out, borrow names, lexer.last);
+    render(borrow names, lexer.last);
+    lexer.number(4);
+    primary(inout out, borrow names, lexer.last);
+    render(borrow names, lexer.last);
+    lexer.end();
+    primary(inout out, borrow names, lexer.last);
+    @dbg(out.sum);
+    0
+}
+""",
+    "lex.rue": """const pool = @import("pool.rue");
+pub const INT: u64 = 1;
+pub const STRING: u64 = 2;
+pub const IDENT: u64 = 3;
+pub const END: u64 = 4;
+
+@copy
+pub struct Token {
+    kind: u64,
+    value: u64, // a number, or the id of a name
+    line: u64,
+}
+
+pub struct Lexer {
+    last: Token,
+    line: u64,
+
+    fn new() -> Self { Self { last: Token { kind: END, value: 0, line: 0 }, line: 1 } }
+    fn push(inout self, kind: u64, value: u64) { self.last = Token { kind: kind, value: value, line: self.line }; }
+    fn word(inout self, inout names: pool.Pool, quoted: bool, text: str) {
+        let id = names.intern(text);
+        if quoted { self.push(STRING, id); } else { self.push(IDENT, id); }
+    }
+    fn number(inout self, digits: u64) {
+        let mut value: u64 = 0;
+        for digit in [digits, 1] { value = value * 10 + digit; }
+        self.push(INT, value);
+    }
+    fn end(inout self) { self.line += 1; self.push(END, 0); }
+}
+""",
+    "pool.rue": """pub struct Pool {
+    count: u64,
+
+    fn new() -> Self { Self { count: 0 } }
+    fn intern(inout self, word: str) -> u64 { self.count += 1; word.len() * 100 }
+    fn show(borrow self, id: u64) { @dbg(id / 100); }
+}
+""",
+}
+
+
+def split_by_tag_tests():
+    """split-field: a field beside the split one says which kind a read takes,
+    values are followed through casts and lists, and a read that nothing
+    decides is the caller's, by line."""
+    process = server()
+    given = {"type": "lex.Token", "field": "value", "into": "name", "seeds": ["Pool.intern", "Pool.show(id)"], "default": "NO_NAME", "rest": "0", "constants": {"18446744073709551615": "NO_NAME"}}
+
+    # The whole job: one call for the field and one for the type.
+    result, after = refactored(process, "split-field", TAGGED, given)
+    assert result["tags"] == {"kind": {"name": ["STRING", "IDENT"], "value": ["INT"]}} and result["constants"] == ["NO_NAME"], result
+    assert result["behaviourMayChange"] is False and "unproven" not in result, result
+    assert "pub const NO_NAME: u64 = 18446744073709551615;" in after["lex.rue"] and "CONST_STR, @intCast(t.name)" in after["main.rue"] and "CONST, @intCast(t.value)" in after["main.rue"], after
+    assert "{ @dbg(t.value); } else { names.show(t.name); }" in after["main.rue"], after
+    typed, after = refactored(process, "introduce-newtype", after, {"name": "Symbol", "seeds": ["Pool.intern", "Token.name", "Pool.show(id)"], "constants": {"18446744073709551615": "NO_SYMBOL"}})
+    assert "const Symbols = std.arraybuf.ArrayBuf(pool.Symbol);" in after["main.rue"] and "@intCast(t.name.value)" in after["main.rue"] and "U64s" not in after["main.rue"], after
+    assert typed["newDiagnostics"] == [] and "advice" not in typed and len(json.dumps(result)) < 1500 and len(json.dumps(typed)) < 2000, (result, typed)
+
+    def split(files, **extra):
+        return run_on_files(process, "split-field", files, {**given, **extra})
+
+    def main(old, new):
+        assert TAGGED["main.rue"].count(old) == 1, old
+        return {**TAGGED, "main.rue": TAGGED["main.rue"].replace(old, new)}
+
+    def decision(files, *lines, **extra):
+        """What is refused, on these lines of main.rue, with the sites to fill in."""
+        result, after = split(files, **extra)
+        detail = refused_as(result, "needs-decision")
+        assert "No file was changed" in result["message"] and after == files, result
+        assert [site["line"] for site in detail["sites"]] == list(lines), (lines, detail)
+        return detail
+
+    # A value that goes into a cast where nothing says its kind is never left
+    # on the old field.
+    open_cast = main("    if t.kind == lex.STRING { out.emit(CONST_STR, @intCast(t.value)); return; }", "    out.emit(CONST_STR, @intCast(t.value));")
+    line = open_cast["main.rue"][: open_cast["main.rue"].index("CONST_STR, @intCast")].count("\n") + 1
+    detail = decision(open_cast, line)
+    assert "goes into `Out.emit(data)`" in json.dumps(detail), detail
+    # The refusal has the answer to fill in; as it is, it is none.
+    written = [{**site, "in": site["in"].rsplit("/", 1)[-1]} for site in detail["sites"]]
+    assert written == [{"in": "main.rue::primary", "line": line, "value": "value or name"}], detail
+    refused_as(split(open_cast, sites=written)[0], "bad-arguments")
+    answered = [{**site, "value": "name"} for site in written]
+    result, after = split(open_cast, sites=answered)
+    assert "refused" not in result and "out.emit(CONST_STR, @intCast(t.name));" in after["main.rue"], (result, after)
+    assert result["behaviourMayChange"] is True and any(":%d " % line in row for row in result["unproven"]["sites"]), result
+    # By lines, the last that matches counts, and one that meets no use is
+    # refused.
+    first = TAGGED["main.rue"][: TAGGED["main.rue"].index("CONST, @intCast")].count("\n") + 1
+    _, after = split(open_cast, sites=[{"in": "primary", "lines": [first, line], "value": "name"}, {"in": "main.rue", "line": first, "value": "value"}])
+    assert "CONST_STR, @intCast(t.name)" in after["main.rue"] and "CONST, @intCast(t.value)" in after["main.rue"], after
+    refused_as(split(open_cast, sites=[*answered, {"in": "primary", "line": 1, "value": "name"}])[0], "no-such-site")
+    for wrong in [{"lines": [9, 3]}, {"line": 3, "lines": [3, 4]}]:
+        refused_as(split(open_cast, sites=[{"in": "primary", "value": "name", **wrong}])[0], "bad-arguments")
+
+    # What a condition says of the tag where the read is.
+    used = "    if t.kind == lex.INT { out.emit(CONST, @intCast(t.value)); return; }\n    if t.kind == lex.STRING { out.emit(CONST_STR, @intCast(t.value)); return; }"
+    number, name = "@intCast(t.value)", "@intCast(t.name)"
+    for text, wanted in [
+        ("if t.kind == lex.INT { } else { if t.kind == lex.END { return; } out.emit(5, @intCast(t.value)); }", name),
+        ("if t.kind == lex.INT && t.line > 0 { out.emit(5, @intCast(t.value)); }", number),
+        ("if t.kind == lex.INT || t.kind == lex.END { out.emit(5, @intCast(t.value)); }", number),
+        ("if !(t.kind != lex.IDENT) { out.emit(5, @intCast(t.value)); }", name),
+        ("if lex.IDENT == t.kind { out.emit(5, @intCast(t.value)); }", name),
+        ("let kind = t.kind; if kind == lex.IDENT { out.emit(5, @intCast(t.value)); }", name),
+        ("match t.kind { 1 => { out.emit(5, @intCast(t.value)); }, _ => {}, }", number),
+        ("match t.kind { 1 => {}, 4 => {}, _ => { out.emit(5, @intCast(t.value)); }, }", name),
+        ("let copy = t; if copy.kind == lex.IDENT { let data: i64 = @intCast(copy.value); out.emit(5, data); }", None),
+        ("while t.kind == lex.INT { out.emit(5, @intCast(t.value)); break; }", number),
+    ]:
+        files = main(used, "    " + text)
+        result, after = split(files)
+        assert "refused" not in result and result["behaviourMayChange"] is False, (text, result)
+        assert program_output(after) == program_output(files), (text, after)
+        assert "out.emit(5, " + wanted in after["main.rue"] if wanted else "@intCast(copy.name)" in after["main.rue"], (text, after)
+    # Where it says nothing, or of another value.
+    for text in [
+        "if t.kind == lex.INT || t.line > 0 { out.emit(5, @intCast(t.value)); }",
+        "if t.kind != lex.INT { } out.emit(5, @intCast(t.value));",
+        "if t.kind == lex.INT { } else { } out.emit(5, @intCast(t.value));",
+        "if !(t.kind == lex.INT && t.line > 0) { out.emit(5, @intCast(t.value)); }",
+        "let other = lex.Lexer.new(); if other.last.kind == lex.INT { out.emit(5, @intCast(t.value)); }",
+        "let mut t = t; if t.kind == lex.INT { t = out.last; out.emit(5, @intCast(t.value)); }",
+        "match t.kind { 1 => {}, _ => { out.emit(5, @intCast(t.value)); }, } out.emit(6, @intCast(t.value));",
+    ]:
+        files = main(used, "    " + text)
+        if "out.last" in text:
+            files["main.rue"] = files["main.rue"].replace("    sum: i64,", "    sum: i64,\n    last: lex.Token,").replace("sum: 0 }", "sum: 0, last: lexer.last }")
+        result, _ = split(files)
+        assert "Out.emit(data)" in json.dumps(refused_as(result, "needs-decision")), (text, result)
+    close(process)
+
+
 def converted_refusal_tests():
     """What the conversions cannot do is said in terms of the call."""
     process = server()
@@ -11293,6 +11492,7 @@ def main():
         moved_comment_tests()
         inline_struct_tests()
         split_field_tests()
+        split_by_tag_tests()
         converted_refusal_tests()
         module_alias_tests()
         json_text_tests()
