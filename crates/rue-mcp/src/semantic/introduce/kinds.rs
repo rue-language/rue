@@ -1060,6 +1060,12 @@ impl<'a> Split<'a> {
                 }
                 let env = self.entering(info, node, slot, env);
                 let mut found = self.slot_fate(slot, &env, trail);
+                if found.number.is_some() && found.is_sure() && self.takes_any(info, node, slot) {
+                    return Fate::open(format!(
+                        "goes into {}, which takes other values too",
+                        self.name(slot)
+                    ));
+                }
                 found.number = found.number.map(|what| match what.starts_with("into ") {
                     true => what,
                     false => format!("into {}, {what}", self.name(slot)),
@@ -1108,6 +1114,42 @@ impl<'a> Split<'a> {
             }
             SyntaxKind::ExprStatement => Fate::open("is not used"),
             _ => Fate::open("goes where it is not followed"),
+        }
+    }
+
+    /// Whether `slot` may be for a value of either kind, so that counting with
+    /// what it holds says nothing of the one that `node` puts there: something
+    /// of the kind that moves goes in too, or it is of another type, as the
+    /// operand of an instruction is, and not for this value alone.
+    fn takes_any(&self, info: &FileInfo, node: SyntaxNode<'_>, slot: Slot) -> bool {
+        let analysis = self.analysis();
+        if !is_parameter(analysis, slot) && !is_field(analysis, slot) {
+            return false;
+        }
+        let range = node.text_range();
+        let others = self.flows.inflows.get(&slot).into_iter().flatten();
+        let mut others = others
+            .filter(|other| {
+                let own = other.node.text_range();
+                other.info.file != info.file || own.start > range.start || own.end < range.end
+            })
+            .flat_map(|other| match other.shorthand {
+                Some(slot) => vec![self.origin(slot, &mut BTreeSet::new())],
+                None => carried(other.node)
+                    .into_iter()
+                    .filter(|value| self.constant(other.info, *value).is_none())
+                    .map(|value| self.of_value(other.info, value, &mut BTreeSet::new()))
+                    .collect(),
+            })
+            .peekable();
+        let written = holder(analysis, slot)
+            .and_then(|(_, declared)| {
+                child_nodes(declared).find(|child| child.kind() == SyntaxKind::Type)
+            })
+            .map(code);
+        match written == Some(self.ty) {
+            true => others.any(|kinds| kinds.moves),
+            false => others.peek().is_some(),
         }
     }
 
