@@ -1071,6 +1071,10 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
             let count = decisions.len();
             let (sites, _, more) = grouped_decisions(analysis, &decisions, SHOWN_SITES);
+            let (mut skeleton, cut) = skeleton(analysis, &decisions, &format!("{old} or {new}"));
+            if cut > 0 {
+                skeleton.push(json!(format!("and {}", counted(cut, "more line"))));
+            }
             return Err(Refusal::new(
                 "needs-decision",
                 format!(
@@ -1082,7 +1086,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 "needsDecision": sites,
                 "count": count,
                 "more": more,
-                "sites": skeleton(analysis, &decisions, &format!("{old} or {new}")),
+                "sites": skeleton,
             })));
         }
         // The chains that say what the reads have to do with the seeds.
@@ -1379,8 +1383,9 @@ fn used<'a>(
     }
 }
 
-/// `sites` for what is left to decide, one for each line, to be filled in.
-fn skeleton(analysis: &Analysis, decisions: &[Decision], value: &str) -> Value {
+/// `sites` for what is left to decide, one for each line, to be filled in, and
+/// how many lines are left out.
+fn skeleton(analysis: &Analysis, decisions: &[Decision], value: &str) -> (Vec<Value>, usize) {
     const SHOWN: usize = 40;
     let mut sites = BTreeMap::new();
     for decision in decisions {
@@ -1397,10 +1402,11 @@ fn skeleton(analysis: &Analysis, decisions: &[Decision], value: &str) -> Value {
         };
         sites.insert((decision.file, info.line_col(decision.start).0), within);
     }
+    let cut = sites.len().saturating_sub(SHOWN);
     let sites = sites.into_iter().take(SHOWN);
-    sites
-        .map(|((_, line), within)| json!({"in": within, "line": line, "value": value}))
-        .collect()
+    let shown =
+        sites.map(|((_, line), within)| json!({"in": within, "line": line, "value": value}));
+    (shown.collect(), cut)
 }
 
 /// `each` for the inflows of one program, which a closure alone would be asked
