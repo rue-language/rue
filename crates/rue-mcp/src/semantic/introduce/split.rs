@@ -984,8 +984,12 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                             true
                         }
                         Ok(None) => {
-                            let what = split.fate_of(info, node).number;
-                            stayed.push(row(info, node, &what.unwrap_or_default()));
+                            let what = split.fate_of(info, node).number.unwrap_or_default();
+                            let what = match what.starts_with(['i', 'c']) {
+                                true => what,
+                                false => format!("({what})"),
+                            };
+                            stayed.push(row(info, node, &what));
                             false
                         }
                     },
@@ -1134,7 +1138,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         // The reads that may find the other field written.
         let unproven = reads_of
             .iter()
-            .filter(|(info, node, moves)| !split.is_proven(info, *node, *moves))
+            .filter(|(info, node, moves)| split.proof(info, *node, *moves).is_none())
             .map(|(info, node, moves)| {
                 row(
                     info,
@@ -1143,8 +1147,12 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 )
             })
             .collect::<Vec<_>>();
-        let by = split.tags.iter().map(|tag| format!("`{}`", tag.name));
-        let by = by.collect::<Vec<_>>().join(" or ");
+        let by = reads_of
+            .iter()
+            .filter_map(|(info, node, moves)| split.proof(info, *node, *moves))
+            .map(|tag| format!("`{}`", tag.name))
+            .collect::<BTreeSet<_>>();
+        let by = by.into_iter().collect::<Vec<_>>().join(" or ");
         let written_apart = emptied + filled + assigned > 0;
         let tagged = unproven.len() < reads_of.len();
         if written_apart && unproven.is_empty() {
@@ -1153,14 +1161,16 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             ));
         } else if written_apart && tagged {
             behaviour.push(format!(
-                "MAY CHANGE: {} of {} not proven by {by} to take the field that was written (see unproven). If one does not, `{new}` gives it `{}` and `{old}` gives `{}`",
+                "MAY CHANGE: {} of {} not proven by {by} to take the field that was written (see unproven). If one does not, `{new}` gives it `{}` ({}) and `{old}` gives `{}` ({})",
                 unproven.len(),
                 match reads_of.len() {
                     1 => "1 read is".to_owned(),
                     count => format!("{count} reads are"),
                 },
                 texts[0],
+                counted(filled, "write"),
                 texts[1],
+                counted(emptied, "write"),
             ));
         } else if emptied + filled > 0 {
             behaviour.push(format!(
