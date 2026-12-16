@@ -553,8 +553,10 @@ pub(in crate::revisioned_query_database) fn refresh_reached_bodies(
             crate::body_query::BodyQueryKey::new(instance, closure.configuration.clone())
         })
         .collect::<Vec<_>>();
-    // What a batch that fails leaves undone the closure does, and reports: a
-    // body may have to wait for another that makes a type it uses.
+    // An error in a body is a value the closure finds and reports. A batch that
+    // stops, as when the host refuses a thread, has published what it finished
+    // and nothing else; the closure asks for the rest, and meets and reports
+    // what stopped it if that is still there.
     let Ok(found) = context.query_registered_batch(demands, keys.clone()) else {
         return context.check_canceled();
     };
