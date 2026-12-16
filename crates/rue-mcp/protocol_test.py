@@ -155,14 +155,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "move-file", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "inline-struct", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "move-file", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "inline-struct", "split-field", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 11620
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 11870
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -6337,6 +6337,7 @@ def argument_order_tests():
         "convert-to-function": [{"name": "T.f"}, {"name": "T.f", "self": "t", "newName": "g"}],
         "extract-struct": [{"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"}],
         "inline-struct": [{"field": "T.a"}],
+        "split-field": [{"type": "T", "field": "a", "into": "b", "seeds": ["f", "g(x)"], "default": "0", "keep": ["T.c"], "sites": [{"in": "f", "value": "a"}]}],
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
@@ -7646,9 +7647,11 @@ def dotted_name_tests():
     # A step of a script, and the source text of a patch is not a name.
     result, _ = run("script", steps=[{"tool": "show", "handles": ["model.NONE"]}, {"tool": "edit", "ops": [{"op": "patch", "handle": "model.two", "after": "n + m", "new": " + 0"}]}, {"tool": "show", "handles": ["model.two"]}])
     assert "n + m + 0" in json.dumps(result["steps"][2]), result
+    result, _ = run("edit", ops=[{"op": "patch", "handle": "main.rue::main", "after": "model.NONE", "new": " + 0"}], diff=True)
+    assert "model.NONE + 0 + hub" in json.dumps(result), result
 
     # What it may be, when that is not one thing.
-    files = {**DOTTED, "sub/other.rue": DOTTED["sub/other.rue"] + 'pub const inner = @import("model.rue");\n', "sub/model.rue": "pub fn one() -> i32 { 3 }\npub fn three() -> i32 { 3 }\n"}
+    files = {**DOTTED, "sub/other.rue": DOTTED["sub/other.rue"] + 'pub const inner = @import("model.rue");\n', "sub/model.rue": "pub fn one() -> i32 { 3 }\npub fn three() -> i32 { 3 }\ntest \"two\" { @assert(one() == 3); }\n"}
     for tool, arguments in [("show", {"handles": ["model.one"]}), ("rename", {"name": "model.one", "newName": "uno"}), ("find", {"rules": [{"pattern": "$a + 1"}], "in": "model.one"})]:
         result, _ = run(tool, files, **arguments)
         assert result["refused"] == "ambiguous" and result["detail"] == ["lib/model.rue::one", "sub/model.rue::one"], result
@@ -8530,15 +8533,24 @@ def newtype_spread_tests():
         # However far, nothing else goes into any of them: nothing to ask.
         assert "advice" not in dry and "mixed" not in dry["spread"], dry
         spread = dry["spread"]
-        mixed = {**files, "main.rue": files["main.rue"].replace("a.add_value(4))", "a.add_value(4)) + b.f20(NINE) + b.f25(a.add_value(1)) + b.f25(m(2)) + b.f28(0) + b.f28(0) + b.f29(18446744073709551615) + k(1)").replace("fn main", "const NINE: u64 = 9;\nfn m(x: u64) -> u64 { let y = x * 2; let z = y; n(z) }\nfn n(x: u64) -> u64 { x }\nfn k(x: u64) -> u64 { let y = x + 1; b.f7(y) + y }\nfn main")}
+        mixed = {**files, "main.rue": files["main.rue"].replace("a.add_value(4))", "a.add_value(4)) + b.f28(0) + b.f22(5) + b.f23(w()) + b.f20(NINE) + b.f25(a.add_value(1)) + b.f25(m(2)) + b.f28(0) + b.f28(0) + b.f29(18446744073709551615) + k(1)").replace("fn main", "const NINE: u64 = 9;\nfn m(x: u64) -> u64 { let y = x * 2; let z = y; n(z) }\nfn n(x: u64) -> u64 { x }\nfn w() -> u64 { let l: [u64; 2] = [3, 4]; let q = l[0]; q }\nfn k(x: u64) -> u64 { let y = x + 1; b.f7(y) + y }\nfn main"),
+                 "a.rue": "pub fn add_value(n: u64) -> u64 { if n == 77 { return 5; } n * 2 }\n"}
         asked = run(mixed)[0]
         # What is worked out first, then a number, then what is used for other
-        # things too; the number that stands for none is no other kind.
-        assert list(asked)[0] == "advice" and asked["advice"] == asked["spread"]["mixed"][:1], asked
+        # things too; the number that stands for none is no other kind, nor
+        # is one that a seed holds, nor what nothing is known of.
+        assert list(asked)[0] == "advice" and asked["advice"][:1] == asked["spread"]["mixed"][:1], asked
         assert ["{} and also gets{}".format(row.split(" ")[0], row.split("and also gets")[1].split(";")[0]) for row in asked["spread"]["mixed"]] == [
-            "b.rue::f25(id) and also gets `m(2)` (main.rue:8) from `x * 2` (main.rue:5)", "b.rue::f7(id) and also gets `y` (main.rue:7) from `x + 1` (main.rue:7)", "b.rue::f20(id) and also gets `NINE` (main.rue:8)"], asked["spread"]
+            "b.rue::f25(id) and also gets `m(2)` (main.rue:9) from `x * 2` (main.rue:5)", "b.rue::f7(id) and also gets `y` (main.rue:8) from `x + 1` (main.rue:8)", "b.rue::f20(id) and also gets `NINE` (main.rue:9)"], asked["spread"]
+        # The clearest comes before the nearest, and a value that `constants`
+        # names is one of the type's own.
+        fewer = {**mixed, "main.rue": mixed["main.rue"].replace("b.f20(NINE)", "b.f25(NINE)").replace(" + b.f25(m(2))", "")}
+        for named, wanted in [({}, ["b.rue::f7(id)", "b.rue::f25(id)"]), ({"constants": {"9": "NINE_ID"}}, ["b.rue::f7(id)"])]:
+            asked = run(fewer, **named)[0]
+            assert [row.split(" ")[0] for row in asked["spread"]["mixed"]] == wanted, asked
         # Once something is kept, how far the rest goes is the caller's choice.
-        assert "advice" not in run(files, keep=["b.rue::f9(id)"])[0]
+        kept = run(mixed, keep=["b.rue::f9(id)"])[0]
+        assert not any("keep it plain" in row for row in kept.get("advice", [])) and kept["spread"]["mixed"], kept
         assert spread["outside"] == 31 and len(spread["why"]) == 12 and spread["more"] == 19, spread
         assert spread["why"][0] == "f0(id) (b.rue:1) <- main.rue:4 a.add_value(4) <- add_value", spread
         assert " … 6 more … <- " in spread["why"][11], spread
@@ -10975,6 +10987,191 @@ fn main() -> i32 { let b = Body { w: mk(1), at: In { b: mk(2), a: mk(3) }, z: mk
     close(process)
 
 
+def split_field_tests():
+    """split-field: the uses of one kind of value move to a field of their
+    own, and whatever is not known to be of one kind is refused."""
+    process = server()
+
+    def split(source, wanted, same=True, **extra):
+        result, after = run_on_files(process, "split-field", source, {**base, "verbose": True, **extra})
+        assert "refused" not in result, (source, result)
+        for old, new in wanted:
+            assert source.count(old) == 1, (source.count(old), old)
+            source = source.replace(old, new)
+        assert after == source, after
+        assert result["newDiagnostics"] == [], result
+        return result
+
+    def refused(source, reason, **extra):
+        result, _ = run_on_files(process, "split-field", source, {**base, **extra})
+        return refused_as(result, reason)
+
+    def decides(source, said, at=None, **extra):
+        detail = refused(source, "needs-decision", **extra)
+        rows = [row for rows in detail["needsDecision"].values() for row in rows]
+        assert any(said in row[3] and (at is None or at in row[2]) for row in rows), (said, rows)
+
+    base = {"type": "Token", "field": "value", "into": "name", "seeds": ["intern", "text(id)"], "default": "NO_NAME", "rest": "0"}
+    program = """const NO_NAME: u64 = 18446744073709551615;
+@copy
+struct Token {
+    kind: u64,
+    value: u64, // a number or a name
+}
+struct Out {
+    last: Token,
+
+    fn push(inout self, kind: u64, value: u64) { self.last = Token { kind: kind, value: value }; }
+}
+struct Def { name: u64, size: u64 }
+fn intern(s: str) -> u64 { if s.len() > 3 { 40 } else { 41 } }
+fn text(id: u64) -> str { if id == 40 { "forty" } else { "other" } }
+fn empty() -> Token { Token { kind: 0, value: 0 } }
+fn word(inout out: Out, s: str) {
+    let value = if s.len() > 0 { intern(s) } else { 0 };
+    out.push(1, value);
+}
+fn number(inout out: Out, n: u64) { let mut value: u64 = n; value += 1; out.push(2, value); }
+fn find(name: u64) -> bool { name == intern("long") }
+fn main() -> i32 {
+    let mut out = Out { last: empty() };
+    word(inout out, "word");
+    let a = out.last;
+    let mut b = Token { kind: a.kind, value: a.value };
+    b.value = a.value;
+    let def = Def { name: b.value, size: 2 };
+    println(text(def.name));
+    let id = b.value;
+    if find(id) { @dbg(1); }
+    if b.value == intern("long") { @dbg(2); }
+    number(inout out, 6);
+    out.push(3, 0);
+    number(inout out, 8);
+    let c = out.last;
+    let d = Def { name: 0, size: c.value };
+    if c.value == 9 { @dbg(3); }
+    @dbg(c.value + d.size);
+    out.last.value = intern("x");
+    println(text(out.last.value));
+    out.last.value = 5;
+    0
+}
+"""
+    moves = [
+        ("    value: u64, // a number or a name\n", "    value: u64, // a number or a name\n    name: u64,\n"),
+        ("fn push(inout self, kind: u64, value: u64) { self.last = Token { kind: kind, value: value }; }", "fn push(inout self, kind: u64, value: u64, name: u64) { self.last = Token { kind: kind, value: value, name: name }; }"),
+        ("Token { kind: 0, value: 0 }", "Token { kind: 0, value: 0, name: NO_NAME }"),
+        ("out.push(1, value)", "out.push(1, 0, value)"),
+        ("out.push(2, value)", "out.push(2, value, NO_NAME)"),
+        ("value: a.value };\n    b.value = a.value;", "value: a.value, name: a.name };\n    b.value = a.value; b.name = a.name;"),
+        ("name: b.value, size", "name: b.name, size"),
+        ("let id = b.value", "let id = b.name"),
+        ("if b.value == intern", "if b.name == intern"),
+        ("out.push(3, 0)", "out.push(3, 0, NO_NAME)"),
+        ("out.last.value = intern", "out.last.name = intern"),
+        ("text(out.last.value)", "text(out.last.name)"),
+    ]
+    result = split(program, moves)
+    assert program_output(program) == program_output(run_on_files(process, "split-field", program, base)[1])
+    brief, after = run_on_files(process, "split-field", program, base)
+    assert brief["moved"] == {"count": 6} and brief["stayed"]["count"] == 7 and "sites" not in brief["stayed"] and "MAY CHANGE" in brief["behaviour"][1], brief
+    assert result["field"] == "Token.name" and result["parameters"] == ["Out.push(name)"], result
+    assert result["behaviourMayChange"] is True, result
+    said = " ".join(result["behaviour"])
+    assert "MAY CHANGE: a `Token` has one of the two values" in said and "`NO_NAME` (3 writes)" in said and "`0` (1 write)" in said, said
+    assert "MAY CHANGE: 2 assignments change one field and leave the other as it was" in said, said
+    assert result["moved"]["count"] == 6 and result["both"]["count"] == 3, result
+    for row in ["main `b.value` into Def.name", "main `b.value` into main(id)", "main `b.value` compared with intern", "main `out.last.value` into text(id)", "word `value` from word(value), to Out.push(value)"]:
+        assert any(row in site for site in result["moved"]["sites"]), (row, result["moved"])
+    for row in ["main `c.value` compared with `9`", "main `c.value` (arithmetic with `+`)", "main `c.value` into Def.size", "number `value` to Out.push(value), and name is NO_NAME"]:
+        assert any(row in site for site in result["stayed"]["sites"]), (row, result["stayed"])
+    assert any(chain.startswith("Def.name -> ") and chain.endswith("text(id)") for chain in result["why"]), result["why"]
+    # Giving the kind a type is then one call.
+    typed, _ = run_on_files(process, "introduce-newtype", after, {"name": "NameId", "seeds": ["intern", "Token.name", "text(id)"]})
+    assert "refused" not in typed and typed["newDiagnostics"] == [], typed
+    # What `sites` says goes before where a value goes, the last of it first.
+    told_moves = moves[:5] + [("out.push(3, 0)", "out.push(3, 0, NO_NAME)"), ("value: a.value }", "value: a.value, name: NO_NAME }")]
+    told = split(program, told_moves, sites=[{"in": "main", "value": "name"}, {"in": "main", "value": "value"}])
+    assert "main `b.value` as sites says" in " ".join(told["stayed"]["sites"]), told
+    # A value of the kind is one whatever it is spelled as; a filler that says
+    # what was there changes nothing.
+    small = "const NO_NAME: u64 = 18446744073709551615;\n@copy\nstruct Token { kind: u64, value: u64 }\nfn intern(n: u64) -> u64 { n }\nfn text(id: u64) -> u64 { id }\nfn mk(value: u64) -> Token { Token { kind: 1, value } }\nfn main() -> i32 { let a = mk(intern(4)); let b = Token { kind: 2, value: 0 }; let n = b.value; @dbg(n + 1); @dbg(text((a.value))); 0 }\n"
+    result = split(small, [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 0 }", "value: 0, name: 0 }"), ("(a.value)", "(a.name)")], default="0")
+    assert "`0` (0 writes)" in " ".join(result["behaviour"]), result
+    # One thing that holds both kinds, or cannot be told.
+    main = small.index("fn main")
+    start = small[:main]
+    both = lambda body, more="": start + more + "fn main() -> i32 { let a = mk(intern(4)); let b = Token { kind: 2, value: 7 }; @dbg(b.value + 1); @dbg(text(a.value)); " + body + " 0 }\n"
+    split(both(""), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)")], default="0")
+    decides(both("let v = a.value; @dbg(v + 1); @dbg(text(v));"), "its value goes to something of that kind, text(id)")
+    shown = both("let v = a.value; @dbg(v); @dbg(text(v));")
+    split(shown, [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)"), ("let v = a.value", "let v = a.name")], default="0")
+    decides(both("if a.value == b.value { @dbg(1); }"), "compares the field of two values")
+    decides(both("let mut v: u64 = intern(1); v = b.kind * 2; let c = Token { kind: 1, value: v };"), "use a variable for each kind", at="v")
+    decides(both("let c = Token { kind: 1, value: if b.kind == 1 { intern(1) } else { b.kind * 2 } };"), "`intern(1)` or `b.kind * 2`")
+    decides(both("let c = Token { kind: 1, value: mk(3).value };"), "evaluated once for each")
+    decides(both("let c = Token { kind: pick(a), value: 1 };", "fn pick(t: Token) -> u64 { let v = t.value; show(v); size(v); v }\nfn show(v: u64) { text(v); }\nfn size(v: u64) { @dbg(v * 2); }\n"), "its value goes to something of that kind, show(v)")
+    split(both("let c = Token { kind: pick(a), value: 1 };", "fn pick(t: Token) -> u64 { let v = t.value; show(v); size(v); v }\nfn show(v: u64) { text(v); }\nfn size(v: u64) { @dbg(v * 2); }\n"), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("value: 1 }", "value: 1, name: 0 }"), ("text(a.value)", "text(a.name)")], default="0", keep=["show(v)"])
+    # A function that stands for a constant is compared with either kind.
+    split(both("let k = a.value; if k == none() { @dbg(1); } @dbg(text(k)); let z = Size { n: b.value }; if z.n == none() { @dbg(2); }", "fn none() -> u64 { NO_NAME }\nstruct Size { n: u64 }\n"),
+          [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)"), ("let k = a.value", "let k = a.name")], default="0")
+    # What only leads to the field is of the other kind when it is kept, and
+    # of this one when it is a seed.
+    split(both(""), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value, name: 0 }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)")], default="0", keep=["mk(value)"])
+    split(both("let v = a.value; mk(v);"), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)"), ("let v = a.value", "let v = a.name")], default="0", seeds=["mk(value)", "text(id)"])
+    # With no sign either way, the reads and writes are the caller's to place.
+    for use, said in [("@dbg(a.value);", "nothing here says which kind"), ("if a.value != 0 { @dbg(1); }", "nothing here says which kind"), ("if a.value == NO_NAME { @dbg(1); }", "nothing here says which kind"),
+                      ("let l = [a.value]; @dbg(l[0]);", "nothing here says which kind"), ("let v = a.value; let w = v; @dbg(w);", "nothing done with that says"), ("let l = [b.kind]; if a.value == l[0] { @dbg(1); }", "nothing here says which kind"),
+                      ("let l = [b.kind]; let c = Token { kind: 1, value: l[0] };", "nothing says which kind of value this is")]:
+        decides(both(use), said)
+        result, _ = run_on_files(process, "split-field", both(use), {**base, "sites": [{"in": "main", "value": "value"}]}, commit=False)
+        assert result.get("refused") == "nothing-moves" or result["newDiagnostics"] == [], (use, result)
+    for use in ["if a.value == 9 { @dbg(1); }", "if a.value < 9 { @dbg(1); }", "let v = a.value; let w = v; @dbg(w / 2);", "let w: u32 = @intCast(a.value); @dbg(w);"]:
+        result, _ = run_on_files(process, "split-field", both(use), {**base, "verbose": True}, commit=False)
+        assert any("main `a.value`" in row for row in result["stayed"]["sites"]), (use, result)
+    brings = "struct Out { last: Token, seen: u64 }\nfn push(inout out: Out, value: u64) { USE out.last = Token { kind: 0, value: value }; }\n"
+    calls = "let mut o = Out { last: a, seen: 0 }; push(inout o, intern(2)); push(inout o, b.kind * 2);"
+    decides(both(calls, brings.replace("USE", "if value == 3 { out.seen = 1; }")), "is used here for something else")
+    decides(both(calls, brings.replace("USE", "let name = 1; let name_value = 2; @dbg(name + name_value);")), "already has a `name`")
+    named = both(calls, brings.replace("USE", "let name = 1; @dbg(name);"))
+    # A field's name in an initializer is no use of it.
+    other = both(calls, "struct Name { name: u64 }\n" + brings.replace("USE", "let n = Name { name: 1 }; @dbg(n.name);"))
+    _, after = run_on_files(process, "split-field", other, {**base, "default": "0"})
+    assert "value: u64, name: u64) { let n = Name { name: 1 };" in after, after
+    short = both(calls, brings.replace("USE ", "").replace("value: value", "value"))
+    _, after = run_on_files(process, "split-field", short, {**base, "default": "0"})
+    assert "Token { kind: 0, value, name: name }" in after, after
+    split(named, [("struct Token { kind: u64, value: u64 }", "struct Token { kind: u64, value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: u64) { let name", "value: u64, name_value: u64) { let name"), ("{ kind: 0, value: value }", "{ kind: 0, value: value, name: name_value }"), ("intern(2))", "0, intern(2))"), ("b.kind * 2)", "b.kind * 2, 0)"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)")], default="0")
+    held = "struct Held { value: u64 }\n"
+    decides(both("let mut h = Held { value: intern(1) }; h.value = b.kind * 2; let c = Token { kind: 1, value: h.value };", held), "split that field first")
+    # A pattern still needs a preview, which the tool does not see checked.
+    refused(both("let Token { kind, value } = a; @dbg(kind + value);"), "unverified-sites")
+    # Code that the compiler did not analyse is not guessed at: the old field
+    # is still there, so it would go on compiling.
+    dead = "fn dead(comptime T: type, t: Token, x: T) -> u64 { t.value }\n"
+    detail = refused(both("", dead), "unverified-sites")
+    assert "may use the split field value" in json.dumps(detail), detail
+    result, after = run_on_files(process, "split-field", both("", dead), {**base, "sites": [{"in": "dead", "value": "name"}]})
+    assert after.count("{ t.name }") == 1, (result, after)
+    # What cannot be done at all.
+    refused(program, "nothing-moves", seeds=["find"], sites=[{"in": "main", "value": "value"}])
+    refused(small.replace("let n = b.value; @dbg(n + 1); ", ""), "one-kind", sites=[{"in": "main", "value": "name"}])
+    refused(program, "bad-seed", seeds=["Token.value"])
+    refused(program, "name-taken", into="kind")
+    refused(program, "unknown-field", field="id")
+    refused(program, "bad-arguments", default="intern(\"a\")")
+    refused(program, "bad-arguments", sites=[{"in": "main", "value": "kind"}])
+    refused(program, "no-such-site", sites=[{"in": "nowhere", "value": "name"}])
+    refused(program, "not-a-struct", type="intern")
+    refused("struct Token { value: String, n: i32 }\nfn intern(n: i32) -> i32 { n }\nfn text(id: i32) -> i32 { id }\nfn main() -> i32 { let t = Token { value: \"a\", n: 1 }; text(intern(t.n)) }\n".replace("String", "std.strbuf.StrBuf").replace("\"a\"", "std.strbuf.StrBuf.new()") .replace("struct Token", "const std = @import(\"std\");\nstruct Token"), "not-copy", default="1")
+    # The fillers are written as each file can name them.
+    files = {"main.rue": "const t = @import(\"t.rue\");\nfn main() -> i32 { let a = t.Token { kind: 1, value: t.intern(3) }; let b = t.Token { kind: 1, value: 5 }; @dbg(b.value * 2); @dbg(t.text(a.value)); 0 }\n",
+             "t.rue": "pub const NONE: u64 = 9;\n@copy\npub struct Token { kind: u64, value: u64 }\npub fn intern(n: u64) -> u64 { n }\npub fn text(id: u64) -> u64 { id }\n"}
+    result, after = run_on_files(process, "split-field", files, {**base, "type": "t.Token", "seeds": ["t.intern", "t.text(id)"], "default": "NONE"})
+    assert "refused" not in result and after["main.rue"] == files["main.rue"].replace("value: t.intern(3)", "value: 0, name: t.intern(3)").replace("value: 5", "value: 5, name: t.NONE").replace("a.value", "a.name"), (result, after)
+    close(process)
+
+
 def converted_refusal_tests():
     """What the conversions cannot do is said in terms of the call."""
     process = server()
@@ -11095,6 +11292,7 @@ def main():
         reordered_trap_tests()
         moved_comment_tests()
         inline_struct_tests()
+        split_field_tests()
         converted_refusal_tests()
         module_alias_tests()
         json_text_tests()

@@ -972,6 +972,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
     ("rewrite", "Replace what a pattern finds, by template."),
     ("introduce-enum", "Turn integer constants into an enum."),
     ("introduce-newtype", "Give a primitive value a named type."),
+    (
+        "split-field",
+        "Give one of two kinds of value in a field its own.",
+    ),
     ("script", "Many calls in one; its edits are all or nothing."),
     ("error-metadata", "All error codes (large)."),
     ("spec", "Spec rules by section, specId, errorCode or query."),
@@ -1612,7 +1616,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
-        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there; advice asks about a slot that something of another kind goes into too. constants in advice is ready to pass; alsoConsider lists slots left plain that hold only such values. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
+        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there; advice asks about a slot that something of another kind goes into too; if that is a field, split-field gives each kind its own first. constants in advice is ready to pass; alsoConsider lists slots left plain that hold only such values. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1627,6 +1631,25 @@ fn detailed_tools() -> Value {
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
             "required": ["root", "name", "seeds"],
+            "additionalProperties": false
+        })),
+        tool("split-field", "Split a field that holds two kinds of value (Token.value: a number, or the id of a name) in two, and move every use of one kind to the new field, in one call. seeds name what holds only the kind that moves, as in introduce-newtype: T.field, f (its result) or f(param). Values are followed from them both ways through assignments, arguments, initializers, returns and ==; a write or a read of the field moves when the value comes from there or goes there, and a constant says nothing and stays. A parameter that brings both kinds to the field is split too, and each call passes a value for one and a filler for the other. default is what the new field gets where the value stays, rest what the old one gets where it moves. moved and stayed list each use with its reason, why the chain back to a seed; sites says which field the uses in a function take instead. The value a field no longer gets can be read somewhere: behaviour says MAY CHANGE and how often. Refused: needs-decision, which lists the places that mix both kinds (a variable, an if whose branches differ, a comparison of the field of two values), nothing-moves, one-kind, unverified-sites, not-copy. To give the kind a type next: introduce-newtype with seeds [T.into]. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, type: \"Token\", field: \"value\", into: \"name\", seeds: [\"Pool.intern\", \"Pool.text(id)\"], default: \"NO_NAME\", rest: \"0\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "type": {"type": "string", "description": "The struct."},
+                "field": {"type": "string", "description": "Its field that holds both kinds."},
+                "into": {"type": "string", "description": "The new field's name."},
+                "seeds": {"type": "array", "items": {"type": "string"}, "minItems": 1, "examples": [["Pool.intern", "Pool.text(id)"]], "description": "What holds only the kind of value that moves: T.field, f (its result) or f(param)."},
+                "default": {"type": "string", "description": "A constant, as written in the struct's module: the new field's value where the old one keeps its own."},
+                "rest": {"type": "string", "description": "The old field's value where its own moves. Default: the same as default."},
+                "keep": {"type": "array", "items": {"type": "string"}, "description": "Slots that the values are not followed through, as in introduce-newtype."},
+                "sites": {"type": "array", "items": {"type": "object", "properties": {"in": {"type": "string", "description": "f, T.method, file.rue or a glob."}, "value": {"type": "string", "description": "The field, the old or the new, that the uses there take."}}, "required": ["in", "value"], "additionalProperties": false}, "description": "Uses to decide otherwise than by where the values go; the last that matches counts."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "type", "field", "into", "seeds", "default"],
             "additionalProperties": false
         })),
         tool("script", "Run many tool calls on one program in one call: several outline filters, shows, references and finds together, or reads and edits in order. Example: {root, steps: [{tool: \"outline\", name: \"Route\"}, {tool: \"references\", name: \"Scenario.demands\"}]}. Each step's own result comes back under steps. If no step edits, a failed step does not stop the others. With an editing step the script is all or nothing: steps run in order on a private copy, each sees the edits before it, a failed step ends the script, and the files are written once, only with commit: true. Results over 24 KB together are cut, longest first; a cut step has `truncated`, and …cut marks what is left out. Not for compile.", json!({
@@ -1759,6 +1782,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
+            | "split-field"
             | "rue"
             | "edit"
             | "script"
@@ -1772,7 +1796,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "inline-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "inline-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "split-field" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1960,6 +1984,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "rewrite" => pattern::rewrite_tool,
         "introduce-enum" => semantic::introduce_enum_tool,
         "introduce-newtype" => semantic::introduce_newtype_tool,
+        "split-field" => semantic::split_field_tool,
         "outline" => semantic::outline_tool,
         "show" => semantic::show_tool,
         "edit" => semantic::edit_tool,
@@ -3401,6 +3426,7 @@ mod tests {
                 "rewrite",
                 "introduce-enum",
                 "introduce-newtype",
+                "split-field",
                 "script",
                 "spec",
                 "primer",
@@ -3411,7 +3437,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 11_330,
+            listed.len() <= 11_870,
             "tools/list is {} bytes",
             listed.len()
         );
