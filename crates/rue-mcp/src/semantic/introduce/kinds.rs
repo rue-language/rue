@@ -2073,14 +2073,16 @@ impl<'a> Split<'a> {
         };
         let constants = child_nodes(arguments)
             .filter(named)
-            .filter_map(|node| self.constant(info, node))
+            .filter_map(|node| self.flows.constant(info, node))
             .collect::<Vec<_>>();
+        let last = |name: &str| name.rsplit('.').next().map(str::to_owned);
         self.tags.iter().find_map(|tag| {
             // Only what the program compares with this tag is one of its.
-            let mut own = constants
-                .iter()
-                .filter(|value| tag.names.contains_key(*value));
-            let (Some(value), None) = (own.next(), own.next()) else {
+            let mut own = constants.iter().filter(|(value, name)| {
+                let known = tag.names.get(value);
+                known.is_some_and(|known| last(known) == last(name))
+            });
+            let (Some((value, _)), None) = (own.next(), own.next()) else {
                 return None;
             };
             let asked = Values::one(value.clone());
