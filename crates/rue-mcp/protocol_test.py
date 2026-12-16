@@ -155,7 +155,7 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "move-file", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "move-file", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "inline-struct", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
@@ -6297,6 +6297,7 @@ def argument_order_tests():
         "convert-to-method": [{"name": "f"}, {"name": "m.rue::f", "self": "t", "unverified": "skip"}],
         "convert-to-function": [{"name": "T.f"}, {"name": "T.f", "self": "t", "newName": "g"}],
         "extract-struct": [{"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"}],
+        "inline-struct": [{"field": "T.a"}],
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
@@ -10549,6 +10550,153 @@ fn main() -> i32 {
     close(process)
 
 
+def inline_struct_tests():
+    """inline-struct: the fields in the place of the one that holds them."""
+    process = server()
+
+    def inline(source, wanted, field="Body.at", may_change=False, options=(), **extra):
+        # The tool does not see a program that needs a preview checked.
+        unseen = {"unverified": "include", "allowUnchecked": True} if options else {}
+        result, after = run_on_files(process, "inline-struct", source, {"field": field, **unseen, **extra})
+        assert "refused" not in result, (source, result)
+        assert after == wanted, after
+        assert result["behaviourMayChange"] is may_change, result
+        if isinstance(source, str):
+            assert program_output(source, *options) == program_output(after, *options), after
+        return result
+
+    def refused(source, reason, field="Body.at", **extra):
+        result, _ = run_on_files(process, "inline-struct", source, {"field": field, **extra})
+        return refused_as(result, reason)
+
+    point = "@copy\nstruct Point { x: i32, y: i32 }\n"
+    body = point + """struct Body {
+    name: str,
+    at: Point, // where it is
+    mass: i32,
+
+    fn reach(borrow self) -> i32 { self.at.x * self.at.x + self.at.y }
+}
+fn push(inout n: i32, by: i32) { n += by; }
+fn norm(p: Point) -> i32 { p.x + p.y }
+fn main() -> i32 {
+    let x = 3;
+    let mut b = Body {
+        name: "b",
+        at: Point {
+            x, // across
+            y: 4,
+        },
+        mass: 1,
+    };
+    b.at.x = 5;
+    push(inout b.at.x, b.at.y);
+    let p = b.at;
+    let c = Body { name: "c", at: p, mass: 2 };
+    let d = Body { name: "d", at: c.at, mass: norm(c.at) };
+    if d.at == p { @dbg(d.reach()); }
+    let Body { name, at: _, mass } = d;
+    println(name);
+    mass + b.at.y
+}
+"""
+    flat = (point + """struct Body {
+    name: str,
+    x: i32,
+    y: i32, // where it is
+    mass: i32,
+
+    fn reach(borrow self) -> i32 { self.x * self.x + self.y }
+}
+fn push(inout n: i32, by: i32) { n += by; }
+fn norm(p: Point) -> i32 { p.x + p.y }
+fn main() -> i32 {
+    let x = 3;
+    let mut b = Body {
+        name: "b",
+        // across
+        x,
+        y: 4,
+        mass: 1,
+    };
+    b.x = 5;
+    push(inout b.x, b.y);
+    let p = Point { x: b.x, y: b.y };
+    let c = Body { name: "c", x: p.x, y: p.y, mass: 2 };
+    let d = Body { name: "d", x: c.x, y: c.y, mass: norm(Point { x: c.x, y: c.y }) };
+    if (Point { x: d.x, y: d.y }) == p { @dbg(d.reach()); }
+    let Body { name, x: _, y: _, mass } = d;
+    println(name);
+    mass + b.y
+}
+""")
+    inline(body, flat, options=("--preview", "struct_patterns"))
+    checked = lambda text: re.sub(r"let Body .* = d;", "let mass = d.mass; let name = d.name;", text)
+    inline(checked(body), checked(flat))
+    # What extract-struct did is undone.
+    apart = "struct T { a: i32, b: i32, c: i32 }\nfn main() -> i32 { let mut t = T { a: 1, b: 2, c: 3 }; t.b += t.a; t.a + t.b * t.c }\n"
+    _, there = run_on_files(process, "extract-struct", apart, {"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"})
+    inline(there, "@copy\nstruct N { a: i32, b: i32 }\n\n" + apart, "T.n")
+    # Where a value of it is needed and cannot be built.
+    one = "struct Point { x: i32, y: i32, fn sum(borrow self) -> i32 { self.x + self.y } }\nstruct Body { at: Point, m: i32 }\nfn make() -> Point { Point { x: 1, y: 2 } }\nfn main() -> i32 { let mut b = Body { at: Point { x: 1, y: 2 }, m: 3 }; USE }\n"
+    for use, reason in [
+        ("b.at.sum()", "is used whole here"),
+        ("let p = b.at; p.x", "cannot be copied"),
+        ("b.at = make(); b.m", "is used whole here"),
+        ("let c = Body { at: make(), m: 1 }; c.m + b.m", "take it apart first"),
+        ("let Body { at, m } = b; at.x + m", "takes `at` out whole"),
+    ]:
+        detail = refused(one.replace("USE", use), "needs-decision", unverified="include", allowUnchecked=True)
+        assert reason in detail["sites"][0]["reason"], (use, detail)
+    for use, reason in [("let a = [b]; let p = a[pick()].at; p.x", "evaluated once for each field"), ("let Point = 1; let p = b.at; p.x + Point", "Point"), ("b.at.sum()", "stays where it is"), ("norm(borrow b.at)", "stays where it is"), ("b.at = make(); b.m", "stays where it is")]:
+        source = "fn pick() -> u64 { @dbg(7); 0 }\nfn norm(borrow p: Point) -> i32 { p.x }\n@copy " + one.replace("USE", use)
+        detail = refused(source, "needs-decision")
+        assert reason in detail["sites"][0]["reason"], (use, detail)
+    copied = "@copy\n" + one.replace("USE", "let a = [b]; let mut p = a[0].at; p = a[0].at; p.x")
+    inline(copied, copied.replace("Body { at: Point,", "Body { x: i32, y: i32,").replace("at: Point { x: 1, y: 2 }", "x: 1, y: 2").replace("a[0].at", "Point { x: a[0].x, y: a[0].y }"))
+    # In the order they are built and dropped in.
+    drops = """struct D { n: i32 }
+drop fn D(self) { @dbg(self.n); }
+struct In { a: D, b: D }
+struct Body { z: D, at: In, w: D }
+drop fn Body(self) { @dbg(100); }
+fn mk(n: i32) -> D { @dbg(n * 10); D { n: n } }
+fn main() -> i32 { let b = Body { w: mk(1), at: In { b: mk(2), a: mk(3) }, z: mk(4) }; b.at.a.n }
+"""
+    inline(drops, drops.replace("at: In,", "a: D, b: D,").replace("at: In { b: mk(2), a: mk(3) }", "b: mk(2), a: mk(3)").replace("b.at.a", "b.a"))
+    free = one.replace("USE", "b.at.x + b.m")
+    refused(free.replace("m: i32 }", "x: i32 }").replace("m: 3", "x: 3").replace("b.m", "b.x"), "name-taken")
+    refused(free + "drop fn Point(self) { @dbg(1); }\n", "not-supported")
+    # `@repr(c)` is still a preview, so the tool does not see the field yet.
+    result, _ = run_on_files(process, "inline-struct", free.replace("struct Body", "@repr(c)\nstruct Body"), {"field": "Body.at"})
+    assert result["refused"] in ("not-found", "not-supported"), result
+    detail = refused(one.replace("USE", "let p = make(); let c = Body { at: p, m: 1 }; c.m + b.m"), "needs-decision")
+    assert "take it apart first" in detail["sites"][0]["reason"], detail
+    detail = refused(free.replace("b.m }", "b.m + @intCast(@offset_of(Body, at)) }"), "needs-decision")
+    assert "offset" in detail["sites"][0]["reason"], detail
+    shared = free.replace("b.at.x + b.m", "get(Body, b) + get(Other, Other { at: make() })") + "struct Other { at: Point }\nfn get(comptime T: type, t: T) -> i32 { t.at.x }\n"
+    detail = refused(shared, "needs-decision")
+    assert "of other types" in detail["sites"][0]["reason"], detail
+    refused("linear struct Token { n: i32 }\nlinear struct Point { x: i32 }\nstruct Body { at: Point, m: i32 }\nfn main() -> i32 { let b = Body { at: Point { x: 1 }, m: 3 }; let Body2 = b.m; b.at.x + Body2 }\n", "not-supported")
+    refused(free, "not-a-struct", "Body.m")
+    refused(free, "not-a-field", "main")
+    dead = free + "fn dead(b: Body) -> i32 { b.at.y }\n"
+    refused(dead, "unverified-sites")
+    _, after = run_on_files(process, "inline-struct", dead, {"field": "Body.at", "unverified": "include"})
+    assert after.endswith("fn dead(b: Body) -> i32 { b.y }\n"), after
+    # A type of the inner struct's own module.
+    files = {"main.rue": "const m = @import(\"m.rue\");\nstruct Body { at: m.Point }\nfn main() -> i32 { let b = Body { at: m.Point { x: m.one(), y: 2 } }; b.at.y }\n",
+             "m.rue": "pub struct Unit { n: i32 }\npub struct Point { x: Unit, y: i32 }\npub fn one() -> Unit { Unit { n: 1 } }\n"}
+    refused(files, "other-module")
+    plain = {**files, "m.rue": files["m.rue"].replace("x: Unit", "x: i32").replace("-> Unit { Unit { n: 1 } }", "-> i32 { 1 }")}
+    result, after = run_on_files(process, "inline-struct", plain, {"field": "Body.at"})
+    assert "struct Body { x: i32, y: i32 }" in after["main.rue"] and "Body { x: m.one(), y: 2 }; b.y" in after["main.rue"], (result, after)
+    measured = free.replace("b.at.x + b.m", "@dbg(@size_of(Body)); b.at.x")
+    result, _ = run_on_files(process, "inline-struct", measured, {"field": "Body.at"})
+    assert result["behaviourMayChange"] is True, result
+    close(process)
+
+
 def converted_refusal_tests():
     """What the conversions cannot do is said in terms of the call."""
     process = server()
@@ -10668,6 +10816,7 @@ def main():
         codemod_tests()
         reordered_trap_tests()
         moved_comment_tests()
+        inline_struct_tests()
         converted_refusal_tests()
         module_alias_tests()
         json_text_tests()

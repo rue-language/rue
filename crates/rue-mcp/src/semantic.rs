@@ -60,7 +60,9 @@ mod visibility;
 mod writes;
 pub(crate) use convert::{convert_to_function_tool, convert_to_method_tool};
 pub(crate) use extract::extract_function_tool;
-pub(crate) use fields::{add_field_tool, extract_struct_tool, remove_field_tool};
+pub(crate) use fields::{
+    add_field_tool, extract_struct_tool, inline_struct_tool, remove_field_tool,
+};
 pub(crate) use files::move_file_tool;
 pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
 pub(crate) use inline::inline_function_tool;

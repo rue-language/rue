@@ -956,6 +956,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "extract-struct",
         "Move fields into a new struct held in one field.",
     ),
+    (
+        "inline-struct",
+        "Put a struct's fields in place of the field that holds it.",
+    ),
     ("convert-to-method", "Make f(x, a) be x.f(a)."),
     ("convert-to-function", "Make x.m(a) be m(x, a)."),
     ("outline", "Find declarations by name or module."),
@@ -1466,6 +1470,19 @@ fn detailed_tools() -> Value {
             "required": ["root", "type", "fields", "into", "name"],
             "additionalProperties": false
         })),
+        tool("inline-struct", "Replace a field that holds a struct with that struct's own fields, the reverse of extract-struct, and change every place that uses it, in one call: t.at.x becomes t.x wherever it is read, written or lent; a literal's at: Point { x: 1, y: 2 } becomes x: 1, y: 2, and at: p becomes x: p.x, y: p.y when the struct is @copy; a pattern's at: _ becomes x: _, y: _. Where the value is used whole, one is built from the fields if the struct is @copy. The fields are declared where the one was, in their order, so nothing is evaluated or dropped in another order. The inner struct stays declared. Refused: needs-decision, which lists the places that use the value whole and cannot build one; name-taken (both structs have a field of one name), not-a-struct, other-module (a type that the outer struct's file cannot name), unverified-sites, not-supported (@repr, a destructor of its own, linear). Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, field: \"Body.at\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "field": {"type": "string", "description": "The field: T.field or file.rue::T.field."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "field"],
+            "additionalProperties": false
+        })),
         tool("convert-to-method", "Make a function with a parameter of a struct type a method of that struct, and rewrite every call: f(borrow x, a) becomes x.f(a). The parameter becomes self, borrow self or inout self, and its uses in the body self. self says which parameter; left out, the first of a struct type. The function moves to the end of the struct with its doc comment; the struct has to be in the same module (move the function there first, in one script). Constants that only give the function another name are removed. Refused as needs-decision, which lists the calls: where a lent argument is no place, as a method's receiver must be, or the argument would be evaluated before others that could tell. Refused too: comptime-parameter (a type parameter), function-reference (used as a value), name-taken, not-a-struct, other-module, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"area\", self: \"shape\", commit: true}.", json!({
             "type": "object",
             "properties": {
@@ -1735,6 +1752,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
             | "inline-variable"
             | "change-return-type"
             | "extract-struct"
+            | "inline-struct"
             | "convert-to-method"
             | "convert-to-function"
             | "rewrite"
@@ -1753,7 +1771,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "inline-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1934,6 +1952,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "inline-variable" => semantic::inline_variable_tool,
         "change-return-type" => semantic::change_return_type_tool,
         "extract-struct" => semantic::extract_struct_tool,
+        "inline-struct" => semantic::inline_struct_tool,
         "convert-to-method" => semantic::convert_to_method_tool,
         "convert-to-function" => semantic::convert_to_function_tool,
         "find" => pattern::find_tool,
@@ -3371,6 +3390,7 @@ mod tests {
                 "inline-variable",
                 "change-return-type",
                 "extract-struct",
+                "inline-struct",
                 "convert-to-method",
                 "convert-to-function",
                 "outline",
@@ -3390,7 +3410,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 11_040,
+            listed.len() <= 11_330,
             "tools/list is {} bytes",
             listed.len()
         );
