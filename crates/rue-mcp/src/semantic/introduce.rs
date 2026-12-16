@@ -14,6 +14,7 @@
 use super::*;
 
 mod newtype;
+mod spread;
 pub(crate) use newtype::introduce_newtype_tool;
 
 /// One constant of the family: a function whose body is an integer literal.
@@ -1700,6 +1701,24 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                 .filter(|(_, explained)| explained.len() * 10 >= count)
                 .take(3)
                 .collect::<Vec<_>>();
+            // How the constants got to each, when there is one to name.
+            let reached = (!mixed.is_empty()).then(|| {
+                let edges = spread::edges(&walker, &files, &flow, true);
+                let origins = constants
+                    .iter()
+                    .filter_map(|constant| {
+                        let target = ResolvedUseTarget::Definition(constant.id.clone());
+                        let (file, start) = walker.decls.get(&target)?;
+                        Some(Slot::Ret(*file, *start))
+                    })
+                    .collect::<Vec<_>>();
+                let reached = spread::reach(&edges, &origins, true, None);
+                (edges, reached)
+            });
+            let why = |slot: Slot| {
+                let (edges, reached) = reached.as_ref()?;
+                reached.hops(analysis, edges, slot)
+            };
             // A site can pass through several slots, so the counts need
             // not add up.
             let labels = mixed
@@ -1716,9 +1735,12 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
                             .collect::<Vec<_>>()
                             .join(", ");
                         format!(
-                            "{}: holds the constants' values and also other values; {} of the sites go through it, some perhaps also through another slot (examples: {examples})",
+                            "{}: holds the constants' values and also other values; {} of the sites go through it, some perhaps also through another slot (examples: {examples}){}",
                             slot_name(analysis, *slot),
-                            explained.len()
+                            explained.len(),
+                            why(*slot)
+                                .map(|hops| format!("; the constants get there {hops}"))
+                                .unwrap_or_default()
                         )
                     })
                     .collect::<Vec<_>>();
