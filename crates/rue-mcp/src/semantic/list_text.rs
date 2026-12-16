@@ -176,7 +176,7 @@ impl List<'_> {
             }
             (start, end)
         } else if let (true, Some(next)) = (first || at == 0, self.elements.get(at + 1)) {
-            (element.start, next.start)
+            (element.start, next.extent)
         } else if let Some(previous) = at.checked_sub(1) {
             (self.elements[previous].end, element.end)
         } else if text[self.open as usize..element.start as usize]
@@ -291,6 +291,15 @@ mod tests {
         );
         assert_eq!(removed("{ a, // c\n  b }", &["a", "b"], 0), "{ b }");
         assert_eq!(removed("{ a, fn m }", &["a"], 0), "{ fn m }");
+    }
+
+    #[test]
+    fn the_comments_of_the_next_element_stay() {
+        let text = "{ a, // a\n  // of x\n  x }";
+        let mut list = list(text, &["a", "x }"]);
+        list.elements[1].extent = text.find("// of x").unwrap() as u32;
+        let left = crate::edits::apply(text, &list.remove(0)).unwrap();
+        assert_eq!(left, "{ // of x\n  x }");
     }
 
     #[test]

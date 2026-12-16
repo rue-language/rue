@@ -181,6 +181,8 @@ struct Move<'a, 'p> {
     analysis: &'a Analysis,
     paths: &'p Paths<'a>,
     uses: &'p [Use<'a>],
+    /// The imports each module declares, in the order of the analysis.
+    imports: HashMap<&'a str, Vec<&'a ResolvedDeclaration>>,
     target: Target<'a>,
     moved: Vec<&'a ResolvedDeclaration>,
     pieces: Vec<Piece<'a>>,
@@ -381,14 +383,11 @@ impl<'a, 'p> Move<'a, 'p> {
     ) -> Option<String> {
         let here = &self.file_info(file)?.logical;
         let mut names = self
-            .analysis
-            .resolved
-            .declarations
+            .imports
+            .get(here.as_str())?
             .iter()
             .filter(|declaration| {
-                *declaration.id.module == **here
-                    && declaration.imports.as_deref() == Some(module)
-                    && fits(&declaration.id.name)
+                declaration.imports.as_deref() == Some(module) && fits(&declaration.id.name)
             })
             .collect::<Vec<_>>();
         names.sort_by_key(|declaration| {
@@ -829,6 +828,39 @@ fn tight(
         }
 }
 
+/// What each module reaches by its imports.
+struct Reach<'e> {
+    edges: &'e BTreeSet<(u32, u32)>,
+    known: HashMap<u32, BTreeSet<u32>>,
+}
+
+impl<'e> Reach<'e> {
+    fn new(edges: &'e BTreeSet<(u32, u32)>) -> Self {
+        Self {
+            edges,
+            known: HashMap::new(),
+        }
+    }
+
+    /// Whether imports lead from `from` to `to`.
+    fn leads(&mut self, from: u32, to: u32) -> bool {
+        let edges = self.edges;
+        let reached = self.known.entry(from).or_insert_with(|| {
+            let mut reached = BTreeSet::from([from]);
+            let mut open = vec![from];
+            while let Some(at) = open.pop() {
+                for (_, next) in edges.range((at, 0)..=(at, u32::MAX)) {
+                    if reached.insert(*next) {
+                        open.push(*next);
+                    }
+                }
+            }
+            reached
+        });
+        reached.contains(&to)
+    }
+}
+
 impl<'a> Move<'a, '_> {
     /// The lines an added import or alias is written as.
     fn added_lines(&self, file: u32, ending: &str) -> Option<String> {
@@ -1119,6 +1151,21 @@ impl<'a> Move<'a, '_> {
 
     /// Imports nothing uses any more, as `path: name`.
     fn unused_imports(&self) -> Vec<String> {
+        // A large program has thousands of imports and a hundred times as
+        // many uses.
+        let mut starting: HashMap<&ResolvedDefinitionId, Vec<&Use<'_>>> = HashMap::new();
+        for found in self.uses {
+            let head = match found.head {
+                Head::Name(head) => Some(head),
+                _ => None,
+            };
+            let through = found.through.iter().copied();
+            for named in head.into_iter().chain(through) {
+                if named.imports.is_some() {
+                    starting.entry(&named.id).or_default().push(found);
+                }
+            }
+        }
         let mut unused = Vec::new();
         for declaration in &self.analysis.resolved.declarations {
             let Some(info) = self.file_of(declaration).filter(|info| info.editable) else {
@@ -1132,17 +1179,9 @@ impl<'a> Move<'a, '_> {
             {
                 continue;
             }
-            let mut uses = self
-                .uses
-                .iter()
-                .filter(|found| {
-                    matches!(found.head, Head::Name(head) if head.id == declaration.id)
-                        || found
-                            .through
-                            .iter()
-                            .any(|through| through.id == declaration.id)
-                })
-                .peekable();
+            let Some(uses) = starting.get(&declaration.id) else {
+                continue;
+            };
             let gone = |found: &Use<'_>| {
                 let at = (found.info.file, found.start());
                 self.dropped.contains(&at)
@@ -1153,7 +1192,7 @@ impl<'a> Move<'a, '_> {
                         })
                     })
             };
-            if uses.peek().is_some() && uses.all(gone) {
+            if uses.iter().copied().all(gone) {
                 unused.push(format!("{}: {}", info.path, declaration.id.name));
             }
         }
@@ -1208,23 +1247,12 @@ impl<'a> Move<'a, '_> {
             }
         }
         let after = before.union(&new).copied().collect::<BTreeSet<_>>();
-        let leads = |edges: &BTreeSet<(u32, u32)>, from: u32, to: u32| {
-            let mut reached = BTreeSet::from([from]);
-            loop {
-                let next = edges
-                    .iter()
-                    .filter(|(a, b)| reached.contains(a) && !reached.contains(b))
-                    .map(|(_, b)| *b)
-                    .collect::<Vec<_>>();
-                if next.is_empty() {
-                    return reached.contains(&to);
-                }
-                reached.extend(next);
-            }
-        };
+        // Most of the new edges lead to the target, so what it reaches is
+        // looked for once. A cycle that was there is one from either end.
+        let (mut now, mut then) = (Reach::new(&after), Reach::new(&before));
         new.iter()
-            .filter(|(a, b)| a != b && leads(&after, *b, *a))
-            .filter(|(a, b)| !(leads(&before, *a, *b) && leads(&before, *b, *a)))
+            .filter(|(a, b)| a != b && now.leads(*b, *a))
+            .filter(|(a, b)| !(then.leads(*b, *a) && then.leads(*a, *b)))
             .map(|(a, b)| {
                 if path(*a) < path(*b) {
                     (*a, *b)
@@ -1405,10 +1433,18 @@ pub(crate) fn move_tool(arguments: &Map<String, Value>) -> ToolResult {
         pieces.sort_by_key(|piece| (piece.info.file, piece.start));
 
         let uses = paths.uses();
+        let mut imports: HashMap<&str, Vec<&ResolvedDeclaration>> = HashMap::new();
+        for declaration in &analysis.resolved.declarations {
+            if declaration.imports.is_some() {
+                let module = &*declaration.id.module;
+                imports.entry(module).or_default().push(declaration);
+            }
+        }
         let mut plan = Move {
             analysis,
             paths: &paths,
             uses: &uses,
+            imports,
             target,
             moved,
             pieces,

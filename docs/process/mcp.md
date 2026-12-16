@@ -44,6 +44,13 @@ For agents:
   at `show`. Options that most calls do not need, such as `path`, `kind`,
   `unverified` and `makePub` (`UNLISTED_OPTIONS` in `main.rs`), are accepted
   but not listed, and so is the tool `error-metadata`.
+- **Nested arguments.** A list or an object may also be sent as its JSON text
+  (`bindings: "{\"routing.rue\": \"r\"}"`), at any depth, which is what some
+  clients do with an argument whose type they were not told. A boolean may be
+  sent as `"true"` or `"false"` and an integer as its decimal text. Text that
+  does not parse, or is of another kind, is refused with the shape that is
+  wanted. An argument that takes text, such as a parameter's `default`, is
+  never parsed.
 - **Full docs.** `help {tool}` returns a tool's full description and
   documented schema, which the server validates every call against,
   including each alternative form (`anyOf`) and unknown keys in closed objects. `help`
@@ -980,7 +987,11 @@ whose process no longer runs and that are over a minute old.
 `convert-to-function`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
-memoized work; each result reports its latency in `time`.
+memoized work; each result reports its latency in `time`. An edit's `time`
+also says where it went, in milliseconds: `phases` is `read` (reading and
+parsing the files, and waiting for an analysis that runs ahead), `analysis`,
+`plan` (the tool's own work), `check` and `write`, which add up to `ms`, and
+`checkAnalysisMs` is the part of `check` that analysed the edited program.
 
 Four things keep the calls short:
 

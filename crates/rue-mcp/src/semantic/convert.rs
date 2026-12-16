@@ -1123,10 +1123,15 @@ pub(crate) fn convert_to_function_tool(arguments: &Map<String, Value>) -> ToolRe
         }
         out.insert(info.file, at, new);
         let (mut start, end) = item_removal(text, (from, range.end));
-        // No blank line is left in front of the closing brace.
-        if text[end as usize..].trim_start().starts_with('}')
-            && text[..start as usize].ends_with('\n')
-        {
+        // No blank line is left in front of the closing brace, or of comments
+        // that stand there.
+        let mut left = text[end as usize..].trim_start();
+        while left.starts_with("//") {
+            left = left
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest.trim_start());
+        }
+        if left.starts_with('}') && text[..start as usize].ends_with('\n') {
             let kept = text[..start as usize].trim_end().len();
             let line = text[kept..].find('\n').map_or(0, |index| index + 1);
             start = start.min((kept + line) as u32);
@@ -1143,6 +1148,24 @@ pub(crate) fn convert_to_function_tool(arguments: &Map<String, Value>) -> ToolRe
             if !rest.starts_with(' ') {
                 text_left.push(' ');
             }
+        }
+        // With nothing but fields left, and those on the line of the opening
+        // brace, the closing one joins them.
+        let before = text[..start as usize].trim_end();
+        let opened = &text[outer.start as usize..before.len()];
+        let mut end = end;
+        if left.len() == rest.trim_start().len()
+            && left.starts_with('}')
+            && before.len() < start as usize
+            && opened.ends_with(',')
+            && opened
+                .rsplit('\n')
+                .next()
+                .is_some_and(|line| line.contains('{'))
+        {
+            start = before.len() as u32 - 1;
+            end += (rest.len() - left.len()) as u32;
+            text_left = " ".to_owned();
         }
         out.push(
             info.file,

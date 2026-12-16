@@ -291,6 +291,9 @@ pub(super) struct Paths<'a> {
     pub(super) items: Items<'a>,
     /// Each module's file by its real path.
     files: HashMap<PathBuf, &'a FileInfo>,
+    /// What each string of an `@import` names, by the file it is in: to look
+    /// is slow, and the same imports are asked for again and again.
+    imports: RefCell<HashMap<(u32, String), Option<&'a FileInfo>>>,
 }
 
 impl<'a> Paths<'a> {
@@ -303,6 +306,7 @@ impl<'a> Paths<'a> {
         Self {
             items: Items::new(analysis),
             files,
+            imports: RefCell::default(),
         }
     }
 
@@ -313,7 +317,16 @@ impl<'a> Paths<'a> {
     /// The module that `written`, the string of an `@import` in `info`, names.
     /// The standard library is not looked for.
     pub(super) fn imported(&self, info: &FileInfo, written: &str) -> Option<&'a FileInfo> {
-        let written = written.trim_matches('"');
+        let key = (info.file, written.trim_matches('"').to_owned());
+        if let Some(known) = self.imports.borrow().get(&key) {
+            return *known;
+        }
+        let found = self.find_import(info, &key.1);
+        self.imports.borrow_mut().insert(key, found);
+        found
+    }
+
+    fn find_import(&self, info: &FileInfo, written: &str) -> Option<&'a FileInfo> {
         let from = std::fs::canonicalize(info.physical.parent()?).ok()?;
         let path = if written.ends_with(".rue") {
             from.join(written)
@@ -424,7 +437,17 @@ impl<'a> Paths<'a> {
     pub(super) fn undeclared_names(
         &self,
         info: &'a FileInfo,
+        range: (u32, u32),
+    ) -> Vec<SyntaxToken<'a>> {
+        self.undeclared_where(info, range, |_| true)
+    }
+
+    /// Those of them that `wanted`, which is asked first, accepts.
+    fn undeclared_where(
+        &self,
+        info: &'a FileInfo,
         (start, end): (u32, u32),
+        wanted: impl Fn(&str) -> bool,
     ) -> Vec<SyntaxToken<'a>> {
         let Some(tree) = info.tree() else {
             return Vec::new();
@@ -434,7 +457,8 @@ impl<'a> Paths<'a> {
             .skip_while(|token| token.text_range().start < start)
             .take_while(|token| token.text_range().start < end)
             .filter(|token| {
-                is_use(tree, *token)
+                wanted(token.text())
+                    && is_use(tree, *token)
                     && self.items.get(&info.logical, token.text()).is_none()
                     && local_at(token.parent(), token.text()).is_none()
             })
@@ -448,9 +472,9 @@ impl<'a> Paths<'a> {
         name: &str,
         range: Option<(u32, u32)>,
     ) -> Option<(&'a FileInfo, SyntaxToken<'a>)> {
-        self.undeclared_names(info, range.unwrap_or((0, u32::MAX)))
+        self.undeclared_where(info, range.unwrap_or((0, u32::MAX)), |text| text == name)
             .into_iter()
-            .find(|token| token.text() == name)
+            .next()
             .map(|token| (info, token))
     }
 
