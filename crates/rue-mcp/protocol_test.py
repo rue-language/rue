@@ -162,7 +162,8 @@ def protocol_and_real_producer_tests():
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 11870
+    listed = len(json.dumps(tools["tools"], separators=(",", ":")))
+    assert listed <= 12110, listed
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -2902,7 +2903,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "keep", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "keep", "fallback", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def listed_schema_tests(process):
@@ -7598,7 +7599,7 @@ def dotted_name_tests():
                 path.write_text(text)
             arguments = {key: directory + "/" + value if key == "to" else value for key, value in arguments.items()}
             result, _ = handle_call(process, tool, {"root": directory + "/main.rue", **arguments})
-            for spent in ("time", "checkMs"):
+            for spent in ("time", "checkMs", "plan", "writeIt"):
                 result.pop(spent, None)
             return json.loads(json.dumps(result).replace(os.path.realpath(directory) + "/", "").replace(directory + "/", "")), None
 
@@ -8257,7 +8258,7 @@ def newtype_constant_tests():
         assert short["wrapped"] == {"count": dry["wrapped"]["count"]} and short["unwrapped"] == {"count": dry["unwrapped"]["count"]}, short
         assert short["editsPerFile"] == {file: n for file, n in short["editsPerFile"].items() if n} and sum(short["editsPerFile"].values()) == dry["edits"], short
         assert short["behaviour"][0] == dry["behaviour"][0] and len(short["behaviour"]) == len(dry["behaviour"]) and short["retyped"] == dry["retyped"], short
-        assert {**whole, "time": 0, "checkMs": 0, "committed": False} .keys() == dry.keys() and whole["wrapped"]["count"] == len(whole["wrapped"]["sites"]), whole
+        assert {**whole, "time": 0, "checkMs": 0, "committed": False} .keys() == dry.keys() - {"plan", "writeIt"} and whole["wrapped"]["count"] == len(whole["wrapped"]["sites"]), whole
         # Many that many places hold: the count of some constant says nothing.
         zero = {"main.rue": "fn EOF() -> u64 { 0 }\nfn at(id: u64) -> u64 { id }\nfn main() -> i32 { @intCast(at(0) + at(0) + at(0) + at(EOF())) }\n"}
         result = run(zero, seeds=["at(id)"])[0]
@@ -8304,7 +8305,7 @@ def commit_reply_tests():
             assert "lines" in dry and "lines" in whole and "lines" not in short, (tool, short)
             assert sum(short["editsPerFile"].values()) == dry["edits"] == short["edits"], (tool, short)
             assert short.get("behaviour") == dry.get("behaviour") and short["newDiagnostics"] == [], (tool, short)
-            assert set(whole) == set(dry) and "verbose" not in whole, (tool, whole)
+            assert set(whole) == set(dry) - {"plan", "writeIt"} and "verbose" not in whole, (tool, whole)
             assert "diff" in run(commit=True, diff=True), tool
             # In a script, the commit of the script is what counts.
             for commit in (False, True):
@@ -11059,6 +11060,8 @@ fn main() -> i32 {
 """
     moves = [
         ("    value: u64, // a number or a name\n", "    value: u64, // a number or a name\n    name: u64,\n"),
+        # What the variable holds for want of a name.
+        ("{ intern(s) } else { 0 }", "{ intern(s) } else { NO_NAME }"),
         ("fn push(inout self, kind: u64, value: u64) { self.last = Token { kind: kind, value: value }; }", "fn push(inout self, kind: u64, value: u64, name: u64) { self.last = Token { kind: kind, value: value, name: name }; }"),
         ("Token { kind: 0, value: 0 }", "Token { kind: 0, value: 0, name: NO_NAME }"),
         ("out.push(1, value)", "out.push(1, 0, value)"),
@@ -11078,7 +11081,7 @@ fn main() -> i32 {
     assert result["field"] == "Token.name" and result["parameters"] == ["Out.push(name)"], result
     assert result["behaviourMayChange"] is True, result
     said = " ".join(result["behaviour"])
-    assert "MAY CHANGE: a `Token` has one of the two values" in said and "`NO_NAME` (3 writes)" in said and "`0` (1 write)" in said, said
+    assert "MAY CHANGE: a `Token` has one of the two values" in said and "`NO_NAME` (4 writes)" in said and "`0` (1 write)" in said, said
     assert "MAY CHANGE: 2 assignments change one field and leave the other as it was" in said, said
     assert result["moved"]["count"] == 6 and result["both"]["count"] == 3, result
     for row in ["main `b.value` into Def.name", "main `b.value` into main(id)", "main `b.value` compared with intern", "main `out.last.value` into text(id)", "word `value` from word(value), to Out.push(value)"]:
@@ -11090,7 +11093,7 @@ fn main() -> i32 {
     typed, _ = run_on_files(process, "introduce-newtype", after, {"name": "NameId", "seeds": ["intern", "Token.name", "text(id)"]})
     assert "refused" not in typed and typed["newDiagnostics"] == [], typed
     # What `sites` says goes before where a value goes, the last of it first.
-    told_moves = moves[:5] + [("out.push(3, 0)", "out.push(3, 0, NO_NAME)"), ("value: a.value }", "value: a.value, name: NO_NAME }")]
+    told_moves = moves[:6] + [("out.push(3, 0)", "out.push(3, 0, NO_NAME)"), ("value: a.value }", "value: a.value, name: NO_NAME }")]
     told = split(program, told_moves, sites=[{"in": "main", "value": "name"}, {"in": "main", "value": "value"}])
     assert "main `b.value` as sites says" in " ".join(told["stayed"]["sites"]), told
     # A value of the kind is one whatever it is spelled as; a filler that says
@@ -11524,6 +11527,332 @@ fn text(id: u64) { @dbg(id); }
     close(process)
 
 
+FILLED = """const std = @import("std");
+const U64s = std.arraybuf.ArrayBuf(u64);
+const NUMBER: u64 = 1;
+const WORD: u64 = 2;
+const NONE: u64 = 18446744073709551615;
+@copy
+struct Token { kind: u64, value: u64 }
+fn intern(n: u64) -> u64 { n * 7 }
+fn text(id: u64) { if id != NONE { @dbg(id); } }
+fn word(n: u64) -> Token {
+    BODY
+    Token { kind: if v == 0 { NUMBER } else { WORD }, value: v }
+}
+fn main() -> i32 {
+    let t = word(3);
+    if t.kind == WORD { text(t.value); }
+    let m = Token { kind: NUMBER, value: 5 };
+    if m.kind == NUMBER { @dbg(m.value + 1); }
+    0
+}
+"""
+
+
+def filler_tests():
+    """What stands beside a value of the kind for want of one gets the name of
+    none: in split-field, and in introduce-newtype where it is asked for."""
+    process = server()
+    given = {"type": "Token", "field": "value", "into": "name", "seeds": ["intern", "text(id)"], "default": "NONE", "rest": "0"}
+
+    def split(body, **extra):
+        source = FILLED.replace("BODY", body).replace("if v == 0 { NUMBER } else { WORD }", "WORD")
+        result, after = refactored(process, "split-field", source, {**given, **extra})
+        assert "value: 0, name: v }" in after, after
+        return result, after
+
+    for body, wanted in [
+        ("let v = if n > 2 { intern(n) } else { 0 };", "{ intern(n) } else { NONE }"),
+        ("let v = if n > 9 { 0 } else if n > 2 { intern(n) } else { 0 };", "{ NONE } else if n > 2 { intern(n) } else { NONE }"),
+        ("let v = match n { 3 => intern(n), _ => 0 };", "3 => intern(n), _ => NONE }"),
+        ("let mut v = 0; if n > 2 { v = intern(n); }", "let mut v = NONE; if n > 2 { v = intern(n); }"),
+        ("let mut v = intern(n); if n > 9 { v = 0; }", "if n > 9 { v = NONE; }"),
+        ("let w = if n > 2 { intern(n) } else { 0 }; let v = w;", "{ intern(n) } else { NONE }; let v = w;"),
+    ]:
+        result, after = split(body)
+        assert wanted in after and result["fillers"]["count"] == body.count(" 0"), (body, result, after)
+        assert all(row.endswith("is NONE") for row in result["fillers"]["sites"]), result
+    # One that is no filler stays: another number than `rest`, and one that
+    # something else looks at.
+    for body in ["let v = if n > 2 { intern(n) } else { 4 };", "let v = if n > 2 { intern(n) } else { 0 }; if v == 0 { @dbg(1); }", "let v = if n > 2 { intern(n) } else { 0 }; @dbg(v + 1);"]:
+        result, after = split(body)
+        assert body in after and "fillers" not in result, (body, result, after)
+
+    # introduce-newtype keeps what is there, and says how to change it.
+    listed = FILLED.replace("BODY", "let mut ids = U64s.new(); ids.push(intern(n)); text(ids.get_or(0, 0)); if ids.get_or(7, 0) == ids.get_or(8, 1) { @dbg(9); }\n    let v = if n > 2 { intern(n) } else { 0 };").replace("value: v }", "value: 0 }").replace("if v == 0 { NUMBER } else { WORD }", "known").replace("    Token { kind: known", "    let known = if text2(v) { NUMBER } else { WORD };\n    Token { kind: known").replace("fn word(", "fn text2(id: u64) -> bool { id == NONE }\nfn word(").replace("text(t.value)", "@dbg(t.value)")
+    asked = {"name": "Id", "seeds": ["intern", "text(id)", "text2(id)"]}
+    result, after = refactored(process, "introduce-newtype", listed, asked)
+    advice = [line for line in result["advice"] if "for want" in line or "only where there is no Id" in line]
+    assert len(advice) == 1 and "fallback: \"NO_ID\"" in advice[0] and 'constants: {"18446744073709551615": "NO_ID"}' in advice[0] and "ID_0" not in json.dumps(result), result
+    assert "behaviourMayChange" not in result and "ids.get_or(7, Id { value: 0 }) == ids.get_or(8, Id { value: 1 })" in after, (result, after)
+    named = {**asked, "constants": {"18446744073709551615": "NO_ID"}}
+    result, _ = run_on_files(process, "introduce-newtype", listed, named, commit=False)
+    assert any("pass fallback: \"NO_ID\"" in line for line in result["advice"]), result
+    result, after = run_on_files(process, "introduce-newtype", listed, {**named, "fallback": "NO_ID"})
+    assert "ids.get_or(7, NO_ID) == ids.get_or(8, NO_ID)" in after and "{ intern(n) } else { NO_ID }" in after and "text(ids.get_or(0, NO_ID))" in after, after
+    assert result["behaviourMayChange"] is True and result["fallbacks"]["count"] == 4 and any(line.startswith("MAY CHANGE: where there is no Id, 4 places now give NO_ID, not 0 or 1") for line in result["behaviour"]), result
+    assert "Token { value" not in after and "advice" not in result, (result, after)
+    refused_as(run_on_files(process, "introduce-newtype", listed, {**named, "fallback": "NO"})[0], "bad-arguments")
+    # A constant that is a value by itself is no fallback.
+    result, after = refactored(process, "introduce-newtype", "fn text(id: u64) -> u64 { id }\nfn main() -> i32 { @intCast(text(7) + text(7)) }\n", {"name": "Id", "seeds": ["text(id)"], "constants": {"18446744073709551615": "NO_ID"}, "fallback": "NO_ID"})
+    assert "text(Id { value: 7 }).value + text(Id { value: 7 }).value" in after and "fallbacks" not in result, (result, after)
+    close(process)
+
+
+SEEDED = {
+    "pool.rue": """pub struct Pool {
+    count: u64,
+    id: u64,
+
+    fn new() -> Self { Self { count: 3, id: 1 } }
+    fn intern(borrow self, n: u64) -> u64 { n * 7 }
+    fn size(borrow self, id: u64) -> u64 { id % 5 }
+    fn same(borrow self, left: u64, right: u64) -> bool { left == right }
+    fn far(borrow self, id: u64, by: i64) -> i64 { by }
+}
+pub fn pick(comptime T: type, id: u64) -> u64 { id }
+""",
+    "main.rue": """const pool = @import("pool.rue");
+@copy
+struct Value { tag: u64, data: i64 }
+struct Heap {
+    top: u64,
+
+    fn add(borrow self, n: u64) -> u64 { n + self.top }
+    fn at(borrow self, id: u64) -> bool { id == 4 }
+}
+fn called(name: u64) -> bool { name == 14 }
+fn measured(width: u64) -> u64 { width + 1 }
+fn wide(size: u32) -> u32 { size }
+fn main() -> i32 {
+    let p = pool.Pool.new();
+    let heap = Heap { top: 1 };
+    let a = Value { tag: 1, data: @intCast(p.intern(2)) };
+    let b = Value { tag: 2, data: @intCast(heap.add(3)) };
+    if p.same(@intCast(a.data), @intCast(a.data)) { @dbg(1); }
+    if heap.at(@intCast(b.data)) { @dbg(2); }
+    if called(@intCast(a.data)) { @dbg(3); }
+    @dbg(measured(@intCast(a.data)));
+    @dbg(p.size(p.intern(4)) + p.count);
+    @dbg(p.far(9, 8));
+    @dbg(pool.pick(i32, 2));
+    @dbg(wide(6));
+    0
+}
+""",
+}
+
+
+def seed_glob_tests():
+    """One seed for many slots, what it took, and which the values reach only
+    through casts."""
+    process = server()
+
+    def newtype(commit=True, **arguments):
+        if not commit:
+            return run_on_files(process, "introduce-newtype", SEEDED, {"name": "Id", **arguments}, commit=False)
+        return refactored(process, "introduce-newtype", SEEDED, {"name": "Id", **arguments})
+
+    result, after = newtype(seeds=["Pool.intern", "Pool.*(id)"])
+    # Not the field called id, nor a generic function's.
+    assert result["seeded"] == {"Pool.*(id)": "Pool.size(id), Pool.far(id)"}, result
+    assert "id: Id) -> u64 { id.value % 5 }" in after["pool.rue"] and "by: i64) -> i64" in after["pool.rue"] and "    id: u64,\n" in after["pool.rue"], after
+    # What is calculated with is named, with what to pass to keep it out.
+    result, _ = newtype(seeds=["Pool.intern", "Pool.*"])
+    assert result["seeded"] == {"Pool.*": "Pool.intern(n), Pool.size, Pool.size(id), Pool.same(left), Pool.same(right), Pool.far(id)"}, result
+    assert any("calculates with" in line and 'keep: ["Pool.intern(n)","Pool.size","Pool.size(id)"]' in line for line in result["advice"]), result
+    result, after = newtype(seeds=["Pool.same(left)", "Pool.*"], keep=["Pool.size", "Pool.intern(n)"])
+    assert result["seeded"] == {"Pool.*": "Pool.intern, Pool.size(id), Pool.same(right), Pool.far(id)"} and "size(borrow self, id: Id) -> u64" in after["pool.rue"], (result, after)
+    # A field by its name, a module, and the type of what is named by itself.
+    assert newtype(seeds=["*.top"])[0]["seeded"] == {"*.top": "Heap.top"}
+    assert newtype(seeds=["pool.rue::*(id)"])[0]["seeded"] == {"pool.rue::*(id)": "Pool.size(id), Pool.far(id)"}
+    result, _ = newtype(False, seeds=["*"])
+    assert result["refused"] == "bad-seed" and "i64" in result["message"] and "u64" in result["message"] and "Pool.find" in result["message"], result
+    assert newtype(False, seeds=["wide(size)", "*"])[0]["seeded"] == {"*": "wide"}
+    for seeds, keep, why in [(["Pool.intern", "Pool.x*"], [], "matches no parameter"), (["Pool.x*"], [], "match no parameter"), (["Pool.*(by)", "Pool.intern"], [], "1 of other types"), (["Pool.*(id)"], ["Pool.*"], "keep names everything")]:
+        result, _ = newtype(False, seeds=seeds, keep=keep)
+        assert result["refused"] == "bad-seed" and why in result["message"], result
+
+    # Parameters that get the values only through a cast: not one that is
+    # calculated with, and not where the type's own ids go into the same field.
+    result, _ = newtype(seeds=["Pool.intern"])
+    rows = result["likelyAlso"]
+    assert [row.split(" ")[0] for row in rows] == ["pool.rue::Pool.same(left)", "pool.rue::Pool.same(right)", "main.rue::called(name)"], result
+    assert rows[0].endswith("what is retyped goes into Value.data") and "gets `@intCast(a.data)` (" in rows[0], rows
+    assert any(line.startswith("3 parameters may hold a Id too") or line.startswith("3 parameters may hold an Id too") for line in result["advice"]), result
+    result, after = newtype(seeds=["Pool.intern", "Pool.same(*)", "called(name)"])
+    assert "likelyAlso" not in result and "p.same(pool.Id { value: @intCast(a.data) }" in after["main.rue"], (result, after)
+    # What is kept is not asked about, nor what lies behind it.
+    assert "likelyAlso" not in newtype(False, seeds=["Pool.intern"], keep=["Value.data"])[0]
+
+    # split-field takes them as well, of the field's type.
+    files = FILLED.replace("BODY", "let v = intern(n);").replace("if v == 0 { NUMBER } else { WORD }", "WORD")
+    result, after = refactored(process, "split-field", files, {"type": "Token", "field": "value", "into": "name", "seeds": ["intern", "te*(id)"], "default": "NONE", "rest": "0"})
+    assert result["seeded"] == {"te*(id)": "text(id)"} and "value: 0, name: v }" in after, (result, after)
+    close(process)
+
+
+def plan_tests():
+    """A dry run's plan is committed by its id, once, while nothing changed."""
+    lib = "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n"
+    files = {"main.rue": 'const std = @import("std");\nconst U64s = std.arraybuf.ArrayBuf(u64);\nconst lib = @import("lib.rue");\nconst other = @import("other.rue");\nfn main() -> i32 { lib.one() + lib.two() + other.three() }\n', "lib.rue": lib, "other.rue": "pub fn three() -> i32 { 3 }\n"}
+    rename = {"name": "lib.rue::one", "newName": "uno"}
+
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory, "program")
+        library = pathlib.Path(directory, "std")
+        shutil.copytree(os.environ["RUE_STD_PATH"], library)
+        temporary = pathlib.Path(directory, "tmp")
+        temporary.mkdir()
+        environment = {"RUE_STD_PATH": str(library), "TMPDIR": str(temporary)}
+        root = str(base / "main.rue")
+
+        def fresh():
+            shutil.rmtree(base, ignore_errors=True)
+            base.mkdir()
+            for name, text in files.items():
+                (base / name).write_text(text)
+
+        def now():
+            return {path.name: path.read_text() for path in base.iterdir()}
+
+        def through_server(tool, **arguments):
+            return handle_call(process, tool, {"root": root, **arguments})[0]
+
+        def through_cli(tool, **arguments):
+            if tool == "script":
+                steps = "".join(json.dumps(step) + "\n" for step in arguments["steps"])
+                return cli(["script", "--root", root], stdin=steps, extra_env=environment)[1]
+            return cli(["call", tool, "--json", json.dumps({"root": root, **arguments})], extra_env=environment)[1]
+
+        process = server(environment)
+        for ask in (through_server, through_cli):
+            fresh()
+            dry = ask("rename", **rename)
+            assert dry["writeIt"].startswith('commit {root, plan: "' + dry["plan"] + '"}') and list(dry)[-1] == "writeIt" and now() == files, dry
+            # Another dry run takes nothing from it.
+            assert ask("rename", name="lib.rue::two", newName="dos")["plan"] != dry["plan"]
+            done = ask("commit", plan=dry["plan"])
+            assert done["committed"] is True and done["files"] == 2 and done["plan"] == dry["plan"] and len(json.dumps(done)) < 400, done
+            assert "fn uno()" in now()["lib.rue"] and "lib.uno()" in now()["main.rue"] and "fn two()" in now()["lib.rue"], now()
+            # It is written once, and those beside it fit the program no more.
+            refused_as(ask("commit", plan=dry["plan"]), "no-such-plan")
+            # A file that no edit is in, one that is gone, the standard library.
+            for touched, change in [
+                (base / "other.rue", lambda path: path.write_text("pub fn three() -> i32 { 4 }\n")),
+                (base / "other.rue", lambda path: path.write_text(path.read_text() + 'const more = @import("more.rue");\n')),
+                (library / "cmp.rue", lambda path: path.write_text(path.read_text() + "\n")),
+            ]:
+                fresh()
+                (base / "more.rue").write_text("")
+                dry = ask("rename", **rename)
+                before = touched.read_text()
+                change(touched)
+                held = now()
+                refused = ask("commit", plan=dry["plan"])
+                assert refused["refused"] == "stale" and touched.name in json.dumps(refused["detail"]) and now() == held, (touched, refused)
+                # Put back, it is what was checked.
+                touched.write_text(before)
+                assert ask("commit", plan=dry["plan"])["committed"] is True
+            # One that creates a file and removes another; not over a new one.
+            fresh()
+            dry = ask("move-file", **{"from": str(base / "lib.rue"), "to": str(base / "sub.rue")})
+            assert "plan" in dry, dry
+            (base / "sub.rue").write_text("")
+            assert ask("commit", plan=dry["plan"])["refused"] == "stale" and (base / "lib.rue").exists()
+            (base / "sub.rue").unlink()
+            done = ask("commit", plan=dry["plan"])
+            assert done["committed"] is True and sorted(now()) == ["main.rue", "other.rue", "sub.rue"] and now()["sub.rue"] == lib, (done, now())
+            # What a commit would refuse has none, nor has a commit.
+            fresh()
+            broken = ask("edit", ops=[{"op": "replace-body", "handle": "lib.rue::one", "body": "{ true }"}])
+            assert broken["newDiagnostics"] and "plan" not in broken and "writeIt" not in broken, broken
+            assert "plan" not in ask("rename", **rename, commit=True)
+            # A script's, which is all of its steps.
+            fresh()
+            steps = [{"tool": "rename", **rename}, {"tool": "rename", "name": "lib.rue::two", "newName": "dos"}]
+            dry = ask("script", steps=steps)
+            assert dry["ok"] is True and dry["committed"] is False and "run again" not in dry.get("message", "") and now() == files, dry
+            assert all("plan" not in step.get("result", step) for step in dry["steps"]), dry
+            assert ask("commit", plan=dry["plan"])["committed"] is True and "fn uno()" in now()["lib.rue"] and "lib.dos()" in now()["main.rue"], now()
+            assert "plan" not in ask("script", steps=[{"tool": "show", "handles": ["main"]}])
+            # The newest eight are kept.
+            fresh()
+            plans = [ask("rename", name="lib.rue::one", newName="n%d" % number)["plan"] for number in range(9)]
+            refused_as(ask("commit", plan=plans[0]), "no-such-plan")
+            assert ask("commit", plan=plans[1])["committed"] is True and "fn n1()" in now()["lib.rue"], now()
+            for plan in ["", "../x", "p0000000"]:
+                assert ask("commit", plan=plan)["refused"] in ("bad-arguments", "no-such-plan"), plan
+        # A root of another spelling, and another program.
+        fresh()
+        dry = through_server("rename", **rename)
+        shutil.copytree(base, pathlib.Path(directory, "twin"))
+        refused_as(handle_call(process, "commit", {"root": str(pathlib.Path(directory, "twin", "main.rue")), "plan": dry["plan"]})[0], "no-such-plan")
+        assert handle_call(process, "commit", {"root": str(base / ".." / "program" / "main.rue"), "plan": dry["plan"]})[0]["committed"] is True
+        # The next call goes on from what was written.
+        assert through_server("references", name="uno")["count"] == 1
+        result = raw_call(process, "script", {"root": root, "steps": [{"tool": "commit", "plan": "p1"}]})
+        assert "commits as a whole" in json.dumps(result), result
+        close(process)
+        # The command line's are for this user alone, and no others are read.
+        kept, = temporary.iterdir()
+        assert kept.name.startswith("rue-tool-plans-") and kept.stat().st_mode & 0o777 == 0o700, kept
+        assert len(list(kept.iterdir())) <= 8 and all(path.stat().st_mode & 0o777 == 0o600 for path in kept.iterdir())
+        fresh()
+        dry = through_cli("rename", **rename)
+        path, = [path for path in kept.iterdir() if path.name.endswith(dry["plan"])]
+        text = path.read_text()
+        path.write_text(text.replace("uno", "odd"))
+        refused_as(through_cli("commit", plan=dry["plan"]), "no-such-plan")
+        path.write_text(text)
+        kept.chmod(0o755)
+        refused_as(through_cli("commit", plan=dry["plan"]), "no-such-plan")
+        assert "plan" not in through_cli("rename", **rename)
+        kept.chmod(0o700)
+        assert through_cli("commit", plan=dry["plan"])["committed"] is True and "fn uno()" in now()["lib.rue"]
+
+
+def large_outline_tests():
+    """An outline of a large program is summed up unless more is asked for."""
+    process = server()
+    with tempfile.TemporaryDirectory() as directory:
+        def outline(modules, functions, constants, **arguments):
+            base = pathlib.Path(directory, "{}-{}-{}".format(modules, functions, constants))
+            base.mkdir(exist_ok=True)
+            names = ["m{}".format(number) for number in range(modules)]
+            for name in names:
+                (base / (name + ".rue")).write_text("pub struct S{0} {{ a: i32, b: i32 }}\n".format(name)
+                                                    + "".join("pub const C_{}_{}: i32 = {};\n".format(name, n, n) for n in range(constants))
+                                                    + "".join("pub fn f_{}_{}(first: i32, second: i32, third: i32) -> i32 {{ first }}\n".format(name, n) for n in range(functions)))
+            (base / "main.rue").write_text("".join('const {0} = @import("{0}.rue");\n'.format(name) for name in names) + "fn main() -> i32 { 0 }\n")
+            result, _ = handle_call(process, "outline", {"root": str(base / "main.rue"), **arguments})
+            return json.loads(json.dumps(result).replace(os.path.realpath(base) + "/", "").replace(str(base) + "/", "")), len(json.dumps(result, separators=(",", ":")).replace(str(base) + "/", ""))
+
+        # A small one is whole.
+        result, size = outline(2, 10, 5)
+        assert "columns" in result and "terse" not in result and size < 8192, size
+        # Names with their lines.
+        result, size = outline(3, 60, 10)
+        assert result["terse"] is True and size < 8500 and "terse: false" in result["hint"] and result["count"] == 3 * 73 + 4, (size, result)
+        assert result["modules"]["m1.rue"]["struct"] == "Sm1:1" and result["modules"]["m1.rue"]["const"].startswith("C_m1_0:2 C_m1_1:3 "), result
+        assert result["modules"]["m1.rue"]["fn"].startswith("f_m1_0:12 f_m1_1:13 ") and result["omitted"] == {"field": 6, "mod": 3}, result
+        # Constants go first, then all but how many there are.
+        result, size = outline(3, 60, 300)
+        assert "const" not in result["modules"]["m1.rue"] and result["omitted"]["const"] == 900 and size < 8500, (size, result)
+        result, size = outline(3, 400, 0)
+        assert result["modules"]["m1.rue"] == {"struct": "Sm1:1"} or result["modules"]["m1.rue"] == "2 field, 400 fn, 1 struct", result
+        result, size = outline(300, 9, 0)
+        assert result["modules"]["m1.rue"] == "2 field, 9 fn, 1 struct" and result["moreModules"] + len(result["modules"]) == 301 and size < 8500, (size, result)
+        # Whoever says what they want gets it.
+        for arguments in [{"terse": False}, {"limit": 1000}, {"references": True}, {"kind": "fn"}, {"name": "f_m1"}, {"module": "m1.rue"}]:
+            result, _ = outline(3, 60, 10, **arguments)
+            assert "columns" in result and "terse" not in result, (arguments, result)
+        result, _ = outline(3, 60, 10, terse=True)
+        assert result["modules"]["m1.rue"]["struct"] == ["Sm1"], result
+    close(process)
+
+
 def many_programs_tests():
     """The server keeps only the programs last asked for."""
     with tempfile.TemporaryDirectory() as directory:
@@ -11670,6 +11999,10 @@ def main():
         inline_struct_tests()
         split_field_tests()
         split_by_tag_tests()
+        filler_tests()
+        seed_glob_tests()
+        plan_tests()
+        large_outline_tests()
         many_programs_tests()
         list_element_tests()
         converted_refusal_tests()
