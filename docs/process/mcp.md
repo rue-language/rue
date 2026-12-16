@@ -159,6 +159,29 @@ The tools are:
   - Calls in code the compiler did not resolve are `unverified`, as for
     `change-signature`. A function used as a value is refused as
     `function-reference`.
+- `extract-struct {root, type, fields, into, name}`: move some fields of a
+  struct into a new struct `into`, which the old one holds in the field `name`,
+  where the first of them was.
+  - **Uses.** `t.x` becomes `t.at.x` wherever it is read, written or lent. A
+    literal gets `at: Point { .. }` around those fields, in its own layout. A
+    literal that copies all of them from one value gets `at: t.at`, when the
+    new struct can be copied. A struct pattern takes `at`, and a second `let`
+    after it, or at the start of the match arm, takes that apart.
+  - **The new struct** is declared in front of the old one, with the fields'
+    comments. It is `pub` if the old one is, and `@copy` if the old one is or
+    everything it holds can be copied, which `behaviour` says. Other files
+    reach it as they reach the old one, and get an import of it where they
+    import only that.
+  - **Order.** Fields that are apart in a literal are put next to each other,
+    so some are evaluated sooner. It is refused as `needs-decision` where that
+    could show, and `behaviour` has a `MAY CHANGE:` line where only which of
+    two traps comes first differs. The same line says when fields with
+    destructors are dropped in another order, and when some code measures the
+    layout. A failed `@assert_eq` of the struct prints its fields in their new
+    place, which `behaviour` says where the program has one.
+  - `@offset_of` of a field that moves, generic code that reads a field of that
+    name of several types, and a local that hides the name a literal would need
+    are `needs-decision`. A struct with `@repr` is `not-supported`.
 - `add-field {root, type, field, fieldType, default}`: add a field to a struct
   (last, or `after` / `before` another) and give every literal of it a value.
   - **Literals** are the ones the compiler resolves to the struct: by its
@@ -922,7 +945,7 @@ whose process no longer runs and that are over a minute old.
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
 `extract-function`, `inline-function`, `extract-variable`, `inline-variable`,
-`change-return-type`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
+`change-return-type`, `extract-struct`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.

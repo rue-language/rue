@@ -370,6 +370,8 @@ pub(super) struct Moved {
     pub(super) text: String,
     /// Where it was, its length, and where it is in `text`.
     pub(super) pieces: Vec<(u32, u32, u32)>,
+    /// Where the text of each change is in `text`, by where the change was.
+    pub(super) changed: BTreeMap<u32, u32>,
 }
 
 impl Moved {
@@ -402,6 +404,7 @@ impl Moved {
             at += line.len();
             for (&change, (until, new)) in changes.range(from as u32..at as u32) {
                 self.keep(text, from, change as usize);
+                self.changed.insert(change, self.text.len() as u32);
                 self.text.push_str(new);
                 from = *until as usize;
             }
