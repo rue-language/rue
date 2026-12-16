@@ -11106,6 +11106,7 @@ fn main() -> i32 {
     decides(both("let v = a.value; @dbg(v + 1); @dbg(text(v));"), "its value goes to something of that kind, text(id)")
     shown = both("let v = a.value; @dbg(v); @dbg(text(v));")
     split(shown, [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)"), ("let v = a.value", "let v = a.name")], default="0")
+    decides(both("let mut z = Size { n: a.value }; bump(inout z.n); @dbg(z.n + 1);", "struct Size { n: u64 }\nfn bump(inout n: u64) { @dbg(n); }\n"), "which is not followed everywhere")
     decides(both("if a.value == b.value { @dbg(1); }"), "compares the field of two values")
     decides(both("let mut v: u64 = intern(1); v = b.kind * 2; let c = Token { kind: 1, value: v };"), "use a variable for each kind", at="v")
     decides(both("let c = Token { kind: 1, value: if b.kind == 1 { intern(1) } else { b.kind * 2 } };"), "`intern(1)` or `b.kind * 2`")
@@ -11118,6 +11119,8 @@ fn main() -> i32 {
     # What only leads to the field is of the other kind when it is kept, and
     # of this one when it is a seed.
     split(both(""), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value, name: 0 }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)")], default="0", keep=["mk(value)"])
+    result, _ = run_on_files(process, "split-field", both("let c = mk(a.value);"), {**base, "default": "0", "keep": ["mk(value)"], "verbose": True})
+    assert any("`a.value` into mk(value), which is kept" in row for row in result["stayed"]["sites"]), result
     split(both("let v = a.value; mk(v);"), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)"), ("let v = a.value", "let v = a.name")], default="0", seeds=["mk(value)", "text(id)"])
     # With no sign either way, the reads and writes are the caller's to place.
     for use, said in [("@dbg(a.value);", "nothing here says which kind"), ("if a.value != 0 { @dbg(1); }", "nothing here says which kind"), ("if a.value == NO_NAME { @dbg(1); }", "nothing here says which kind"),
@@ -11346,12 +11349,14 @@ def split_by_tag_tests():
         ("match t.kind { 1 => { out.emit(5, @intCast(t.value)); }, _ => {}, }", number),
         ("match t.kind { 1 => {}, 4 => {}, _ => { out.emit(5, @intCast(t.value)); }, }", name),
         ("let copy = t; if copy.kind == lex.IDENT { let data: i64 = @intCast(copy.value); out.emit(5, data); }", None),
+        ("if t.kind == lex.IDENT && t.value == 500 { out.emit(5, @intCast(t.value)); }", name),
         ("while t.kind == lex.INT { out.emit(5, @intCast(t.value)); break; }", number),
     ]:
         files = main(used, "    " + text)
         result, after = split(files)
         assert "refused" not in result and result["behaviourMayChange"] is False, (text, result)
         assert program_output(after) == program_output(files), (text, after)
+        assert "t.value == 500" not in after["main.rue"], after
         assert "out.emit(5, " + wanted in after["main.rue"] if wanted else "@intCast(copy.name)" in after["main.rue"], (text, after)
     # Where it says nothing, or of another value.
     for text in [
@@ -11359,6 +11364,7 @@ def split_by_tag_tests():
         "if t.kind != lex.INT { } out.emit(5, @intCast(t.value));",
         "if t.kind == lex.INT { } else { } out.emit(5, @intCast(t.value));",
         "if !(t.kind == lex.INT && t.line > 0) { out.emit(5, @intCast(t.value)); }",
+        "if t.kind == lex.END { return; } if !(t.kind == lex.INT && t.line > 0) { out.emit(5, @intCast(t.value)); }",
         "let other = lex.Lexer.new(); if other.last.kind == lex.INT { out.emit(5, @intCast(t.value)); }",
         "let mut t = t; if t.kind == lex.INT { t = out.last; out.emit(5, @intCast(t.value)); }",
         "match t.kind { 1 => {}, _ => { out.emit(5, @intCast(t.value)); }, } out.emit(6, @intCast(t.value));",
@@ -11445,7 +11451,7 @@ fn main() -> i32 {
         _, after = run_on_files(process, "split-field", parser.replace("@dbg(p.expect(IDENT).value);", used), asked)
         assert wanted in after, (used, after)
     # A constant that the tag is never compared with asks for nothing.
-    result, _ = run_on_files(process, "split-field", parser.replace("fn main", "const OTHER: u64 = 2;\nfn pick(n: u64) -> Token { Token { kind: n, value: 7 } }\nfn main").replace("@dbg(p.expect(IDENT).value);", "@dbg(pick(1 + 1).value);"), asked)
+    result, _ = run_on_files(process, "split-field", parser.replace("fn main", "const OTHER: u64 = 2;\nfn pick(n: u64) -> Token { Token { kind: n, value: 7 } }\nfn main").replace("@dbg(p.expect(IDENT).value);", "@dbg(pick(OTHER).value);"), asked)
     assert [site["line"] for site in refused_as(result, "needs-decision")["sites"]], result
     # An index and a bounds check are asked of either kind.
     looked = parser.replace("fn main", "const std = @import(\"std\");\nconst U64s = std.arraybuf.ArrayBuf(u64);\nfn size(borrow sizes: U64s, id: u64) -> u64 { if id >= sizes.len() { return 0; } sizes.get_or(id, 0) }\nfn main").replace("    0\n}", "    let sizes = U64s.new();\n    let last = p.names[0];\n    @dbg(size(borrow sizes, intern(3)));\n    @dbg(size(borrow sizes, p.tokens[0].value));\n    0\n}")
@@ -11503,6 +11509,7 @@ fn text(id: u64) { @dbg(id); }
     for body, why, above in [
         (made + "names.push(names.len()); " + out, "it also gets ", head),
         (made + out + "@dbg(size(u64, borrow names)); ", "is not followed", generic),
+        (made + out + "let last = names.pop(); ", "is not followed", head),
         (made + "let copy = names; text(copy.get_or(0, 9)); ", "is not followed", head),
         ("let mut names = Names.new(); names.push(intern(2)); " + out, "is not followed", head + "const Names = U64s;\n"),
     ]:
