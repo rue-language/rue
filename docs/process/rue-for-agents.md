@@ -109,13 +109,13 @@ test "larger picks the bigger value" {
   `E.Variant` or `file.rue::f`.
 - **Before a change:** `impact`, not grep.
 - **Finding code:** `outline` by `name` or `kind`, then `show`.
-- **Changing one:** `edit`; for few lines, op `patch`.
+- **Changing one:** `edit`; few lines: op `patch`.
 - **Similar sites:** `find`, then `rewrite`, with `$holes`.
 - **Constants to enum:** `introduce-enum`.
-- **A primitive to a type:** `introduce-newtype` (field of two
-  kinds: `split-field`).
+- **A primitive to a type:** `introduce-newtype`, seeds
+  `Pool.*(id)` (field of 2 kinds: `split-field`).
 - **Errors:** dry-run `newDiagnostics`, no compile-fix.
-- **Writing what a dry run checked:** `commit` its `plan`.
+- **After a dry run:** `commit` its `plan`.
 - **Many calls:** one `script`; per-site logic: a Rue codemod
   (`rue-tool run`).
 - **In a shell:** `rue-tool <tool> --flag v`; `rue-tool script s.jsonl
