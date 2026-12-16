@@ -48,8 +48,10 @@ pub(super) struct Container {
     methods: Methods,
     /// The element type as written.
     pub(super) element: String,
-    /// The type at the declaration, when it is written there.
+    /// The type where it is written, at the declaration or where the list
+    /// that it starts as is built.
     written: Option<Mention>,
+    is_declared: bool,
     /// Where the alias that names the type writes the element's.
     pub(super) within: Option<(u32, u32, u32)>,
 }
@@ -172,6 +174,7 @@ impl<'a> Types<'a> {
                     start,
                     end,
                 }),
+                is_declared: true,
                 ..found
             });
         };
@@ -179,8 +182,8 @@ impl<'a> Types<'a> {
         if super::super::paths::local_at(node, path.first()?).is_some() {
             return None;
         }
-        let (declaration, rest) = self.items.path(&info.logical, &path)?;
-        let methods = self.methods(declaration).filter(|_| rest.is_empty())?;
+        let declaration = self.function(&info.logical, &path, steps)?;
+        let methods = self.methods(declaration)?;
         let list = child_nodes(node).find(|child| child.kind() == SyntaxKind::ArgList);
         let mut arguments = child_nodes(list.unwrap_or(node))
             .filter(|child| list.is_some() || child.kind() == SyntaxKind::Type);
@@ -199,7 +202,31 @@ impl<'a> Types<'a> {
                 start: range.start,
                 end: range.end,
             }),
+            is_declared: true,
         })
+    }
+
+    /// The type function that `path` names in `module`, past other names for
+    /// it: `const ArrayBuf = std.arraybuf.ArrayBuf;`.
+    fn function(
+        &self,
+        module: &str,
+        path: &[&str],
+        steps: usize,
+    ) -> Option<&'a ResolvedDeclaration> {
+        let (declaration, rest) = self.items.path(module, path)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        if declaration.id.kind != "const" {
+            return Some(declaration);
+        }
+        let value = child_nodes(self.items.node(declaration)?).last()?;
+        self.function(
+            &declaration.id.module,
+            &path_of(value)?,
+            steps.checked_sub(1)?,
+        )
     }
 
     /// The list that `node`, `Names.new()` say, makes without any element.
@@ -223,6 +250,16 @@ impl<'a> Types<'a> {
     }
 }
 
+/// Whether the element type of `list` is written where it can be changed, or
+/// beside an alias that a new one can be declared after.
+fn is_writable(analysis: &Analysis, list: &Container) -> bool {
+    let Some(Mention { alias: Some(_), .. }) = list.written else {
+        return true;
+    };
+    let holder = list.within.and_then(|(file, ..)| analysis.file(file));
+    holder.is_some_and(|info| info.editable)
+}
+
 impl Containers {
     /// The lists of `files`: fields, parameters and variables whose type is
     /// written as one, or that start as one.
@@ -236,6 +273,7 @@ impl Containers {
             let nodes = info.tree().map(|tree| descendants(tree.root()));
             for node in nodes.into_iter().flatten() {
                 if let Some(list) = types.built(info, node)
+                    && is_writable(items.analysis, &list)
                     && let Some(mention) = list.written.clone()
                 {
                     let range = node.text_range();
@@ -258,7 +296,7 @@ impl Containers {
                         .last()
                         .and_then(|value| types.built(info, value))
                         .map(|list| Container {
-                            written: None,
+                            is_declared: false,
                             ..list
                         }),
                     None => None,
@@ -385,6 +423,15 @@ impl Containers {
         edges
     }
 
+    /// Whether two slots hold lists whose elements are written as one type. A
+    /// generic function's `ArrayBuf(T)` is not one with an `ArrayBuf(u64)`.
+    fn is_alike(&self, one: Slot, other: Slot) -> bool {
+        match (self.get(one), self.get(other)) {
+            (Some(one), Some(other)) => one.element == other.element,
+            _ => false,
+        }
+    }
+
     /// The lists something is done with that this does not follow, with the
     /// place; `shared` are the edges between lists.
     pub(super) fn unknown(
@@ -408,7 +455,7 @@ impl Containers {
                 };
                 let from = walker.written_slot(*file, value);
                 let known = self.built.contains_key(&at)
-                    || from.is_some_and(|slot| self.lists.contains_key(&slot));
+                    || from.is_some_and(|slot| self.is_alike(slot, *target));
                 if !known {
                     unknown.entry(elements).or_insert((at.0, at.1));
                 }
@@ -448,7 +495,7 @@ impl Containers {
                 let into_lists = || {
                     followed
                         .get(&at)
-                        .is_some_and(|into| into.iter().all(|slot| self.lists.contains_key(slot)))
+                        .is_some_and(|into| into.iter().all(|slot| self.is_alike(*slot, elements)))
                 };
                 let fine = match parent.kind() {
                     SyntaxKind::MethodCall if child_nodes(parent).next() == Some(child) => {
@@ -502,13 +549,8 @@ impl Containers {
     /// Whether the tools can write the element type of the list in `slot`
     /// anew: in place, or by an alias of its own beside the one it has.
     pub(super) fn retypable(&self, analysis: &Analysis, slot: Slot) -> bool {
-        self.get(slot).is_some_and(|list| {
-            let Some(Mention { alias: Some(_), .. }) = list.written else {
-                return true;
-            };
-            let holder = list.within.and_then(|(file, ..)| analysis.file(file));
-            holder.is_some_and(|info| info.editable)
-        })
+        self.get(slot)
+            .is_some_and(|list| is_writable(analysis, list))
     }
 
     /// Where `alias` writes the element type.
@@ -529,6 +571,7 @@ impl Containers {
         let mut mentions = self
             .lists
             .get(&list)
+            .filter(|list| list.is_declared)
             .and_then(|list| list.written.clone())
             .into_iter()
             .collect::<Vec<_>>();
