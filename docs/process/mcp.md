@@ -220,7 +220,9 @@ The tools are:
     variables, parameters and calls; `tags` says which field each is for. A
     read under `if t.kind == INT`, its `else`, a `match` on it, or after a
     branch that leaves, is given the field of the values that are left. The
-    tag has to be set only where the struct is made.
+    tag has to be set only where the struct is made. `expect(token.INT).value`
+    is given the field of `INT` too, unless what is done with it says another,
+    but that proves nothing.
   - **Parameters.** One that brings both kinds to the field, as in
     `push(kind, value)`, is split like the field: it gets a second one after
     it, and each call passes the value for one and a filler for the other.
