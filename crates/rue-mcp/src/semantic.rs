@@ -47,6 +47,7 @@ mod inline;
 mod introduce;
 mod list_text;
 mod moves;
+mod names;
 mod owned;
 mod patch;
 mod paths;
@@ -69,6 +70,7 @@ pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
 pub(crate) use inline::inline_function_tool;
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
+pub(crate) use names::canonical;
 pub(crate) use paths::Values;
 pub(crate) use program::{
     Program, analyse_once, bad_arguments, end, in_background, note_check, note_check_analysis,
