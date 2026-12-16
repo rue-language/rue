@@ -468,10 +468,12 @@ fn placed(wanted: &Wanted<'_>, tree: &Path, physical: &Path) -> Option<(PathBuf,
 }
 
 /// `files` as a mirror of `base` holds them, with their texts changed to
-/// those of `edited`: real path, path as results spell it, text.
+/// those of `edited`: real path, path as results spell it, text. Those of
+/// `removed`, by their real paths, are left out.
 fn wanted<'a>(
     files: &'a [FileInfo],
     edited: &'a [(PathBuf, String, String)],
+    removed: &[PathBuf],
     base: &Path,
 ) -> Wanted<'a> {
     let real = |physical: &Path| {
@@ -497,6 +499,9 @@ fn wanted<'a>(
             let new = || (physical.clone(), shown.clone(), "");
             wanted.entry(path).or_insert_with(new).2 = text;
         }
+    }
+    for path in removed.iter().filter_map(|path| real(path)) {
+        wanted.remove(&path);
     }
     wanted
 }
@@ -656,7 +661,7 @@ impl Program {
             return Ok(true);
         }
         (self.analysis, self.edited) = (None, None);
-        self.analysis = Some(self.analyse_mirrored(files, &[])?);
+        self.analysis = Some(self.analyse_mirrored(files, &[], &[])?);
         Ok(false)
     }
 
@@ -664,12 +669,13 @@ impl Program {
         &mut self,
         files: &[FileInfo],
         edited: &[(PathBuf, String, String)],
+        removed: &[PathBuf],
     ) -> Result<Arc<Analysis>, Refusal> {
         let Engine::Mirror(mirror) = &mut self.engine else {
             unreachable!("only a mirror holds edited files");
         };
         let base = mirror.layout.base.clone();
-        let analysis = mirror.analyse(&wanted(files, edited, &base))?;
+        let analysis = mirror.analyse(&wanted(files, edited, removed, &base))?;
         let host = mirror.host.as_ref().expect("opened");
         let inputs = host.watch_inputs().into_iter();
         self.outside = inputs
@@ -679,18 +685,19 @@ impl Program {
     }
 
     /// The program with the texts of `edited` in place of its files': real
-    /// path, path as results spell it, text. None when the program has no
-    /// mirror to hold it.
+    /// path, path as results spell it, text; and without the files `removed`.
+    /// None when the program has no mirror to hold it.
     pub(crate) fn with_edits(
         &mut self,
         edited: &[(PathBuf, String, String)],
+        removed: &[PathBuf],
     ) -> Option<Result<Arc<Analysis>, Refusal>> {
         if !matches!(self.engine, Engine::Mirror(_)) {
             return None;
         }
         let now = self.analysis.clone()?;
         self.edited = None;
-        let outcome = self.analyse_mirrored(&now.files, edited);
+        let outcome = self.analyse_mirrored(&now.files, edited, removed);
         self.edited = outcome.as_ref().ok().cloned();
         Some(outcome)
     }
@@ -703,7 +710,7 @@ impl Program {
             // A dry run leaves the mirror with the edit it checked.
             Engine::Mirror(mirror) => {
                 let base = mirror.layout.base.clone();
-                mirror.hold(&wanted(&analysis.files, &[], &base))
+                mirror.hold(&wanted(&analysis.files, &[], &[], &base))
             }
         }
     }
@@ -720,7 +727,7 @@ impl Program {
             Engine::InPlace(host) => analyse_everywhere(host, None, analysis),
             Engine::Mirror(mirror) => {
                 let base = mirror.layout.base.clone();
-                let wanted = wanted(&analysis.files, &[], &base);
+                let wanted = wanted(&analysis.files, &[], &[], &base);
                 let tree = mirror.tree.clone();
                 let place = |physical: &Path| placed(&wanted, &tree, physical);
                 let host = mirror.host.as_mut().expect("opened");

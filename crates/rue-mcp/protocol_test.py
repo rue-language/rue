@@ -155,14 +155,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "move-file", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 10750
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 11620
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -6225,7 +6225,8 @@ def run_on_tree(process, tool, files, arguments, commit=True, extra=None):
         for name, text in {**files, **(extra or {})}.items():
             (base / name).parent.mkdir(parents=True, exist_ok=True)
             (base / name).write_bytes(text.encode())
-        arguments = {key: str(base / value) if key == "to" else value for key, value in arguments.items()}
+        located = ("from", "to") if tool == "move-file" else ("to",)
+        arguments = {key: str(base / value) if key in located else value for key, value in arguments.items()}
         result, _ = handle_call(process, tool, {"root": str(base / "main.rue"), "commit": commit, **arguments})
         result = json.loads(json.dumps(result).replace(directory + "/", "").replace(os.path.realpath(directory) + "/", ""))
         after = {str(path.relative_to(base)): path.read_bytes().decode() for path in base.rglob("*.rue")}
@@ -6299,6 +6300,7 @@ def argument_order_tests():
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
+        "move-file": [{"from": "a.rue", "to": "sub/b.rue", "makePub": True}],
         "rename": [{"name": "f", "newName": "g"}, {"path": "main.rue", "line": 1, "newName": "g"}],
         "set-visibility": [{"name": ["f", "T*"], "pub": True}],
         "definition": [{"path": "main.rue", "offset": 3}],
@@ -6343,6 +6345,7 @@ def argument_order_tests():
             {"name": "f", "with": ["m*.rue"], "to": "b.rue"},
             {"name": "f", "to": "b.rue", "after": "g", "before": "h"},
         ],
+        "move-file": [{"from": "a.rue", "to": "b.txt"}, {"from": "a.rue", "to": "sub/"}],
         "rename": [{"newName": "g"}, {"name": "f", "newName": "not one"}, {"path": "main.rue", "newName": "g"}],
         "references": [{"path": "main.rue"}, {"offset": 3}],
         "set-visibility": [{"name": "m*.rue", "pub": True}],
@@ -7523,6 +7526,166 @@ def wide_edit_tests():
         assert [result["steps"][at]["result"]["count"] for at in (1, 3)] == [before, before], result
         assert now() == files
     close(process)
+
+
+def move_file_tests():
+    """move-file: the file, and every import of it and in it."""
+    process = server()
+
+    def move(source, to, files, commit=True, **extra):
+        return run_on_tree(process, "move-file", files, {"from": source, "to": to, **extra}, commit=commit)
+
+    files = {
+        "main.rue": 'const a = @import("a.rue");\nconst geo = @import("geo");\nfn main() -> i32 { let m = @import("a.rue"); a.f() + m.g() + geo.k() }\n'
+                    'fn idle() -> i32 { @import("a.rue").f() }\n',
+        "a.rue": '// One.\nconst std = @import("std");\nconst geo = @import("geo");\npub const S = std.strbuf.StrBuf;\npub fn f() -> i32 { geo.k() }\npub fn g() -> i32 { f() }\n',
+        "geo/_geo.rue": 'const part = @import("part.rue");\nconst up = @import("../a.rue");\npub fn k() -> i32 { part.p() }\npub fn u() -> i32 { up.f() }\n',
+        "geo/part.rue": "fn p() -> i32 { 3 }\n",
+    }
+    # Another name in the same directory: the file's own imports stay, and
+    # every import of it changes, the one no root reaches too.
+    result, after = move("a.rue", "b.rue", files)
+    assert result["moved"] == "a.rue" and result["to"] == "b.rue" and result["imports"] == 4 and result["files"] == 3, result
+    assert set(after) == {"main.rue", "b.rue", "geo/_geo.rue", "geo/part.rue"} and after["b.rue"] == files["a.rue"], after
+    assert after["main.rue"] == files["main.rue"].replace("a.rue", "b.rue")
+    assert after["geo/_geo.rue"] == files["geo/_geo.rue"].replace("../a.rue", "../b.rue")
+    assert move("b.rue", "a.rue", after)[1] == files
+    result, _ = move("a.rue", "b.rue", files, commit=False, diff=True)
+    assert "--- /dev/null" in result["diff"] and result["committed"] is False, result
+
+    # Another directory: its own imports as well, but never "std".
+    result, after = move("a.rue", "geo/a.rue", files)
+    assert after["geo/a.rue"] == files["a.rue"].replace('@import("geo")', '@import("_geo.rue")'), after["geo/a.rue"]
+    assert '@import("geo/a.rue").f()' in after["main.rue"] and '@import("a.rue")' in after["geo/_geo.rue"], after
+    assert "madePub" not in result, result
+    assert move("geo/a.rue", "a.rue", after)[1] == files
+
+    # What is private to the directory that the file leaves, either way.
+    detail = refused_as(move("geo/part.rue", "part.rue", files), "needs-pub")
+    assert detail == {"private": ["p"]}, detail
+    result, after = move("geo/part.rue", "part.rue", files, makePub=True)
+    assert result["madePub"] == ["p"] and after["part.rue"] == "pub fn p() -> i32 { 3 }\n", (result, after)
+    assert '@import("../part.rue")' in after["geo/_geo.rue"], after
+    back = dict(files, **{"geo/part.rue": 'const geo = @import("_geo.rue");\nconst LIMIT: i32 = 1;\npub fn p() -> i32 { geo.hidden() + LIMIT }\n',
+                          "geo/_geo.rue": files["geo/_geo.rue"] + "fn hidden() -> i32 { 2 }\n"})
+    assert refused_as(move("geo/part.rue", "part.rue", back), "needs-pub") == {"private": ["hidden"]}
+    _, after = move("geo/part.rue", "part.rue", back, makePub=True)
+    assert "pub fn hidden" in after["geo/_geo.rue"] and "\nconst LIMIT" in after["part.rue"] and '@import("geo")' in after["part.rue"], after
+    # To the directory of what it uses, nothing is in the way.
+    assert "madePub" not in move("geo/part.rue", "geo/other.rue", back)[0]
+
+    # However an import spells the path; and a directory of the new name is
+    # still what its own import means.
+    spelled = dict(files, **{"main.rue": files["main.rue"].replace('= @import("a.rue")', '= @import("geo/../a.rue")', 1).replace('= @import("a.rue")', '= @import("./a.rue")')})
+    result, after = move("a.rue", "geo.rue", spelled)
+    assert result["imports"] == 4 and after["main.rue"] == files["main.rue"].replace("a.rue", "geo.rue"), after
+
+    # A `std` of the project's own is "std" from anywhere too.
+    own = {"main.rue": 'const a = @import("a.rue");\nconst x = @import("geo/x.rue");\nfn main() -> i32 { a.f() + x.x() }\n', "geo/x.rue": "pub fn x() -> i32 { 1 }\n",
+           "a.rue": 'const std = @import("std");\npub fn f() -> i32 { std.mine() }\n', "std/_std.rue": "pub fn mine() -> i32 { 1 }\n"}
+    assert move("a.rue", "geo/a.rue", own)[1]["geo/a.rue"] == own["a.rue"]
+    # What the file used in vain is its own directory's now.
+    vain = dict(files, **{"a.rue": files["a.rue"] + "fn idle() -> i32 { geo.hidden() }\n", "geo/_geo.rue": files["geo/_geo.rue"] + "fn hidden() -> i32 { 2 }\n"})
+    assert "madePub" not in move("a.rue", "geo/a.rue", vain)[0]
+
+    # A directory's own file leaves the others where they are.
+    result, after = move("geo/_geo.rue", "shape.rue", dict(files, **{"geo/part.rue": "pub fn p() -> i32 { 3 }\n"}))
+    assert '@import("shape.rue")' in after["main.rue"] and '@import("geo/part.rue")' in after["shape.rue"] and '@import("a.rue")' in after["shape.rue"], after
+    assert any("stood for its directory" in note for note in result["behaviour"]), result
+
+    for source, to, reason in [("main.rue", "b.rue", "not-movable"), ("a.rue", "geo/part.rue", "file-exists"), ("a.rue", "a.rue", "file-exists"),
+                               ("nope.rue", "b.rue", "not-in-program"), ("a.rue", "no/b.rue", "no-such-directory"), ("a.rue", "../b.rue", "outside-project")]:
+        refused_as(move(source, to, files), reason)
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        write_program(directory, "app", files)
+        app, root = base / "app", str(base / "app" / "main.rue")
+        (app / "b.rue").write_text("mine")
+        arguments = {"root": root, "from": str(app / "a.rue"), "to": str(app / "b.rue")}
+        refused_as(handle_call(process, "move-file", arguments)[0], "file-exists")
+        (app / "b.rue").unlink()
+        # A link is not the file, which would stay where it is.
+        (app / "a.rue").rename(app / "real.rue")
+        (app / "a.rue").symlink_to("real.rue")
+        refused_as(handle_call(process, "move-file", arguments)[0], "not-movable")
+        (app / "a.rue").unlink()
+        (app / "real.rue").rename(app / "a.rue")
+        # A commit after its dry run, and the next call on the program.
+        handle_call(process, "move-file", arguments)
+        result, _ = handle_call(process, "move-file", {**arguments, "commit": True})
+        assert result["reusedCheck"] is True and not (app / "a.rue").exists() and (app / "b.rue").read_text() == files["a.rue"], result
+        result, _ = handle_call(process, "rename", {"root": root, "name": "b.rue::g", "newName": "gg", "commit": True})
+        assert result["files"] == 2 and "fn gg()" in (app / "b.rue").read_text() and not (app / "a.rue").exists(), result
+        # An edit made since the dry run is not lost.
+        arguments = {"root": root, "from": str(app / "b.rue"), "to": str(app / "c.rue")}
+        handle_call(process, "move-file", arguments)
+        (app / "b.rue").write_text((app / "b.rue").read_text() + "// Mine.\n")
+        handle_call(process, "move-file", {**arguments, "commit": True})
+        assert (app / "c.rue").read_text().endswith("// Mine.\n") and not (app / "b.rue").exists()
+    close(process)
+
+    # In a script each step sees the file where the last one put it, and the
+    # commit leaves only where it ended.
+    def scripted(*steps, commit=True):
+        with tempfile.TemporaryDirectory(prefix="rue-cli-") as directory:
+            write_program(directory, ".", files)
+            status, output, error = cli(["script", "-", "--root", "main.rue"] + ["--commit"] * commit, cwd=directory, stdin="".join(json.dumps(step) + "\n" for step in steps))
+            base = pathlib.Path(directory)
+            return status, output, {str(path.relative_to(base)): path.read_text() for path in base.rglob("*.rue")}
+
+    def step(source, to):
+        return {"tool": "move-file", "from": source, "to": to}
+
+    rename = {"tool": "rename", "name": "b.rue::g", "newName": "gg"}
+    status, output, after = scripted(step("a.rue", "b.rue"), rename)
+    assert status == 0 and "a.rue" not in after and "fn gg()" in after["b.rue"], (output, after)
+    assert set(output["files"]["names"]) == {"a.rue", "b.rue", "main.rue", "geo/_geo.rue"}, output
+    assert scripted(step("a.rue", "b.rue"), rename, commit=False)[2] == files
+    status, output, after = scripted(step("a.rue", "b.rue"), step("b.rue", "c.rue"))
+    assert status == 0 and set(after) == {"main.rue", "c.rue", "geo/_geo.rue", "geo/part.rue"}, (output, after)
+    status, output, after = scripted(step("a.rue", "b.rue"), step("b.rue", "a.rue"))
+    assert status == 0 and after == files and output["files"]["count"] == 0, (output, after)
+    status, output, after = scripted(step("a.rue", "b.rue"), {"tool": "rename", "name": "nope", "newName": "x"})
+    assert status == 1 and after == files, (output, after)
+
+    # A codemod goes on from steps that were refused, with each file where it
+    # was before that step: here the move back, which does not allow an error
+    # the program already has.
+    broken = dict(files, **{"main.rue": files["main.rue"].replace("geo.k() }", "geo.k() + true }")})
+    codemod = """const codemod = @import("codemod");
+fn main() -> i32 {
+    let mut tool = codemod.Tool.open();
+    let mut there = codemod.Args.new();
+    there.string(borrow "from", borrow "a.rue");
+    there.string(borrow "to", borrow "b.rue");
+    there.flag(borrow "allowUnchecked", true);
+    tool.change(borrow "move-file", there).expect();
+    let mut times = 0;
+    while times < 2 {
+        let mut back = codemod.Args.new();
+        back.string(borrow "from", borrow "b.rue");
+        back.string(borrow "to", borrow "a.rue");
+        let refused = tool.change(borrow "move-file", back);
+        if refused.ok { codemod.fail(borrow "the program has an error"); }
+        times += 1;
+    }
+    let mut on = codemod.Args.new();
+    on.string(borrow "from", borrow "b.rue");
+    on.string(borrow "to", borrow "c.rue");
+    on.flag(borrow "allowUnchecked", true);
+    tool.change(borrow "move-file", on).expect();
+    0
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="rue-codemod-") as directory:
+        base = pathlib.Path(directory)
+        write_program(directory, "app", broken)
+        for end, text in [("c.rue", codemod), ("b.rue", codemod[:codemod.index("    let mut on")] + "    0\n}\n")]:
+            (base / "back.rue").write_text(text)
+            status, output, error = cli(["run", "../back.rue", "--root", "main.rue"], cwd=base / "app")
+            assert output["refusedCalls"] == 2, (output, error)
+            assert sorted(output["files"]["names"]) == ["a.rue", end, "geo/_geo.rue", "main.rue"], (output, error)
+
 
 
 def json_text_tests():
@@ -10513,6 +10676,7 @@ def main():
         newtype_constant_tests()
         commit_reply_tests()
         unreached_code_tests()
+        move_file_tests()
         return
     assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()

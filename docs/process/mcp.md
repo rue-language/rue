@@ -361,6 +361,17 @@ The tools are:
   - Moving back restores the text of the declarations and their uses. It leaves
     the added imports and the `pub`s, an emptied new file, a spelled-out
     `S { x: x }`, and one name for a module that was reached in several ways.
+- `move-file {root, from, to}`: rename a module's file, or move it to another
+  existing directory of the project, and write every `@import` for where it is.
+  - **Imports** of the file change everywhere, in code no root reaches too. A
+    file that changes its directory has its own relative imports rewritten.
+    The names that the imports are bound to stay; `rename` changes those.
+  - **`pub`**: what the file and the directory it leaves use of each other and
+    is private is refused as `needs-pub`; `makePub: true` makes it `pub`.
+  - **Refused** as well: the program's root or a symbolic link (`not-movable`), a file that exists
+    (`file-exists`), a directory that does not (`no-such-directory`).
+  - The commit writes the new file and the importers first and removes the old
+    file last. Build files and documents that name the file are not changed.
 - `extract-function {root, in, name}` with `snippet`, `from` and `to`, or
   `lines: [first, last]`: move statements, or one expression, of a function,
   method or test (`in: "test NAME"`) into a new function, and call that. The
@@ -1021,6 +1032,7 @@ whose process no longer runs and that are over a minute old.
 
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
+`move-file`,
 `extract-function`, `inline-function`, `extract-variable`, `inline-variable`,
 `change-return-type`, `extract-struct`, `convert-to-method`,
 `convert-to-function`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the

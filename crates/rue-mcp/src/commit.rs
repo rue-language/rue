@@ -35,7 +35,8 @@ const LEFTOVER_AGE: Duration = Duration::from_secs(60);
 /// Files a refusal names; the rest are counted.
 const SHOWN_FILES: usize = 50;
 
-/// Replace `changes`, files under `root_dir`, with their new bytes.
+/// Replace `changes`, files under `root_dir`, with their new bytes, and then
+/// remove the files `removed`, which are among `sources`.
 /// `sources` is every file of the analysed program as it was analysed; a
 /// change to a file that is not one of them creates it, and is refused as
 /// `stale` when something is there by now. New files go first, so that
@@ -54,6 +55,7 @@ const SHOWN_FILES: usize = 50;
 pub(crate) fn commit_files(
     root_dir: &Path,
     changes: &[Contents],
+    removed: &[&Path],
     sources: &[Contents],
     claim: &dyn Fn() -> bool,
     interrupted: &dyn Fn() -> bool,
@@ -150,6 +152,19 @@ pub(crate) fn commit_files(
             .with(json!({"written": written.iter().take(SHOWN_FILES).collect::<Vec<_>>()})));
         }
         written.push(display_path(path));
+    }
+    // Last: whatever stops the process before this, what the changed files
+    // name is there.
+    for path in removed {
+        std::fs::remove_file(path).map_err(|error| {
+            Refusal::new(
+                "io",
+                format!(
+                    "{}: {error}; every changed file was written, and this one should be removed",
+                    display_path(path)
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -620,6 +635,7 @@ mod tests {
                 commit_files(
                     &root,
                     &[(&edited, b"new")],
+                    &[],
                     &[(&edited, b"old"), (&read, b"dependency")],
                     claim,
                     &|| false,

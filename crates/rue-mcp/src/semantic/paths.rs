@@ -318,6 +318,10 @@ impl<'a> Paths<'a> {
     /// The standard library is not looked for.
     pub(super) fn imported(&self, info: &FileInfo, written: &str) -> Option<&'a FileInfo> {
         let key = (info.file, written.trim_matches('"').to_owned());
+        // Not a path, whatever directory is there.
+        if key.1 == "std" {
+            return None;
+        }
         if let Some(known) = self.imports.borrow().get(&key) {
             return *known;
         }
