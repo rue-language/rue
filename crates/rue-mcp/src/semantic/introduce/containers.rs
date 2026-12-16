@@ -366,6 +366,24 @@ impl Containers {
         Some(method.parameters.iter().map(into).collect())
     }
 
+    /// Whether `argument` only says which element a list's method is for, as
+    /// an index does: it is not put in the list.
+    pub(super) fn is_index(
+        &self,
+        walker: &Walker<'_>,
+        file: u32,
+        call: SyntaxNode<'_>,
+        argument: SyntaxNode<'_>,
+    ) -> bool {
+        let list = child_nodes(call).find(|child| child.kind() == SyntaxKind::ArgList);
+        let at = list.and_then(|list| child_nodes(list).position(|one| one == argument));
+        let method = self.called(walker, file, call);
+        let part = at
+            .zip(method)
+            .and_then(|(at, (_, method))| method.parameters.get(at));
+        part == Some(&Part::Apart)
+    }
+
     /// Two edges between the elements of each two lists of which one is put
     /// into the other, since they are the same elements.
     pub(super) fn shared(

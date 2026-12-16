@@ -507,6 +507,18 @@ fn is_field(analysis: &Analysis, slot: Slot) -> bool {
         && holder(analysis, slot).is_some_and(|(_, node)| node.kind() == SyntaxKind::Field)
 }
 
+/// Whether `node` asks something for how long it is.
+fn is_length(node: SyntaxNode<'_>) -> bool {
+    let name = name_before(node, is_arg_list);
+    matches!(node.kind(), SyntaxKind::Call | SyntaxKind::MethodCall)
+        && name.is_some_and(|(start, end)| {
+            let own = node
+                .tokens()
+                .find(|token| token.text_range().start == start);
+            own.is_some_and(|token| token.text_range().end == end && token.text() == "len")
+        })
+}
+
 /// Whether a value is only printed, which either kind may be.
 pub(super) fn is_print(intrinsic: SyntaxNode<'_>) -> bool {
     let name = intrinsic.tokens().take(2);
@@ -1095,6 +1107,13 @@ impl<'a> Split<'a> {
                         .fold(Fate::default(), Fate::or)
                 })
             }
+            // `id < names.len()` is asked of an index of either kind.
+            SyntaxKind::Binary
+                if matches!(operator(parent).as_deref(), Some("<" | "<=" | ">" | ">="))
+                    && child_nodes(parent).any(|side| side != child && is_length(side)) =>
+            {
+                Fate::default()
+            }
             SyntaxKind::Binary | SyntaxKind::Unary | SyntaxKind::Match => {
                 Fate::number(numeric_use(parent, child).unwrap_or_default())
             }
@@ -1110,6 +1129,16 @@ impl<'a> Split<'a> {
                     .is_some_and(|call| call.kind() == SyntaxKind::Intrinsic && is_print(call)) =>
             {
                 Fate::open("is printed")
+            }
+            // Names of things and numbers both say which element is meant.
+            SyntaxKind::ArgList
+                if in_call
+                    .zip(self.flows.walker.lists)
+                    .is_some_and(|(call, lists)| {
+                        lists.is_index(self.flows.walker, info.file, call, child)
+                    }) =>
+            {
+                Fate::default()
             }
             SyntaxKind::ArgList | SyntaxKind::Intrinsic => {
                 let call = in_call.unwrap_or(parent);
@@ -1470,17 +1499,22 @@ impl<'a> Split<'a> {
         values.and(all)
     }
 
+    /// What the variable `root` is declared with, when `base` is all of it.
+    fn declaration(&self, base: &str, root: Slot) -> Option<(&'a FileInfo, SyntaxNode<'a>)> {
+        let (info, name) = holder(self.analysis(), root)?;
+        if name.kind() != SyntaxKind::LetPattern || *base != self.own_name(root) {
+            return None;
+        }
+        Some((info, child_nodes(name.parent()?).last()?))
+    }
+
     /// What the variable of `subject` is declared with in the field, when that
     /// is a struct literal.
     fn declared_with(&self, subject: &Subject) -> Option<Beside<'a>> {
         let Subject::Member { base, root, field } = subject else {
             return None;
         };
-        let (info, name) = holder(self.analysis(), *root)?;
-        if name.kind() != SyntaxKind::LetPattern || *base != self.own_name(*root) {
-            return None;
-        }
-        let literal = child_nodes(name.parent()?).last()?;
+        let (info, literal) = self.declaration(base, *root)?;
         if literal.kind() != SyntaxKind::StructLit {
             return None;
         }
@@ -1829,10 +1863,39 @@ impl<'a> Split<'a> {
         let compared = reads.filter_map(|(info, node)| {
             let (parent, child) = user(*node)?;
             let other = child_nodes(parent).find(|side| *side != child)?;
-            let is_test = parent.kind() == SyntaxKind::Binary;
-            self.flows.constant(info, other).filter(|_| is_test)
+            (parent.kind() == SyntaxKind::Binary).then_some((*info, other))
         });
-        compared.collect()
+        let mut names = BTreeMap::new();
+        for (info, other) in compared {
+            self.named_by(info, other, CALLS, &mut names);
+        }
+        names
+    }
+
+    /// Add the constant that `node` is, or those that calls give for the
+    /// parameter it reads, as in `check(token.INT)`.
+    fn named_by(
+        &self,
+        info: &'a FileInfo,
+        node: SyntaxNode<'a>,
+        calls: usize,
+        names: &mut BTreeMap<String, String>,
+    ) {
+        if let Some((value, name)) = self.flows.constant(info, node) {
+            names.insert(value, name);
+            return;
+        }
+        let parameter = self.flows.read(info, node);
+        let given = parameter.filter(|slot| is_parameter(self.analysis(), *slot));
+        let inflows = given.and_then(|slot| self.flows.inflows.get(&slot));
+        let Some(steps) = calls.checked_sub(1) else {
+            return;
+        };
+        for inflow in inflows.into_iter().flatten() {
+            if inflow.shorthand.is_none() {
+                self.named_by(inflow.info, inflow.node, steps, names);
+            }
+        }
     }
 
     fn case(
@@ -1993,6 +2056,42 @@ impl<'a> Split<'a> {
         })
     }
 
+    /// What the tag says that the value which the read `node` is of was asked
+    /// for with: `self.expect(token.INT).value`. That is no proof, since
+    /// another may have come.
+    pub(super) fn asked(&self, info: &'a FileInfo, node: SyntaxNode<'a>) -> Option<(bool, String)> {
+        let (info, call) = match self.base(info, node) {
+            Some((base, root)) => self.declaration(&base, root)?,
+            None => (info, child_nodes(node).next()?),
+        };
+        if !matches!(call.kind(), SyntaxKind::Call | SyntaxKind::MethodCall) {
+            return None;
+        }
+        let arguments = child_nodes(call).find(|child| child.kind() == SyntaxKind::ArgList)?;
+        let named = |node: &SyntaxNode<'_>| {
+            matches!(node.kind(), SyntaxKind::Path | SyntaxKind::FieldAccess)
+        };
+        let constants = child_nodes(arguments)
+            .filter(named)
+            .filter_map(|node| self.constant(info, node))
+            .collect::<Vec<_>>();
+        self.tags.iter().find_map(|tag| {
+            // Only what the program compares with this tag is one of its.
+            let mut own = constants
+                .iter()
+                .filter(|value| tag.names.contains_key(*value));
+            let (Some(value), None) = (own.next(), own.next()) else {
+                return None;
+            };
+            let asked = Values::one(value.clone());
+            let moves = tag.verdict(&asked)?;
+            Some((
+                moves,
+                format!("{} is asked for as {}", tag.name, tag.written(&asked)),
+            ))
+        })
+    }
+
     /// The tag that says that the field that a read takes has what was
     /// written, whatever wrote it.
     pub(super) fn proof(
@@ -2123,7 +2222,8 @@ impl<'a> Split<'a> {
                 .filter_map(|(info, node)| {
                     let moves = self
                         .chosen(info, *node)
-                        .or_else(|| self.verdict(info, *node).map(|(moves, _)| moves))?;
+                        .or_else(|| self.verdict(info, *node).map(|(moves, _)| moves))
+                        .or_else(|| self.asked(info, *node).map(|(moves, _)| moves))?;
                     Some((at(info, *node), moves))
                 })
                 .collect();
