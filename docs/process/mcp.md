@@ -526,10 +526,11 @@ The tools are:
   comments stay, and removal leaves at most one blank line, none at the end
   of the file. The switch `RUE_MCP_TEST_SKIP_BINDING_CHECK` (debug builds)
   exists only for the protocol test of the resolution check.
-  Inserted lines use the line ending of the line they go into. When the
-  constants are removed or slots are retyped in more than one file, a
-  `behaviour` note says that unreachable callers and other programs
-  importing the module were not checked.
+  Inserted lines use the line ending of the line they go into. Functions no
+  root reaches are converted and checked as `introduce-newtype` does it, with
+  the same `unverified` and `unreached`. A constant also used where no code
+  runs, as in an array's length, keeps its function and is listed under
+  `unanalysed`.
   When more than thirty sites need a decision and one struct field or
   parameter that something other than the constants flows into (a literal
   that is none of them, or an untraced value, directly or through other
@@ -591,13 +592,17 @@ The tools are:
   through the written type of its base. The type is public when any
   inserted reference is in another file, and is declared above the seed's
   item and any comment lines directly above it, except a comment block that
-  opens the file (a licence header), which stays at the top. Whenever a field,
-  parameter or result is retyped, a note says unreachable code and other
-  programs were not checked, and `possiblyAffected` lists functions no root
-  reaches that build the retyped struct, read its retyped field through a
-  parameter or local written as that struct, or call a retyped function
-  by name: a guess by names and written types, since unreached code has no
-  recorded resolution. Other
+  opens the file (a licence header), which stays at the top. Values are
+  followed through every function of the program, whether or not `main` or a
+  test reaches it, and the edit is checked over them all: what no longer
+  compiles in one is a new diagnostic. `unreached` counts the changed functions
+  that no root reaches. Two kinds cannot be analysed by themselves: a generic
+  function that nothing calls, and one that has errors. A place there that by
+  its names and written types may use a retyped slot is refused as
+  `unverified-sites`; `unverified: "skip"` leaves it as it is and lists it under
+  `unverified`, which the first `behaviour` note names. Whenever a field,
+  parameter or result is retyped, a note says that other programs, and test
+  files the root does not import, were not checked. Other
   refusals: `bad-seed` (including `main`, whose result is the exit code),
   `bad-name` and `bad-arguments`.
 - `primer`: the Rue primer for agents (plain markdown).

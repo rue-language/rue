@@ -716,6 +716,25 @@ fn check_in_overlay(
     if let Ok(after) = &check {
         crate::semantic::note_check_analysis(after);
     }
+    // An edit made from an analysis of every function is checked by one.
+    let check = check.and_then(|after| {
+        if !analysis.everywhere {
+            return Ok(after);
+        }
+        let program = once.as_mut().unwrap_or(&mut *program);
+        match program.everywhere(&after)? {
+            Ok(after) => Ok(std::sync::Arc::new(after)),
+            // What is wrong is wrong of the roots' code too.
+            Err(_) if !after.rejected.is_empty() => Ok(after),
+            Err(errors) => Err(Refusal::new(
+                "not-checked",
+                "the functions no root reaches were not analysed",
+            )
+            .with(json!(
+                errors.iter().take(SHOWN_DIAGNOSTICS).collect::<Vec<_>>()
+            ))),
+        }
+    });
     // A retained program answers for the edit only if it has read it.
     let check = check.and_then(|after| {
         let read = |(physical, _, text): &(PathBuf, String, String)| {
@@ -754,14 +773,14 @@ fn check_in_overlay(
         Err(_) => Vec::new(),
     };
     let after = match &check {
-        Ok(after) => diagnostic_keys(&after.rejected),
+        Ok(after) => diagnostic_keys(&after.errors()),
         Err(refusal) => {
             let mut keys = BTreeMap::new();
             keys.insert(refusal.clone().into_value().to_string(), 1);
             keys
         }
     };
-    let before = diagnostic_keys(&analysis.rejected);
+    let before = diagnostic_keys(&analysis.errors());
     let overlay_prefix = overlay_dir.to_string_lossy().into_owned();
     let spelling = analysis
         .files
@@ -784,8 +803,8 @@ fn check_in_overlay(
     let located = match &check {
         Ok(after) => {
             let mut seen = BTreeSet::new();
-            after
-                .rejected
+            let errors = after.errors();
+            errors
                 .iter()
                 .flat_map(|(_, errors)| errors)
                 .filter(|error| seen.insert(error.as_str()))
@@ -1765,6 +1784,9 @@ pub(crate) fn check_and_apply(
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         preserve_resolution.hash(&mut hasher);
         analysis.source_revision().hash(&mut hasher);
+        // What a check of the reached functions alone found says nothing of
+        // the others.
+        analysis.everywhere.hash(&mut hasher);
         for info in &analysis.files {
             (&info.physical, info.text()).hash(&mut hasher);
             // What is on disk now, so a file deleted or replaced since the

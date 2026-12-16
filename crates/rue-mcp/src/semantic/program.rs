@@ -425,10 +425,7 @@ impl Mirror {
     fn analyse(&mut self, wanted: &Wanted<'_>) -> Result<Analysis, Refusal> {
         let outcome = self.hold(wanted);
         let tree = self.tree.clone();
-        let place = |physical: &Path| {
-            let (real, shown, _) = wanted.get(&plain(physical.strip_prefix(&tree).ok()?))?;
-            Some((real.clone(), shown.clone()))
-        };
+        let place = |physical: &Path| placed(wanted, &tree, physical);
         outcome
             .and_then(|()| analyse(self.host.as_mut().expect("opened"), Some(&place)))
             .map_err(|refusal| self.outward(refusal))
@@ -461,6 +458,13 @@ impl Drop for Mirror {
             directories.retain(|directory| directory != self._directory.path());
         }
     }
+}
+
+/// Where the file at `physical` of the mirror `tree`, which holds `wanted`,
+/// really is, and how results spell that.
+fn placed(wanted: &Wanted<'_>, tree: &Path, physical: &Path) -> Option<(PathBuf, String)> {
+    let (real, shown, _) = wanted.get(&plain(physical.strip_prefix(tree).ok()?))?;
+    Some((real.clone(), shown.clone()))
 }
 
 /// `files` as a mirror of `base` holds them, with their texts changed to
@@ -691,6 +695,40 @@ impl Program {
         Some(outcome)
     }
 
+    /// Have the compiler hold the program of `analysis`, which is the
+    /// program's own or that of the edit last checked.
+    fn hold(&mut self, analysis: &Analysis) -> Result<(), Refusal> {
+        match &mut self.engine {
+            Engine::InPlace(host) => host.reobserve().map_err(load_refusal),
+            // A dry run leaves the mirror with the edit it checked.
+            Engine::Mirror(mirror) => {
+                let base = mirror.layout.base.clone();
+                mirror.hold(&wanted(&analysis.files, &[], &base))
+            }
+        }
+    }
+
+    /// The analysis of every function of the program of `analysis`: those the
+    /// roots do not reach too, as far as each can be analysed by itself. It is
+    /// not retained. The errors are those that leave nothing to analyse.
+    pub(crate) fn everywhere(
+        &mut self,
+        analysis: &Analysis,
+    ) -> Result<Result<Analysis, Vec<String>>, Refusal> {
+        self.hold(analysis)?;
+        match &mut self.engine {
+            Engine::InPlace(host) => analyse_everywhere(host, None, analysis),
+            Engine::Mirror(mirror) => {
+                let base = mirror.layout.base.clone();
+                let wanted = wanted(&analysis.files, &[], &base);
+                let tree = mirror.tree.clone();
+                let place = |physical: &Path| placed(&wanted, &tree, physical);
+                let host = mirror.host.as_mut().expect("opened");
+                analyse_everywhere(host, Some(&place), analysis)
+            }
+        }
+    }
+
     /// The compiler's facts about the analysed bodies around `places`, each a
     /// file of `analysis` and an offset. `analysis` is the program's own.
     pub(crate) fn body_facts(
@@ -698,20 +736,15 @@ impl Program {
         analysis: &Analysis,
         places: &[(u32, u32)],
     ) -> Result<Vec<BodyFacts>, Refusal> {
-        // A dry run leaves the mirror with the edit it checked.
-        if let Engine::Mirror(mirror) = &mut self.engine {
-            let base = mirror.layout.base.clone();
-            mirror.hold(&wanted(&analysis.files, &[], &base))?;
-            let held = self.edited.as_deref();
-            if !held.is_some_and(|held| std::ptr::eq(held, analysis)) {
-                self.edited = None;
-            }
+        self.hold(analysis)?;
+        let held = self.edited.as_deref();
+        if matches!(self.engine, Engine::Mirror(_))
+            && !held.is_some_and(|held| std::ptr::eq(held, analysis))
+        {
+            self.edited = None;
         }
         let host = match &mut self.engine {
-            Engine::InPlace(host) => {
-                host.reobserve().map_err(load_refusal)?;
-                host.as_mut()
-            }
+            Engine::InPlace(host) => host.as_mut(),
             Engine::Mirror(mirror) => mirror.host.as_mut().expect("opened"),
         };
         let ids = |host: &FilesystemCompilerHost| {
