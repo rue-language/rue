@@ -51,7 +51,6 @@ pub(super) struct Container {
     /// The type where it is written, at the declaration or where the list
     /// that it starts as is built.
     written: Option<Mention>,
-    is_declared: bool,
     /// Where the alias that names the type writes the element's.
     pub(super) within: Option<(u32, u32, u32)>,
 }
@@ -174,7 +173,6 @@ impl<'a> Types<'a> {
                     start,
                     end,
                 }),
-                is_declared: true,
                 ..found
             });
         };
@@ -202,7 +200,6 @@ impl<'a> Types<'a> {
                 start: range.start,
                 end: range.end,
             }),
-            is_declared: true,
         })
     }
 
@@ -294,11 +291,7 @@ impl Containers {
                     Some(ty) => types.named(info, ty, STEPS),
                     None if node.kind() == SyntaxKind::Let => child_nodes(node)
                         .last()
-                        .and_then(|value| types.built(info, value))
-                        .map(|list| Container {
-                            is_declared: false,
-                            ..list
-                        }),
+                        .and_then(|value| types.built(info, value)),
                     None => None,
                 };
                 if let Some(list) = list {
@@ -589,7 +582,6 @@ impl Containers {
         let mut mentions = self
             .lists
             .get(&list)
-            .filter(|list| list.is_declared)
             .and_then(|list| list.written.clone())
             .into_iter()
             .collect::<Vec<_>>();
