@@ -294,6 +294,47 @@ pub(crate) fn forget_created(path: &Path) {
         .retain(|created| created != path);
 }
 
+/// The program's files that a check in place removed, which a script's commit
+/// removes from the real tree.
+static REMOVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Those of them that no later step has written again.
+pub(crate) fn removed_in_place() -> Vec<PathBuf> {
+    let removed = REMOVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let gone = |path: &&PathBuf| path.symlink_metadata().is_err();
+    removed.iter().filter(gone).cloned().collect()
+}
+
+/// Remove `path` from the script's copy. A file the script created is then
+/// as if it never had been.
+fn remove_in_place(path: &Path) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path)?;
+    std::fs::remove_file(&path)?;
+    if created_in_place().contains(&path) {
+        forget_created(&path);
+        return Ok(());
+    }
+    let mut removed = REMOVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !removed.contains(&path) {
+        removed.push(path);
+    }
+    Ok(())
+}
+
+/// Whether a check in place has removed the program's file `path`, which is
+/// then not a new one when it is written again.
+pub(crate) fn was_removed(path: &Path) -> bool {
+    REMOVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|removed| removed == path)
+}
+
 /// Where a script's private copy of the program is, and what it copies.
 static COPIED: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 
@@ -324,7 +365,7 @@ fn may_create(physical: &Path, project: &Path) -> bool {
         std::env::var_os("RUE_STD_PATH").and_then(|path| std::fs::canonicalize(path).ok());
     let free = |path: &Path| path.symlink_metadata().is_err();
     free(physical)
-        && free(&real_path(physical))
+        && (was_removed(physical) || free(&real_path(physical)))
         && physical
             .parent()
             .and_then(|parent| std::fs::canonicalize(parent).ok())
@@ -694,6 +735,7 @@ fn check_in_overlay(
     analysis: &Analysis,
     changes: &[FileChange],
     edited: &[(PathBuf, String, String)],
+    removed: &[PathBuf],
     preserve_resolution: bool,
     captures: &[Value],
     probes: &[Probe],
@@ -730,7 +772,7 @@ fn check_in_overlay(
         // A script's private copy: edit it where it is and re-analyse the
         // retained program, which reuses everything the edit leaves alone.
         for (physical, _, text) in edited {
-            let new = !physical.exists();
+            let new = !physical.exists() && !was_removed(physical);
             std::fs::write(physical, text)
                 .map_err(|error| Refusal::new("io", error.to_string()))?;
             if new {
@@ -740,7 +782,10 @@ fn check_in_overlay(
                     .push(physical.clone());
             }
         }
-        let check = program.reanalyse(edited.len());
+        for physical in removed {
+            remove_in_place(physical).map_err(|error| Refusal::new("io", error.to_string()))?;
+        }
+        let check = program.reanalyse(edited.len() + removed.len());
         (None, base.clone(), check)
     } else if let Some(check) = program.with_edits(
         &edited
@@ -750,6 +795,7 @@ fn check_in_overlay(
                 (physical.clone(), path.clone(), text.clone())
             })
             .collect::<Vec<_>>(),
+        removed,
     ) {
         mirrored = true;
         (None, base.clone(), check)
@@ -761,6 +807,9 @@ fn check_in_overlay(
             .filter(|info| !info.is_std)
             .zip(&user_files)
         {
+            if removed.contains(&info.physical) {
+                continue;
+            }
             let relative = canonical.strip_prefix(&base).unwrap_or(canonical);
             let target = overlay.path().join(relative);
             if let Some(parent) = target.parent() {
@@ -1753,6 +1802,8 @@ pub(crate) struct ApplyOptions {
     pub(crate) kept: Vec<Kept>,
     /// Source text the edits move to another file.
     pub(crate) relocated: Vec<Relocated>,
+    /// Files of the program the edit removes, by their paths in the analysis.
+    pub(crate) removed: Vec<PathBuf>,
     /// Functions the edit writes. After the check, those the edited program's
     /// roots do not reach are reported as `unchecked`, and block a commit
     /// unless `allow_unreached`.
@@ -1785,6 +1836,7 @@ impl ApplyOptions {
             probes: Vec::new(),
             kept: Vec::new(),
             relocated: Vec::new(),
+            removed: Vec::new(),
             touched: Vec::new(),
             clean: false,
             typed: Vec::new(),
@@ -1812,6 +1864,7 @@ pub(crate) fn check_and_apply(
         probes,
         kept,
         relocated,
+        removed,
         touched,
         clean,
         typed,
@@ -1896,6 +1949,7 @@ pub(crate) fn check_and_apply(
         // touched, so a check cached by a tool that names none (`rewrite`)
         // must not stand in for an `edit` producing the same text.
         touched.hash(&mut hasher);
+        removed.hash(&mut hasher);
         typed.len().hash(&mut hasher);
         for probe in &probes {
             (
@@ -1966,6 +2020,7 @@ pub(crate) fn check_and_apply(
             analysis,
             &changes,
             &edited,
+            &removed,
             preserve_resolution,
             &unknowable.captures,
             &probes,
@@ -2080,6 +2135,7 @@ pub(crate) fn check_and_apply(
             crate::commit::commit_files(
                 root.parent().unwrap_or(Path::new(".")),
                 &replacements,
+                &removed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
                 &sources,
                 &crate::claim_current_request,
                 &crate::commit::signalled,

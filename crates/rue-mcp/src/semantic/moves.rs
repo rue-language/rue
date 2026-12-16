@@ -24,19 +24,19 @@ use rue_parser::syntax::SyntaxToken;
 const NEW_FILE: u32 = u32::MAX;
 
 /// The module the declarations go to.
-struct Target<'a> {
+pub(super) struct Target<'a> {
     file: u32,
-    info: Option<&'a FileInfo>,
+    pub(super) info: Option<&'a FileInfo>,
     /// Its real path, and as results spell it.
-    path: PathBuf,
-    shown: String,
+    pub(super) path: PathBuf,
+    pub(super) shown: String,
     /// Its path as the compiler names modules; a new file's is its own path.
     logical: String,
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
 }
 
 /// `written` as the path of a module's file.
-fn module_file(written: &str) -> Result<&Path, Refusal> {
+pub(super) fn module_file(written: &str) -> Result<&Path, Refusal> {
     let path = Path::new(written);
     let stem = path.file_stem().and_then(|stem| stem.to_str());
     if path.extension().is_none_or(|extension| extension != "rue") || stem.is_none() {
@@ -49,7 +49,7 @@ fn module_file(written: &str) -> Result<&Path, Refusal> {
 }
 
 impl<'a> Target<'a> {
-    fn find(paths: &Paths<'a>, root: &Path, written: &str) -> Result<Self, Refusal> {
+    pub(super) fn find(paths: &Paths<'a>, root: &Path, written: &str) -> Result<Self, Refusal> {
         let path = module_file(written)?;
         let project = std::fs::canonicalize(root)
             .ok()
@@ -103,7 +103,10 @@ impl<'a> Target<'a> {
             }
             return Err(refusal);
         };
-        if real.join(name).symlink_metadata().is_ok() {
+        // A script may have moved it away, in its copy.
+        let moved = std::fs::canonicalize(parent)
+            .is_ok_and(|parent| crate::edits::was_removed(&parent.join(name)));
+        if !moved && real.join(name).symlink_metadata().is_ok() {
             return Err(Refusal::new(
                 "file-exists",
                 format!(
@@ -209,7 +212,7 @@ struct Move<'a, 'p> {
 
 /// The declarations a path goes through after its first name, which are
 /// reached in other modules.
-fn beyond_head<'a>(found: &Use<'a>) -> Vec<&'a ResolvedDeclaration> {
+pub(super) fn beyond_head<'a>(found: &Use<'a>) -> Vec<&'a ResolvedDeclaration> {
     let mut reached = found.through.clone();
     reached.extend(found.end.map(|(end, _)| end));
     if matches!(found.head, Head::Name(_)) {
