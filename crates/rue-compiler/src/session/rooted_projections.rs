@@ -1,5 +1,6 @@
 //! Rooted semantic, CFG, codegen, and object projections over the query database.
 
+use super::resolved_uses::MoreRoots;
 use super::{
     BackendQueryWork, CanonicalImportGraph, CodegenInputDescriptor, CompileError, CompileErrors,
     CompileOptions, CompileWarning, CompilerSession, ErrorKind, FrontendDiagnosticIdentity,
@@ -292,7 +293,7 @@ impl CompilerSession {
                         .iter()
                         .map(|export| crate::FunctionInstanceKey::Definition(export.key.clone())),
                 );
-                if self.test_roots_too {
+                if self.more_roots == MoreRoots::Tests {
                     roots.extend(
                         projection
                             .declarations
@@ -308,6 +309,17 @@ impl CompilerSession {
                 (Some(main), roots)
             }
         };
+        if self.more_roots == MoreRoots::Functions {
+            roots.extend(
+                projection
+                    .declarations
+                    .iter()
+                    .filter(|declaration| is_function_of_its_own(&program, declaration))
+                    .map(|declaration| {
+                        crate::FunctionInstanceKey::Definition(declaration.key.clone())
+                    }),
+            );
+        }
         // Every bounded function gets its definition check in either root
         // selection, whether or not it is called (spec 6.8:19). These roots
         // contribute diagnostics and are excluded from executable CFGs.
@@ -544,7 +556,8 @@ impl CompilerSession {
                 ));
             }
         }
-        if !errors.is_empty() {
+        let tolerated = self.more_roots == MoreRoots::Functions && !errors.global;
+        if !errors.is_empty() && !tolerated {
             errors.bodies = Arc::clone(&closure.bodies);
             errors.drop_glue_plans = Arc::clone(&closure.demanded_drop_glue_plans);
             errors.test_inventory = test_inventory.into();
@@ -568,6 +581,7 @@ impl CompilerSession {
             excluded_tests: Arc::clone(&self.excluded_test_roots),
             roots: root_identities,
             closure: closure.clone(),
+            body_errors: errors.into_errors(),
             work,
         })))
     }
@@ -3672,6 +3686,37 @@ fn distinct_diagnostics(errors: impl IntoIterator<Item = CompileError>) -> Vec<C
         distinct.push(error);
     }
     distinct
+}
+
+/// Whether `declaration` is a function, method or destructor of one of the
+/// program's own modules that has a body to analyse as it is written: it takes
+/// no `comptime` argument and returns no type.
+fn is_function_of_its_own(
+    program: &crate::parsed_modules::ParsedProgram,
+    declaration: &crate::DurableDeclarationSemantic,
+) -> bool {
+    use crate::durable_semantics::{DurableDeclarationPayload as P, DurableType};
+    let runs = match &declaration.payload {
+        P::Callable {
+            parameters, result, ..
+        } => {
+            !parameters.iter().any(|parameter| parameter.is_comptime)
+                && !matches!(result, DurableType::ComptimeType)
+        }
+        P::Destructor => true,
+        _ => false,
+    };
+    // An `extern` function is a candidate of another category, so it is not
+    // found here.
+    let written = || {
+        let key = crate::revisioned_query_database::declaration_candidate_for_stable_key(
+            &declaration.key,
+        )?;
+        let mut modules = program.modules_iter();
+        let module = modules.find(|module| module.module_id() == declaration.key.module())?;
+        module.definitions().declaration_locator(&key)
+    };
+    runs && !declaration.key.module().is_trusted_standard_library() && written().is_some()
 }
 
 /// A body graph, or the diagnostics that rejected the request that asked for it.

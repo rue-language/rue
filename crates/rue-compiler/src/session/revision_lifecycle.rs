@@ -303,7 +303,7 @@ impl CompilerSession {
             cfg_accessor_failure: false,
             oracle_fault: None,
             excluded_test_roots: Arc::from([]),
-            test_roots_too: false,
+            more_roots: super::resolved_uses::MoreRoots::None,
             imports: super::ImportDiscoveryOwner::default(),
             parse_sources_materialized: 0,
             parse_key_entries_compared: 0,

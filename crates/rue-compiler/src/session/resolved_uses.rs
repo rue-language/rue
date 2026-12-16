@@ -298,6 +298,21 @@ pub struct ResolvedUses {
     pub local_types: Vec<(u32, u32, u32, ResolvedTypeShape)>,
 }
 
+/// What a rooted request starts from besides its selection's own roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoreRoots {
+    None,
+    /// An executable request starts from every test too, and so reads the
+    /// bodies that either selection reaches. One body closure is retained at
+    /// a time, so asking for the two in turn would drop the first one's bodies
+    /// each time and analyse them again after every edit.
+    Tests,
+    /// The body of every function that the program's own modules declare, as
+    /// far as it can be analysed by itself: without `comptime` arguments. The
+    /// bodies that have errors stand beside the others.
+    Functions,
+}
+
 #[derive(Default)]
 struct Collector {
     modules: BTreeMap<u32, ResolvedModule>,
@@ -305,6 +320,29 @@ struct Collector {
     bodies: BTreeMap<ResolvedBody, u32>,
     uses: BTreeSet<ResolvedUse>,
     local_types: BTreeMap<(u32, u32, u32), ResolvedTypeShape>,
+}
+
+impl Collector {
+    fn finish(self) -> ResolvedUses {
+        let mut bodies = vec![None; self.bodies.len()];
+        for (body, index) in self.bodies {
+            bodies[index as usize] = Some(body);
+        }
+        ResolvedUses {
+            modules: self.modules.into_values().collect(),
+            declarations: self.declarations.into_values().collect(),
+            bodies: bodies
+                .into_iter()
+                .map(|body| body.expect("dense"))
+                .collect(),
+            uses: self.uses.into_iter().collect(),
+            local_types: self
+                .local_types
+                .into_iter()
+                .map(|((file, start, end), shape)| (file, start, end, shape))
+                .collect(),
+        }
+    }
 }
 
 impl CompilerSession {
@@ -322,24 +360,28 @@ impl CompilerSession {
         for graph in self.rooted_body_graphs(options, selections, &cancellation)? {
             self.collect_resolved_uses(&graph, &cancellation, &mut collector)?;
         }
-        let mut bodies = vec![None; collector.bodies.len()];
-        for (body, index) in collector.bodies {
-            bodies[index as usize] = Some(body);
-        }
-        Ok(ResolvedUses {
-            modules: collector.modules.into_values().collect(),
-            declarations: collector.declarations.into_values().collect(),
-            bodies: bodies
-                .into_iter()
-                .map(|body| body.expect("dense"))
-                .collect(),
-            uses: collector.uses.into_iter().collect(),
-            local_types: collector
-                .local_types
-                .into_iter()
-                .map(|((file, start, end), shape)| (file, start, end, shape))
-                .collect(),
-        })
+        Ok(collector.finish())
+    }
+
+    /// Resolved uses of every function that can be analysed by itself, whether
+    /// or not anything calls it, and the tests; and the errors in the bodies
+    /// that have some, whose uses are absent.
+    pub(crate) fn resolved_uses_everywhere(
+        &mut self,
+        options: &CompileOptions,
+    ) -> Result<(ResolvedUses, CompileErrors), CompileErrors> {
+        let cancellation = rue_query::CancellationToken::new();
+        let mut options = options.clone();
+        options.root_selection = crate::RootSelection::Tests;
+        self.more_roots = MoreRoots::Functions;
+        let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
+        self.more_roots = MoreRoots::None;
+        let graph = graph.map_err(|control| {
+            super::rooted_projections::semantic_control_errors("resolved uses", control)
+        })?;
+        let mut collector = Collector::default();
+        self.collect_resolved_uses(&graph, &cancellation, &mut collector)?;
+        Ok((collector.finish(), graph.body_errors))
     }
 
     /// The body graph of each of `selections`, or one of the executable and
@@ -359,9 +401,11 @@ impl CompilerSession {
             }
             let mut options = options.clone();
             options.root_selection = *selection;
-            self.test_roots_too = both && *selection == Executable;
+            if both && *selection == Executable {
+                self.more_roots = MoreRoots::Tests;
+            }
             let graph = self.rooted_body_graph_with_cancellation(&options, cancellation.clone());
-            self.test_roots_too = false;
+            self.more_roots = MoreRoots::None;
             graphs.push(graph.map_err(|control| {
                 super::rooted_projections::semantic_control_errors("resolved uses", control)
             })?);
