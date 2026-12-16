@@ -340,6 +340,7 @@ pub(crate) fn receipt(mut result: Value, arguments: &Map<String, Value>) -> Valu
     if fields.get("reusedCheck") == Some(&json!(true)) {
         fields.remove("advice");
         fields.remove("alsoConsider");
+        fields.remove("likelyAlso");
     }
     result
 }

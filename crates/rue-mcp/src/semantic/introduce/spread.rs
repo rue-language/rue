@@ -200,7 +200,7 @@ pub(super) fn reach(
 /// seed is written: `T.field`, `T.f` for a result and `T.f(x)` for a
 /// parameter or a variable. Naming a type or a test selects what is in it; a
 /// function's name is its result.
-fn names(analysis: &Analysis, slot: Slot) -> Option<(&FileInfo, Vec<String>)> {
+pub(super) fn names(analysis: &Analysis, slot: Slot) -> Option<(&FileInfo, Vec<String>)> {
     let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = slot;
     let info = analysis.file(file)?;
     let token = info.tree()?.token_at_offset(start)?;
@@ -316,7 +316,7 @@ pub(super) fn kept(
 }
 
 /// Every slot that a file declares.
-fn declared(info: &FileInfo) -> Vec<Slot> {
+pub(super) fn declared(info: &FileInfo) -> Vec<Slot> {
     let mut slots = Vec::new();
     let nodes = info.tree().map(|tree| descendants(tree.root()));
     for node in nodes.into_iter().flatten() {
@@ -603,20 +603,23 @@ impl Leftover<'_> {
     /// What else than its values goes into each slot of the family.
     /// `constant` gives the value of an expression that is a constant, and
     /// `ordinary` whether the type's own slots hold that value, so that it
-    /// says nothing.
+    /// says nothing. `reached` says whether the family's values go to a slot
+    /// through conversions, so that converting what it holds says nothing
+    /// either: it may be one of them.
     pub(super) fn mixed(
         &self,
-        flow: &Flow,
+        flows: &[(u32, std::ops::Range<u32>, Slot)],
         plain: &dyn Fn(Slot) -> bool,
         constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> Option<String>,
         ordinary: &dyn Fn(&str) -> bool,
+        reached: &dyn Fn(Slot) -> bool,
     ) -> BTreeMap<Slot, Mixed> {
         let analysis = self.walker.analysis;
         let is_constant = |info: &FileInfo, node: SyntaxNode<'_>| constant(info, node).is_some();
         let joined = self.reads(plain, &is_constant).joined;
         // The expressions whose value each slot gets.
         let mut inflow: BTreeMap<Slot, Vec<(&FileInfo, SyntaxNode<'_>)>> = BTreeMap::new();
-        for (file, range, target) in &flow.flows {
+        for (file, range, target) in flows {
             let Some(info) = analysis.file(*file) else {
                 continue;
             };
@@ -664,8 +667,12 @@ impl Leftover<'_> {
             if let Some(value) = constant(info, value) {
                 return Ok((!ordinary(&value)).then_some(1));
             }
-            match self.walker.leaves(info.file, value).as_slice() {
+            let leaves = self.walker.leaves(info.file, value);
+            let inside = kinds::carried(value);
+            let back = |inner: &SyntaxNode<'_>| matches!(self.walker.leaves(info.file, *inner).as_slice(), [Leaf::Slot(slot)] if reached(*slot));
+            match leaves.as_slice() {
                 [Leaf::Slot(slot)] => Err(*slot),
+                _ if inside.iter().all(back) => Ok(None),
                 // A number that is worked out is no name of something; what
                 // another function makes may be anything.
                 _ => Ok(
@@ -706,11 +713,13 @@ impl Leftover<'_> {
     }
 
     /// A line for each, the most used first. `plain` says whether a slot
-    /// could be retyped and `constant` whether an expression is a constant.
+    /// could be retyped, `constant` whether an expression is a constant, and
+    /// `told` has those that another list names.
     pub(super) fn rows(
         &self,
         plain: &dyn Fn(Slot) -> bool,
         constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
+        told: &BTreeMap<Slot, String>,
     ) -> Vec<String> {
         const SHOWN: usize = 8;
         let analysis = self.walker.analysis;
@@ -721,7 +730,7 @@ impl Leftover<'_> {
         } = self.reads(plain, constant);
         let mut rows = reads
             .iter()
-            .filter(|(slot, _)| !is_variable(analysis, **slot))
+            .filter(|(slot, _)| !is_variable(analysis, **slot) && !told.contains_key(slot))
             .filter_map(|(slot, reads)| {
                 let name = full_name(analysis, *slot);
                 let uses = reads.len();
