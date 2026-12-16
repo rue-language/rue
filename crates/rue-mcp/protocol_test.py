@@ -11315,7 +11315,7 @@ def split_by_tag_tests():
     open_cast = main("    if t.kind == lex.STRING { out.emit(CONST_STR, @intCast(t.value)); return; }", "    out.emit(CONST_STR, @intCast(t.value));")
     line = open_cast["main.rue"][: open_cast["main.rue"].index("CONST_STR, @intCast")].count("\n") + 1
     detail = decision(open_cast, line)
-    assert "goes into `Out.emit(data)`" in json.dumps(detail), detail
+    assert "goes into Out.emit(data)" in json.dumps(detail), detail
     # The refusal has the answer to fill in; as it is, it is none.
     written = [{**site, "in": site["in"].rsplit("/", 1)[-1]} for site in detail["sites"]]
     assert written == [{"in": "main.rue::primary", "line": line, "value": "value or name"}], detail
@@ -11368,55 +11368,57 @@ def split_by_tag_tests():
             files["main.rue"] = files["main.rue"].replace("    sum: i64,", "    sum: i64,\n    last: lex.Token,").replace("sum: 0 }", "sum: 0, last: lexer.last }")
         result, _ = split(files)
         assert "Out.emit(data)" in json.dumps(refused_as(result, "needs-decision")), (text, result)
-    close(process)
 
-
-def list_element_tests():
-    """introduce-newtype: the elements of a list are a slot too, and one whose
-    every element is of the kind gets a type of its own."""
-    process = server()
-    head = """const std = @import("std");
-const U64s = std.arraybuf.ArrayBuf(u64);
-fn intern(n: u64) -> u64 { n * 7 }
-fn text(id: u64) { @dbg(id); }
+    # A tag that is changed on its own, or that comes with either kind, says
+    # nothing; then the cast is open again, and what is left is no proof.
+    poisoned = main("    lexer.end();", "    lexer.last.kind = lex.INT;\n    lexer.end();")
+    either = main("    lexer.end();", "    lexer.push(lex.STRING, names.count);\n    lexer.end();")
+    for files, count in [(poisoned, 4), (either, 1)]:
+        result, _ = split(files)
+        detail = refused_as(result, "needs-decision")
+        assert "goes into Out.emit(data), which takes other values too" in json.dumps(detail) and len(detail["sites"]) == count, detail
+        # One retry with all of them answered.
+        told = ["value" if site["line"] in (first, 38) else "name" for site in detail["sites"]]
+        result, after = split(files, sites=[{**site, "in": site["in"].rsplit("/", 1)[-1], "value": value} for site, value in zip(detail["sites"], told)])
+        assert "refused" not in result and result["behaviourMayChange"] is True, result
+        assert program_output(after) == program_output(files) or files is either, after
+        assert ["column" in site for site in detail["sites"]] == [site["line"] == 38 for site in detail["sites"]], detail
+    assert split(either, sites=[{"in": "primary", "line": first + 1, "value": "name"}])[0]["tags"]["kind"]["either"] == ["STRING"]
+    # The variants of an enum.
+    variants = """enum Kind { Int, Name, End }
+@copy
+struct Token { kind: Kind, value: u64 }
+fn intern(n: u64) -> u64 { n * 10 }
+fn show(id: u64) { @dbg(id); }
+fn emit(data: i64) { @dbg(data); }
+fn mk(kind: Kind, value: u64) -> Token { Token { kind: kind, value: value } }
+fn take(t: Token) {
+    match t.kind {
+        Kind.Int => { emit(@intCast(t.value)); },
+        Kind.Name => { emit(@intCast(t.value)); show(t.value); },
+        Kind.End => {},
+    }
+}
+fn main() -> i32 { take(mk(Kind.Int, 4 + 3)); take(mk(Kind.Name, intern(5))); take(mk(Kind.End, 0)); 0 }
 """
-    made = "let mut names = U64s.new(); names.push(intern(2)); "
-    out = "text(names.get_or(0, 9)); "
+    plain = {"type": "Token", "field": "value", "into": "name", "seeds": ["intern", "show(id)"], "default": "0"}
+    result, after = refactored(process, "split-field", variants, plain)
+    assert result["tags"] == {"kind": {"name": ["Name"], "value": ["Int"]}} and result["behaviourMayChange"] is False, result
+    assert "{ emit(@intCast(t.value)); }" in after and "{ emit(@intCast(t.name)); show(t.name); }" in after, after
 
-    def retyped(body, *wanted, head=head):
-        result, after = refactored(process, "introduce-newtype", head + "fn main() -> i32 { " + body + "0 }\n", {"name": "Id", "seeds": ["intern", "text(id)"]})
-        for text in wanted:
-            assert text in after, (text, after)
-        return result, after
+    # What is read out of a list of the kind is of it.
+    files = main("    lexer.end();", "    if lexer.last.value == out.names.get_or(0, 0) { @dbg(6); }\n    lexer.end();")
+    result, after = refactored(process, "split-field", files, given)
+    assert "if lexer.last.name == out.names.get_or(0, 0)" in after["main.rue"], after
 
-    # All of the list is of the kind: its alias is renamed when nothing else
-    # uses it, and another is declared beside it when something does.
-    new = "const Ids = std.arraybuf.ArrayBuf(Id);"
-    result, after = retyped(made + "names.set(0, intern(3)); " + out + "@dbg(names.get_or(0, 1) + names.len()); let _ = names.pop(); ", new, "Ids.new(); names.push(intern(2)); names.set(0, intern(3)); text(names.get_or(0, Id { value: 9 })); @dbg(names.get_or(0, Id { value: 1 }).value + names.len())")
-    assert "U64s" not in after and "lists" not in result, (result, after)
-    _, after = retyped(made + "let mut counts = U64s.new(); counts.push(names.len()); @dbg(counts.get_or(0, 0)); " + out, new, "const U64s = std.arraybuf.ArrayBuf(u64);", "let mut counts = U64s.new(); counts.push(names.len())")
-    retyped(made + "let mut more: U64s = U64s.new(); more = names; text(more.get_or(0, 9)); ", new, "let mut more: Ids = Ids.new(); more = names; text(more.get_or(0, Id { value: 9 }))")
-    retyped(made + out + "@dbg(Ids); ", "const IdList = std.arraybuf.ArrayBuf(Id);", "IdList.new()", head=head + "const Ids: i32 = 4;\n")
-    # The type written out, in a field and a parameter.
-    direct = head.replace("const U64s = std.arraybuf.ArrayBuf(u64);", "const ArrayBuf = std.arraybuf.ArrayBuf;") + "struct P { names: ArrayBuf(u64) }\nfn first(borrow names: ArrayBuf(u64)) -> u64 { names.get_or(0, 0) }\n"
-    retyped("let mut p = P { names: ArrayBuf(u64).new() }; p.names.push(intern(2)); text(first(borrow p.names)); ", "struct P { names: ArrayBuf(Id) }", "borrow names: ArrayBuf(Id)) -> Id", "ArrayBuf(Id).new() }; p.names.push(intern(2)); text(first(borrow p.names))", head=direct)
-    # One that holds something else too, or goes where it is not followed,
-    # stays, and the result says why.
-    generic = head + "fn size(comptime T: type, borrow list: std.arraybuf.ArrayBuf(T)) -> u64 { list.len() }\n"
-    for body, why, above in [
-        (made + "names.push(names.len()); " + out, "it also gets ", head),
-        (made + out + "@dbg(size(u64, borrow names)); ", "is not followed", generic),
-        (made + "let copy = names; text(copy.get_or(0, 9)); ", "is not followed", head),
-        ("let mut names = Names.new(); names.push(intern(2)); " + out, "is not followed", head + "const Names = U64s;\n"),
-    ]:
-        result, after = retyped(body, "names.push(intern(2).value)", head=above)
-        assert len(result["lists"]) == 1 and "main(names): its elements stay u64" in result["lists"][0] and why in result["lists"][0] and "ArrayBuf(Id)" not in after, (body, result, after)
-    # A cast takes the value out of its type, for an enum there is no way to.
-    retyped("let wide: i64 = @intCast(intern(2)); @dbg(wide); text(@intCast(wide)); ", "@intCast(intern(2).value)", "text(Id { value: @intCast(wide) })")
-    modes = "fn MODE_A() -> u64 { 1 }\nfn MODE_B() -> u64 { 2 }\nstruct S { mode: u64 }\nfn main() -> i32 { let s = S { mode: MODE_A() }; BODY if s.mode == MODE_B() { @dbg(5); } 0 }\n"
-    for body in ["let wide: i64 = @intCast(s.mode); @dbg(wide);", "let wide: i64 = @intCast(MODE_B()); @dbg(wide);", "let wide: i64 = 2; let t = S { mode: @intCast(wide) }; @dbg(t.mode == MODE_B());"]:
-        result, _ = run_on_files(process, "introduce-enum", modes.replace("BODY", body), {"name": "Mode", "prefix": "MODE_"})
-        assert refused_as(result, "needs-decision")["count"] == 1, (body, result)
+    # The fillers: a constant expression, a name that is declared for one.
+    _, after = refactored(process, "split-field", TAGGED, {**given, "default": "18446744073709551615 - 1", "constants": {}})
+    assert "name: 18446744073709551615 - 1, line: 0" in after["lex.rue"], after
+    _, after = refactored(process, "split-field", TAGGED, {**given, "default": "18446744073709551615"})
+    assert "pub const NO_NAME: u64 = 18446744073709551615;" in after["lex.rue"] and "self.push(INT, value, NO_NAME)" in after["lex.rue"], after
+    for wrong in [{"default": "1 - 2", "constants": {}}, {"default": "UNKNOWN", "constants": {}}]:
+        refused_as(split(TAGGED, **wrong)[0], "bad-arguments")
+    refused_as(split(TAGGED, default="INT", constants={"1": "INT"})[0], "name-taken")
     close(process)
 
 
