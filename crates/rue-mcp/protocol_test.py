@@ -11371,6 +11371,55 @@ def split_by_tag_tests():
     close(process)
 
 
+def list_element_tests():
+    """introduce-newtype: the elements of a list are a slot too, and one whose
+    every element is of the kind gets a type of its own."""
+    process = server()
+    head = """const std = @import("std");
+const U64s = std.arraybuf.ArrayBuf(u64);
+fn intern(n: u64) -> u64 { n * 7 }
+fn text(id: u64) { @dbg(id); }
+"""
+    made = "let mut names = U64s.new(); names.push(intern(2)); "
+    out = "text(names.get_or(0, 9)); "
+
+    def retyped(body, *wanted, head=head):
+        result, after = refactored(process, "introduce-newtype", head + "fn main() -> i32 { " + body + "0 }\n", {"name": "Id", "seeds": ["intern", "text(id)"]})
+        for text in wanted:
+            assert text in after, (text, after)
+        return result, after
+
+    # All of the list is of the kind: its alias is renamed when nothing else
+    # uses it, and another is declared beside it when something does.
+    new = "const Ids = std.arraybuf.ArrayBuf(Id);"
+    result, after = retyped(made + "names.set(0, intern(3)); " + out + "@dbg(names.get_or(0, 1) + names.len()); let _ = names.pop(); ", new, "Ids.new(); names.push(intern(2)); names.set(0, intern(3)); text(names.get_or(0, Id { value: 9 })); @dbg(names.get_or(0, Id { value: 1 }).value + names.len())")
+    assert "U64s" not in after and "lists" not in result, (result, after)
+    _, after = retyped(made + "let mut counts = U64s.new(); counts.push(names.len()); @dbg(counts.get_or(0, 0)); " + out, new, "const U64s = std.arraybuf.ArrayBuf(u64);", "let mut counts = U64s.new(); counts.push(names.len())")
+    retyped(made + "let mut more: U64s = U64s.new(); more = names; text(more.get_or(0, 9)); ", new, "let mut more: Ids = Ids.new(); more = names; text(more.get_or(0, Id { value: 9 }))")
+    retyped(made + out + "@dbg(Ids); ", "const IdList = std.arraybuf.ArrayBuf(Id);", "IdList.new()", head=head + "const Ids: i32 = 4;\n")
+    # The type written out, in a field and a parameter.
+    direct = head.replace("const U64s = std.arraybuf.ArrayBuf(u64);", "const ArrayBuf = std.arraybuf.ArrayBuf;") + "struct P { names: ArrayBuf(u64) }\nfn first(borrow names: ArrayBuf(u64)) -> u64 { names.get_or(0, 0) }\n"
+    retyped("let mut p = P { names: ArrayBuf(u64).new() }; p.names.push(intern(2)); text(first(borrow p.names)); ", "struct P { names: ArrayBuf(Id) }", "borrow names: ArrayBuf(Id)) -> Id", "ArrayBuf(Id).new() }; p.names.push(intern(2)); text(first(borrow p.names))", head=direct)
+    # One that holds something else too, or goes where it is not followed,
+    # stays, and the result says why.
+    generic = head + "fn size(comptime T: type, borrow list: std.arraybuf.ArrayBuf(T)) -> u64 { list.len() }\n"
+    for body, why, above in [
+        (made + "names.push(names.len()); " + out, "it also gets ", head),
+        (made + out + "@dbg(size(u64, borrow names)); ", "is not followed", generic),
+        (made + "let copy = names; text(copy.get_or(0, 9)); ", "is not followed", head),
+        ("let mut names = Names.new(); names.push(intern(2)); " + out, "is not followed", head + "const Names = U64s;\n"),
+    ]:
+        result, after = retyped(body, "names.push(intern(2).value)", head=above)
+        assert len(result["lists"]) == 1 and "main(names): its elements stay u64" in result["lists"][0] and why in result["lists"][0] and "ArrayBuf(Id)" not in after, (body, result, after)
+    # A cast takes the value out of its type, for an enum there is no way to.
+    retyped("let wide: i64 = @intCast(intern(2)); @dbg(wide); text(@intCast(wide)); ", "@intCast(intern(2).value)", "text(Id { value: @intCast(wide) })")
+    modes = "fn MODE_A() -> u64 { 1 }\nfn MODE_B() -> u64 { 2 }\nstruct S { mode: u64 }\nfn main() -> i32 { let s = S { mode: MODE_A() }; BODY if s.mode == MODE_B() { @dbg(5); } 0 }\n"
+    for body in ["let wide: i64 = @intCast(s.mode); @dbg(wide);", "let wide: i64 = @intCast(MODE_B()); @dbg(wide);", "let wide: i64 = 2; let t = S { mode: @intCast(wide) }; @dbg(t.mode == MODE_B());"]:
+        result, _ = run_on_files(process, "introduce-enum", modes.replace("BODY", body), {"name": "Mode", "prefix": "MODE_"})
+        assert refused_as(result, "needs-decision")["count"] == 1, (body, result)
+    close(process)
+
+
 def many_programs_tests():
     """The server keeps only the programs last asked for."""
     with tempfile.TemporaryDirectory() as directory:
@@ -11518,6 +11567,7 @@ def main():
         split_field_tests()
         split_by_tag_tests()
         many_programs_tests()
+        list_element_tests()
         converted_refusal_tests()
         module_alias_tests()
         json_text_tests()
