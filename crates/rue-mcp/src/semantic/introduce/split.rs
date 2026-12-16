@@ -321,7 +321,7 @@ fn is_parameter(analysis: &Analysis, slot: Slot) -> bool {
 
 /// The node that a slot's name is written in.
 fn holder(analysis: &Analysis, slot: Slot) -> Option<(&FileInfo, SyntaxNode<'_>)> {
-    let (Slot::Decl(file, start) | Slot::Ret(file, start)) = slot;
+    let (Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start)) = slot;
     let info = analysis.file(file)?;
     Some((info, info.tree()?.token_at_offset(start)?.parent()))
 }
@@ -540,6 +540,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             .iter()
             .map(|(target, (file, start, _))| (target, (*file, *start)))
             .collect::<HashMap<_, _>>();
+        let lists = super::containers::Containers::find(&structure.items, &files);
         let walker = Walker {
             analysis,
             sites: exact_sites(analysis),
@@ -547,6 +548,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             constants: &[],
             blocked: None,
             wide_fields: wide_field_sites(analysis),
+            lists: Some(&lists),
         };
         let target = ResolvedUseTarget::Field {
             owner: structure.id.clone(),
@@ -555,7 +557,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let field = walker.slot_of_target(&target).ok_or_else(unknown_field)?;
         let mut seed_slots = Vec::new();
         for seed in &seeds {
-            let slot = seed_slot(analysis, &walker, seed)?;
+            let slot = seed_slot(analysis, &walker, &lists, seed)?;
             if slot == field {
                 return Err(Refusal::new(
                     "bad-seed",
@@ -581,7 +583,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             constants::known(items, info, node, constants::STEPS).is_some()
         };
         let editable = |slot: Slot| {
-            let (Slot::Decl(file, _) | Slot::Ret(file, _)) = slot;
+            let (Slot::Decl(file, _) | Slot::Ret(file, _) | Slot::Elem(file, _)) = slot;
             analysis.file(file).is_some_and(|info| info.editable)
         };
         let leading = spread::Leftover {
@@ -895,7 +897,9 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         // Names of the field that are decided about, by where they start.
         let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
         seen.insert(match field {
-            Slot::Decl(file, start) | Slot::Ret(file, start) => (file, start),
+            Slot::Decl(file, start) | Slot::Ret(file, start) | Slot::Elem(file, start) => {
+                (file, start)
+            }
         });
         let source = |inflow: &Inflow<'_>| {
             let of = |slot: Slot| format!("from {}", spread::name(analysis, slot));
