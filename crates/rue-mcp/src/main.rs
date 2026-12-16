@@ -1204,7 +1204,7 @@ fn detailed_tools() -> Value {
             ("limit", json!({"type": "integer", "description": "Default 200."})),
             ("verbose", json!({"type": "boolean", "description": "Include source lines."})),
         ])),
-        tool("impact", "What a change to a declaration would touch, in one call instead of searches and reads: for each name its source, its uses by role, each with the line it is on, and the tests that reach it. A struct: literals (with the value one copies its fields from), functions that take, return or hold it, and reads and writes per field. An enum: matches (and whether one has an arm for the rest), builds and arms per variant. A function or method: callers, calls, and where it is a value. A field: writes (+= is a read too; a place lent inout is marked may write), reads, inits. A constant: uses. Each group has count, files and its first rows (8 by default); role with offset and limit pages one group. Rows marked not checked are in code no root reaches; unverified lists names the compiler could not resolve. Read-only. Example: {root, name: [\"Entity\", \"physics.rue::step\", \"World.tick\"]}.", json!({
+        tool("impact", "What a change to a declaration would touch, in one call instead of searches and reads: for each name its source, its uses by role, each with the line it is on, and the tests that reach it. A struct: literals (with the value one copies its fields from), functions that take, return or hold it, and reads and writes per field. An enum: matches (and whether one has an arm for the rest), builds and arms per variant. A function or method: callers, calls, and where it is a value. A field: writes (+= is a read too; a place lent inout is marked may write), reads, inits. A constant: uses. Each group has count, files and its first rows (8 by default); role with offset and limit pages one group. Rows marked not checked are in code the compiler cannot check; unverified lists names the compiler could not resolve. Read-only. Example: {root, name: [\"Entity\", \"physics.rue::step\", \"World.tick\"]}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1242,7 +1242,7 @@ fn detailed_tools() -> Value {
                     "remove": {"type": "array", "items": {"type": "string"}, "description": "Parameters to drop (omitting one without this is refused)."}
                 }, "required": ["name", "params"], "additionalProperties": false}},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in code the compiler did not resolve, such as functions no root reaches. Default refuse; include changes those whose written name leads to the function and lists the rest; skip leaves all of them, where they no longer compile."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in code the compiler cannot check: generic functions nothing calls, ones with errors. Default refuse; include changes those whose written name leads to the function and lists the rest; skip leaves all of them, where they no longer compile."},
                 "allowDropChange": {"type": "boolean", "description": "Remove a by-value parameter whose type has or holds a destructor (drop fn), although that changes whether or when it runs."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
@@ -1263,7 +1263,7 @@ fn detailed_tools() -> Value {
                 "sites": sites("literals"),
                 "copies": {"enum": ["default", "carry"], "description": "Which literals that copy another value field by field copy the new field too. Left out: those that are clearly copies, if the new field's type can be copied. carry: those copying half of the fields, whatever the type. default: none."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1276,7 +1276,7 @@ fn detailed_tools() -> Value {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "field": {"type": "string", "description": "T.field or file.rue::T.field."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals and uses of the name in functions no root reaches. Default refuse; include removes the initializers there; skip leaves that code alone, where it no longer compiles."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Literals and uses of the name in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include removes the initializers there; skip leaves that code alone, where it no longer compiles."},
                 "allowDropChange": {"type": "boolean", "description": "Remove a field whose type has or holds a destructor (drop fn), although that changes whether or when it runs."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
@@ -1296,7 +1296,7 @@ fn detailed_tools() -> Value {
                 "before": {"type": "string", "description": "Or the variant to put it before."},
                 "sites": sites("matches"),
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Matches in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Matches in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1309,7 +1309,7 @@ fn detailed_tools() -> Value {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "variant": {"type": "string", "description": "E.Variant or file.rue::E.Variant."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Arms and uses of the name in functions no root reaches. Default refuse; include removes the arms there; skip leaves that code alone, where it no longer compiles."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Arms and uses of the name in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include removes the arms there; skip leaves that code alone, where it no longer compiles."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1323,7 +1323,7 @@ fn detailed_tools() -> Value {
                 "name": one_or_more("f, T, file.rue::f, or a glob such as file.rue::f_*, or a list of them. A glob selects functions, types and constants; main and an import are selected by name."),
                 "pub": {"type": "boolean", "description": "true for pub, false for private."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "skip"], "description": "With pub: false, uses from other directories in functions no root reaches. Default refuse; skip leaves that code alone, where it no longer compiles."},
+                "unverified": {"enum": ["refuse", "skip"], "description": "With pub: false, uses from other directories in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; skip leaves that code alone, where it no longer compiles."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1342,7 +1342,7 @@ fn detailed_tools() -> Value {
                 "after": {"type": "string", "description": "The declaration of the target to put them after. Default last, before any tests."},
                 "before": {"type": "string", "description": "Or the declaration to put them before."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1363,7 +1363,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "from", "to"],
             "additionalProperties": false
         })),
-        tool("extract-function", "Move statements, or one expression, of a function, method or test into a new function beside it, and call that. The code moves as it is written, comments included. The locals it uses become parameters, passed by what the compiler recorded of each use: by value when it is moved or is a plain number or bool, borrow when it is only read, inout when it is changed. A local it declares and the rest uses becomes the result. With self, Self or a type function's parameters in it, the new function is a method of the same type. behaviour notes locals with a destructor that are now dropped earlier. Refused, with the sites: nothing-selected, not-a-whole-part, leaves-function (a return, ?, break or continue that would leave the new function instead), several-results, not-a-value (a place that is written to or lent), name-taken, needs-decision (a type the tool cannot write: give it in types), not-analysed (no root reaches the function). To put it in another module, follow with move in a script. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, in: \"Router.route\", from: \"let mut best\", to: \"best = cost;\", name: \"cheapest\", commit: true}.", json!({
+        tool("extract-function", "Move statements, or one expression, of a function, method or test into a new function beside it, and call that. The code moves as it is written, comments included. The locals it uses become parameters, passed by what the compiler recorded of each use: by value when it is moved or is a plain number or bool, borrow when it is only read, inout when it is changed. A local it declares and the rest uses becomes the result. With self, Self or a type function's parameters in it, the new function is a method of the same type. behaviour notes locals with a destructor that are now dropped earlier. Refused, with the sites: nothing-selected, not-a-whole-part, leaves-function (a return, ?, break or continue that would leave the new function instead), several-results, not-a-value (a place that is written to or lent), name-taken, needs-decision (a type the tool cannot write: give it in types), not-analysed (the compiler cannot check the function). To put it in another module, follow with move in a script. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, in: \"Router.route\", from: \"let mut best\", to: \"best = cost;\", name: \"cheapest\", commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1390,7 +1390,7 @@ fn detailed_tools() -> Value {
                 "sites": one_or_more("Only the calls inside these: f, T.method, test NAME, file.rue, or a glob such as file.rue::*, or a list of them. The function stays while calls are left."),
                 "keep": {"type": "boolean", "description": "true keeps the function even when no call is left; false removes it even if it is pub. By default a pub one stays, and keptBecause says why."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions no root reaches, which the compiler does not check. Default refuse; include inlines them too; skip leaves them and the function."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include inlines them too; skip leaves them and the function."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1463,7 +1463,7 @@ fn detailed_tools() -> Value {
                 "into": {"type": "string", "description": "The new struct's name."},
                 "name": {"type": "string", "description": "The name of the one field that holds it."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1476,7 +1476,7 @@ fn detailed_tools() -> Value {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "field": {"type": "string", "description": "The field: T.field or file.rue::T.field."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1490,7 +1490,7 @@ fn detailed_tools() -> Value {
                 "name": {"type": "string", "description": "The function: f or file.rue::f."},
                 "self": {"type": "string", "description": "The parameter that becomes self. Default the first of a struct type."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions no root reaches, which the compiler does not check. Default refuse; include changes those whose written name leads to the function and lists the rest; skip leaves all of them."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include changes those whose written name leads to the function and lists the rest; skip leaves all of them."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1505,7 +1505,7 @@ fn detailed_tools() -> Value {
                 "self": {"type": "string", "description": "The name of the parameter that self becomes. Default the struct's name in lower case, shape for Shape."},
                 "newName": {"type": "string", "description": "The function's name, where the method's does not do."},
                 "commit": {"type": "boolean"},
-                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls of methods of this name in functions no root reaches. Default refuse; include and skip leave those whose receiver's type is not known."},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls of methods of this name in functions the compiler cannot check: generic ones nothing calls, ones with errors. Default refuse; include and skip leave those whose receiver's type is not known."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
             },
@@ -1562,7 +1562,7 @@ fn detailed_tools() -> Value {
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."},
                 "unverified": {"enum": ["refuse", "include", "skip"], "description": "delete: same-named tokens the compiler cannot resolve. Default refuse; include counts them as uses; skip ignores them."},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
-                "allowUnreached": {"type": "boolean", "description": "Commit although edited functions no root reaches (main, exports, tests) were not type-checked."}
+                "allowUnreached": {"type": "boolean", "description": "Commit although edited functions could not be type-checked: generic ones nothing calls, ones that had errors."}
             },
             "required": ["root", "ops"],
             "additionalProperties": false

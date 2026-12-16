@@ -715,27 +715,6 @@ impl Program {
         }
     }
 
-    /// The analysis of every function of the program of `analysis`: those the
-    /// roots do not reach too, as far as each can be analysed by itself. It is
-    /// not retained. The errors are those that leave nothing to analyse.
-    pub(crate) fn everywhere(
-        &mut self,
-        analysis: &Analysis,
-    ) -> Result<Result<Analysis, Vec<String>>, Refusal> {
-        self.hold(analysis)?;
-        match &mut self.engine {
-            Engine::InPlace(host) => analyse_everywhere(host, None, analysis),
-            Engine::Mirror(mirror) => {
-                let base = mirror.layout.base.clone();
-                let wanted = wanted(&analysis.files, &[], &[], &base);
-                let tree = mirror.tree.clone();
-                let place = |physical: &Path| placed(&wanted, &tree, physical);
-                let host = mirror.host.as_mut().expect("opened");
-                analyse_everywhere(host, Some(&place), analysis)
-            }
-        }
-    }
-
     /// The compiler's facts about the analysed bodies around `places`, each a
     /// file of `analysis` and an offset. `analysis` is the program's own.
     pub(crate) fn body_facts(
@@ -770,22 +749,20 @@ impl Program {
             .filter_map(|(file, at)| Some((*now.get(analysis.file(*file)?.module.path())?, *at)))
             .collect::<Vec<_>>();
         let options = CompileOptions::default();
-        let both = [RootSelection::Executable, RootSelection::Tests];
-        let mut facts = match host.unstable_body_facts(&options, &both, &places) {
-            Ok(facts) => facts,
-            Err(_) => {
-                let mut facts: Vec<BodyFacts> = Vec::new();
-                for selection in both {
-                    let found = host.unstable_body_facts(&options, &[selection], &places);
-                    for found in found.unwrap_or_default() {
-                        if !facts.contains(&found) {
-                            facts.push(found);
-                        }
-                    }
-                }
-                facts
-            }
+        let selections: &[&[RootSelection]] = if analysis.everywhere {
+            &[&[]]
+        } else {
+            &[&[RootSelection::Executable], &[RootSelection::Tests]]
         };
+        let mut facts: Vec<BodyFacts> = Vec::new();
+        for selection in selections {
+            let found = host.unstable_body_facts(&options, selection, &places);
+            for found in found.unwrap_or_default() {
+                if !facts.contains(&found) {
+                    facts.push(found);
+                }
+            }
+        }
         let was = now.iter().filter_map(|(path, id)| {
             let info = analysis.files.iter();
             let mut info = info.filter(|info| info.module.path() == path);

@@ -127,8 +127,8 @@ The tools are:
     `remove-field`. A destructor that runs inside an argument, as in
     `make().n` or `{ let d = D { n: 1 }; d.n }`, is not looked for: such an
     argument is counted with those that are not a literal, name or field path.
-  - **`unverified`** is about calls in code the compiler did not resolve, such
-    as functions no root reaches: `refuse` them (the default), `include` those
+  - **`unverified`** is about calls in code the compiler cannot check (see
+    "What is checked"): `refuse` them (the default), `include` those
     whose written name leads to the function, or `skip` them, where they no
     longer compile. What is left alone is listed under `possiblyAffected`,
     each as `path:line:column`.
@@ -163,7 +163,7 @@ The tools are:
     the place, unless `allowTypeChange: true`.
   - **`?`** returns what it finds as it is. `behaviour` counts those in a
     function whose values are wrapped.
-  - Calls in code the compiler did not resolve are `unverified`, as for
+  - Calls in code the compiler cannot check are `unverified`, as for
     `change-signature`. A function used as a value is refused as
     `function-reference`.
 - `extract-struct {root, type, fields, into, name}`: move some fields of a
@@ -413,7 +413,7 @@ The tools are:
   - **Refused** as well: a place that is written to or lent (`not-a-value`),
     part of an expression or statement (`not-a-whole-part`), a name the module
     or the function has (`name-taken`), the address of a local
-    (`not-supported`), and code no root reaches (`not-analysed`).
+    (`not-supported`), and code the compiler cannot check (`not-analysed`).
 - `inline-function {root, name}`: put a function's or method's body where it is
   called and remove the function when no call is left. `sites` limits it to the
   calls inside some declarations, named as for `add-field`.
@@ -446,7 +446,7 @@ The tools are:
     or not at all where the body does not use it.
   - A dry run whose check finds new errors is refused as `new-diagnostics`, as a
     commit is. `extract-function` does the same.
-  - Calls in code that no root reaches are `unverified-sites`, as for
+  - Calls in code the compiler cannot check are `unverified-sites`, as for
     `change-signature`.
 - `extract-variable {root, in, snippet, name}`: bind one expression of a
   function, method or test with a `let` before its statement, and write the
@@ -550,8 +550,8 @@ The tools are:
   of the file. The switch `RUE_MCP_TEST_SKIP_BINDING_CHECK` (debug builds)
   exists only for the protocol test of the resolution check.
   Inserted lines use the line ending of the line they go into. Functions no
-  root reaches are converted and checked as `introduce-newtype` does it, with
-  the same `unverified` and `unreached`. A constant also used where no code
+  root reaches are converted and checked too, with `unverified` and
+  `unreached` as for `introduce-newtype`. A constant also used where no code
   runs, as in an array's length, keeps its function and is listed under
   `unanalysed`.
   When more than thirty sites need a decision and one struct field or
@@ -637,10 +637,8 @@ The tools are:
   item and any comment lines directly above it, except a comment block that
   opens the file (a licence header), which stays at the top. Values are
   followed through every function of the program, whether or not `main` or a
-  test reaches it, and the edit is checked over them all: what no longer
-  compiles in one is a new diagnostic. `unreached` counts the changed functions
-  that no root reaches. Two kinds cannot be analysed by themselves: a generic
-  function that nothing calls, and one that has errors. A place there that by
+  test reaches it. `unreached` counts the changed functions that no root
+  reaches. A place in code the compiler cannot check that by
   its names and written types may use a retyped slot is refused as
   `unverified-sites`; `unverified: "skip"` leaves it as it is and lists it under
   `unverified`, which the first `behaviour` note names. Whenever a field,
@@ -720,8 +718,8 @@ The tools are:
     `role: "takes"` gives one group one by one, 40 at a time, from `offset`;
     `role: "tests"` does so for the tests. A result holds about 20 KB; the names
     that did not fit are in `more`.
-  - **What is not certain** is marked: `not checked` is in a function that no
-    root reaches, and `unverified` lists names of a member that the compiler
+  - **What is not certain** is marked: `not checked` is in a function that
+    the compiler cannot check, and `unverified` lists names of a member that the compiler
     did not resolve. Constants that are other names for the declaration are in
     `alsoNamed`, and uses through them are included; one that is asked for
     beside its type only says `sameAs`. The compiler records no uses of a
@@ -816,7 +814,7 @@ behaves like `rue-tool <mode> ...`.
   of a fresh one. Every step's check compares the errors with the state
   before it, so a script whose steps all pass ends with no error the
   program did not start with, and there is no separate final check.
-  Warnings are not compared: an insert allowed with `allowUnreached` can
+  Warnings are not compared: an inserted function that nothing calls can
   add an `unused function` warning. A dry run, a failed step, SIGINT,
   SIGTERM, SIGHUP, a kill or a panic during the steps leave the real tree
   untouched; the three signals also remove the copy, while a SIGKILL or a
@@ -886,7 +884,7 @@ loops.
 ```text
 # settings.jsonl
 {"tool": "edit", "ops": [{"op": "insert", "after": "model.rue::new_world", "source": "// Settings shared by the simulation systems.\npub struct SystemSettings { region_count: u64 }\n\npub fn default_system_settings() -> SystemSettings { SystemSettings { region_count: 16 } }"}, {"op": "patch", "handle": "system_suite.rue::run", "before": "let mut out", "new": "let settings = model.default_system_settings();\n    "}]}
-{"tool": "change-signature", "unverified": "include", "changes": [{"name": "system_*.rue::evaluate", "params": ["world", {"name": "settings", "mode": "borrow", "type": "model.SystemSettings", "default": "model.default_system_settings()", "sites": [{"in": "system_suite.rue::run", "value": "settings"}]}]}, {"name": "system_*.rue::inspect_regions", "params": ["out", "world", {"name": "settings", "mode": "borrow", "type": "model.SystemSettings", "default": "settings"}]}]}
+{"tool": "change-signature", "changes": [{"name": "system_*.rue::evaluate", "params": ["world", {"name": "settings", "mode": "borrow", "type": "model.SystemSettings", "default": "model.default_system_settings()", "sites": [{"in": "system_suite.rue::run", "value": "settings"}]}]}, {"name": "system_*.rue::inspect_regions", "params": ["out", "world", {"name": "settings", "mode": "borrow", "type": "model.SystemSettings", "default": "settings"}]}]}
 {"tool": "rewrite", "in": "system_*.rue::inspect_regions", "rules": [{"pattern": "region < 16", "template": "region < settings.region_count"}]}
 ```
 
@@ -902,9 +900,8 @@ Three things in the second step carry the change:
 - `inspect_regions` takes `settings` by a name that only its callers know, the
   parameter that `evaluate` gains in the same step.
 
-`unverified: "include"` is needed because no root reaches the modules'
-`render` functions, which call `evaluate` too. Without it the step is refused
-and says so.
+No root reaches the modules' `render` functions, which call `evaluate` too.
+They are changed and type-checked like the rest.
 
 The script is 1,037 bytes and its result 2.7 KB. It makes 1,346 edits in 194
 files and takes 23 s in a release build on an Apple silicon Mac: 8 s for the
@@ -1086,7 +1083,8 @@ Every fact comes from the compiler:
 
 - Which declaration a use resolves to comes from
   `rue_compiler::unstable::resolved_uses`, a projection of the analysed bodies
-  of the executable roots (`main` and exports) and the test roots. It covers
+  of every function of the program that can be analysed by itself, whether or
+  not `main`, an export or a test reaches it. It covers
   calls, function references, struct literals and their field initialisers,
   field reads and writes, enum-variant construction and match-arm variants,
   locals and parameters. Type names come from the resolved types of
@@ -1104,7 +1102,7 @@ Every fact comes from the compiler:
 
 Uses the compiler does not record are never reported as references. Tokens
 spelled like the target's name, in positions where a use of it could be written, but
-that the compiler did not resolve (bodies no root reaches, named constants,
+that the compiler did not resolve (bodies it cannot check, named constants,
 casts, and inside analysed bodies, branches a comptime condition pruned,
 `comptime` blocks, array lengths and type positions), are listed separately
 as `unverified`. Strings and comments are never
@@ -1112,7 +1110,7 @@ matched. `rename` and `change-signature` refuse as `unverified-sites` when any
 unverified site exists. `rename` accepts `unverified: "include"` (rename
 them too) or `"skip"` (leave them). `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `move` and `inline-function` accept both as well, for
-calls, literals, matches or paths in code the compiler did not check: they are found by
+calls, literals, matches or paths in code the compiler cannot check: they are found by
 following the written path through the modules' declarations, and what is left
 alone is listed under `possiblyAffected` (`unverified` for `move`, and for
 `set-visibility`, which accepts only `"skip"`). There, `ambiguous` counts the ones
@@ -1126,9 +1124,28 @@ direct alias is recognised: a variant reached through a re-exported alias
 (`mid.Shape.Dot`) or an alias of an alias is still taken as a direct use, and a
 rename that would rewrite it is refused.
 
+#### What is checked
+
+A build type-checks only what a root reaches: `main`, the exports and, for
+`rue test`, the tests of the root's modules. These tools have the compiler
+check every function of the program, so one that nothing calls is resolved,
+changed and checked like the others, and an edit that breaks it is refused as
+`new-diagnostics`. What cannot be checked is
+
+- a generic function that nothing calls, since what it compiles to depends on
+  its arguments: text written there is not type-checked;
+- a function that has errors already. Where a root reaches it the program has
+  errors (`baseline-errors`). Where none does the program builds, and the
+  function may still have errors after the edit, but no others may;
+- a file that the root does not import, test files included. `rue test` does
+  not read those for this root either.
+
+An error that belongs to no function, as in a constant, leaves only what the
+roots reach to be checked, and an edit that brings one is refused.
+
 Edits are checked before anything is written. A dry run (the default) applies
-them to the private copy of the program's own files, analyses the executable
-and test roots there, and reports only the diagnostics the change introduces, with
+them to the private copy of the program's own files, analyses the program
+there as before the edit, and reports only the diagnostics the change introduces, with
 a bounded summary: edit and file counts, the changed lines of the first five
 files (`moreFiles` gives the count of the rest and names up to fifty of
 them; files with a new diagnostic are listed first; at most fifty lines per
@@ -1151,7 +1168,7 @@ diagnostic appears and no file changed since the analysis. When the edited
 program compiles, `rename` and `change-signature` also refuse as `capture` an
 edit after which a resolved use resolves to a different declaration, or whose
 new name could capture a same-named token with no recorded meaning (a named
-constant's use, a pattern binding, a body no root reaches). An edit that
+constant's use, a pattern binding, a body it cannot check). An edit that
 breaks compilation skips that check and is reported by its new diagnostics:
 a dry run lists them, and a commit is refused as `new-diagnostics`.
 
@@ -1159,7 +1176,7 @@ A new field, method or variant name is reached only through a receiver
 (`x.name`) or a field label, so it can never capture a bare identifier, and
 `rename` of a member ignores bare tokens spelled like the new name. A token in
 member position (after `.`, or a field label) spelled like the new name that the
-compiler records no resolution for (in a body no root reaches, say) has a
+compiler records no resolution for (in a body it cannot check, say) has a
 receiver type the tools cannot see. Only if that receiver is the member's own
 type does the token start naming the renamed member, and the compiler never
 checked that code before or after the rename. Such tokens never refuse: the
@@ -1282,7 +1299,7 @@ tools do.
   as the enclosing declaration's handle and `file:line`, while the compiler
   records uses from text the transaction neither deletes nor rewrites. As with
   `rename`, same-named tokens the compiler does not resolve (constants, some
-  type positions, bodies no root reaches, programs with errors) refuse with
+  type positions, bodies the compiler cannot check) refuse with
   `unverified-sites` unless `unverified: "skip"` ignores them or `"include"`
   counts them as uses.
 
@@ -1304,16 +1321,16 @@ unreported neighbours that changed appear in `changes`. `unchanged` ignores
 source locations, so line numbers in diagnostics can still shift. Any refused result of a
 check carries the same receipt in `detail`.
 
-The compiler type-checks only functions a root reaches (`main`, exports,
-tests), so an inserted or edited function nothing calls would pass unchecked.
+An inserted or edited function that cannot be checked, as a generic one that
+nothing calls, would pass unchecked.
 `edit` lists those in `unchecked` and reports `checked: "partial"` (otherwise
 `"full"`); every partial result carries `partialBecause`, a list of
 `baseline-errors` (a root already fails to analyse) and `unreached`. The two
 causes have separate flags. `allowUnchecked: true` means what it means for
 `rename` and lifts only `baseline-errors`; `allowUnreached: true` lifts only
-`unreached`, the refusal for edited functions no root reaches (their handles
-are in `detail.unchecked`). A `baseline-errors` refusal names the unreached
-handles too, so unreached code is never committed without `allowUnreached`.
+`unreached`, the refusal for those functions (their handles
+are in `detail.unchecked`). A `baseline-errors` refusal names them
+too, so unchecked code is never committed without `allowUnreached`.
 Declarations in files outside the root's directory are never edited
 (`outside-project`, and a name prefers the program's own declarations over
 them); the standard library is `standard-library`. A source that

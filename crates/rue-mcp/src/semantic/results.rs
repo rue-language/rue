@@ -912,7 +912,7 @@ pub(crate) fn change_return_type_tool(arguments: &Map<String, Value>) -> ToolRes
         }
         if policy == "include" && !calls.written.is_empty() {
             behaviour.push(format!(
-                "{} changed in code the compiler did not resolve, such as functions no root reaches, so the new text there is not type-checked",
+                "{} changed in code the compiler could not check, such as a generic function nothing calls, so the new text there is not type-checked",
                 counted(calls.written.len(), "call")
             ));
         }
@@ -923,7 +923,7 @@ pub(crate) fn change_return_type_tool(arguments: &Map<String, Value>) -> ToolRes
         let unreached = unreached.count();
         if unreached > 0 {
             behaviour.push(format!(
-                "the compiler recorded no check of the bodies of {unreached} of the changed functions: no root calls them, or only at compile time"
+                "the compiler recorded no check of the bodies of {unreached} of the changed functions: they are generic and nothing calls them, they have errors, or they run only at compile time"
             ));
         }
         let rows = targets.iter().take(SHOWN_FUNCTIONS).map(

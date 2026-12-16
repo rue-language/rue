@@ -368,7 +368,7 @@ impl<'a> Callee<'a> {
             return Err(Refusal::new(
                 "not-analysed",
                 format!(
-                    "the compiler did not check `{written}`, since no root reaches it or the program has errors, so what its body moves and drops is not known"
+                    "the compiler did not check `{written}`, since it is generic and nothing calls it, or it has errors, so what its body moves and drops is not known"
                 ),
             ));
         }
@@ -1908,7 +1908,7 @@ pub(crate) fn inline_function_tool(arguments: &Map<String, Value>) -> ToolResult
             ));
         }
         if included > 0 {
-            behaviour.push(format!("{} inlined in code the compiler did not resolve, such as functions no root reaches, so the new text there is not type-checked", counted(included, "call")));
+            behaviour.push(format!("{} inlined in code the compiler could not check, such as a generic function nothing calls, so the new text there is not type-checked", counted(included, "call")));
         }
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
         options.kept = kept;

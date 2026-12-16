@@ -1904,7 +1904,7 @@ fn check_deletes(
         }
     }
     // Same-named tokens the compiler does not resolve: type names in casts,
-    // named constants, bodies no root reaches.
+    // named constants, bodies that could not be analysed.
     let mut unresolved = 0;
     let mut unresolved_rows = Vec::new();
     if unverified != "skip" {
