@@ -11,7 +11,7 @@
 use super::super::bodies::{Changes, Moved, around, is_function};
 use super::super::introduce::{first_on_line, last_on_line};
 use super::super::list_text::{comma_after, line_end};
-use super::super::rewrite::{Decided, Rewrite, Sooner, sooner};
+use super::super::rewrite::{Decided, Rewrite, Sooner, sooner, unit_of};
 use super::*;
 use crate::edits::Introduced;
 
@@ -38,6 +38,23 @@ struct Grouping<'a, 's> {
 fn alone(text: &str, element: &Element) -> bool {
     let after = comma_after(text, element.end).unwrap_or(element.end);
     first_on_line(text, element.start) && last_on_line(text, after)
+}
+
+/// The comments above the element and behind it, where it has its lines to
+/// itself.
+fn comments(text: &str, element: &Element) -> Vec<String> {
+    if !alone(text, element) {
+        return Vec::new();
+    }
+    let after = comma_after(text, element.end).unwrap_or(element.end);
+    let behind = &text[after as usize..line_end(text, after) as usize];
+    text[element.extent as usize..element.start as usize]
+        .lines()
+        .chain([behind])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The start of the line `offset` is on.
@@ -99,6 +116,28 @@ impl<'a> Grouping<'a, '_> {
             .collect()
     }
 
+    /// The element as it goes on a line of its own, with the comments that are
+    /// its own and a comma.
+    fn carried(&mut self, info: &FileInfo, element: &Element, indent: &str) -> Moved {
+        let text = info.text();
+        if !alone(text, element) {
+            let mut moved = self.out.take(info, (element.start, element.end), indent);
+            moved.text.push(',');
+            return moved;
+        }
+        if let Some(comma) = comma_after(text, element.end) {
+            let range = (element.extent, line_end(text, comma));
+            return self.out.take(info, range, indent);
+        }
+        let mut moved = self.out.take(info, (element.extent, element.end), indent);
+        let end = line_end(text, element.end);
+        moved.text.push(',');
+        moved
+            .text
+            .push_str(&text[element.end as usize..end as usize]);
+        moved
+    }
+
     // --- The declarations -----------------------------------------------------
 
     /// Declare the new struct in front of the old one, and its field in that.
@@ -113,11 +152,7 @@ impl<'a> Grouping<'a, '_> {
         let at = extent_start(node);
         let eol = line_ending(text, start);
         let base = line_indent(text, start);
-        let unit = if super::super::db::uses_tabs(text) {
-            "\t"
-        } else {
-            "    "
-        };
+        let unit = unit_of(text);
         // `Self` is the old struct.
         let mut changes = Changes::new();
         for token in node
@@ -340,11 +375,7 @@ impl<'a> Grouping<'a, '_> {
         let on_lines = !indent.is_empty() && elements.iter().all(|element| alone(text, element));
         if on_lines {
             let eol = line_ending(text, front.start);
-            let unit = if super::super::db::uses_tabs(text) {
-                "\t"
-            } else {
-                "    "
-            };
+            let unit = unit_of(text);
             let from = line_start(text, front.extent);
             let until = line_end(text, comma.unwrap_or(back.end));
             // In front of what edits of the code inside put there.
@@ -381,10 +412,9 @@ impl<'a> Grouping<'a, '_> {
                 let deeper = format!("{indent}{unit}");
                 closing.push_str(eol);
                 closing.push_str(&deeper);
-                let moved = self.out.take(info, (element.start, element.end), &deeper);
+                let moved = self.carried(info, &element, &deeper);
                 pieces.push((closing.len(), moved.pieces));
                 closing.push_str(&moved.text);
-                closing.push(',');
             }
             closing.push_str(&format!("{eol}{indent}}}"));
             closing.push_str(if comma.is_some() { "," } else { "" });
@@ -401,6 +431,24 @@ impl<'a> Grouping<'a, '_> {
                 .entry(info.file)
                 .or_default()
                 .splice(0..0, inside);
+        } else if others
+            .iter()
+            .any(|at| !comments(text, &list.elements[*at]).is_empty())
+        {
+            // A comment ends its line.
+            let eol = line_ending(text, front.start);
+            let deeper = format!("{indent}{}", unit_of(text));
+            let mut closing = String::from(",");
+            for at in others {
+                closing.push_str(eol);
+                closing.push_str(&deeper);
+                let moved = self.carried(info, &list.elements[*at], &deeper);
+                self.out.moved(info, back.end, closing.len(), &moved.pieces);
+                closing.push_str(&moved.text);
+            }
+            closing.push_str(&format!("{eol}{indent}}}"));
+            self.out.before(info, front.start, &open);
+            self.out.insert(info.file, back.end, closing);
         } else {
             let mut closing = String::new();
             for at in others {
@@ -500,8 +548,27 @@ impl<'a> Grouping<'a, '_> {
                 label(info, node)
             ));
         }
+        let commented = positions
+            .iter()
+            .any(|at| !comments(text, &list.elements[*at]).is_empty());
         if all_gone {
-            let edits = replaced(&list, &positions, &format!("{}: _", self.field));
+            let first = &list.elements[positions[0]];
+            let mut new = String::new();
+            if alone(text, first) {
+                let next = format!(
+                    "{}{}",
+                    line_ending(text, first.start),
+                    line_indent(text, first.start)
+                );
+                for at in &positions {
+                    for comment in comments(text, &list.elements[*at]) {
+                        new.push_str(&comment);
+                        new.push_str(&next);
+                    }
+                }
+            }
+            new.push_str(&format!("{}: _", self.field));
+            let edits = replaced(&list, &positions, &new);
             self.out.gone(info, edits[0].start);
             self.out.edits.entry(info.file).or_default().extend(edits);
             return Ok(Ok(()));
@@ -513,6 +580,7 @@ impl<'a> Grouping<'a, '_> {
         let name = self.local(info, node);
         // Where the second `let` goes, and what is around it there.
         let range = holder.text_range();
+        let mut base = line_indent(text, range.start);
         let (at, front, behind) = if holder.kind() == SyntaxKind::Let {
             let after = info
                 .tree()
@@ -540,11 +608,10 @@ impl<'a> Grouping<'a, '_> {
                 let open = body.text_range().start + 1;
                 let first = child_nodes(body).next();
                 let front = match first {
-                    Some(first) if first_on_line(text, first.text_range().start) => format!(
-                        "{}{}",
-                        line_ending(text, open),
-                        line_indent(text, first.text_range().start)
-                    ),
+                    Some(first) if first_on_line(text, first.text_range().start) => {
+                        base = line_indent(text, first.text_range().start);
+                        format!("{}{base}", line_ending(text, open))
+                    }
                     _ => " ".to_owned(),
                 };
                 (open, front, None)
@@ -561,15 +628,28 @@ impl<'a> Grouping<'a, '_> {
                 (end, " { ".to_owned(), Some(body.text_range().end))
             }
         };
-        let mut second = format!("{front}let {into} {{ ");
+        let mut second = format!("{front}let {into} {{");
+        let eol = line_ending(text, range.start);
         for (index, position) in positions.iter().enumerate() {
             let element = list.elements[*position];
-            second.push_str(if index == 0 { "" } else { ", " });
-            let moved = self.out.take(info, (element.start, element.end), "");
+            let moved = if commented {
+                let deeper = format!("{base}{}", unit_of(text));
+                second.push_str(eol);
+                second.push_str(&deeper);
+                self.carried(info, &element, &deeper)
+            } else {
+                second.push_str(if index == 0 { " " } else { ", " });
+                self.out.take(info, (element.start, element.end), "")
+            };
             self.out.moved(info, at, second.len(), &moved.pieces);
             second.push_str(&moved.text);
         }
-        second.push_str(&format!(" }} = {name};"));
+        if commented {
+            second.push_str(&format!("{eol}{base}"));
+        } else {
+            second.push(' ');
+        }
+        second.push_str(&format!("}} = {name};"));
         self.out.insert(info.file, at, second);
         if let Some(end) = behind {
             self.out.insert(info.file, end, " }".to_owned());
@@ -887,13 +967,15 @@ pub(crate) fn extract_struct_tool(arguments: &Map<String, Value>) -> ToolResult 
             return Err(Refusal::new(
                 "needs-decision",
                 format!(
-                    "the fields cannot be grouped at {}; change that first; nothing was written",
-                    counted(count, "site")
+                    "the fields cannot be grouped at {}: {}; change that first; nothing was written",
+                    counted(count, "site"),
+                    first_reason(&plan.decisions)
                 ),
             )
             .with(json!({"count": count, "sites": plan.decisions})));
         }
         let shown = plan.declare()?;
+        plan.out.keeps_comments(analysis)?;
         let imported = plan.out.import(analysis);
 
         let mut behaviour = vec![format!(

@@ -64,7 +64,7 @@ pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
 pub(crate) use inline::inline_function_tool;
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
-pub(crate) use paths::is_parameter;
+pub(crate) use paths::Values;
 pub(crate) use program::{
     Program, analyse_once, bad_arguments, end, in_background, outlive_background_panic,
     program_sources, warm, with_program, with_sources,

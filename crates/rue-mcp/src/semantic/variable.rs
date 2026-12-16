@@ -348,8 +348,9 @@ impl<'a> Extraction<'a> {
         };
         match before.effects(judge, info, facts, &[]).swap(&self.own) {
             Swap::Nothing => Verdict::Fine,
-            Swap::Trap => Verdict::Note(format!(
-                "MAY CHANGE: `{shown}` is now evaluated before the rest of its statement, so if one of them stops the program, the other may or may not have run"
+            swap @ (Swap::Trap | Swap::Traps) => Verdict::Note(format!(
+                "MAY CHANGE: `{shown}` is now evaluated before the rest of its statement, {}",
+                swap.if_stopped()
             )),
             Swap::Order => {
                 let first = before.before.iter().find(|one| {
@@ -939,6 +940,11 @@ impl<'a> Variable<'a> {
         match self.own.swap(&before) {
             Swap::Nothing => {}
             Swap::Trap => trap = true,
+            // Where it is used again it has been evaluated, and did not trap.
+            Swap::Traps => {
+                let first = self.uses.first().is_none_or(|first| first.start() == at);
+                trap |= first && !self.within.is_constant(self.value);
+            }
             Swap::Order => {
                 let nodes = between.iter().chain(&route.before).chain(&route.loops);
                 let first = nodes.copied().find(|one| {

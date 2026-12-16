@@ -10,12 +10,12 @@
 use super::bodies::{around, body_of, is_place, local_uses, receiver, slice};
 use super::fields::{Items, code, counted, file_changes, label, listed, path_of, policy_argument};
 use super::introduce::{
-    descendants, doc_start, exact_sites, item_removal, line_ending, line_indent,
+    descendants, exact_sites, item_removal, last_on_line, line_ending, line_indent,
 };
-use super::list_text::{List, comma_after};
+use super::list_text::{List, comma_after, line_end};
 use super::owned::Owned;
 use super::paths::local_at;
-use super::rewrite::{Rewrite, Sooner, sooner};
+use super::rewrite::{Rewrite, Sooner, sooner, unit_of};
 use super::signature::{
     Call, Calls, Paths, argument_node, arguments_of, callee, functions_named, parenthesised,
     unresolved_because,
@@ -199,8 +199,9 @@ impl Decisions {
         Err(Refusal::new(
             "needs-decision",
             format!(
-                "{what} at {}; change that first; nothing was written",
-                counted(count, "place")
+                "{what} at {}: {}; change that first; nothing was written",
+                counted(count, "place"),
+                super::fields::first_reason(&self.0)
             ),
         )
         .with(json!({"count": count, "sites": self.0})))
@@ -304,6 +305,19 @@ fn check_free(items: &Items<'_>, info: &FileInfo, name: &str) -> Result<(), Refu
     ))
 }
 
+/// Where `node` starts and ends with the comments directly above it and the
+/// one behind it on its last line.
+fn with_comments(text: &str, node: SyntaxNode<'_>) -> (u32, u32) {
+    let end = node.text_range().end;
+    let until = if last_on_line(text, end) {
+        line_end(text, end)
+    } else {
+        end
+    };
+    let behind = text[end as usize..until as usize].trim_end().len() as u32;
+    (super::db::extent_start(node), end + behind)
+}
+
 /// Check and write what `out` has, and add what came of it to `result`.
 fn apply(
     program: &mut Program,
@@ -314,6 +328,7 @@ fn apply(
     mut introduced: Vec<Introduced>,
     mut result: Value,
 ) -> ToolResult {
+    out.keeps_comments(analysis)?;
     // An import of the function under its own name goes as well.
     for (info, node) in &converted.aliases {
         let range = node.text_range();
@@ -366,14 +381,6 @@ fn apply(
         result[key] = value;
     }
     Ok(result)
-}
-
-fn unit_of(text: &str) -> &'static str {
-    if super::db::uses_tabs(text) {
-        "\t"
-    } else {
-        "    "
-    }
 }
 
 // --- convert-to-method -----------------------------------------------------------
@@ -458,6 +465,23 @@ pub(crate) fn convert_to_method_tool(arguments: &Map<String, Value>) -> ToolResu
             return Err(Refusal::new(
                 "not-supported",
                 "`main` is where the program starts, and has to stay a function",
+            ));
+        }
+        // The compiler checks a method with a type parameter of its own and
+        // then cannot build it (RUE-2706); this refusal can go with that.
+        let generic = child_nodes(node).find(|child| {
+            super::bodies::is_comptime(*child)
+                && super::bodies::written_type(*child)
+                    .is_none_or(|ty| !super::inline::PLAIN.contains(&code(ty)))
+        });
+        if let Some(generic) = generic {
+            return Err(Refusal::new(
+                "comptime-parameter",
+                format!(
+                    "`{}` takes `{}`, and the compiler cannot build a method with a type parameter of its own yet",
+                    converted.handle,
+                    code(generic)
+                ),
             ));
         }
         let (index, param, id) = receiver_parameter(&items, &converted, wanted)?;
@@ -582,6 +606,27 @@ pub(crate) fn convert_to_method_tool(arguments: &Map<String, Value>) -> ToolResu
                 .iter()
                 .filter_map(|element| argument_node(call.node, element))
                 .collect::<Vec<_>>();
+            // Given away first, it cannot be read for another argument.
+            if !lent
+                && is_place(argument)
+                && !super::fields::is_copy(structure)
+                && let Some(root) = super::bodies::root_of(argument)
+                && let Some(other) = passed
+                    .iter()
+                    .find(|node| node.tokens().any(|token| token.text() == root.text()))
+            {
+                decisions.add(
+                    call.info,
+                    call.node,
+                    format!(
+                        "`{}` would be evaluated before `{}`, and given away, so `{}` could not be used there; give that argument a `let` first",
+                        super::fields::first_line(code(argument)),
+                        super::fields::first_line(code(*other)),
+                        root.text()
+                    ),
+                );
+                continue;
+            }
             // What is lent is the place itself (spec 4.10), and to name one
             // evaluates nothing; only an assignment in a block may come first.
             let assigns = |node: &SyntaxNode<'_>| {
@@ -694,11 +739,11 @@ pub(crate) fn convert_to_method_tool(arguments: &Map<String, Value>) -> ToolResu
             );
         }
         let range = node.text_range();
-        let from = doc_start(text, range.start);
+        let (from, until) = with_comments(text, node);
         let eol = line_ending(text, structure.text_range().start);
         let base = line_indent(text, structure.text_range().start);
         let indent = format!("{base}{}", unit_of(text));
-        let moved = out.take(info, (from, range.end), &indent);
+        let moved = out.take(info, (from, until), &indent);
         let close = direct_tokens(structure)
             .filter(|token| token.kind() == TokenKind::RBrace)
             .last()
@@ -741,7 +786,7 @@ pub(crate) fn convert_to_method_tool(arguments: &Map<String, Value>) -> ToolResu
                 text: at_end,
             },
         );
-        let (start, end) = item_removal(text, (range.start, range.end));
+        let (start, end) = item_removal(text, (from, range.end));
         out.push(
             info.file,
             TextEdit {
@@ -873,6 +918,15 @@ pub(crate) fn convert_to_function_tool(arguments: &Map<String, Value>) -> ToolRe
                     format!(
                         "self: `{}` already uses the name `{wanted}`",
                         converted.handle
+                    ),
+                ));
+            }
+            Some(wanted) if items.get(&info.logical, wanted).is_some() => {
+                return Err(Refusal::new(
+                    "name-taken",
+                    format!(
+                        "self: {} declares `{wanted}`, which a parameter would hide",
+                        info.path
                     ),
                 ));
             }
@@ -1050,25 +1104,25 @@ pub(crate) fn convert_to_function_tool(arguments: &Map<String, Value>) -> ToolRe
             );
         }
         let range = node.text_range();
-        let from = doc_start(text, range.start);
+        let (from, until) = with_comments(text, node);
         let outer = structure.text_range();
         let eol = line_ending(text, outer.start);
         let base = line_indent(text, outer.start);
-        let moved = out.take(info, (from, range.end), &base);
+        let moved = out.take(info, (from, until), &base);
         // After the struct, and what is left of its last line.
-        let at = if super::introduce::last_on_line(text, outer.end) {
-            super::list_text::line_end(text, outer.end)
+        let at = if last_on_line(text, outer.end) {
+            line_end(text, outer.end)
         } else {
             outer.end
         };
         let mut new = format!("{eol}{eol}{base}");
         out.moved(info, at, new.len(), &moved.pieces);
         new.push_str(&moved.text);
-        if at == outer.end && !super::introduce::last_on_line(text, outer.end) {
+        if at == outer.end && !last_on_line(text, outer.end) {
             new.push_str(eol);
         }
         out.insert(info.file, at, new);
-        let (mut start, end) = item_removal(text, (range.start, range.end));
+        let (mut start, end) = item_removal(text, (from, range.end));
         // No blank line is left in front of the closing brace.
         if text[end as usize..].trim_start().starts_with('}')
             && text[..start as usize].ends_with('\n')

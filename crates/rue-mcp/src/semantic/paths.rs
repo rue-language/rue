@@ -54,11 +54,6 @@ pub(super) struct Binder<'t> {
     value: Option<SyntaxNode<'t>>,
 }
 
-/// Whether `name` is a parameter where `node` is written.
-pub(crate) fn is_parameter(node: SyntaxNode<'_>, name: &str) -> bool {
-    local_at(node, name).is_some_and(|local| local.name.parent().kind() == SyntaxKind::Param)
-}
-
 /// The local or parameter that `name` is where `node` is written, if it is
 /// one there: a `let` counts after its statement and in its own block only.
 pub(super) fn local_at<'t>(node: SyntaxNode<'t>, name: &str) -> Option<Binder<'t>> {
@@ -113,6 +108,127 @@ pub(super) fn local_at<'t>(node: SyntaxNode<'t>, name: &str) -> Option<Binder<'t
         inner = around;
     }
     None
+}
+
+/// Tells the members of values from those of modules, by what is written.
+///
+/// `m.len` is an item where `m` is a module, under whatever name a local or a
+/// `comptime` parameter gives it, and a field or method where `m` is a value.
+/// In code that the compiler did not analyse nothing else says which.
+pub(crate) struct Values<'a> {
+    items: Items<'a>,
+    sites: HashMap<(u32, u32), Vec<&'a Site>>,
+}
+
+impl<'a> Values<'a> {
+    pub(crate) fn new(analysis: &'a Analysis) -> Self {
+        Self {
+            items: Items::new(analysis),
+            sites: introduce::exact_sites(analysis),
+        }
+    }
+
+    /// Whether `token` is written behind the `.` of what certainly is a value.
+    pub(crate) fn has_member(&self, info: &FileInfo, token: SyntaxToken<'_>) -> bool {
+        let Some(tree) = info.tree() else {
+            return false;
+        };
+        let before = |token: SyntaxToken<'_>| {
+            let dot = previous_token(tree, token).filter(|dot| dot.kind() == TokenKind::Dot)?;
+            previous_token(tree, dot).map(|before| before.text_range().start)
+        };
+        let Some(mut start) = before(token) else {
+            return false;
+        };
+        // All of `a.b.c` is a value when `a` is one.
+        loop {
+            let Some(first) = tree.token_at_offset(start) else {
+                return false;
+            };
+            if first.kind() == TokenKind::SelfValue {
+                return true;
+            }
+            if !is_ident(&first) {
+                return false;
+            }
+            match before(first) {
+                Some(at) => start = at,
+                None => return self.names_value(info, first, 0),
+            }
+        }
+    }
+
+    /// Whether the local that `name` is holds a value, and not a module or a
+    /// type. A name that is no local may be anything.
+    fn names_value(&self, info: &FileInfo, name: SyntaxToken<'_>, steps: usize) -> bool {
+        let Some(local) = local_at(name.parent(), name.text()) else {
+            return false;
+        };
+        let holder = local.name.parent();
+        match holder.kind() {
+            SyntaxKind::Param => !super::bodies::is_comptime(holder),
+            SyntaxKind::LetPattern
+            | SyntaxKind::StructPatternField
+            | SyntaxKind::PatternElement => match local.value {
+                Some(value) => {
+                    let written = value.parent().and_then(super::bodies::written_type);
+                    match written {
+                        Some(ty) => super::fields::code(ty) != "type",
+                        None => steps < 64 && self.is_value(info, value, steps + 1),
+                    }
+                }
+                // What a struct is taken apart into; the name of a match arm
+                // or a loop may be anything.
+                None => super::bodies::around(holder, |kind| {
+                    matches!(
+                        kind,
+                        SyntaxKind::Let | SyntaxKind::MatchArm | SyntaxKind::For
+                    )
+                })
+                .is_some_and(|around| around.kind() == SyntaxKind::Let),
+            },
+            _ => false,
+        }
+    }
+
+    fn is_value(&self, info: &FileInfo, node: SyntaxNode<'_>, steps: usize) -> bool {
+        match node.kind() {
+            SyntaxKind::Literal
+            | SyntaxKind::StructLit
+            | SyntaxKind::ArrayLit
+            | SyntaxKind::Unary
+            | SyntaxKind::Binary => true,
+            SyntaxKind::Paren | SyntaxKind::FieldAccess | SyntaxKind::Index => child_nodes(node)
+                .next()
+                .is_some_and(|inner| self.is_value(info, inner, steps)),
+            SyntaxKind::Path => {
+                let first = node.first_token();
+                first.kind() == TokenKind::SelfValue
+                    || is_ident(&first) && self.names_value(info, first, steps)
+            }
+            // A function may give a type, or a module in one.
+            SyntaxKind::Call | SyntaxKind::MethodCall => {
+                let called = name_before(node, is_arg_list)
+                    .and_then(|(start, _)| self.sites.get(&(info.file, start)));
+                let mut called = called.into_iter().flatten().peekable();
+                called.peek().is_some()
+                    && called.all(|site| {
+                        let ResolvedUseTarget::Definition(id) = &site.target else {
+                            return false;
+                        };
+                        let declaration = self.items.declaration(id);
+                        declaration
+                            .and_then(|declaration| self.items.node(declaration))
+                            .is_some_and(|function| {
+                                super::bodies::is_function(function.kind())
+                                    && super::bodies::written_type(function)
+                                        .is_none_or(|ty| super::fields::code(ty) != "type")
+                            })
+                    })
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Whether `token` is a name written to say what something means, not to

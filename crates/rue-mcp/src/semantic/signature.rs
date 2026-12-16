@@ -306,10 +306,26 @@ pub(super) fn functions_named<'a>(
                 "not-a-function",
                 format!("`{written}` is a {}", id.kind),
             )),
-            _ => Err(Refusal::new(
-                "not-a-function",
-                format!("`{written}` is a field or variant"),
-            )),
+            _ => {
+                // A method may have the name of a field.
+                let method = written
+                    .rsplit_once('.')
+                    .and_then(|(owner, name)| {
+                        select_by_name(&format!("{owner}::{name}"), analysis).ok()
+                    })
+                    .and_then(|target| match target {
+                        ResolvedUseTarget::Definition(id) if is_function(&id) => {
+                            items.declaration(&id)
+                        }
+                        _ => None,
+                    });
+                method.map(|method| vec![method]).ok_or_else(|| {
+                    Refusal::new(
+                        "not-a-function",
+                        format!("`{written}` is a field or variant"),
+                    )
+                })
+            }
         };
     };
     let found = analysis

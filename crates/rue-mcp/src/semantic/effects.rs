@@ -36,6 +36,8 @@ pub(super) struct Effects {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Swap {
     Nothing,
+    /// Only which of two things that may stop the program does so first.
+    Traps,
     /// Only what has happened when the program stops.
     Trap,
     Order,
@@ -70,8 +72,21 @@ impl Effects {
             Swap::Order
         } else if self.acts && other.traps || other.acts && self.traps {
             Swap::Trap
+        } else if self.traps && other.traps {
+            Swap::Traps
         } else {
             Swap::Nothing
+        }
+    }
+}
+
+impl Swap {
+    /// What to say of code that now runs in the other order, if it may stop
+    /// the program.
+    pub(super) fn if_stopped(self) -> &'static str {
+        match self {
+            Self::Traps => "so if both would stop the program, the other one now does",
+            _ => "so if one of them stops the program, the other may or may not have run",
         }
     }
 }
