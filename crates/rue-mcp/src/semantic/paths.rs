@@ -54,6 +54,11 @@ pub(super) struct Binder<'t> {
     value: Option<SyntaxNode<'t>>,
 }
 
+/// Whether `name` is a parameter where `node` is written.
+pub(crate) fn is_parameter(node: SyntaxNode<'_>, name: &str) -> bool {
+    local_at(node, name).is_some_and(|local| local.name.parent().kind() == SyntaxKind::Param)
+}
+
 /// The local or parameter that `name` is where `node` is written, if it is
 /// one there: a `let` counts after its statement and in its own block only.
 pub(super) fn local_at<'t>(node: SyntaxNode<'t>, name: &str) -> Option<Binder<'t>> {

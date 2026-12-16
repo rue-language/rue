@@ -182,6 +182,29 @@ The tools are:
   - `@offset_of` of a field that moves, generic code that reads a field of that
     name of several types, and a local that hides the name a literal would need
     are `needs-decision`. A struct with `@repr` is `not-supported`.
+- `convert-to-method {root, name, self}`: make a function a method of the
+  struct that its parameter `self` is of (default the first such parameter),
+  and every call `f(borrow x, a)` a call `x.f(a)`. `convert-to-function {root,
+  name: "T.m"}` does the reverse.
+  - The struct has to be in the function's own module: `other-module` names the
+    `move` to do first. An enum has no methods in Rue.
+  - A method that takes `borrow self` or `inout self` is called on a place
+    (spec 6.4:27), so a call that lends a temporary is `needs-decision`. So is
+    one where the argument was not the first and evaluating it before the
+    others could show.
+  - A function used as a value is refused as `function-reference`. Constants
+    that only give the function another name are removed and listed in
+    `removedNames`.
+  - The function is put after the struct, `pub` if the struct is. `self` names
+    its first parameter and `newName` the function; `mut self` becomes a
+    `let mut` at the start of the body.
+  - A function drops its parameters last to first. `behaviour` has a
+    `MAY CHANGE:` line when parameters with destructors are dropped in another
+    order than before, or `mut self` before the others.
+  - A call in generic code, on a value of one of its type parameters, is
+    `needs-decision`: a function takes one type only. A method that an
+    interface asks for, of a struct that is said to conform to one, is refused
+    as `conformance`.
 - `add-field {root, type, field, fieldType, default}`: add a field to a struct
   (last, or `after` / `before` another) and give every literal of it a value.
   - **Literals** are the ones the compiler resolves to the struct: by its
@@ -945,7 +968,8 @@ whose process no longer runs and that are over a minute old.
 `definition`, `references`, `rename`, `change-signature`, `add-field`,
 `remove-field`, `add-variant`, `remove-variant`, `set-visibility`, `move`,
 `extract-function`, `inline-function`, `extract-variable`, `inline-variable`,
-`change-return-type`, `extract-struct`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
+`change-return-type`, `extract-struct`, `convert-to-method`,
+`convert-to-function`, `find`, `rewrite`, `outline`, `show` and `edit` (ADR-0099) take the program's `root` and work on the module closure the
 driver would compile. The server keeps one `FilesystemCompilerHost` per root,
 so a call after the first re-observes the files and reuses the session's
 memoized work; each result reports its latency in `time`.
