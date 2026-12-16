@@ -1130,7 +1130,7 @@ impl<'a> Split<'a> {
             };
         };
         if slot == self.field {
-            return Fate::open("is compared with the same field, of either kind");
+            return Fate::open("compares the field of two values, of either kind");
         }
         match self.origin(slot, &mut BTreeSet::new()) {
             MOVES => {
@@ -1386,6 +1386,9 @@ impl<'a> Split<'a> {
             return values;
         };
         let root = subject.root();
+        if let Some(tag) = self.declared_with(subject) {
+            return values.and(self.tag_values(&tag, calls));
+        }
         let callers = is_parameter(self.analysis(), root).then(|| self.flows.calls(root));
         let Some(callers) = callers.flatten() else {
             return values;
@@ -1419,6 +1422,25 @@ impl<'a> Split<'a> {
         };
         let all = callers.iter().map(from).fold(Values::none(), Values::or);
         values.and(all)
+    }
+
+    /// What the variable of `subject` is declared with in the field, when that
+    /// is a struct literal.
+    fn declared_with(&self, subject: &Subject) -> Option<Beside<'a>> {
+        let Subject::Member { base, root, field } = subject else {
+            return None;
+        };
+        let (info, name) = holder(self.analysis(), *root)?;
+        if name.kind() != SyntaxKind::LetPattern || *base != self.own_name(*root) {
+            return None;
+        }
+        let literal = child_nodes(name.parent()?).last()?;
+        if literal.kind() != SyntaxKind::StructLit {
+            return None;
+        }
+        child_nodes(literal)
+            .filter_map(|init| self.initialized(info, init))
+            .find_map(|(slot, value)| (slot == *field).then_some(value))
     }
 
     /// A variable's own name, as it is read.
@@ -1925,11 +1947,16 @@ impl<'a> Split<'a> {
         })
     }
 
-    /// Whether the field that a read takes has what was written, whatever
-    /// wrote it.
-    pub(super) fn is_proven(&self, info: &'a FileInfo, node: SyntaxNode<'a>, moves: bool) -> bool {
+    /// The tag that says that the field that a read takes has what was
+    /// written, whatever wrote it.
+    pub(super) fn proof(
+        &self,
+        info: &'a FileInfo,
+        node: SyntaxNode<'a>,
+        moves: bool,
+    ) -> Option<&Tag> {
         let base = self.base(info, node);
-        self.tags.iter().any(|tag| {
+        self.tags.iter().find(|tag| {
             let values = match &base {
                 Some((base, root)) => {
                     let subject = Subject::Member {

@@ -11097,7 +11097,7 @@ fn main() -> i32 {
     # what was there changes nothing.
     small = "const NO_NAME: u64 = 18446744073709551615;\n@copy\nstruct Token { kind: u64, value: u64 }\nfn intern(n: u64) -> u64 { n }\nfn text(id: u64) -> u64 { id }\nfn mk(value: u64) -> Token { Token { kind: 1, value } }\nfn main() -> i32 { let a = mk(intern(4)); let b = Token { kind: 2, value: 0 }; let n = b.value; @dbg(n + 1); @dbg(text((a.value))); 0 }\n"
     result = split(small, [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 0 }", "value: 0, name: 0 }"), ("(a.value)", "(a.name)")], default="0")
-    assert "`0` (0 writes)" in " ".join(result["behaviour"]), result
+    assert result["behaviourMayChange"] is False and "each read takes the field that was written, as `kind` says" in result["behaviour"][1], result
     # One thing that holds both kinds, or cannot be told.
     main = small.index("fn main")
     start = small[:main]
@@ -11121,14 +11121,14 @@ fn main() -> i32 {
     split(both("let v = a.value; mk(v);"), [("value: u64 }", "value: u64, name: u64 }"), ("{ kind: 1, value }", "{ kind: 1, value: 0, name: value }"), ("value: 7", "value: 7, name: 0"), ("text(a.value)", "text(a.name)"), ("let v = a.value", "let v = a.name")], default="0", seeds=["mk(value)", "text(id)"])
     # With no sign either way, the reads and writes are the caller's to place.
     for use, said in [("@dbg(a.value);", "nothing here says which kind"), ("if a.value != 0 { @dbg(1); }", "nothing here says which kind"), ("if a.value == NO_NAME { @dbg(1); }", "nothing here says which kind"),
-                      ("let l = [a.value]; @dbg(l[0]);", "nothing here says which kind"), ("let v = a.value; let w = v; @dbg(w);", "nothing done with that says"), ("let l = [b.kind]; if a.value == l[0] { @dbg(1); }", "nothing here says which kind"),
+                      ("let l = [a.value]; @dbg(l[0]);", "nothing here says which kind"), ("let v = a.value; let w = v; @dbg(w);", "nothing done with that says"), ("let w: u32 = @intCast(a.value); @dbg(w);", "nothing done with that says"), ("let l = [b.kind]; if a.value == l[0] { @dbg(1); }", "nothing here says which kind"),
                       ("let l = [b.kind]; let c = Token { kind: 1, value: l[0] };", "nothing says which kind of value this is")]:
         decides(both(use), said)
         result, _ = run_on_files(process, "split-field", both(use), {**base, "sites": [{"in": "main", "value": "value"}]}, commit=False)
         assert result.get("refused") == "nothing-moves" or result["newDiagnostics"] == [], (use, result)
-    for use in ["if a.value == 9 { @dbg(1); }", "if a.value < 9 { @dbg(1); }", "let v = a.value; let w = v; @dbg(w / 2);", "let w: u32 = @intCast(a.value); @dbg(w);"]:
+    for use in ["if a.value == 9 { @dbg(1); }", "if a.value < 9 { @dbg(1); }", "let v = a.value; let w = v; @dbg(w / 2);", "let w: u32 = @intCast(a.value); @dbg(w + 1);"]:
         result, _ = run_on_files(process, "split-field", both(use), {**base, "verbose": True}, commit=False)
-        assert any("main `a.value`" in row for row in result["stayed"]["sites"]), (use, result)
+        assert "stayed" in result and any("main `a.value`" in row for row in result["stayed"]["sites"]), (use, result)
     brings = "struct Out { last: Token, seen: u64 }\nfn push(inout out: Out, value: u64) { USE out.last = Token { kind: 0, value: value }; }\n"
     calls = "let mut o = Out { last: a, seen: 0 }; push(inout o, intern(2)); push(inout o, b.kind * 2);"
     decides(both(calls, brings.replace("USE", "if value == 3 { out.seen = 1; }")), "is used here for something else")
