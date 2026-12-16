@@ -937,6 +937,7 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "move",
         "Move declarations to another module, fixing uses and imports.",
     ),
+    ("move-file", "Rename or move a .rue file, fixing imports."),
     (
         "extract-function",
         "Move statements or an expression into a new function.",
@@ -1344,6 +1345,20 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "to"],
             "additionalProperties": false
         })),
+        tool("move-file", "Rename a module's file, or move it to another directory of the project, and write every @import for it. Every import of the file changes, in code no root reaches too, and when the directory does, so do the file's own relative imports. The names the imports are bound to stay. Rue's private is per directory: needs-pub lists what is private and would no longer be shared, and makePub: true makes it pub. Refused: not-movable (the program's root, a symbolic link), not-in-program, file-exists, no-such-directory (none is created), outside-project. Only imports are rewritten: a build file or a document that names the file is not. Dry run by default; commit: true writes the new file, then removes the old one, only if it compiles cleanly. Example: {root, from: \"src/model.rue\", to: \"src/world/model.rue\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "from": {"type": "string", "description": "The file, relative to the working directory like every path."},
+                "to": {"type": "string", "description": "Where it goes: a file that does not exist, in a directory that does."},
+                "makePub": {"type": "boolean", "description": "Make pub what the file and the directory it leaves use of each other."},
+                "commit": {"type": "boolean"},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "from", "to"],
+            "additionalProperties": false
+        })),
         tool("extract-function", "Move statements, or one expression, of a function, method or test into a new function beside it, and call that. The code moves as it is written, comments included. The locals it uses become parameters, passed by what the compiler recorded of each use: by value when it is moved or is a plain number or bool, borrow when it is only read, inout when it is changed. A local it declares and the rest uses becomes the result. With self, Self or a type function's parameters in it, the new function is a method of the same type. behaviour notes locals with a destructor that are now dropped earlier. Refused, with the sites: nothing-selected, not-a-whole-part, leaves-function (a return, ?, break or continue that would leave the new function instead), several-results, not-a-value (a place that is written to or lent), name-taken, needs-decision (a type the tool cannot write: give it in types), not-analysed (no root reaches the function). To put it in another module, follow with move in a script. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, in: \"Router.route\", from: \"let mut best\", to: \"best = cost;\", name: \"cheapest\", commit: true}.", json!({
             "type": "object",
             "properties": {
@@ -1713,6 +1728,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
             | "remove-variant"
             | "set-visibility"
             | "move"
+            | "move-file"
             | "extract-function"
             | "inline-function"
             | "extract-variable"
@@ -1737,7 +1753,7 @@ fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "move-file" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1911,6 +1927,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "remove-variant" => semantic::remove_variant_tool,
         "set-visibility" => semantic::set_visibility_tool,
         "move" => semantic::move_tool,
+        "move-file" => semantic::move_file_tool,
         "extract-function" => semantic::extract_function_tool,
         "inline-function" => semantic::inline_function_tool,
         "extract-variable" => semantic::extract_variable_tool,
@@ -3347,6 +3364,7 @@ mod tests {
                 "remove-variant",
                 "set-visibility",
                 "move",
+                "move-file",
                 "extract-function",
                 "inline-function",
                 "extract-variable",
@@ -3372,7 +3390,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 10_750,
+            listed.len() <= 11_040,
             "tools/list is {} bytes",
             listed.len()
         );

@@ -532,7 +532,7 @@ pub(crate) fn new_diagnostics(value: &Value) -> Vec<Value> {
 }
 
 /// Arguments that name files, at any depth (`ops[].module` included).
-const PATH_ARGUMENTS: &[&str] = &["path", "paths", "exclude", "module", "to"];
+const PATH_ARGUMENTS: &[&str] = &["path", "paths", "exclude", "module", "from", "to"];
 
 /// The program copied into a private directory. Its files sit where they
 /// sit around the working directory, and the script runs inside the copy,
@@ -679,6 +679,16 @@ impl Copy {
             .collect()
     }
 
+    /// The program's files the script removed: each real one, and its copy.
+    fn removed(&self) -> Vec<(&Path, &Path)> {
+        let removed = crate::edits::removed_in_place();
+        self.files
+            .iter()
+            .filter(|(_, copied, _)| removed.contains(copied))
+            .map(|(real, copied, _)| (real.as_path(), copied.as_path()))
+            .collect()
+    }
+
     /// Every file of the copy, by size and modification time: what changes
     /// when anything writes one.
     fn fingerprint(&self) -> Vec<(u64, Option<std::time::SystemTime>)> {
@@ -696,7 +706,11 @@ impl Copy {
     /// Every file of the copy, with its bytes now: what `restore` puts back.
     fn state(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, Value> {
         let mut state = Vec::new();
+        let removed = crate::edits::removed_in_place();
         for (_, copied, _) in &self.files {
+            if removed.contains(copied) {
+                continue;
+            }
             state.push((copied.clone(), std::fs::read(copied).map_err(io_refusal)?));
         }
         for (_, copied) in self.created() {
@@ -712,6 +726,16 @@ impl Copy {
             if std::fs::read(copied).ok().as_ref() != Some(bytes) {
                 std::fs::write(copied, bytes).map_err(io_refusal)?;
             }
+            // One the script had created, if the step removed it.
+            if !self.files.iter().any(|(_, known, _)| known == copied) {
+                crate::edits::note_created(copied);
+            }
+        }
+        // One an earlier step had removed, if this one wrote it again.
+        for (_, copied, _) in &self.files {
+            if copied.exists() && !state.iter().any(|(known, _)| known == copied) {
+                std::fs::remove_file(copied).map_err(io_refusal)?;
+            }
         }
         for (_, copied) in self.created() {
             if !state.iter().any(|(known, _)| *known == copied) {
@@ -725,7 +749,11 @@ impl Copy {
     /// The real files the script changed, with their new bytes.
     fn changed(&self) -> Result<Vec<(PathBuf, Vec<u8>)>, Value> {
         let mut changed = Vec::new();
+        let removed = crate::edits::removed_in_place();
         for (real, copied, before) in &self.files {
+            if removed.contains(copied) {
+                continue;
+            }
             let now = std::fs::read(copied).map_err(io_refusal)?;
             if now != *before {
                 changed.push((real.clone(), now));
@@ -746,9 +774,12 @@ impl Copy {
         interrupted: &dyn Fn() -> bool,
     ) -> Result<(), Value> {
         let changed = self.changed()?;
+        let removed = self.removed();
+        let removed = removed.iter().map(|(real, _)| *real).collect::<Vec<_>>();
         let std_root =
             std::env::var_os("RUE_STD_PATH").and_then(|path| std::fs::canonicalize(path).ok());
-        if let Some((real, _)) = changed.iter().find(|(real, _)| {
+        let touched = changed.iter().map(|(real, _)| real.as_path());
+        if let Some(real) = touched.chain(removed.iter().copied()).find(|real| {
             !real.starts_with(root_dir)
                 || std_root.as_ref().is_some_and(|std| real.starts_with(std))
         }) {
@@ -767,7 +798,7 @@ impl Copy {
             .iter()
             .map(|(real, _, before)| (real.as_path(), before.as_slice()))
             .collect::<Vec<_>>();
-        crate::commit::commit_files(root_dir, &changed, &sources, claim, interrupted)
+        crate::commit::commit_files(root_dir, &changed, &removed, &sources, claim, interrupted)
             .map_err(|refusal| refusal.into_value())
     }
 }
@@ -1111,9 +1142,14 @@ impl Session {
             // A failed script changes nothing.
             Ok(_) if !succeeded => Vec::new(),
             Ok(changed) => {
+                let removed = self.copy.removed();
+                let removed = removed.iter().map(|(real, _)| real.to_path_buf());
                 let mut names = changed
-                    .iter()
-                    .map(|(real, _)| {
+                    .into_iter()
+                    .map(|(real, _)| real)
+                    .chain(removed)
+                    .map(|real| {
+                        let real = &real;
                         // Under an absolute root, as that root was written: the
                         // copy knows only its real path.
                         let given = Path::new(&self.root)
