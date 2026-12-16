@@ -7684,11 +7684,12 @@ def newtype_spread_tests():
         assert "named `value`" in result["message"], result
         spread = result["detail"]["spread"]
         assert spread["outside"] == 3 and spread["slots"] == {"value.rue": 4, "main.rue": 1, "pool.rue": 2}, spread
-        # The slot that caused it first, then the others, nearest first.
+        # The slot that caused it first, then the others, nearest first; on the
+        # way the slots that could be kept, so no source has to be read.
         assert spread["why"] == [
-            "Pool.text_len(id) (pool.rue:4) <- links.rue:6 e.value <- value.rue:6 id <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
+            "Pool.text_len(id) (pool.rue:4) <- links.rue:6 e.value <- Entry.value <- value.rue:6 id <- member(id) <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
             "main(id) (main.rue:7) <- main.rue:7 value.add_value(4) <- add_value",
-            "Pool.text_len(value) (pool.rue:5) <- pool.rue:5 id <- links.rue:6 e.value <- value.rue:6 id <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
+            "Pool.text_len(value) (pool.rue:5) <- pool.rue:5 id <- Pool.text_len(id) <- links.rue:6 e.value <- Entry.value <- value.rue:6 id <- member(id) <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
         ], spread
         assert spread["more"] == 0, spread
         assert "value.rue::Entry.value leaves 3 of 7 slots" in spread["stops"], spread
@@ -7741,7 +7742,7 @@ def newtype_spread_tests():
         assert result.get("refused") == "needs-decision", result
         assert [(row[0], row[2], row[3]) for row in decision_rows(result)] == [
             (9, "entry.value", "`Entry.value`, which is kept plain, is passed inout to a retyped parameter, which cannot be converted; keep `put(at)` too")], result
-        assert result["detail"]["spread"]["why"][0].startswith("put(at) (value.rue:10) <- value.rue:10 id <- main.rue:9 id <- "), result
+        assert result["detail"]["spread"]["why"][0].startswith("put(at) (value.rue:10) <- value.rue:10 id <- put(id) <- main.rue:9 id <- "), result
         result, after = same(files, keep=["Entry.value", "put(at)"])
         assert "put(inout at: u64, id: ValueId) { at = id.value; }" in after["value.rue"], after
         # The other way round, the place inside the retyped field is passed.
