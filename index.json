@@ -49553,6 +49553,14 @@
       "platform": "x86_64-linux",
       "report": "de5106a3b365dc355f339e4ee42a5be30a28c46098a7f991a20777dbce91f21c",
       "suite_revision": 6
+    },
+    {
+      "commit": "be05de73251e390ccfd951be4b98c3ed222f2c10",
+      "epoch": 6,
+      "finished_at": "2026-12-16T02:52:36Z",
+      "platform": "aarch64-macos",
+      "report": "43d0a77a91a708872fdbeb4d20e6daca14315f4fa1b17e41945a8a198c0acb07",
+      "suite_revision": 6
     }
   ],
   "schema_version": 1
