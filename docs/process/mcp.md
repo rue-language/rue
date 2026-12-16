@@ -231,6 +231,11 @@ The tools are:
     `rest` what the old one gets where it moves (`default` if left out). Both
     are constant expressions, written as in the struct's module. `constants:
     {"0": "NO_NAME"}` declares a name for one beside the struct.
+    Where a value that moves is a constant in another arm, or starts as one
+    (`if word { intern(s) } else { 0 }`), that constant is a filler too when
+    it has the value of `rest`, and becomes `default`; `fillers` lists each.
+    It stays when the code also calculates with the variable or compares it
+    with a constant.
   - **Refused.** `needs-decision` lists what is of both kinds (a variable, an
     `if` whose branches differ, the field of two values compared, a value that
     goes on to both) or has no sign of either (one that is only printed or
@@ -625,8 +630,8 @@ The tools are:
   used as a number, compared with a plain value, or passed or stored where
   a plain value is expected is unwrapped (`x.value`); `==` between two
   wrapped values stays, since it compares the one field. Both keep the
-  exact value, so the tool never changes what the program does and has no
-  option that would. Slots it cannot retype (std, outside the root, a
+  exact value, so what the program does never changes, unless `fallback`
+  (below) asks for it. Slots it cannot retype (std, outside the root, a
   different written type such as a generic, `main`'s exit code) never
   join. A file that needs the type but does not import its module gets the
   import when the module's file name names nothing at its top level, and
@@ -636,6 +641,20 @@ The tools are:
   in scope is refused up front as `name-taken`. The result lists retyped
   slots, wrap sites and unwrap sites with reasons (twenty each, then a
   count).
+
+  A seed with `*` or `?` takes many slots at once: every parameter and result
+  that is written as the seeds' type and whose name fits, as in `Pool.*`,
+  `Pool.*(id)` or `pool.rue::*(id)`; `*.owner` takes fields. `seeded` lists
+  what each took, and `keep` leaves some out. `advice` names those that the
+  program calculates with or orders, ready to pass as `keep`. When all the
+  seeds are globs and fit several integer types, name one slot by itself
+  first. A generic function's slots are not taken. `split-field` takes the
+  same globs.
+
+  `likelyAlso` lists parameters that get the new type's values only through a
+  cast, `pool.same(@intCast(v.data), ...)`, where the retyping stops, each
+  with the place and what feeds it: add those that hold one to `seeds`. One
+  that is calculated with, or also gets something else, is not listed.
 
   A list (`ArrayBuf(u64)` and other types with one type parameter) gets the
   type for its elements when every element that is put in is of it and all
@@ -653,7 +672,12 @@ The tools are:
   literal in any spelling, a named constant and a function that returns only a
   literal (`model.NONE()`) are the same. `constants` in the result counts each
   one's places; a value that no place holds is not declared, and the row says
-  so. `advice` is the first thing in a result: a question about one slot that
+  so. `fallback: "NO_STR"`, one of these names, is also written for another
+  constant that is there only for want of a value: the default of
+  `ids.get_or(i, 0)`, the other arm of `if found { id } else { 0 }`, what a
+  variable starts as. Where that is read the program does something else, so
+  `behaviour` has a `MAY CHANGE:` line and `fallbacks` the places; without
+  `fallback` they stay as they are and `advice` mentions them. `advice` is the first thing in a result: a question about one slot that
   may hold something else (below), while nothing is kept yet, and `constants`,
   ready to paste, for a value wrapped at three places or
   more, with the count and what holds that value now. `alsoConsider` lists up to
@@ -792,6 +816,8 @@ The tools are:
   its `signature` or comment-free `dense` tokens, with use counts and callees.
 - `edit`: patch, replace, replace-body, insert and delete declarations by
   handle in one transaction, leading with a `behaviour` receipt.
+- `commit {root, plan}`: write what a dry run checked, without repeating the
+  call; see "Committing a dry run" below.
 
 Compilation tools accept an optional `sourceManifest`. Agents operating in a
 bounded build environment should always pass it. Module discovery remains the
@@ -1253,6 +1279,20 @@ changed, reuses that check (`reusedCheck: true`). A request cancelled before
 its write writes nothing. Every refusal is a
 normal result with a `refused` code, a `message` and, where useful, `detail`.
 
+#### Committing a dry run
+
+A dry run that a commit would write has a `plan`, such as `p3k8x2qa`, and
+`commit {root, plan}` writes exactly its edits. Nothing is checked again, so
+it takes a fraction of a second. It compares every source of the program with
+what was checked, the standard library and the files no edit is in included,
+and is refused as `stale`, with the files, when one was changed, added or
+removed. A script's dry run has one plan for all its steps. A dry run that
+brings new diagnostics has none. The 8 newest of each program are kept, each
+until it is written: by the server in memory, and for `rue-tool`, whose calls
+are processes of their own, for a day in a directory under the temporary one
+that only this user can read. Any other is `no-such-plan`: repeat the call
+itself with `commit: true`. `commit` is not a step of a script.
+
 A `find`/`rewrite` pattern is a Rue snippet with `$name` holes. Matching
 compares tokens, so layout and comments are ignored; the whole match and every
 hole capture must each be exactly one syntax node, and a repeated hole must
@@ -1305,7 +1345,10 @@ kind the rows name: `fn` (methods and associated functions included),
 `method`, `assoc`, `struct`, `enum`, `type` (structs and enums), `const`,
 `field`, `variant` or `mod` (an import). `terse: true` returns handles alone, `{module: {kind: [handle,
 ...]}}`; without `name` or `kind` it leaves out fields, variants and imports
-and counts them in `omitted`. `limit` caps the rows (2000 by default) and
+and counts them in `omitted`. Without any of these arguments, an outline
+over 8 KB is summed up instead: names with their lines, by module and kind,
+and where that is too much as well, only counts for a kind or a module;
+`terse: false` gives every row. `limit` caps the rows (2000 by default) and
 `more` counts the rest.
 
 `show` takes several `handles` in one call. `form: "signature"` gives headers
