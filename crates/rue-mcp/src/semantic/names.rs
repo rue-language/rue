@@ -43,6 +43,7 @@ const PLACES: &[(&str, &[&str])] = &[
     ("rewrite", &["in"]),
     ("introduce-enum", &["constants"]),
     ("introduce-newtype", &["seeds", "keep"]),
+    ("split-field", &["type", "seeds", "keep", "sites.in"]),
 ];
 
 /// Imports followed through one name; more are a cycle.

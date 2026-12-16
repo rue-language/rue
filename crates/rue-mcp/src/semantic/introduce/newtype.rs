@@ -19,7 +19,11 @@ const WRAPPABLE: &[&str] = &[
 ];
 
 /// Resolve one seed: `T.field`, `f` (its result) or `f(param)`.
-fn seed_slot(analysis: &Analysis, walker: &Walker<'_>, seed: &str) -> Result<Slot, Refusal> {
+pub(super) fn seed_slot(
+    analysis: &Analysis,
+    walker: &Walker<'_>,
+    seed: &str,
+) -> Result<Slot, Refusal> {
     let (name, param) = match seed.strip_suffix(')').and_then(|rest| rest.split_once('(')) {
         Some((function, param)) => (function, Some(param.trim())),
         None => (seed, None),
@@ -379,7 +383,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // where it enters rather than pulling its source in, so a helper's
         // unrelated callers and a function's other numbers stay plain.
         let edges = spread::edges(&walker, &files, &flow, false);
-        let spread = spread::reach(&edges, &seed_slots, false, None);
+        let spread = spread::reach(&edges, &seed_slots, &|_| false, None);
         let family_slots = spread.order.iter().copied().collect::<BTreeSet<_>>();
         // The same flows with nothing kept out, for what is left plain.
         let around = std::cell::OnceCell::new();
@@ -432,8 +436,9 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 edges,
                 family: &family_slots,
                 replaced: &BTreeSet::new(),
+                idle: &|_| false,
             };
-            leftover.mixed(flow, &seed_slots, &retypable, &constant, &ordinary)
+            leftover.mixed(flow, &retypable, &constant, &ordinary)
         };
         // A refusal that a slot far from the seeds caused says first how the
         // type got there, since that is what the caller can change.
@@ -1146,6 +1151,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 edges: plain_edges,
                 family: &family_slots,
                 replaced: &replaced,
+                idle: &|_| false,
             };
             let rows = leftover.rows(&retypable, &|info, node| constant(info, node).is_some());
             if !rows.is_empty() {

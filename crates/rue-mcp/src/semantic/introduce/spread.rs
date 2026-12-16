@@ -16,7 +16,7 @@ pub(super) struct Edge {
     pub(super) file: u32,
     pub(super) start: u32,
     pub(super) end: u32,
-    compared: bool,
+    pub(super) compared: bool,
 }
 
 /// The expressions that `node`'s value is one of: itself, or the values of
@@ -151,20 +151,19 @@ pub(super) struct Spread {
     pub(super) order: Vec<Slot>,
 }
 
-/// Follow `edges` from `seeds`: the way values go or, with `both_ways`, also
-/// back to where they come from. `without` is never entered.
+/// Follow `edges` from `seeds`: the way values go and, where `also` says so,
+/// from a slot back to where its value comes from or to what it is compared
+/// with. `without` is never entered.
 pub(super) fn reach(
     edges: &[Edge],
     seeds: &[Slot],
-    both_ways: bool,
+    also: &dyn Fn(&Edge) -> bool,
     without: Option<Slot>,
 ) -> Spread {
     let mut leaving: HashMap<Slot, Vec<usize>> = HashMap::new();
     for (index, edge) in edges.iter().enumerate() {
         leaving.entry(edge.from).or_default().push(index);
-        if both_ways {
-            leaving.entry(edge.to).or_default().push(index);
-        }
+        leaving.entry(edge.to).or_default().push(index);
     }
     let mut seen = without.into_iter().collect::<BTreeSet<_>>();
     let mut spread = Spread {
@@ -180,6 +179,9 @@ pub(super) fn reach(
         next += 1;
         for index in leaving.get(&at).into_iter().flatten() {
             let edge = &edges[*index];
+            if (edge.compared || edge.from != at) && !also(edge) {
+                continue;
+            }
             let other = if edge.from == at { edge.to } else { edge.from };
             if seen.insert(other) {
                 spread.via.insert(other, (*index, at));
@@ -236,7 +238,7 @@ fn file_of(slot: Slot) -> u32 {
 }
 
 /// A slot's name with its file's, which `keep` takes: `pool.rue::Pool.len`.
-fn full_name(analysis: &Analysis, slot: Slot) -> String {
+pub(super) fn full_name(analysis: &Analysis, slot: Slot) -> String {
     let info = analysis.file(file_of(slot));
     let path = info.map_or("", |info| info.path.as_str());
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -484,7 +486,7 @@ impl Spread {
             .iter()
             .map(|(slot, mixed)| {
                 let name = full_name(analysis, *slot);
-                let left = reach(edges, seeds, false, Some(*slot)).order.len();
+                let left = reach(edges, seeds, &|_| false, Some(*slot)).order.len();
                 let more = match mixed.values.len().saturating_sub(VALUES) {
                     0 => String::new(),
                     more => format!(" and {more} more"),
@@ -566,6 +568,8 @@ pub(super) struct Leftover<'a> {
     pub(super) family: &'a BTreeSet<Slot>,
     /// The expressions that became a constant's name.
     pub(super) replaced: &'a BTreeSet<(u32, u32, u32)>,
+    /// Whether a read that goes into no slot says nothing of the value.
+    pub(super) idle: &'a dyn Fn(SyntaxNode<'_>) -> bool,
 }
 
 /// What becomes of a slot's value where it is read.
@@ -586,14 +590,13 @@ struct Reads {
 }
 
 impl Leftover<'_> {
-    /// What else than its values goes into each slot of the family but the
-    /// seeds, which hold what they are said to. `constant` gives the value of
-    /// an expression that is a constant, and `ordinary` whether the type's own
-    /// slots hold that value, so that it says nothing.
+    /// What else than its values goes into each slot of the family.
+    /// `constant` gives the value of an expression that is a constant, and
+    /// `ordinary` whether the type's own slots hold that value, so that it
+    /// says nothing.
     pub(super) fn mixed(
         &self,
         flow: &Flow,
-        seeds: &[Slot],
         plain: &dyn Fn(Slot) -> bool,
         constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> Option<String>,
         ordinary: &dyn Fn(&str) -> bool,
@@ -662,7 +665,7 @@ impl Leftover<'_> {
         };
         let mut found: BTreeMap<Slot, Vec<(u8, String)>> = BTreeMap::new();
         for (target, values) in &inflow {
-            if !self.family.contains(target) || seeds.contains(target) {
+            if !self.family.contains(target) {
                 continue;
             }
             for value in values {
@@ -747,6 +750,15 @@ impl Leftover<'_> {
         rows
     }
 
+    /// The slots whose values go nowhere but to the family, and the family.
+    pub(super) fn leading(
+        &self,
+        plain: &dyn Fn(Slot) -> bool,
+        constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
+    ) -> BTreeSet<Slot> {
+        self.reads(plain, constant).joined
+    }
+
     fn reads(
         &self,
         plain: &dyn Fn(Slot) -> bool,
@@ -775,7 +787,9 @@ impl Leftover<'_> {
                 }
                 let read = match into.get(&at) {
                     Some(slots) => Read::Into(slots.clone()),
-                    None if against_constant(node, &|other| constant(info, other)) => {
+                    None if against_constant(node, &|other| constant(info, other))
+                        || (self.idle)(node) =>
+                    {
                         Read::Compared
                     }
                     None => Read::Elsewhere,
@@ -852,7 +866,7 @@ fn against_constant(node: SyntaxNode<'_>, constant: &dyn Fn(SyntaxNode<'_>) -> b
 }
 
 /// Whether `slot` is the result of a function that returns only a constant.
-fn returns_constant(
+pub(super) fn returns_constant(
     analysis: &Analysis,
     slot: Slot,
     constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
