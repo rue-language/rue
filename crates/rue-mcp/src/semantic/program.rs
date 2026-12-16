@@ -1025,7 +1025,7 @@ pub(crate) fn note_write(took: Duration) {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Timing {
-    started: Instant,
+    pub(crate) started: Instant,
     cold: bool,
     reused: bool,
     /// When the program was read and analysed, and the tool's own work began.
