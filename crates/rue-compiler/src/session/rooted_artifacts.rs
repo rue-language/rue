@@ -310,6 +310,9 @@ pub(super) struct RootedBodyGraph {
     /// — so a `compile_error` verdict never renumbers a later test.
     pub(super) excluded_tests: Arc<[crate::FunctionInstanceKey]>,
     pub(super) closure: crate::body_query::BodyClosureOutput,
+    /// The errors in bodies of a graph that starts from every function. Empty
+    /// for every other request, which they reject.
+    pub(super) body_errors: crate::CompileErrors,
     pub(super) work: crate::CanonicalSemanticWork,
 }
 

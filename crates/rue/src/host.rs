@@ -531,6 +531,17 @@ impl FilesystemCompilerHost {
         rue_compiler::unstable::resolved_uses(&mut self.state.session, options, selections)
     }
 
+    /// [`Self::unstable_resolved_uses`] of every function that can be analysed
+    /// by itself, reached or not, and the errors in the bodies that have some.
+    #[doc(hidden)]
+    pub fn unstable_resolved_uses_everywhere(
+        &mut self,
+        options: &CompileOptions,
+    ) -> MultiErrorResult<(rue_compiler::unstable::ResolvedUses, CompileErrors)> {
+        self.closed_discovery()?;
+        rue_compiler::unstable::resolved_uses_everywhere(&mut self.state.session, options)
+    }
+
     /// The types and places in the analysed bodies around `places`, for tools
     /// that move code (ADR-0099). Unstable.
     #[doc(hidden)]

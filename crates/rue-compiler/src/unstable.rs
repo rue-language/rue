@@ -1513,6 +1513,15 @@ pub fn resolved_uses(
     session.resolved_uses(options, selections)
 }
 
+/// [`resolved_uses`] of every function that can be analysed by itself, whether
+/// or not a root reaches it, and the errors in the bodies that have some.
+pub fn resolved_uses_everywhere(
+    session: &mut crate::CompilerSession,
+    options: &crate::CompileOptions,
+) -> Result<(ResolvedUses, crate::CompileErrors), crate::CompileErrors> {
+    session.resolved_uses_everywhere(options)
+}
+
 /// The types and places in the analysed bodies that contain one of `places`,
 /// each a file and an offset. An analysis of the same `selections` that is at
 /// hand is used again. Unstable, like [`resolved_uses`].

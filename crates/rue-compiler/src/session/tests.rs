@@ -7701,6 +7701,74 @@ fn resolved_uses_reports_modules_declarations_and_analysed_bodies() {
     );
 }
 
+/// No root reaches any of it, and two bodies have an error.
+const UNREACHED: &str = r#"extern "C" {
+    fn abs(x: i32) -> i32;
+}
+struct P { x: i32, fn twice(borrow self) -> i32 { add(self.x, self.x) } fn zero() -> P { P { x: 0 } } }
+drop fn P(self) { let gone = self.x; }
+fn add(a: i32, b: i32) -> i32 { a + b }
+fn caller() -> i32 { add(1, 2) }
+fn bad() -> i32 { nope(1) }
+fn calls_bad() -> i32 { bad() }
+fn worse() -> bool { 3 }
+fn pick(comptime T: type, x: T) -> T { x }
+fn kind() -> type { i32 }
+"#;
+
+#[test]
+fn resolved_uses_everywhere_analyses_functions_that_no_root_reaches() {
+    let mut session = CompilerSession::new();
+    let source = snapshot(&[(1, "/p/main.rue", "main.rue", UNREACHED)], 1);
+    publish_with_test_imports(&mut session, &source);
+    let options = CompileOptions {
+        preview_features: PreviewFeatures::from([PreviewFeature::CFfi]),
+        ..CompileOptions::default()
+    };
+    let (uses, errors) = session.resolved_uses_everywhere(&options).unwrap();
+    let analysed = uses
+        .declarations
+        .iter()
+        .filter(|declaration| declaration.analysed)
+        .map(|declaration| &*declaration.id.name)
+        .collect::<BTreeSet<_>>();
+    assert!(
+        analysed.is_superset(&BTreeSet::from([
+            "twice",
+            "zero",
+            "add",
+            "caller",
+            "calls_bad"
+        ])),
+        "{analysed:?}"
+    );
+    // Neither what has an error nor what cannot be analysed by itself.
+    for name in ["abs", "bad", "worse", "pick", "kind"] {
+        assert!(!analysed.contains(name), "{name}");
+    }
+    let destructor = |declaration: &&ResolvedDeclaration| declaration.id.kind == "destructor";
+    assert!(uses.declarations.iter().find(destructor).unwrap().analysed);
+    let add = ResolvedUseTarget::Definition(definition_id("main.rue", "function", None, "add"));
+    assert_eq!(
+        uses.uses
+            .iter()
+            .filter(|resolved| resolved.target == add)
+            .count(),
+        2
+    );
+    let codes = errors
+        .iter()
+        .map(|error| error.kind.code().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(codes.len(), 2, "{codes:?}");
+
+    // Asking for the roots again gives what they reach, and their errors.
+    let tests = [crate::RootSelection::Tests];
+    let uses = session.resolved_uses(&options, &tests).unwrap();
+    let mut declarations = uses.declarations.iter();
+    assert!(declarations.all(|declaration| !declaration.analysed));
+}
+
 #[test]
 fn resolved_uses_reports_each_resolved_instruction_with_its_role() {
     let uses = executable_uses();
