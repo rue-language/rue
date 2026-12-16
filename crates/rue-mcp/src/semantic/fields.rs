@@ -23,7 +23,9 @@ use super::*;
 use rue_compiler::unstable::{ResolvedDeclaration, ResolvedTypeShape, ResolvedTypeSlot};
 use rue_lexer::TokenKind;
 
+mod flatten;
 mod group;
+pub(crate) use flatten::inline_struct_tool;
 pub(crate) use group::extract_struct_tool;
 
 /// Rows listed for each kind of site before the rest are counted.
