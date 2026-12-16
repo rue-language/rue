@@ -8037,6 +8037,95 @@ fn resolved_uses_after_random_edits_are_those_of_a_new_session() {
     );
 }
 
+/// A body that fails while the last closure's bodies are brought up to date,
+/// many at a time, is reported as by a new session: also one that stops at a
+/// limit or needs itself, and one that nothing reaches any more is not.
+#[test]
+fn resolved_uses_report_a_body_that_fails_ahead_of_its_closure() {
+    let program = |changed: &[(&str, &str)]| {
+        let mut source = String::from(
+            "fn count(comptime n: i32) -> i32 { if n == 0 { 0 } else { 1 + count(n - 1) } }\n\
+             fn same(comptime n: i32) -> i32 { n }\n\
+             fn Of(comptime n: i32) -> type { struct { v: [i32; 4] } }\n\
+             fn f0(a: i32) -> i32 { a + comptime { count(3) } }\n\
+             fn f1(a: i32) -> i32 { a + comptime { same(3) } }\n\
+             fn f2(a: i32) -> i32 { let T = Of(1); let t = T { v: [a, 2, 3, 4] }; t.v[0] }\n",
+        );
+        for index in 3..16 {
+            source.push_str(&format!("fn f{index}(a: i32) -> i32 {{ a + {index} }}\n"));
+        }
+        source.push_str("test \"t\" { let x = f9(1); }\n");
+        source.push_str("fn main() -> i32 { let mut x = 0; x = x + f0(1) + f1(1) + f2(1)");
+        for index in (3..16).filter(|index| *index != 9) {
+            source.push_str(&format!(" + f{index}(1)"));
+        }
+        source.push_str("; x }\n");
+        for (from, to) in changed {
+            assert_eq!(source.matches(from).count(), 1, "{from}");
+            source = source.replace(from, to);
+        }
+        snapshot(&[(1, "/p/main.rue", "main.rue", &source)], 1)
+    };
+    let endless = (
+        "if n == 0 { 0 } else { 1 + count(n - 1) }",
+        "1 + count(n + 1)",
+    );
+    let itself = ("-> i32 { n }", "-> i32 { same(n) }");
+    let types = ("type { struct { v: [i32; 4] } }", "type { Of(n + 1) }");
+    let wrong = ("a + 5 }", "a + true }");
+    let gone = (" + f5(1)", "");
+    let tested = ("a + 9 }", "missing(a) }");
+    let cases: [(&[(&str, &str)], [Option<&str>; 2]); 9] = [
+        (&[endless], [Some("maximum nesting depth"), None]),
+        (&[itself], [Some("depends on its own result"), None]),
+        (&[itself, wrong], [Some("depends on its own result"), None]),
+        (&[types], [Some("Of"), None]),
+        (&[types, endless, itself], [Some("Of"), None]),
+        (&[wrong], [Some("TypeMismatch"), None]),
+        // `f5` is as wrong as before, and nothing calls it.
+        (&[wrong, gone], [None, None]),
+        (&[tested], [None, Some("missing")]),
+        (&[wrong, tested], [Some("TypeMismatch"), Some("missing")]),
+    ];
+    // Each is seen after a program that is right, the bodies of which are
+    // then asked for, and after the one before it.
+    let right = cases.iter().map(|_| (&[][..], [None, None]));
+    let cases = cases
+        .into_iter()
+        .chain(right.zip(cases).flat_map(|(right, wrong)| [right, wrong]));
+    let options = CompileOptions::default();
+    let both = [
+        crate::RootSelection::Executable,
+        crate::RootSelection::Tests,
+    ];
+    let mut warm = CompilerSession::with_query_concurrency(4);
+    for (changed, wanted) in cases {
+        let source = program(changed);
+        let mut fresh = CompilerSession::new();
+        publish_with_test_imports(&mut warm, &source);
+        publish_with_test_imports(&mut fresh, &source);
+        for selection in [&both[..], &both[..1], &both[1..]] {
+            let [warm, fresh] = [&mut warm, &mut fresh].map(|session| {
+                session
+                    .resolved_uses(&options, selection)
+                    .map_err(|errors| format!("{errors:?}"))
+            });
+            assert!(
+                warm == fresh,
+                "{changed:?} {selection:?}: {warm:#?}\n{fresh:#?}"
+            );
+            let wanted = both.iter().zip(wanted);
+            let mut wanted =
+                wanted.filter_map(|(one, wanted)| wanted.filter(|_| selection.contains(one)));
+            match (wanted.next(), warm) {
+                (None, Ok(_)) => {}
+                (Some(wanted), Err(errors)) if errors.contains(wanted) => {}
+                (wanted, found) => panic!("{changed:?} {selection:?}: {wanted:?}, {found:#?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn resolved_uses_fails_when_a_selected_root_is_rejected() {
     let mut session = CompilerSession::new();
