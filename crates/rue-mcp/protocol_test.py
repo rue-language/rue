@@ -11371,6 +11371,30 @@ def split_by_tag_tests():
     close(process)
 
 
+def many_programs_tests():
+    """The server keeps only the programs last asked for."""
+    with tempfile.TemporaryDirectory() as directory:
+        temporary = pathlib.Path(directory).resolve()
+        process = server({"TMPDIR": str(temporary)})
+        roots = []
+        for number in range(12):
+            base = temporary / f"p{number}"
+            base.mkdir()
+            (base / "main.rue").write_text(f"fn f() -> i32 {{ {number} }}\nfn main() -> i32 {{ f() }}\n")
+            roots.append(str(base / "main.rue"))
+
+        def reused(root):
+            result, _ = handle_call(process, "show", {"root": root, "handles": ["main"]})
+            assert result["declarations"][0]["calls"] == ["f"], result
+            return result["time"]["reusedAnalysis"]
+
+        assert not any(reused(root) for root in roots)
+        assert len(list(temporary.glob("*rue-mcp-program*"))) == 8, list(temporary.iterdir())
+        # The one asked for longest ago goes first, not the oldest.
+        assert reused(roots[4]) and not reused(roots[0]) and reused(roots[4]) and not reused(roots[5]) and reused(roots[11])
+        close(process)
+
+
 def converted_refusal_tests():
     """What the conversions cannot do is said in terms of the call."""
     process = server()
@@ -11493,6 +11517,7 @@ def main():
         inline_struct_tests()
         split_field_tests()
         split_by_tag_tests()
+        many_programs_tests()
         converted_refusal_tests()
         module_alias_tests()
         json_text_tests()
