@@ -1178,7 +1178,11 @@ fn built(
 /// Whether lending `node` makes a value that is dropped after the call: it is
 /// not a literal and names nothing that outlives the call. `info` is the file
 /// it is in, when the compiler has seen it.
-fn is_temporary(items: &Items<'_>, info: Option<&FileInfo>, node: SyntaxNode<'_>) -> bool {
+pub(super) fn is_temporary(
+    items: &Items<'_>,
+    info: Option<&FileInfo>,
+    node: SyntaxNode<'_>,
+) -> bool {
     match node.kind() {
         SyntaxKind::Path | SyntaxKind::Literal => false,
         SyntaxKind::Paren | SyntaxKind::Unary | SyntaxKind::FieldAccess | SyntaxKind::Index => {

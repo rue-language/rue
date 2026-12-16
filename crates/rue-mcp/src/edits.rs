@@ -1371,6 +1371,72 @@ fn member_position(
     after_dot || labelled || shorthand
 }
 
+/// Whether `token` is written after the `.` of a value, where it names a
+/// member of that value's type and never an item. `modules` are the names
+/// that may stand for a module; one of those, or a call such as `@import`,
+/// counts as no value.
+fn member_of_value(
+    tree: &rue_parser::syntax::SyntaxTree,
+    token: &rue_parser::syntax::SyntaxToken<'_>,
+    modules: &HashSet<&str>,
+) -> bool {
+    let previous = |token: &rue_parser::syntax::SyntaxToken<'_>| {
+        let before = token.full_range().start.checked_sub(1)?;
+        tree.token_at_offset(before)
+    };
+    let holder = |token: &rue_parser::syntax::SyntaxToken<'_>| {
+        let dot = previous(token).filter(|dot| dot.kind() == rue_lexer::TokenKind::Dot)?;
+        previous(&dot)
+    };
+    let Some(value) = holder(token) else {
+        return false;
+    };
+    if crate::semantic::is_ident(&value) && !modules.contains(value.text()) {
+        return true;
+    }
+    // All of `a.b.c` is a value when `a` is a parameter or `self`.
+    let mut first = value;
+    while crate::semantic::is_ident(&first)
+        && let Some(before) = holder(&first)
+    {
+        first = before;
+    }
+    first.kind() == rue_lexer::TokenKind::SelfValue
+        || crate::semantic::is_ident(&first)
+            && crate::semantic::is_parameter(first.parent(), first.text())
+}
+
+/// The names that may stand for a module: of every constant, and of every
+/// local that is given a constant's value or an import.
+fn module_names(analysis: &Analysis) -> HashSet<&str> {
+    use rue_parser::syntax::SyntaxKind;
+    let mut names = analysis
+        .resolved
+        .declarations
+        .iter()
+        .filter(|declaration| matches!(declaration.id.kind, "const" | "module"))
+        .map(|declaration| &*declaration.id.name)
+        .collect::<HashSet<_>>();
+    let constants = names.clone();
+    for tree in analysis.files.iter().filter_map(|info| info.tree()) {
+        for token in tree.root().tokens() {
+            let held = token.parent();
+            if held.kind() != SyntaxKind::LetPattern || !crate::semantic::is_ident(&token) {
+                continue;
+            }
+            let value = held.parent().is_some_and(|binding| {
+                binding.tokens().any(|inner| {
+                    constants.contains(inner.text()) || inner.text().contains("import")
+                })
+            });
+            if value {
+                names.insert(token.text());
+            }
+        }
+    }
+    names
+}
+
 /// Same-named tokens a new binding could capture: for a local, parameter
 /// or item, bare tokens in scope; for a member, tokens in member position.
 struct Unknowable {
@@ -1419,6 +1485,7 @@ fn unknowable_tokens(
         .collect::<BTreeMap<_, _>>();
     let mut captures = Vec::new();
     let mut possible = Vec::new();
+    let mut modules = None;
     for introduced in introduced {
         for &(file, low, high) in &introduced.scope {
             let Some(info) = analysis.file(file) else {
@@ -1453,6 +1520,12 @@ fn unknowable_tokens(
                 let member_token = member_position(tree, &token);
                 if introduced.member && !member_token {
                     continue;
+                }
+                if !introduced.member && member_token {
+                    let modules = modules.get_or_insert_with(|| module_names(analysis));
+                    if member_of_value(tree, &token, modules) {
+                        continue;
+                    }
                 }
                 if introduced.member {
                     possible.push((file, range.start, range.end));

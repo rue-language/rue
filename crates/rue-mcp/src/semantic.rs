@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 mod bodies;
+mod convert;
 mod effects;
 mod extract;
 mod fields;
@@ -56,12 +57,14 @@ mod variable;
 mod variants;
 mod visibility;
 mod writes;
+pub(crate) use convert::{convert_to_function_tool, convert_to_method_tool};
 pub(crate) use extract::extract_function_tool;
 pub(crate) use fields::{add_field_tool, extract_struct_tool, remove_field_tool};
 pub(crate) use impact::{ROLES as IMPACT_ROLES, impact_tool};
 pub(crate) use inline::inline_function_tool;
 pub(crate) use introduce::{introduce_enum_tool, introduce_newtype_tool};
 pub(crate) use moves::move_tool;
+pub(crate) use paths::is_parameter;
 pub(crate) use program::{
     Program, analyse_once, bad_arguments, end, in_background, outlive_background_panic,
     program_sources, warm, with_program, with_sources,

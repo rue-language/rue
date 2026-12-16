@@ -955,6 +955,8 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "extract-struct",
         "Move fields into a new struct held in one field.",
     ),
+    ("convert-to-method", "Make f(x, a) be x.f(a)."),
+    ("convert-to-function", "Make x.m(a) be m(x, a)."),
     ("outline", "Find declarations by name or module."),
     ("show", "Read declarations, not files."),
     (
@@ -1448,6 +1450,35 @@ fn detailed_tools() -> Value {
             "required": ["root", "type", "fields", "into", "name"],
             "additionalProperties": false
         })),
+        tool("convert-to-method", "Make a function with a parameter of a struct type a method of that struct, and rewrite every call: f(borrow x, a) becomes x.f(a). The parameter becomes self, borrow self or inout self, and its uses in the body self. self says which parameter; left out, the first of a struct type. The function moves to the end of the struct with its doc comment; the struct has to be in the same module (move the function there first, in one script). Constants that only give the function another name are removed. Refused as needs-decision, which lists the calls: where a lent argument is no place, as a method's receiver must be, or the argument would be evaluated before others that could tell. Refused too: function-reference (used as a value), name-taken, not-a-struct, other-module, unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"area\", self: \"shape\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": {"type": "string", "description": "The function: f or file.rue::f."},
+                "self": {"type": "string", "description": "The parameter that becomes self. Default the first of a struct type."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls in functions no root reaches, which the compiler does not check. Default refuse; include changes those whose written name leads to the function and lists the rest; skip leaves all of them."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name"],
+            "additionalProperties": false
+        })),
+        tool("convert-to-function", "Make a method a function of its struct's module, and rewrite every call: x.m(a) becomes m(borrow x, a), with the mode that the method takes self in. The function is put after the struct with the method's doc comment, and is pub if the struct is; other files call it through their import of the module, or get an import of it. self names its first parameter (default the struct's name in lower case), newName the function. Refused: not-a-method (no self), name-taken, needs-decision (a local of that name at a call, or generic code that calls methods of other types there too), unverified-sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"Shape.area\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "name": {"type": "string", "description": "The method: T.m or file.rue::T.m."},
+                "self": {"type": "string", "description": "The name of the parameter that self becomes. Default the struct's name in lower case, shape for Shape."},
+                "newName": {"type": "string", "description": "The function's name, where the method's does not do."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Calls of methods of this name in functions no root reaches. Default refuse; include and skip leave those whose receiver's type is not known."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "name"],
+            "additionalProperties": false
+        })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
@@ -1683,6 +1714,8 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "inline-variable"
             | "change-return-type"
             | "extract-struct"
+            | "convert-to-method"
+            | "convert-to-function"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1695,7 +1728,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "convert-to-method" | "convert-to-function" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1874,6 +1907,8 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "inline-variable" => semantic::inline_variable_tool,
         "change-return-type" => semantic::change_return_type_tool,
         "extract-struct" => semantic::extract_struct_tool,
+        "convert-to-method" => semantic::convert_to_method_tool,
+        "convert-to-function" => semantic::convert_to_function_tool,
         "find" => pattern::find_tool,
         "rewrite" => pattern::rewrite_tool,
         "introduce-enum" => semantic::introduce_enum_tool,
@@ -3183,6 +3218,8 @@ mod tests {
                 "inline-variable",
                 "change-return-type",
                 "extract-struct",
+                "convert-to-method",
+                "convert-to-function",
                 "outline",
                 "show",
                 "edit",

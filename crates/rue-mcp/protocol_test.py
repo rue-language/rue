@@ -155,7 +155,7 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "change-return-type", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "convert-to-method", "convert-to-function", "change-return-type", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
@@ -6285,6 +6285,8 @@ def argument_order_tests():
         "extract-variable": [{"in": "f", "snippet": "a + b", "name": "c"}, {"in": "test t", "snippet": "a", "name": "c", "all": True, "line": 3, "type": "[i32; 2]"}],
         "inline-variable": [{"in": "T.f", "name": "c"}, {"in": "f", "name": "c", "line": 3}],
         "change-return-type": [{"name": "f*", "type": "T", "wrap": "T { v: $value }"}, {"name": ["f"], "type": "T", "call": "$call.v", "sites": [{"in": "f", "value": "$call.w"}]}],
+        "convert-to-method": [{"name": "f"}, {"name": "m.rue::f", "self": "t", "unverified": "skip"}],
+        "convert-to-function": [{"name": "T.f"}, {"name": "T.f", "self": "t", "newName": "g"}],
         "extract-struct": [{"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"}],
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
@@ -6296,6 +6298,7 @@ def argument_order_tests():
     }
     bad = {
         "add-field": [{**field, "sites": value}, {**field, "default": "x as u64"}, {**field, "after": "g", "before": "h"}],
+        "convert-to-function": [{"name": "T.f", "self": "a b"}, {"name": "T.f", "newName": "fn"}],
         "extract-struct": [{"type": "T", "fields": [], "into": "N", "name": "n"}, {"type": "T", "fields": ["a", "a"], "into": "N", "name": "n"}, {"type": "T", "fields": ["a"], "into": "a b", "name": "n"}],
         "add-variant": [{"type": "T", "variant": "V(i32)", "after": "A", "before": "B"}, {"type": "T", "variant": "V(i32)", "sites": value}],
         "change-signature": [{"changes": [{"name": "m*.rue", "params": []}]}, {"changes": [{"name": "f", "params": [{**added, "sites": value}]}]}],
@@ -9172,6 +9175,333 @@ fn main() -> i32 { let t = T { a: N { a: 1, b: 2 } }; t.a.a + t.a.b }
     close(process)
 
 
+def convert_tests():
+    """convert-to-method and convert-to-function: the declaration and every call."""
+    process = server()
+
+    def convert(tool, source, arguments, wanted, may_change=False, same=True):
+        result, after = run_on_files(process, tool, source, arguments)
+        assert "refused" not in result, (source, result)
+        assert after == wanted, after
+        assert result["behaviourMayChange"] is may_change and result["behaviourChanged"] is False, result
+        if isinstance(source, str):
+            assert (program_output(source) == program_output(after)) == same, after
+        return result
+
+    def refused(tool, source, arguments, reason):
+        return refused_as(run_on_files(process, tool, source, arguments), reason)
+
+    method, function = "convert-to-method", "convert-to-function"
+
+    # A lent receiver, calls in one another and in itself, and shorthand.
+    free = """struct Tree {
+    depth: i32,
+    at: [i32; 2]
+}
+struct Pair { tree: Tree, n: i32 }
+
+// Counts.
+/// How deep it is.
+/// And more.
+pub fn sum(borrow t: Tree, n: i32) -> i32 {
+    if n == 0 { return t.depth; }
+    // Deeper.
+    sum(borrow t, n - 1) + t.at[0]
+}
+fn grow(by: i32, inout tree: Tree) { tree.depth += by; }
+fn pair(tree: Tree, n: i32) -> Pair { Pair { tree, n } }
+fn main() -> i32 {
+    let mut t = Tree { depth: 1, at: [2, 3] };
+    grow(sum(borrow t, sum(borrow t, 1)), inout t);
+    let mut p = pair(t, 4);
+    grow(
+        p.n, // by this
+        inout p.tree,
+    );
+    sum(borrow p.tree, 2)
+}
+"""
+    result = convert(method, free, {"name": "sum"}, """struct Tree {
+    depth: i32,
+    at: [i32; 2],
+
+    /// How deep it is.
+    /// And more.
+    fn sum(borrow self, n: i32) -> i32 {
+        if n == 0 { return self.depth; }
+        // Deeper.
+        self.sum(n - 1) + self.at[0]
+    }
+}
+struct Pair { tree: Tree, n: i32 }
+
+// Counts.
+fn grow(by: i32, inout tree: Tree) { tree.depth += by; }
+fn pair(tree: Tree, n: i32) -> Pair { Pair { tree, n } }
+fn main() -> i32 {
+    let mut t = Tree { depth: 1, at: [2, 3] };
+    grow(t.sum(t.sum(1)), inout t);
+    let mut p = pair(t, 4);
+    grow(
+        p.n, // by this
+        inout p.tree,
+    );
+    p.tree.sum(2)
+}
+""")
+    assert result["to"] == "Tree.sum" and result["receiver"] == "borrow self" and result["calls"] == 4, result
+    assert any("other programs that call `sum`" in line for line in result["behaviour"]), result
+    # One that is not the first, and one given away.
+    _, after = run_on_files(process, method, free, {"name": "grow"})
+    assert "    fn grow(inout self, by: i32) { self.depth += by; }\n}\n" in after, after
+    assert "    t.grow(sum(borrow t, sum(borrow t, 1)));\n" in after and "    p.tree.grow(\n        p.n, // by this\n    );\n" in after, after
+    assert program_output(after) == program_output(free), after
+    _, after = run_on_files(process, method, free, {"name": "pair", "self": "tree"})
+    assert "    fn pair(self, n: i32) -> Pair { Pair { tree: self, n } }\n}\n" in after and "let mut p = t.pair(4);" in after, after
+
+    # There and back again.
+    back = """struct Tree {
+    depth: i32,
+    at: [i32; 2],
+
+    /// How deep it is.
+    fn sum(borrow self, n: i32) -> i32 {
+        if n == 0 { return self.depth; }
+        self.sum(n - 1) + self.at[0]
+    }
+
+    fn twice(borrow self) -> i32 { self.sum(1) + Self.zero(self.sum(2)) }
+    fn zero(n: i32) -> i32 { n - n }
+}
+fn main() -> i32 {
+    let sums = 1;
+    let t = Tree { depth: 1, at: [2, 3] };
+    t.sum(t.twice()) + sums
+}
+"""
+    there = """struct Tree {
+    depth: i32,
+    at: [i32; 2],
+
+    fn twice(borrow self) -> i32 { sum(borrow self, 1) + Self.zero(sum(borrow self, 2)) }
+    fn zero(n: i32) -> i32 { n - n }
+}
+
+/// How deep it is.
+fn sum(borrow tree: Tree, n: i32) -> i32 {
+    if n == 0 { return tree.depth; }
+    sum(borrow tree, n - 1) + tree.at[0]
+}
+fn main() -> i32 {
+    let sums = 1;
+    let t = Tree { depth: 1, at: [2, 3] };
+    sum(borrow t, t.twice()) + sums
+}
+"""
+    result = convert(function, back, {"name": "Tree.sum"}, there)
+    assert result["to"] == "main.rue::sum" and result["parameter"] == "borrow tree: Tree" and result["calls"] == 4, result
+    _, again = run_on_files(process, method, there, {"name": "sum"})
+    assert again.count("self.sum(") == 3 and "t.sum(t.twice())" in again and program_output(again) == program_output(back), again
+    # Another name where the first is a local, or is taken.
+    detail = refused(function, back.replace("let sums = 1;", "let sum = 1;").replace("+ sums", "+ sum"), {"name": "Tree.sum"}, "needs-decision")
+    assert "`sum` is the local declared on line 15 here" in detail["sites"][0]["reason"], detail
+    refused(function, back + "fn sum() {}\n", {"name": "Tree.sum"}, "name-taken")
+    refused(function, back, {"name": "Tree.sum", "self": "n"}, "name-taken")
+    refused(function, back, {"name": "Tree.zero"}, "not-a-method")
+    refused(function, there, {"name": "sum"}, "not-a-method")
+    _, after = run_on_files(process, function, back + "fn sum() {}\n", {"name": "Tree.sum", "newName": "total", "self": "t"})
+    assert "fn total(borrow t: Tree, n: i32) -> i32 {\n    if n == 0 { return t.depth; }\n    total(borrow t, n - 1) + t.at[0]\n}" in after, after
+    assert program_output(after) == program_output(back), after
+    # `self` gets a name that nothing in the method has.
+    named = "struct Tree { n: i32, fn f(self) -> i32 { let tree = 2; tree * self.n } }\nfn main() -> i32 { Tree { n: 4 }.f() }\n"
+    result, after = run_on_files(process, function, named, {"name": "Tree.f"})
+    assert "fn f(tree_2: Tree) -> i32 { let tree = 2; tree * tree_2.n }" in after and program_output(after) == program_output(named), after
+    # The function of a private struct is private to its directory.
+    away = {"main.rue": "const m = @import(\"lib/m.rue\");\nfn main() -> i32 { m.make().v() }\n",
+            "lib/m.rue": "struct T { a: i32, fn v(self) -> i32 { self.a } }\npub fn make() -> T { T { a: 1 } }\n"}
+    detail = refused(function, away, {"name": "T.v"}, "needs-decision")
+    assert "`v` is private to the directory of" in detail["sites"][0]["reason"], detail
+    # A name behind a value is no function's; one behind a module may be.
+    beside = """const model = @import("model.rue");
+struct T { tags: str, fn len(borrow self) -> u64 { self.tags.len() } }
+fn more(model: str) -> u64 { model.len() }
+fn main() -> i32 { let t = T { tags: "ab" }; @intCast(t.len() + t.tags.len() + more("c")) }
+"""
+    result, after = run_on_files(process, function, {"main.rue": beside, "model.rue": "pub fn one() {}\n"}, {"name": "T.len", "unverified": "skip"})
+    assert "fn len(borrow t: T) -> u64 { t.tags.len() }" in after["main.rue"] and "@intCast(len(borrow t) + t.tags.len() + more(" in after["main.rue"], (result, after)
+    for module in ["model", "@import(\"model.rue\")"]:
+        hidden = beside + f"fn dead() -> u64 {{ {module}.len() }}\n"
+        refused(function, {"main.rue": hidden, "model.rue": "pub fn one() {}\n"}, {"name": "T.len", "unverified": "skip"}, "capture")
+    hidden = beside + "fn dead() -> u64 { let m = model; m.len() }\n"
+    refused(function, {"main.rue": hidden, "model.rue": "pub fn one() {}\n"}, {"name": "T.len", "unverified": "skip"}, "capture")
+    # The last of a struct's methods, on one line, and one that is `mut`.
+    short = """struct D { n: i32, fn add(mut self, by: i32) -> i32 { self.n += by; self.n } }
+drop fn D(self) { @dbg(self.n); }
+struct E { n: i32,
+
+    fn give(self) -> Self { Self { n: self.n + 1 } }
+}
+fn main() -> i32 { let e = E { n: 1 }.give(); D { n: e.n }.add(2) }
+"""
+    convert(function, short, {"name": "D.add"}, """struct D { n: i32 }
+
+fn add(mut_d: D, by: i32) -> i32 { let mut d = d; d.n += by; d.n }
+""".replace("mut_d", "d") + short[short.index("drop fn"):].replace("D { n: e.n }.add(2)", "add(D { n: e.n }, 2)"))
+    convert(function, short, {"name": "E.give"}, short.replace("""struct E { n: i32,
+
+    fn give(self) -> Self { Self { n: self.n + 1 } }
+}
+""", """struct E { n: i32,
+}
+
+fn give(e: E) -> E { E { n: e.n + 1 } }
+""").replace("E { n: 1 }.give()", "give(E { n: 1 })"))
+
+    # Other files, and other names for it.
+    files = {
+        "main.rue": """const model = @import("model.rue");
+const size = model.size;
+const far = @import("far.rue");
+fn main() -> i32 { let t = model.make(); size(t, 1) + model.size(t, 2) + far.use(t) }
+""",
+        "model.rue": """@copy
+pub struct T { a: i32 }
+pub fn make() -> T { T { a: 3 } }
+pub fn size(t: T, n: i32) -> i32 { t.a * n }
+""",
+        "far.rue": "const T = @import(\"model.rue\").T;\npub fn use(t: T) -> i32 { @import(\"model.rue\").size(t, 5) }\n",
+    }
+    files["far.rue"] = files["far.rue"].replace("use(", "uses(")
+    files["main.rue"] = files["main.rue"].replace("far.use(", "far.uses(")
+    result, after = run_on_files(process, method, files, {"name": "model.rue::size"})
+    assert after == {
+        "main.rue": """const model = @import("model.rue");
+const far = @import("far.rue");
+fn main() -> i32 { let t = model.make(); t.size(1) + t.size(2) + far.uses(t) }
+""",
+        "model.rue": """@copy
+pub struct T { a: i32,
+
+    fn size(self, n: i32) -> i32 { self.a * n }
+}
+pub fn make() -> T { T { a: 3 } }
+""",
+        "far.rue": "const T = @import(\"model.rue\").T;\npub fn uses(t: T) -> i32 { t.size(5) }\n",
+    }, (result, after)
+    assert result["removedNames"]["count"] == 1, result
+    result, again = run_on_files(process, function, after, {"name": "T.size"})
+    assert "t: T, n: i32) -> i32 { t.a * n }" in again["model.rue"] and "pub fn size(" in again["model.rue"], again
+    assert "model.size(t, 1) + model.size(t, 2)" in again["main.rue"], again
+    assert again["far.rue"] == "const T = @import(\"model.rue\").T;\nconst size = @import(\"model.rue\").size;\npub fn uses(t: T) -> i32 { size(t, 5) }\n", again
+    # The struct is in another module.
+    apart = {"main.rue": "const m = @import(\"m.rue\");\nfn f(t: m.T) -> i32 { t.a }\nfn main() -> i32 { f(m.T { a: 1 }) }\n", "m.rue": "pub struct T { a: i32 }\n"}
+    detail = refused(method, apart, {"name": "f"}, "other-module")
+    assert detail["first"] == {"tool": "move", "name": "main.rue::f", "to": "m.rue"}, detail
+
+    # What is evaluated in another order, and what is no place.
+    order = """struct T { a: i32 }
+fn say(n: i32) -> i32 { @dbg(n); n }
+fn mk(n: i32) -> T { @dbg(n); T { a: n } }
+fn f(n: i32, borrow t: T) -> i32 { n - t.a }
+fn g(n: i32, t: T) -> i32 { n - t.a }
+fn main() -> i32 {
+    let t = T { a: 1 };
+    let a = f(say(2), borrow t);
+    a + g(4, mk(3))
+}
+"""
+    result, after = run_on_files(process, method, order, {"name": "f"})
+    assert "let a = t.f(say(2));" in after and program_output(after) == program_output(order), after
+    _, after = run_on_files(process, method, order, {"name": "g"})
+    assert "a + mk(3).g(4)" in after and program_output(after) == program_output(order), after
+    detail = refused(method, order.replace("g(4,", "g(say(4),"), {"name": "g"}, "needs-decision")
+    assert "`mk(3)` would be evaluated before `say(4)`" in detail["sites"][0]["reason"], detail
+    result, _ = run_on_files(process, method, order.replace("g(4,", "g(4 / a,"), {"name": "g"}, commit=False)
+    assert result["behaviourMayChange"] is True and any(line.startswith("MAY CHANGE: ") and "main.rue:9 main: `mk(3)` is now evaluated before `4 / a`" in line for line in result["behaviour"]), result
+    # The place is lent as it is after the others; a copy is read before them.
+    for lent, reason in [("f({ t.a = 5; 2 }, borrow t)", "f"), ("g({ t.a = 5; 2 }, t)", "g")]:
+        source = order.replace("let t =", "let mut t =").replace("f(say(2), borrow t)", lent)
+        detail = refused(method, source, {"name": reason}, "needs-decision")
+        assert "`t` would be evaluated before `{ t.a = 5; 2 }`" in detail["sites"][0]["reason"], detail
+    detail = refused(method, order.replace("f(say(2), borrow t)", "f(say(2), borrow mk(1))"), {"name": "f"}, "needs-decision")
+    assert "`mk(1)` is none" in detail["sites"][0]["reason"], detail
+    # A value that is no name is put in parentheses.
+    _, after = run_on_files(process, method, order.replace("mk(3))", "T { a: 3 })"), {"name": "g"})
+    assert "a + (T { a: 3 }).g(4)" in after, after
+
+    # What cannot become a method or a function.
+    one = "struct T { a: i32, fn m(self) -> i32 { self.a } }\nfn m(t: T) -> i32 { t.a }\nfn n(a: i32) -> i32 { a }\nfn main() -> i32 { let t = T { a: 1 }; m(T { a: t.m() }) + n(1) }\n"
+    refused(method, one, {"name": "main.rue::m"}, "name-taken")
+    refused(method, one, {"name": "n"}, "not-a-struct")
+    refused(method, one, {"name": "main.rue::m", "self": "z"}, "unknown-parameter")
+    refused(method, one, {"name": "T.m"}, "not-a-function")
+    refused(method, one, {"name": "main"}, "not-supported")
+    refused(method, one, {"name": "T"}, "not-a-function")
+    refused(function, one, {"name": "T.m"}, "name-taken")
+    value = "struct T { a: i32 }\nfn f(t: T) -> i32 { t.a }\nfn on(t: T, by: fn(T) -> i32) -> i32 { by(t) }\nfn main() -> i32 { on(T { a: 1 }, f) }\n"
+    refused(method, value, {"name": "f"}, "function-reference")
+    # Code that nothing checks.
+    dead = order + "fn dead(t: T) -> i32 { f(1, borrow t) }\n"
+    assert refused(method, dead, {"name": "f"}, "unverified-sites")["count"] == 1
+    _, after = run_on_files(process, method, dead, {"name": "f", "unverified": "include"})
+    assert after.endswith("fn dead(t: T) -> i32 { t.f(1) }\n"), after
+    result, after = run_on_files(process, method, dead, {"name": "f", "unverified": "skip"})
+    assert after.endswith("fn dead(t: T) -> i32 { f(1, borrow t) }\n") and result["possiblyAffected"]["count"] == 1, result
+    # Generic code that calls it for one type and another type's for the next.
+    shared = """struct A { n: i32, fn v(self) -> i32 { self.n } }
+struct B { n: i32, fn v(self) -> i32 { self.n + 1 } }
+fn get(comptime T: type, t: T) -> i32 { t.v() }
+fn main() -> i32 { get(A, A { n: 1 }) + get(B, B { n: 2 }) }
+"""
+    detail = refused(function, shared, {"name": "A.v"}, "needs-decision")
+    assert "of other types too" in detail["sites"][0]["reason"], detail
+    # `self` is dropped last, and was not where it was the second parameter.
+    ends = """struct D { n: i32 }
+drop fn D(self) { @dbg(self.n); }
+fn f(a: D, b: D) -> i32 { a.n }
+fn main() -> i32 { f(D { n: 1 }, D { n: 2 }) }
+"""
+    result, after = run_on_files(process, method, ends, {"name": "f", "self": "b"})
+    assert result["behaviourMayChange"] is True and any("`b: D` is now dropped after `a: D`" in line for line in result["behaviour"]), result
+    assert program_output(after) != program_output(ends), after
+    for same in [ends.replace("a: D", "borrow a: D").replace("f(D { n: 1 }", "f(borrow D { n: 1 }"), ends.replace("a: D", "a: i32").replace("a.n", "a").replace("f(D { n: 1 }", "f(1")]:
+        result, after = run_on_files(process, method, same, {"name": "f", "self": "b"})
+        assert result["behaviourMayChange"] is False and program_output(after) == program_output(same), result
+    # A `mut self` is a local then, dropped before the other parameters.
+    last = """struct D { n: i32, fn f(mut self, b: D) -> i32 { self.n += 1; b.n } }
+drop fn D(self) { @dbg(self.n); }
+fn main() -> i32 { D { n: 1 }.f(D { n: 5 }) }
+"""
+    result, after = run_on_files(process, function, last, {"name": "D.f"})
+    assert result["behaviourMayChange"] is True and program_output(after) != program_output(last), after
+    lent = last.replace("b: D)", "borrow b: D)").replace("f(D { n: 5 })", "f(borrow D { n: 5 })")
+    result, after = run_on_files(process, function, lent, {"name": "D.f"})
+    assert result["behaviourMayChange"] is False and program_output(after) == program_output(lent), after
+    # The `Self` and the `self` of a struct that is written inside stay.
+    inside = """struct T { a: i32,
+    fn f(self) -> i32 {
+        let C = struct { n: i32, fn up(self) -> Self { Self { n: self.n + 1 } } };
+        let c = C { n: self.a };
+        c.up().n
+    }
+}
+fn main() -> i32 { T { a: 4 }.f() }
+"""
+    _, after = run_on_files(process, function, inside, {"name": "T.f"})
+    assert "fn up(self) -> Self { Self { n: self.n + 1 } }" in after and "C { n: t.a }" in after, after
+    assert program_output(after) == program_output(inside), after
+    # Generic code asks for the method of any type, if only one is used yet.
+    detail = refused(function, shared.replace(" + get(B, B { n: 2 })", ""), {"name": "A.v"}, "needs-decision")
+    assert "calls `v` of any type `T`" in detail["sites"][0]["reason"], detail
+    # A type that is said to conform to an interface keeps its methods; as
+    # interfaces are still a preview, the tool does not see the type yet.
+    for said in ["struct A is Named { n: i32, fn v(self) -> i32 { self.n } }\n", "struct A { n: i32, fn v(self) -> i32 { self.n } }\nA is Named;\n"]:
+        source = "interface Named { fn v(self) -> i32; }\n" + said + "fn main() -> i32 { A { n: 1 }.v() }\n"
+        result, _ = run_on_files(process, function, source, {"name": "A.v"})
+        assert result["refused"] in ("not-found", "conformance"), result
+    close(process)
+
+
 def extract_inline_round_trip_tests():
     """Extracting any one part and inlining it again leaves the program as it was."""
     process = server()
@@ -9220,6 +9550,7 @@ def main():
         temporary_field_tests()
         change_return_type_tests()
         extract_struct_tests()
+        convert_tests()
         return
     if group == "scripts":
         cli_tests()
