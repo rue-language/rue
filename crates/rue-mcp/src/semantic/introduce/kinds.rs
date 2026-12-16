@@ -519,6 +519,8 @@ pub(super) struct Choice {
     pub(super) selector: SiteSelector,
     /// The first and the last line it is for, when it is not for all.
     pub(super) lines: Option<(u32, u32)>,
+    /// Where the one use that it is for starts in that line.
+    pub(super) column: Option<u32>,
     pub(super) moves: bool,
     /// Whether it decided about anything.
     pub(super) used: Cell<bool>,
@@ -747,12 +749,14 @@ impl<'a> Split<'a> {
         }
         let items = enclosing_items(node);
         let range = node.text_range();
-        let (first, last) = (info.line_col(range.start).0, info.line_col(range.end).0);
+        let (first, column) = info.line_col(range.start);
+        let last = info.line_col(range.end).0;
         let mut found = None;
         for choice in &self.choices {
             let here = choice
                 .lines
-                .is_none_or(|(from, to)| from <= last as u32 && first as u32 <= to);
+                .is_none_or(|(from, to)| from <= last && first <= to);
+            let here = here && choice.column.is_none_or(|own| own == column);
             if here && choice.selector.selects(info, &items) {
                 choice.used.set(true);
                 found = Some(choice.moves);

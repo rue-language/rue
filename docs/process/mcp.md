@@ -234,9 +234,10 @@ The tools are:
     goes on to both) or has no sign of either (one that is only printed or
     compared with 0, or goes where it is not followed). Nothing is changed, and
     a read is never left on the old field without being listed. The refusal has
-    `sites: [{in, line, value}]` with an entry for each line: set each `value`
-    to a field and pass them back. `lines: [first, last]` takes a range, and an
-    entry with neither a whole function. `keep` is a slot where values of
+    `sites: [{in, line, value}]` with an entry for each line, with a `column`
+    where a line uses the field more than once: set each `value` to a field and
+    pass them back. `lines: [first, last]` takes a range, and an entry with
+    neither a whole function. `keep` is a slot where values of
     another kind join, which is not followed. `nothing-moves` and `one-kind`
     say that the field does not hold two kinds by these seeds. The old field
     stays and would hide a use that was missed, so one in code that is not
