@@ -536,7 +536,8 @@ The tools are:
   slots) explains at least half of them (cutting it out of the value flow
   takes those sites out of the family), the refusal names it first under
   `mixedSlots` (`Expr.a (path:line): holds the constants' values and
-  also other values; N of the sites go through it`), says to give the
+  also other values; N of the sites go through it`, and the shortest chain of
+  flows by which the constants get there), says to give the
   constants their own field or split the slot, and lists only five sample
   sites with the exact count. When the flood is numeric uses of a slot that
   holds only the constants, the message instead says the sites use the
@@ -566,7 +567,20 @@ The tools are:
   are checked to resolve to the new declaration, and a same-named binding
   in scope is refused up front as `name-taken`. The result lists retyped
   slots, wrap sites and unwrap sites with reasons (twenty each, then a
-  count). Also `needs-decision`: a plain variable passed `inout` to a
+  count). When the type reaches slots outside the seeds' modules, `spread`
+  says so: `slots` counts them by file, `why` has the shortest chain of flows
+  from each back to a seed (`Pool.text_len(id) (pool.rue:5) <- links.rue:6
+  e.value <- main.rue:8 id <- add_value`, twelve, nearest first, then a
+  count), and `stops` names the slots that would hold back the most others. A
+  refusal starts with how far the type spread, before its own reason, and
+  explains first the slots that caused it. `keep` lists slots that stay the
+  plain type: `T.field`, `f` (its result), `f(x)` (a parameter or variable),
+  a type, test or file for everything in it, or a glob over these (`Pool.*`,
+  `pool.rue::*`); a glob passes over the seeds. The spread stops at a kept
+  slot, and each value that crosses is wrapped or unwrapped, listed under
+  `kept` with the selectors that stopped nothing. A kept variable passed
+  `inout` to a retyped parameter is a `needs-decision` site that names the
+  parameter to keep too. Also `needs-decision`: a plain variable passed `inout` to a
   retyped parameter (a `borrow` is wrapped, since the callee only reads it), a value to wrap inside a generic
   function (every specialization shares the body), and a type that would be
   declared in the program root while another file needs it (a library

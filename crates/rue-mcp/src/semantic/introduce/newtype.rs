@@ -77,48 +77,17 @@ fn callee_params_named(
 /// Where a value flowing into the family must be wrapped: the value itself,
 /// or each branch of it, unless it is already a wrapped value.
 fn wrap_points(
-    file: u32,
     node: SyntaxNode<'_>,
-    wrapped: &dyn Fn(u32, SyntaxNode<'_>) -> bool,
-    out: &mut BTreeSet<(u32, u32, u32, bool)>,
-) {
-    match node.kind() {
-        SyntaxKind::Paren => {
-            if let Some(inner) = child_nodes(node).next() {
-                wrap_points(file, inner, wrapped, out);
-            }
-        }
-        SyntaxKind::Block => {
-            if let Some(tail) = block_tail(node) {
-                wrap_points(file, tail, wrapped, out);
-            }
-        }
-        SyntaxKind::If => {
-            for branch in child_nodes(node).skip(1) {
-                wrap_points(file, branch, wrapped, out);
-            }
-        }
-        SyntaxKind::Match => {
-            for body in child_nodes(node)
-                .filter(|child| child.kind() == SyntaxKind::MatchArm)
-                .filter_map(|arm| child_nodes(arm).last())
-            {
-                wrap_points(file, body, wrapped, out);
-            }
-        }
-        // `return`, `break` and `continue` produce no value.
-        SyntaxKind::Jump => {}
-        _ if wrapped(file, node) => {}
-        _ => {
-            let range = node.text_range();
-            out.insert((
-                file,
-                range.start,
-                range.end,
-                node.kind() == SyntaxKind::Literal,
-            ));
-        }
-    }
+    wrapped: &dyn Fn(SyntaxNode<'_>) -> bool,
+) -> Vec<(u32, u32, bool)> {
+    spread::values(node)
+        .into_iter()
+        .filter(|value| !wrapped(*value))
+        .map(|value| {
+            let range = value.text_range();
+            (range.start, range.end, value.kind() == SyntaxKind::Literal)
+        })
+        .collect()
 }
 
 /// The binding and path of an import of `target` that `file` can add: the
@@ -190,6 +159,49 @@ fn bounded(mut labels: Vec<String>) -> Value {
     let count = labels.len();
     labels.truncate(SHOWN);
     json!({"count": count, "sites": labels, "more": count.saturating_sub(SHOWN)})
+}
+
+/// Where values go between the family and the slots `keep` holds plain, and
+/// the selectors at which nothing had to stop.
+fn boundary(
+    analysis: &Analysis,
+    plain: &Walker<'_>,
+    files: &[&FileInfo],
+    family: &BTreeSet<Slot>,
+    keep: &[(String, BTreeSet<Slot>)],
+) -> Value {
+    let mut flow = Flow::new();
+    build_flow(plain, files, &mut flow, false);
+    let edges = spread::edges(plain, files, &flow, false);
+    let kept = |slot: &Slot| keep.iter().any(|(_, slots)| slots.contains(slot));
+    let mut sites = BTreeMap::new();
+    for edge in &edges {
+        let crossing = if family.contains(&edge.from) && kept(&edge.to) {
+            format!("unwrapped into {}", spread::name(analysis, edge.to))
+        } else if kept(&edge.from) && family.contains(&edge.to) {
+            format!("wrapped from {}", spread::name(analysis, edge.from))
+        } else {
+            continue;
+        };
+        sites.insert(
+            (edge.file, edge.start, edge.end),
+            site_label(analysis, edge.file, edge.start, edge.end, &crossing),
+        );
+    }
+    let mut result = bounded(sites.into_values().collect());
+    let idle = keep
+        .iter()
+        .filter(|(_, slots)| {
+            !edges
+                .iter()
+                .any(|edge| family.contains(&edge.from) && slots.contains(&edge.to))
+        })
+        .map(|(written, _)| written.as_str())
+        .collect::<Vec<_>>();
+    if !idle.is_empty() {
+        result["stoppedNothing"] = json!(idle);
+    }
+    result
 }
 
 pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResult {
@@ -323,7 +335,12 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 }
             }
         };
-        let blocked = |slot: Slot| !joinable(slot);
+        let keep = spread::kept(analysis, &files, arguments, &seed_slots)?;
+        let kept = keep
+            .iter()
+            .flat_map(|(_, slots)| slots.iter().copied())
+            .collect::<BTreeSet<_>>();
+        let blocked = |slot: Slot| kept.contains(&slot) || !joinable(slot);
         let walker = Walker {
             analysis,
             sites,
@@ -338,35 +355,27 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // flows into it. A plain value flowing into the family is wrapped
         // where it enters rather than pulling its source in, so a helper's
         // unrelated callers and a function's other numbers stay plain.
-        let flows = flow
-            .flows
-            .iter()
-            .filter_map(|(file, range, target)| {
-                let tree = analysis.file(*file)?.tree()?;
-                let node = node_at(tree, range.start, range.end)?;
-                let sources = walker
-                    .leaves(*file, node)
-                    .into_iter()
-                    .filter_map(|leaf| match leaf {
-                        Leaf::Slot(slot) => Some(slot),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                Some((*file, range.clone(), *target, sources))
-            })
-            .collect::<Vec<_>>();
-        let mut family_slots = seed_slots.iter().copied().collect::<BTreeSet<_>>();
-        loop {
-            let before = family_slots.len();
-            for (_, _, target, sources) in &flows {
-                if sources.iter().any(|source| family_slots.contains(source)) {
-                    family_slots.insert(*target);
+        let edges = spread::edges(&walker, &files, &flow, false);
+        let spread = spread::reach(&edges, &seed_slots, false, None);
+        let family_slots = spread.order.iter().copied().collect::<BTreeSet<_>>();
+        // A refusal that a slot far from the seeds caused says first how the
+        // type got there, since that is what the caller can change.
+        let explained = |mut refusal: Refusal, causes: &BTreeSet<Slot>| {
+            if let Some(report) = spread.report(analysis, &edges, &seed_slots, causes) {
+                if let Some(headline) = report.headline {
+                    refusal.message = format!("{headline}; {}", refusal.message);
+                }
+                if refusal.detail.is_null() {
+                    refusal.detail = json!({});
+                }
+                if let Value::Object(detail) = &mut refusal.detail {
+                    detail.insert("spread".to_owned(), report.detail);
                 }
             }
-            if family_slots.len() == before {
-                break;
-            }
-        }
+            refusal
+        };
+        // The slot for whose sake each place is edited, or must be decided.
+        let mut sake: BTreeMap<(u32, u32), Slot> = BTreeMap::new();
         let family_value = |file: u32, node: SyntaxNode<'_>| matches!(walker.leaves(file, node).as_slice(), [Leaf::Slot(slot)] if family_slots.contains(slot));
 
         // --- Spelling and decisions --------------------------------------
@@ -410,10 +419,12 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             let Some(tree) = analysis.file(file).and_then(FileInfo::tree) else {
                 continue;
             };
+            sake.insert((file, start), *slot);
             if let Some(ty) = slot_type(tree, *slot)
                 && let Some(spelled) = spelling(file, &mut decisions, (start, start))
             {
                 let range = ty.text_range();
+                sake.insert((file, range.start), *slot);
                 inserted.push((file, range.start, spelled.clone(), true));
                 edits.entry(file).or_default().push(TextEdit {
                     start: range.start,
@@ -430,27 +441,31 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             let file = info.file;
             for node in descendants(tree.root()) {
                 // A shorthand initializer's one token is both the field and
-                // a read of the local; look for the field among its sites.
-                if node.kind() == SyntaxKind::FieldInit
-                    && !direct_tokens(node).any(|token| token.kind() == rue_lexer::TokenKind::Colon)
-                    && first_ident(node).is_some_and(|(start, _)| {
-                        analysis.sites.iter().any(|site| {
-                            site.file == file
-                                && site.start == start
-                                && matches!(site.target, ResolvedUseTarget::Field { .. })
-                                && plain
-                                    .slot_of_target(&site.target)
-                                    .is_some_and(|slot| family_slots.contains(&slot))
-                        })
-                    })
-                {
-                    let range = node.text_range();
-                    decisions.push(Decision {
-                        file,
-                        start: range.start,
-                        end: range.end,
-                        reason: "a shorthand initializer of a retyped field; write it as `field: value` first".to_owned(),
-                    });
+                // a read of the variable. With both retyped it stays right.
+                if let Some((variable, field)) = spread::shorthand(&plain, file, node) {
+                    let retyped =
+                        |slot: &Option<Slot>| slot.filter(|slot| family_slots.contains(slot));
+                    let reason = match (retyped(&variable), retyped(&field)) {
+                        (None, Some(field)) => Some((
+                            field,
+                            "a shorthand initializer of a retyped field; write it as `field: value` first",
+                        )),
+                        (Some(variable), None) => Some((
+                            variable,
+                            "a shorthand initializer that puts a retyped variable into a field that keeps the plain type; write it as `field: value` first",
+                        )),
+                        _ => None,
+                    };
+                    if let Some((slot, reason)) = reason {
+                        let range = node.text_range();
+                        sake.insert((file, range.start), slot);
+                        decisions.push(Decision {
+                            file,
+                            start: range.start,
+                            end: range.end,
+                            reason: reason.to_owned(),
+                        });
+                    }
                 }
                 if !matches!(
                     node.kind(),
@@ -561,7 +576,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // each branch of a value that is not already wrapped.
         let mut wrapped_sites = Vec::new();
         let mut points = BTreeSet::new();
-        for (file, range, target, _) in &flows {
+        for (file, range, target) in &flow.flows {
             if !family_slots.contains(target) {
                 continue;
             }
@@ -582,15 +597,31 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 && before.ends_with("inout")
                 && !family_value(*file, node)
             {
+                sake.insert((*file, range.start), *target);
+                let source = match plain.leaves(*file, node).as_slice() {
+                    [Leaf::Slot(slot)] if kept.contains(slot) => {
+                        Some(spread::name(analysis, *slot))
+                    }
+                    _ => None,
+                };
                 decisions.push(Decision {
                     file: *file,
                     start: range.start,
                     end: range.end,
-                    reason: format!("a plain variable is passed inout to a retyped parameter; make it {type_name} or seed it"),
+                    reason: match source {
+                        Some(source) => format!(
+                            "`{source}`, which is kept plain, is passed inout to a retyped parameter, which cannot be converted; keep `{}` too",
+                            spread::name(analysis, *target)
+                        ),
+                        None => format!("a plain variable is passed inout to a retyped parameter; make it {type_name} or seed it"),
+                    },
                 });
                 continue;
             }
-            wrap_points(*file, node, &family_value, &mut points);
+            for (start, end, literal) in wrap_points(node, &|value| family_value(*file, value)) {
+                sake.insert((*file, start), *target);
+                points.insert((*file, start, end, literal));
+            }
         }
         // Inside a generic function every specialization shares one body,
         // which the tool cannot follow per specialization.
@@ -666,11 +697,16 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             decisions.dedup_by_key(|decision| (decision.file, decision.start, decision.end));
             let count = decisions.len();
             let (sites, _, more) = grouped_decisions(analysis, &decisions, 20);
-            return Err(Refusal::new(
+            let causes = decisions
+                .iter()
+                .filter_map(|decision| sake.get(&(decision.file, decision.start)).copied())
+                .collect();
+            let refusal = Refusal::new(
                 "needs-decision",
                 format!("{count} sites need a change the tool will not guess; nothing was changed"),
             )
-            .with(json!({"needsDecision": sites, "count": count, "more": more})));
+            .with(json!({"needsDecision": sites, "count": count, "more": more}));
+            return Err(explained(refusal, &causes));
         }
 
         // --- Imports and the declaration ----------------------------------
@@ -760,6 +796,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
 
         // --- Capture -----------------------------------------------------
         let mut shadowed = Vec::new();
+        let mut causes = BTreeSet::new();
         for (file, offset, text, is_type) in &inserted {
             if !is_type {
                 continue;
@@ -771,6 +808,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             let head = text.split(['.', ' ']).next().unwrap_or_default();
             if let Some((start, name)) = shadowing_binding(tree, *offset, head) {
                 let (line, column) = info.line_col(start);
+                causes.extend(sake.get(&(*file, *offset)).copied());
                 shadowed.push(
                     json!({"path": info.path, "line": line, "column": column, "binding": name}),
                 );
@@ -781,14 +819,15 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         if !shadowed.is_empty() && !skip_binding_check {
             shadowed.sort_by_key(|site| site.to_string());
             shadowed.dedup();
-            return Err(Refusal::new(
+            let refusal = Refusal::new(
                 "name-taken",
                 format!(
                     "a local, parameter or binding named `{}`, which an inserted reference to {type_name} starts with, is in scope where the tool would write it, and would capture it; rename it first or choose another name",
                     shadowed[0]["binding"].as_str().unwrap_or_default()
                 ),
             )
-            .with(json!({"count": shadowed.len(), "sites": shadowed.into_iter().take(20).collect::<Vec<_>>()})));
+            .with(json!({"count": shadowed.len(), "sites": shadowed.into_iter().take(20).collect::<Vec<_>>()}));
+            return Err(explained(refusal, &causes));
         }
         let struct_id = ResolvedDefinitionId {
             module: home_module.clone(),
@@ -837,7 +876,16 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             .collect::<Vec<_>>();
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, false);
         options.probes = probes;
-        let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
+        let outcome = crate::edits::check_and_apply(program, analysis, changes, options).map_err(
+            |refusal| match refusal.reason {
+                // What the edited program does not compile for, or means
+                // otherwise, may be a slot the type should not have reached.
+                "new-diagnostics" | "capture" | "type-change" => {
+                    explained(refusal, &BTreeSet::new())
+                }
+                _ => refusal,
+            },
+        )?;
 
         let mut behaviour = vec![format!(
             "{} plain values are wrapped where they enter and {} unwrapped where a plain {wrapped} is needed; both keep the exact value, and == on {type_name} compares its one field, so the program behaves as before",
@@ -864,6 +912,12 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             "unwrapped": bounded(unwrapped),
             "behaviour": behaviour,
         });
+        if let Some(report) = spread.report(analysis, &edges, &seed_slots, &BTreeSet::new()) {
+            result["spread"] = report.detail;
+        }
+        if !keep.is_empty() {
+            result["kept"] = boundary(analysis, &plain, &files, &family_slots, &keep);
+        }
         if let Some(users) = unreachable_users(analysis, &family_slots) {
             result["possiblyAffected"] = users;
         }

@@ -1088,6 +1088,7 @@ const UNLISTED_OPTIONS: &[&str] = &[
     "placeholder",
     "offset",
     "field",
+    "keep",
     "variants",
     "query",
     "diff",
@@ -1578,13 +1579,14 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
-        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
+        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "name": {"type": "string", "description": "The new type's name."},
                 "seeds": {"type": "array", "items": {"type": "string"}, "description": "T.field, f (its result) or f(param): the slots that should hold the new type; all written as the same primitive."},
                 "field": {"type": "string", "description": "The wrapped field's name; default value."},
+                "keep": {"type": "array", "items": {"type": "string"}, "examples": [["Pool.*", "Entry.value"]], "description": "Slots that stay the plain type: T.field, f (its result), f(x) (a parameter or variable), a type or file.rue for all in it, or a glob (Pool.*, file.rue::*). The spread stops there, and values are wrapped or unwrapped where they cross."},
                 "commit": {"type": "boolean"},
                 "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
                 "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}

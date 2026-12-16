@@ -2395,6 +2395,8 @@ def introduce_enum_review_tests(process, directory):
     root, result = run(source)
     assert result.get("refused") == "needs-decision" and result["detail"]["mixedSlots"][0].startswith("Cell.a ("), result
     assert result["message"].startswith("`Cell.a` mixes these constants with other values"), result
+    why = result["detail"]["mixedSlots"][0].split("; the constants get there ")[1]
+    assert why.startswith("<- ") and why.endswith(" MODE_COST() <- MODE_COST"), result
     assert len(json.dumps(result)) < 3000 and result["detail"]["count"] >= 40, result["detail"]["count"]
 
     # A slot that holds only the constants is not blamed for a flood of
@@ -2883,7 +2885,7 @@ def panic_response_test():
     process.stderr.read()
 
 
-UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
+UNLISTED_OPTIONS = {"after", "before", "bind", "copies", "role", "path", "line", "column", "in", "kind", "terse", "exclude", "form", "lines", "makePub", "paths", "placeholder", "diff", "offset", "field", "keep", "variants", "query", "allowUnchecked", "allowUnreached", "allowDropChange", "allowTypeChange", "includeStd", "unverified", "with", "verbose", "limit", "full", "sourceManifest", "preview", "target", "optimization"}
 
 
 def listed_schema_tests(process):
@@ -7602,6 +7604,172 @@ def json_text_tests():
     close(process)
 
 
+# Two kinds of id that share a slot: a member's `Entry.value` is a value's
+# id, and a link's is a string's, which the pool reads.
+NEWTYPE_SHARED = {
+    "main.rue": """const value = @import("value.rue");
+const links = @import("links.rue");
+const pool = @import("pool.rue");
+
+fn main() -> i32 {
+    let strings = pool.Pool { count: 3 };
+    let id = value.add_value(4);
+    let entry = value.member(1, id);
+    let link = links.link(7);
+    @intCast(value.scalar(entry.value) + links.dest_len(borrow strings, link))
+}
+""",
+    "value.rue": """@copy
+pub struct Entry { key: u64, value: u64 }
+
+pub fn add_value(n: u64) -> u64 { n * 2 }
+
+pub fn member(key: u64, id: u64) -> Entry { Entry { key: key, value: id } }
+
+pub fn scalar(id: u64) -> u64 { id + 100 }
+""",
+    "links.rue": """const value = @import("value.rue");
+const pool = @import("pool.rue");
+
+pub fn link(dest: u64) -> value.Entry { value.Entry { key: 1, value: dest } }
+
+pub fn dest_len(borrow strings: pool.Pool, e: value.Entry) -> u64 { strings.text_len(e.value) }
+""",
+    "pool.rue": """pub struct Pool {
+    count: u64,
+
+    fn text_len(borrow self, id: u64) -> u64 {
+        let value = id;
+        value + self.count
+    }
+}
+""",
+}
+
+
+def newtype_spread_tests():
+    """introduce-newtype says how the type got to a slot far from the seeds,
+    before what went wrong there, and `keep` stops it at a slot."""
+    process = server()
+    count = itertools.count()
+    with tempfile.TemporaryDirectory(prefix="rue-newtype-") as directory:
+        def run(files, commit=False, **extra):
+            """The result, paths without the directory, and the files after."""
+            name = "n{}".format(next(count))
+            base = write_program(directory, name, files)
+            arguments = {"root": str(base / "main.rue"), "name": "ValueId", "seeds": ["add_value"], "commit": commit, **extra}
+            result = program_call(process, name, "introduce-newtype", arguments)
+            text = json.dumps(result)
+            for prefix in (str(base), os.path.realpath(base)):
+                text = text.replace(prefix + "/", "")
+            after = {file: (base / file).read_text() for file in files}
+            if not commit or "refused" in result:
+                assert after == files, (extra, result)
+            return json.loads(text), after, base
+
+        def same(files, **extra):
+            """Commit it: the program must do what it did."""
+            result, after, base = run(files, commit=True, **extra)
+            assert result.get("committed") is True and result["newDiagnostics"] == [], (extra, result)
+            before = write_program(directory, "{}-before".format(base.name), files)
+            expected = compile_and_run(process, base.name + "-before", before / "main.rue")
+            assert compile_and_run(process, base.name + "-after", base / "main.rue") == expected, (extra, after)
+            return result, after
+
+        # The value ids reach the pool through the slot the links share. There
+        # the new type's module would be captured, which is not the cause.
+        result, _, _ = run(NEWTYPE_SHARED)
+        assert result.get("refused") == "name-taken", result
+        assert result["message"].startswith("the type spreads to 3 slots outside value.rue (detail.spread says why; `keep` stops it); a local"), result
+        assert "named `value`" in result["message"], result
+        spread = result["detail"]["spread"]
+        assert spread["outside"] == 3 and spread["slots"] == {"value.rue": 4, "main.rue": 1, "pool.rue": 2}, spread
+        # The slot that caused it first, then the others, nearest first.
+        assert spread["why"] == [
+            "Pool.text_len(id) (pool.rue:4) <- links.rue:6 e.value <- value.rue:6 id <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
+            "main(id) (main.rue:7) <- main.rue:7 value.add_value(4) <- add_value",
+            "Pool.text_len(value) (pool.rue:5) <- pool.rue:5 id <- links.rue:6 e.value <- value.rue:6 id <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
+        ], spread
+        assert spread["more"] == 0, spread
+        assert "value.rue::Entry.value leaves 3 of 7 slots" in spread["stops"], spread
+        # Keeping the type it went wrong in is what would get past it.
+        assert spread["hint"].startswith('keep: ["pool.rue::Pool.*"] holds a slot at the plain type'), spread
+
+        # Kept where the two kinds meet, the type stays with the value ids.
+        result, after = same(NEWTYPE_SHARED, keep=["Entry.value"])
+        assert after["pool.rue"] == NEWTYPE_SHARED["pool.rue"] and after["links.rue"] == NEWTYPE_SHARED["links.rue"], after
+        assert "pub struct Entry { key: u64, value: u64 }" in after["value.rue"], after
+        assert "member(key: u64, id: ValueId) -> Entry { Entry { key: key, value: id.value } }" in after["value.rue"], after
+        assert result["kept"] == {"count": 1, "more": 0, "sites": ["value.rue:6:70 `id` (unwrapped into Entry.value)"]}, result
+        assert result["spread"]["outside"] == 1 and result["spread"]["slots"] == {"value.rue": 2, "main.rue": 1}, result
+        # A dry run says the same and writes nothing.
+        assert run(NEWTYPE_SHARED, keep=["Entry.value"])[0]["kept"] == result["kept"]
+        # Its values are wrapped where they come back out into a seed.
+        result, after = same(NEWTYPE_SHARED, keep=["Entry.value"], seeds=["add_value", "scalar(id)"])
+        assert "value.scalar(value.ValueId { value: entry.value })" in after["main.rue"], after
+        assert "main.rue:10:27 `entry.value` (wrapped from Entry.value)" in result["kept"]["sites"], result
+
+        # A type, a glob, a file, and a glob in a file keep the pool plain.
+        for keep in (["Pool"], ["Pool.*"], ["pool.rue"], ["pool.rue::*"], ["Pool.text_len(id)"], ["*.text_len*"], '["Pool.*"]'):
+            result, after = same(NEWTYPE_SHARED, keep=keep)
+            assert after["pool.rue"] == NEWTYPE_SHARED["pool.rue"], (keep, after)
+            assert "strings.text_len(e.value.value)" in after["links.rue"], (keep, after)
+            assert "value: value.ValueId { value: dest }" in after["links.rue"], (keep, after)
+            assert "value: ValueId }" in after["value.rue"], (keep, after)
+        # A function's name is its result, not what is in it.
+        assert run(NEWTYPE_SHARED, keep=["Pool.text_len"])[0].get("refused") == "name-taken"
+        # A glob passes over the seed, and everything else is kept.
+        result, after = same(NEWTYPE_SHARED, keep=["*"])
+        assert "let id = value.add_value(4).value;" in after["main.rue"] and result["retyped"] == 1, (result, after)
+        assert "spread" not in result, result
+        # One that nothing reaches is said to have stopped nothing.
+        result, _ = same(NEWTYPE_SHARED, keep=["Entry.value", "Pool.*"])
+        assert result["kept"]["stoppedNothing"] == ["Pool.*"], result
+
+        # Refusals: a name of nothing, and the seed itself.
+        for keep, message in [(["Entry.nope"], "keep: nothing is called `Entry.nope`"), (["add_value"], "keep: `add_value` is a seed"),
+                              (["value.rue::add_value"], "is a seed"), (["pool.rue::Entry.value"], "nothing is called")]:
+            result = run(NEWTYPE_SHARED, keep=keep)[0]
+            assert result.get("refused") == "bad-arguments" and message in result["message"], (keep, result)
+
+        # A kept variable passed inout to a retyped parameter has no
+        # conversion: the site is named, with the parameter to keep too.
+        files = {**NEWTYPE_SHARED,
+                 "value.rue": NEWTYPE_SHARED["value.rue"] + "\npub fn put(inout at: u64, id: u64) { at = id; }\n",
+                 "main.rue": NEWTYPE_SHARED["main.rue"].replace("let entry = value.member(1, id);", "let mut entry = value.member(1, id);\n    value.put(inout entry.value, id);")}
+        result = run(files, keep=["Entry.value"])[0]
+        assert result.get("refused") == "needs-decision", result
+        assert [(row[0], row[2], row[3]) for row in decision_rows(result)] == [
+            (9, "entry.value", "`Entry.value`, which is kept plain, is passed inout to a retyped parameter, which cannot be converted; keep `put(at)` too")], result
+        assert result["detail"]["spread"]["why"][0].startswith("put(at) (value.rue:10) <- value.rue:10 id <- main.rue:9 id <- "), result
+        result, after = same(files, keep=["Entry.value", "put(at)"])
+        assert "put(inout at: u64, id: ValueId) { at = id.value; }" in after["value.rue"], after
+        # The other way round, the place inside the retyped field is passed.
+        result, after = same(files, keep=["Pool.*", "put(*)"])
+        assert "value.put(inout entry.value.value, id.value);" in after["main.rue"], after
+
+        # A shorthand initializer is followed: both its ends are retyped, or
+        # it is named.
+        files = {**NEWTYPE_SHARED, "value.rue": NEWTYPE_SHARED["value.rue"].replace("(key: u64, id: u64) -> Entry { Entry { key: key, value: id } }", "(key: u64, value: u64) -> Entry { Entry { key, value } }")}
+        result, after = same(files, keep=["Pool.*"])
+        assert "member(key: u64, value: ValueId) -> Entry { Entry { key, value } }" in after["value.rue"], after
+        result = run(files, keep=["Entry.value"])[0]
+        assert result.get("refused") == "needs-decision" and "into a field that keeps the plain type" in decision_rows(result)[0][3], result
+
+        # Many slots: the chains are bounded, and so is each one.
+        calls = "".join("pub fn f{0}(id: u64) -> u64 {{ f{1}(id) }}\n".format(i, i + 1) for i in range(30))
+        files = {"main.rue": 'const a = @import("a.rue");\nconst b = @import("b.rue");\n\nfn main() -> i32 { @intCast(b.f0(a.add_value(4))) }\n',
+                 "a.rue": "pub fn add_value(n: u64) -> u64 { n * 2 }\n", "b.rue": calls + "pub fn f30(id: u64) -> u64 { id + 1 }\n"}
+        spread = run(files)[0]["spread"]
+        assert spread["outside"] == 31 and len(spread["why"]) == 12 and spread["more"] == 19, spread
+        assert spread["why"][0] == "f0(id) (b.rue:1) <- main.rue:4 a.add_value(4) <- add_value", spread
+        assert " … 6 more … <- " in spread["why"][11], spread
+        assert spread["stops"][0] == "b.rue::f0(id) leaves 1 of 32 slots", spread
+        result, after = same(files, keep=["b.rue"])
+        assert after["b.rue"] == files["b.rue"] and "b.f0(a.add_value(4).value)" in after["main.rue"], after
+    close(process)
+
+
 def codemod_tests():
     """rue-tool run: a codemod written in Rue, on a private copy, dry run
     unless --commit and it exits 0."""
@@ -9983,6 +10151,7 @@ def main():
         module_alias_tests()
         json_text_tests()
         wide_edit_tests()
+        newtype_spread_tests()
         return
     assert group is None, f"no protocol test group {group!r}"
     protocol_and_real_producer_tests()
