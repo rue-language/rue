@@ -1726,7 +1726,8 @@ fn program_tool(id: &Value, name: &str, arguments: Map<String, Value>, run: Prog
     if let Err(message) = validate_arguments(name, &arguments) {
         return rpc_error(id.clone(), INVALID_PARAMS, message);
     }
-    match run(&arguments) {
+    let named = semantic::canonical(name, arguments.clone());
+    match named.and_then(|arguments| run(&arguments)) {
         Ok(value) => tool_success(edits::fitted(edits::receipt(value, &arguments))),
         Err(refusal) => tool_result(edits::fitted(refusal.into_value()), false),
     }
