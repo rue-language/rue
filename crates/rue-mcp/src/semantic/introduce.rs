@@ -960,7 +960,7 @@ fn inner_docs(text: &str, (start, end): (u32, u32)) -> (usize, bool) {
 /// Where the `///` doc lines directly above an item start (the item's own
 /// start when there are none), so the item goes with its doc comment while
 /// plain `//` comments above it stay.
-fn doc_start(text: &str, start: u32) -> u32 {
+pub(super) fn doc_start(text: &str, start: u32) -> u32 {
     // Doc lines above belong to the first item on a line only.
     if !first_on_line(text, start) {
         return start;

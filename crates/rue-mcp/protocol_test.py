@@ -155,14 +155,14 @@ def protocol_and_real_producer_tests():
     assert hint(compile_entry, "idempotentHint", False) is True
     for entry in tools["tools"]:
         assert hint(entry, "openWorldHint", True) is False, entry
-        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "change-return-type", "rewrite", "edit", "script"):
+        if entry["name"] in ("rename", "change-signature", "add-field", "remove-field", "add-variant", "remove-variant", "set-visibility", "move", "extract-function", "inline-function", "extract-variable", "inline-variable", "extract-struct", "change-return-type", "rewrite", "edit", "script"):
             assert hint(entry, "readOnlyHint", False) is False, entry
             assert hint(entry, "destructiveHint", True) is True, entry
             assert hint(entry, "idempotentHint", False) is False, entry
         elif entry["name"] in ("definition", "references", "find", "primer", "help", "outline", "show", "impact"):
             assert hint(entry, "readOnlyHint", False) is True, entry
     # The list is re-sent to the model every turn, so it is kept compact.
-    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 9700
+    assert len(json.dumps(tools["tools"], separators=(",", ":"))) <= 10750
     # An argument a call must have is never left out of the listed schema.
     for entry in tools["tools"]:
         schema = entry["inputSchema"]
@@ -3261,7 +3261,9 @@ def run_on_files(process, tool, files, arguments, commit=True):
         if not commit or "refused" in result:
             assert after == files, (arguments, result)
         else:
-            assert result["committed"] is True and result["checked"] == "full", result
+            # The caller says so where the program has errors the tool sees.
+            checked = "partial" if arguments.get("allowUnchecked") else "full"
+            assert result["committed"] is True and result["checked"] == checked, result
             assert result["newDiagnostics"] == [], result
         return result, after if len(files) > 1 else after["main.rue"]
 
@@ -6283,6 +6285,7 @@ def argument_order_tests():
         "extract-variable": [{"in": "f", "snippet": "a + b", "name": "c"}, {"in": "test t", "snippet": "a", "name": "c", "all": True, "line": 3, "type": "[i32; 2]"}],
         "inline-variable": [{"in": "T.f", "name": "c"}, {"in": "f", "name": "c", "line": 3}],
         "change-return-type": [{"name": "f*", "type": "T", "wrap": "T { v: $value }"}, {"name": ["f"], "type": "T", "call": "$call.v", "sites": [{"in": "f", "value": "$call.w"}]}],
+        "extract-struct": [{"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"}],
         "inline-function": [{"name": "m.rue::f", "sites": ["g", "test t"], "unverified": "skip"}, {"name": "T.f", "sites": "m.rue::*", "keep": True}],
         "introduce-enum": [{"name": "Mode", "prefix": "MODE_", "variants": ["A", "B"], "placeholder": "A"}],
         "move": [{"name": "m.rue::f*", "to": "b.rue", "with": ["g"], "after": "h"}],
@@ -6293,6 +6296,7 @@ def argument_order_tests():
     }
     bad = {
         "add-field": [{**field, "sites": value}, {**field, "default": "x as u64"}, {**field, "after": "g", "before": "h"}],
+        "extract-struct": [{"type": "T", "fields": [], "into": "N", "name": "n"}, {"type": "T", "fields": ["a", "a"], "into": "N", "name": "n"}, {"type": "T", "fields": ["a"], "into": "a b", "name": "n"}],
         "add-variant": [{"type": "T", "variant": "V(i32)", "after": "A", "before": "B"}, {"type": "T", "variant": "V(i32)", "sites": value}],
         "change-signature": [{"changes": [{"name": "m*.rue", "params": []}]}, {"changes": [{"name": "f", "params": [{**added, "sites": value}]}]}],
         "edit": [
@@ -7569,7 +7573,7 @@ def codemod_tests():
         assert "fn value(borrow self) -> i32 { self.n }" in shapes, shapes
 
 
-def program_output(files):
+def program_output(files, *options):
     """What a program prints, and its exit code."""
     files = files if isinstance(files, dict) else {"main.rue": files}
     with tempfile.TemporaryDirectory() as directory:
@@ -7577,7 +7581,7 @@ def program_output(files):
         for name, text in files.items():
             (base / name).parent.mkdir(parents=True, exist_ok=True)
             (base / name).write_bytes(text.encode())
-        built = subprocess.run([os.environ["RUE_BINARY"], "main.rue", str(base / "out")], cwd=base, capture_output=True, text=True)
+        built = subprocess.run([os.environ["RUE_BINARY"], *options, "main.rue", str(base / "out")], cwd=base, capture_output=True, text=True)
         assert built.returncode == 0, (files, built.stderr)
         done = subprocess.run([str(base / "out")], capture_output=True, text=True, timeout=60)
         return done.stdout, done.returncode
@@ -8858,6 +8862,316 @@ fn main() -> i32 { let mut b = Box(u8) { v: 1, n: 2 }; b.put(4); b.get() }
     close(process)
 
 
+def extract_struct_tests():
+    """extract-struct: the new struct, and every place that uses one of its fields."""
+    process = server()
+
+    def extract(source, arguments, wanted, may_change=False, same=True, options=()):
+        """The program after it is `wanted`, and does what `source` did."""
+        result, after = run_on_files(process, "extract-struct", source, arguments)
+        assert "refused" not in result, (source, result)
+        assert after == wanted, after
+        assert result["behaviourMayChange"] is may_change and result["behaviourChanged"] is False, result
+        if isinstance(source, str):
+            assert (program_output(source, *options) == program_output(after, *options)) == same, after
+        return result
+
+    def refused(source, arguments, reason):
+        return refused_as(run_on_files(process, "extract-struct", source, arguments), reason)
+
+    at = {"type": "Body", "fields": ["x", "y"], "into": "Point", "name": "at"}
+    # Reads, writes, loans, literals in both layouts, a copy, and shorthand.
+    body = """// Bodies move.
+
+/// One of them.
+struct Body {
+    name: str,
+    // Where it is.
+    x: i32, // across
+    y: i32,
+    mass: i32,
+
+    fn new(x: i32, y: i32) -> Self { Self { name: "b", x, y, mass: 1 } }
+    fn reach(borrow self) -> i32 { self.x * self.x + self.y }
+}
+fn push(inout n: i32, by: i32) { n += by; }
+fn moved(borrow b: Body, by: i32) -> Body {
+    Body {
+        name: b.name,
+        x: b.x + by, // further
+        // the same
+        y: b.y,
+
+        mass: b.mass,
+    }
+}
+fn twin(borrow b: Body) -> Body { Body { name: "t", x: b.x, y: b.y, mass: 2 } }
+fn main() -> i32 {
+    let mut b = Body.new(3, 4);
+    b.x = 5;
+    b.y += 1;
+    push(inout b.x, b.y);
+    let c = twin(borrow moved(borrow b, 2));
+    println(c.name);
+    @dbg(c.reach());
+    (b.x + twin(borrow c).y) * c.mass
+}
+"""
+    result = extract(body, at, """// Bodies move.
+
+@copy
+struct Point {
+    // Where it is.
+    x: i32, // across
+    y: i32,
+}
+
+/// One of them.
+struct Body {
+    name: str,
+    at: Point,
+    mass: i32,
+
+    fn new(x: i32, y: i32) -> Self { Self { name: "b", at: Point { x, y }, mass: 1 } }
+    fn reach(borrow self) -> i32 { self.at.x * self.at.x + self.at.y }
+}
+fn push(inout n: i32, by: i32) { n += by; }
+fn moved(borrow b: Body, by: i32) -> Body {
+    Body {
+        name: b.name,
+        at: Point {
+            x: b.at.x + by, // further
+            // the same
+            y: b.at.y,
+        },
+
+        mass: b.mass,
+    }
+}
+fn twin(borrow b: Body) -> Body { Body { name: "t", at: b.at, mass: 2 } }
+fn main() -> i32 {
+    let mut b = Body.new(3, 4);
+    b.at.x = 5;
+    b.at.y += 1;
+    push(inout b.at.x, b.at.y);
+    let c = twin(borrow moved(borrow b, 2));
+    println(c.name);
+    @dbg(c.reach());
+    (b.at.x + twin(borrow c).at.y) * c.mass
+}
+""")
+    assert result["declared"] == "@copy struct Point { x, y }" and result["field"] == "Body.at", result
+    assert result["sites"]["literals"] == 3 and result["sites"]["copiedWhole"] == 1, result
+    assert any("`Point` is @copy" in line for line in result["behaviour"]), result
+
+    # Fields that are apart in the declaration and in literals: nothing is
+    # evaluated in another order where that could show.
+    apart = """struct T { a: i32, b: i32, c: i32, d: i32 }
+fn say(n: i32) -> i32 { @dbg(n); n }
+fn main() -> i32 {
+    let v = 7;
+    let t = T { d: v, b: say(2), a: v, c: 3 };
+    let u = T {
+        a: say(1),
+        d: 4,
+        b: v,
+        c: say(3),
+    };
+    t.a + t.b + t.c * u.a + u.d
+}
+"""
+    ad = {"type": "T", "fields": ["d", "a"], "into": "N", "name": "n"}
+    extract(apart, ad, """@copy
+struct N { a: i32, d: i32 }
+
+struct T { n: N, b: i32, c: i32 }
+fn say(n: i32) -> i32 { @dbg(n); n }
+fn main() -> i32 {
+    let v = 7;
+    let t = T { n: N { d: v, a: v }, b: say(2), c: 3 };
+    let u = T {
+        n: N {
+            a: say(1),
+            d: 4,
+        },
+        b: v,
+        c: say(3),
+    };
+    t.n.a + t.b + t.c * u.n.a + u.n.d
+}
+""")
+    traps = apart.replace("a: v,", "a: v / v,")
+    result, _ = run_on_files(process, "extract-struct", traps, ad, commit=False)
+    assert result["behaviourMayChange"] is True and any(line.startswith("MAY CHANGE: ") and "main.rue:5 main: `a: v / v` is now evaluated before `b: say(2)`" in line for line in result["behaviour"]), result
+    detail = refused(apart.replace("a: v,", "a: say(1),"), ad, "needs-decision")
+    assert "`a: say(1)` would be evaluated before `b: say(2)`" in detail["sites"][0]["reason"], detail
+
+    # Patterns take the new struct out, and then that apart. They are still a
+    # preview, so the tool does not see the program checked.
+    unseen = {"unverified": "include", "allowUnchecked": True}
+    patterns = ("--preview", "struct_patterns")
+    drops = """const std = @import("std");
+const Option = std.option.Option;
+struct D { n: i32 }
+drop fn D(self) { @dbg(self.n); }
+struct T { a: D, b: i32, c: D }
+fn mk(n: i32) -> T { T { a: D { n }, b: n, c: D { n: n + 1 } } }
+fn take(t: T) -> i32 {
+    let T { a, b: at, c: mut z } = t; // apart
+    z.n += a.n;
+    at
+}
+fn drop_some() { let T { a: _, b: _, c } = mk(30); @dbg(c.n); }
+fn maybe(o: Option(T)) -> i32 {
+    match o {
+        Option(T).Some(T { a, b, c: _ }) => a.n + b,
+        Option(T).None => 0,
+    }
+}
+fn main() -> i32 {
+    let held = mk(50);
+    drop_some();
+    take(mk(10)) + maybe(Option(T).Some(mk(20))) + held.c.n
+}
+"""
+    bc = {"type": "T", "fields": ["b", "c"], "into": "Rest", "name": "at"}
+    result = extract(drops, {**bc, **unseen}, """const std = @import("std");
+const Option = std.option.Option;
+struct D { n: i32 }
+drop fn D(self) { @dbg(self.n); }
+struct Rest { b: i32, c: D }
+
+struct T { a: D, at: Rest }
+fn mk(n: i32) -> T { T { a: D { n }, at: Rest { b: n, c: D { n: n + 1 } } } }
+fn take(t: T) -> i32 {
+    let T { a, at: at_2 } = t; // apart
+    let Rest { b: at, c: mut z } = at_2;
+    z.n += a.n;
+    at
+}
+fn drop_some() { let T { a: _, at } = mk(30); let Rest { b: _, c } = at; @dbg(c.n); }
+fn maybe(o: Option(T)) -> i32 {
+    match o {
+        Option(T).Some(T { a, at }) => { let Rest { b, c: _ } = at; a.n + b },
+        Option(T).None => 0,
+    }
+}
+fn main() -> i32 {
+    let held = mk(50);
+    drop_some();
+    take(mk(10)) + maybe(Option(T).Some(mk(20))) + held.at.c.n
+}
+""", options=patterns)
+    assert result["sites"]["patterns"] == 3 and result["declared"] == "struct Rest { b, c }", result
+    # What cannot be copied is moved field by field, as it was.
+    moved = """struct D { n: i32 }
+struct T { a: D, b: D, c: i32 }
+fn next(t: T) -> T { T { a: t.a, b: t.b, c: t.c + 1 } }
+fn main() -> i32 { let t = next(T { a: D { n: 1 }, b: D { n: 2 }, c: 3 }); t.a.n + t.b.n + t.c }
+"""
+    result, after = run_on_files(process, "extract-struct", moved, {"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"})
+    assert "T { n: N { a: t.n.a, b: t.n.b }, c: t.c + 1 }" in after and program_output(after) == program_output(moved), (result, after)
+    # Generic code that reads the field of two types.
+    both = """struct T { a: i32, b: i32 }
+struct U { a: i32 }
+fn get(comptime V: type, v: V) -> i32 { v.a }
+fn main() -> i32 { get(T, T { a: 1, b: 2 }) + get(U, U { a: 3 }) }
+"""
+    detail = refused(both, {"type": "T", "fields": ["a"], "into": "N", "name": "n"}, "needs-decision")
+    assert "generic code reads a field of this name of other types too" in detail["sites"][0]["reason"], detail
+    # Fields with destructors that change places are dropped in another order.
+    ac = {"type": "T", "fields": ["a", "d"], "into": "Ends", "name": "ends"}
+    order = """struct D { n: i32 }
+drop fn D(self) { @dbg(self.n); }
+struct T { a: D, b: D, d: D }
+fn main() -> i32 {
+    let t = T { a: D { n: 1 }, b: D { n: 2 }, d: D { n: 3 } };
+    0
+}
+"""
+    result, after = run_on_files(process, "extract-struct", order, ac)
+    assert result["behaviourMayChange"] is True and any(line.startswith("MAY CHANGE: a `T` now drops its fields with destructors in the order `a`, `d`, `b`") for line in result["behaviour"]), result
+    assert program_output(order) != program_output(after), after
+    result, _ = run_on_files(process, "extract-struct", order.replace("b: D,", "b: i32,").replace("D { n: 2 }", "2"), ac)
+    assert result["behaviourMayChange"] is False, result
+    taken = order.replace("    0\n", "    let T { d, b, a } = t;\n    0\n")
+    result, _ = run_on_files(process, "extract-struct", taken, {**ac, **unseen})
+    assert any("main.rue:6 main: values with destructors that the pattern takes apart" in line for line in result["behaviour"]), result
+
+    # Other files name the new struct as they name the old one.
+    files = {
+        "main.rue": """const model = @import("model.rue");
+const T = @import("model.rue").T;
+const far = @import("far.rue");
+fn main() -> i32 { let t = T { a: 1, b: 2, c: 3 }; let u = model.T { a: t.a, b: 1, c: 1 }; far.sum(t) + u.b }
+""",
+        "model.rue": "pub struct T { a: i32, b: i32, c: i32 }\n",
+        "far.rue": """const T = @import("model.rue").T;
+pub fn sum(t: T) -> i32 { let s = T { a: t.c, b: t.b, c: 0 }; s.a + s.b }
+""",
+    }
+    ab = {"type": "T", "fields": ["a", "b"], "into": "N", "name": "n"}
+    extract(files, ab, {
+        "main.rue": """const model = @import("model.rue");
+const T = @import("model.rue").T;
+const far = @import("far.rue");
+fn main() -> i32 { let t = T { n: model.N { a: 1, b: 2 }, c: 3 }; let u = model.T { n: model.N { a: t.n.a, b: 1 }, c: 1 }; far.sum(t) + u.n.b }
+""",
+        "model.rue": "@copy\npub struct N { a: i32, b: i32 }\n\npub struct T { n: N, c: i32 }\n",
+        "far.rue": """const T = @import("model.rue").T;
+const N = @import("model.rue").N;
+pub fn sum(t: T) -> i32 { let s = T { n: N { a: t.c, b: t.n.b }, c: 0 }; s.n.a + s.n.b }
+""",
+    })
+    # A local that hides the name it would take.
+    hidden = {**files, "main.rue": files["main.rue"].replace("let t = T {", "let model = 1; let t = T {").replace("model.T {", "T {")}
+    detail = refused(hidden, ab, "needs-decision")
+    assert "`model` is the local declared on line 4 here" in detail["sites"][0]["reason"], detail
+    detail = refused({**files, "far.rue": files["far.rue"] + "const N: i32 = 1;\n"}, ab, "needs-decision")
+    assert "this file already has a declaration named `N`" in detail["sites"][0]["reason"], detail
+
+    # What cannot be grouped.
+    two = "struct T { a: i32, b: i32 }\nstruct N { z: i32 }\nfn main() -> i32 { let t = T { a: 1, b: 2 }; t.a + t.b }\n"
+    refused(two, ab, "name-taken")
+    free = two.replace("struct N { z: i32 }\n", "")
+    refused(free, {**ab, "fields": ["a"], "name": "b"}, "name-taken")
+    refused(free, {**ab, "fields": ["a", "z"]}, "unknown-field")
+    refused(free, {**ab, "fields": []}, "bad-arguments")
+    refused(free, {**ab, "fields": ["a", "a"]}, "bad-arguments")
+    refused(free, {**ab, "into": "fn"}, "bad-name")
+    # `@repr(c)` is still a preview, so the tool does not see the struct yet.
+    result, _ = run_on_files(process, "extract-struct", "@repr(c)\n" + free, ab)
+    assert result["refused"] in ("not-found", "not-supported"), result
+    # A name of the old field may stay: the field of all of them too.
+    extract(free, {**ab, "name": "a"}, """@copy
+struct N { a: i32, b: i32 }
+
+struct T { a: N }
+fn main() -> i32 { let t = T { a: N { a: 1, b: 2 } }; t.a.a + t.a.b }
+""")
+    measured = free.replace("t.a + t.b", "@intCast(@offset_of(T, b))")
+    detail = refused(measured, ab, "needs-decision")
+    assert "the offset of a field that moves" in detail["sites"][0]["reason"], detail
+    result, _ = run_on_files(process, "extract-struct", measured, {**ab, "fields": ["a"]})
+    assert result["behaviourMayChange"] is True and result["review"]["count"] == 1, result
+    # Code that nothing checks.
+    dead = free + "fn dead(t: T) -> i32 { let u = T { a: 1, b: 2 }; t.b }\n"
+    assert refused(dead, ab, "unverified-sites")["count"] == 1
+    assert refused(free + "fn dead(t: T) -> i32 { t.b }\n", ab, "unverified-sites")["count"] == 1
+    _, after = run_on_files(process, "extract-struct", dead, {**ab, "unverified": "include"})
+    assert after.endswith("fn dead(t: T) -> i32 { let u = T { n: N { a: 1, b: 2 } }; t.n.b }\n"), after
+    result, after = run_on_files(process, "extract-struct", dead, {**ab, "unverified": "skip"})
+    assert after.endswith(dead[len(free):]) and result["possiblyAffected"]["count"] == 1 and result["unverified"]["count"] == 1, result
+    # Line ends and tabs stay as they are.
+    tabs = "struct T {\r\n\ta: i32,\r\n\tb: i32\r\n}\r\nfn main() -> i32 {\r\n\tlet t = T {\r\n\t\ta: 1,\r\n\t\tb: 2\r\n\t};\r\n\tt.a + t.b\r\n}\r\n"
+    extract(tabs, {**ab, "fields": ["b"]}, "@copy\r\nstruct N {\r\n\tb: i32\r\n}\r\n\r\nstruct T {\r\n\ta: i32,\r\n\tn: N\r\n}\r\nfn main() -> i32 {\r\n\tlet t = T {\r\n\t\ta: 1,\r\n\t\tn: N {\r\n\t\t\tb: 2\r\n\t\t}\r\n\t};\r\n\tt.a + t.n.b\r\n}\r\n")
+    # A failed assertion shows the fields where they are now.
+    shown = "struct T { a: i32, b: i32 }\nfn main() -> i32 { let t = T { a: 1, b: 2 }; t.a + t.b }\ntest \"t\" { @assert_eq(T { a: 1, b: 2 }, T { a: 1, b: 2 }); }\n"
+    result, _ = run_on_files(process, "extract-struct", shown, ab)
+    assert any("prints the fields inside `n`" in line for line in result["behaviour"]), result
+    close(process)
+
+
 def extract_inline_round_trip_tests():
     """Extracting any one part and inlining it again leaves the program as it was."""
     process = server()
@@ -8905,6 +9219,7 @@ def main():
         destructor_corpus_tests()
         temporary_field_tests()
         change_return_type_tests()
+        extract_struct_tests()
         return
     if group == "scripts":
         cli_tests()

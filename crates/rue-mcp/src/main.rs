@@ -951,6 +951,10 @@ const SHORT_DESCRIPTIONS: &[(&str, &str)] = &[
         "change-return-type",
         "Change a return type, values (wrap: W { v: $value }) and calls (call: $call.v).",
     ),
+    (
+        "extract-struct",
+        "Move fields into a new struct held in one field.",
+    ),
     ("outline", "Find declarations by name or module."),
     ("show", "Read declarations, not files."),
     (
@@ -1428,6 +1432,22 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "type"],
             "additionalProperties": false
         })),
+        tool("extract-struct", "Move some fields of a struct into a new struct, which the old one holds in one field, and change every place that uses them, in one call: t.x becomes t.name.x wherever it is read, written or lent; a literal gets name: Into { .. } around those fields; a field-by-field copy of all of them becomes name: t.name when the new struct is @copy; a struct pattern takes the new field and a second let takes that apart. The new struct is declared in front of the old one with the fields' comments, pub if the old one is, and @copy if the old one is or all it holds can be copied. Other files name it as they name the old one, through their import. Fields that are apart in a literal are put next to each other: refused as needs-decision where evaluating one sooner could show. behaviour says when destructors run in another order and when code measures the layout. Refused: needs-decision, name-taken, unknown-field, unverified-sites, not-supported (@repr). Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, type: \"Body\", fields: [\"x\", \"y\"], into: \"Point\", name: \"at\", commit: true}.", json!({
+            "type": "object",
+            "properties": {
+                "root": {"type": "string", "description": "The program's root .rue file."},
+                "type": {"type": "string", "description": "The struct: T or file.rue::T."},
+                "fields": {"type": "array", "items": {"type": "string"}, "description": "The fields to move, in any order; they keep that of the declaration."},
+                "into": {"type": "string", "description": "The new struct's name."},
+                "name": {"type": "string", "description": "The name of the one field that holds it."},
+                "commit": {"type": "boolean"},
+                "unverified": {"enum": ["refuse", "include", "skip"], "description": "Uses in functions no root reaches, which the compiler does not check. Default refuse; include changes them too; skip leaves them, where they no longer compile."},
+                "allowUnchecked": {"type": "boolean", "description": "Commit even when the program already has errors, so the check is partial."},
+                "diff": {"type": "boolean", "description": "Return the diff, not just changed lines."}
+            },
+            "required": ["root", "type", "fields", "into", "name"],
+            "additionalProperties": false
+        })),
         tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
@@ -1662,6 +1682,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "extract-variable"
             | "inline-variable"
             | "change-return-type"
+            | "extract-struct"
             | "rewrite"
             | "introduce-enum"
             | "introduce-newtype"
@@ -1674,7 +1695,7 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
         "description": description,
         "inputSchema": input_schema,
         "annotations": {
-            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
+            "readOnlyHint": !matches!(name, "compile" | "rename" | "change-signature" | "add-field" | "remove-field" | "add-variant" | "remove-variant" | "set-visibility" | "move" | "extract-function" | "inline-function" | "extract-variable" | "inline-variable" | "change-return-type" | "extract-struct" | "rewrite" | "introduce-enum" | "introduce-newtype" | "rue" | "edit" | "script"),
             // The source-editing tools overwrite the program's files, and a
             // second identical call edits the already-edited program.
             "destructiveHint": edits_source,
@@ -1852,6 +1873,7 @@ fn program_run(name: &str) -> Option<ProgramRun> {
         "extract-variable" => semantic::extract_variable_tool,
         "inline-variable" => semantic::inline_variable_tool,
         "change-return-type" => semantic::change_return_type_tool,
+        "extract-struct" => semantic::extract_struct_tool,
         "find" => pattern::find_tool,
         "rewrite" => pattern::rewrite_tool,
         "introduce-enum" => semantic::introduce_enum_tool,
@@ -3160,6 +3182,7 @@ mod tests {
                 "extract-variable",
                 "inline-variable",
                 "change-return-type",
+                "extract-struct",
                 "outline",
                 "show",
                 "edit",
@@ -3177,7 +3200,7 @@ mod tests {
         // turn. Long prose lives in `help` and the primer.
         let listed = serde_json::to_string(&tools).unwrap();
         assert!(
-            listed.len() <= 9_700,
+            listed.len() <= 10_750,
             "tools/list is {} bytes",
             listed.len()
         );
