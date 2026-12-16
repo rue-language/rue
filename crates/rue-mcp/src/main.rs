@@ -1580,13 +1580,14 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
-        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
+        tool("introduce-newtype", "Wrap a primitive in a named single-field @copy struct (struct Name { value: u64 }) and retype every slot its values flow into from the seeds, in one call. Seeds are fields (T.field), functions (their result) or parameters (f(param)); values are followed through resolved uses (let, assignment, argument, field initializer, return). A plain value flowing in is wrapped (Name { value: x }); a wrapped value used as a number, compared with a plain value, or passed where a plain value is expected is unwrapped (x.value), so behaviour never changes; slots the tool cannot retype (std, outside the root, other types, main's result) stay plain. When the type goes further than you meant, spread says how it got to each slot and keep stops it there. advice, first in the result, is what to pass for a better edit; alsoConsider lists slots left plain that hold only such values. The result lists retyped slots and wrap and unwrap sites. Dry run by default; commit: true writes only if it compiles cleanly. Example: {root, name: \"StrId\", field: \"raw\", seeds: [\"Pool.intern\", \"Location.id\"], commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
                 "name": {"type": "string", "description": "The new type's name."},
                 "seeds": {"type": "array", "items": {"type": "string"}, "description": "T.field, f (its result) or f(param): the slots that should hold the new type; all written as the same primitive."},
                 "field": {"type": "string", "description": "The wrapped field's name; default value."},
+                "constants": {"type": "object", "additionalProperties": {"type": "string"}, "examples": [{"18446744073709551615": "NO_STR"}], "description": "Values to name, each with its name: {\"0\": \"NONE\"} declares const NONE: Name beside the type and writes it wherever a 0 would be wrapped or compared, as a literal or through a constant."},
                 "keep": {"type": "array", "items": {"type": "string"}, "examples": [["Pool.*", "Entry.value"]], "description": "Slots that stay the plain type: T.field, f (its result), f(x) (a parameter or variable), a type or file.rue for all in it, or a glob (Pool.*, file.rue::*). The spread stops there, and values are wrapped or unwrapped where they cross."},
                 "commit": {"type": "boolean"},
                 "unverified": {"enum": ["refuse", "skip"], "description": "Places that may use what is retyped in functions the compiler cannot analyse: a generic nothing calls, or one with errors. Default refuse; skip leaves them, where they may no longer compile."},
@@ -1694,12 +1695,12 @@ fn program_tool(id: &Value, name: &str, arguments: Map<String, Value>, run: Prog
         return rpc_error(id.clone(), INVALID_PARAMS, message);
     }
     match run(&arguments) {
-        Ok(value) => tool_success(edits::fitted(value)),
+        Ok(value) => tool_success(edits::fitted(edits::receipt(value, &arguments))),
         Err(refusal) => tool_result(edits::fitted(refusal.into_value()), false),
     }
 }
 
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
     // The single-surface `rue` tool routes every operation, the editing ones
     // included, so it carries the editing tools' hints.
     let edits_source = matches!(
@@ -1727,6 +1728,10 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
             | "edit"
             | "script"
     );
+    // A script's steps take it themselves.
+    if edits_source && !matches!(name, "rue" | "script") {
+        input_schema["properties"]["verbose"] = json!({"type": "boolean", "description": "With commit: list the changed places again, as the dry run does, not only how many."});
+    }
     json!({
         "name": name,
         "description": description,

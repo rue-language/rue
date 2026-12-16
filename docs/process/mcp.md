@@ -568,7 +568,27 @@ The tools are:
   are checked to resolve to the new declaration, and a same-named binding
   in scope is refused up front as `name-taken`. The result lists retyped
   slots, wrap sites and unwrap sites with reasons (twenty each, then a
-  count). When the type reaches slots outside the seeds' modules, `spread`
+  count).
+
+  `constants: {"18446744073709551615": "NO_STR"}` names values that mean
+  something of their own, several if wanted: each is declared beside the type
+  (`const NO_STR: StrId = StrId { value: 18446744073709551615 };`) and its name
+  is written at every place that would wrap that value or that compares a
+  retyped one with it by `==` or `!=`. A place is judged by its value: a
+  literal in any spelling, a named constant and a function that returns only a
+  literal (`model.NONE()`) are the same. `constants` in the result counts each
+  one's places; a value that no place holds is not declared, and the row says
+  so. `advice` is the first thing in a result and is ready to paste: the `keep`
+  that holds back the most when the type spread to other files and nothing is
+  kept yet, and `constants` for a value wrapped at three places or
+  more, with the count and what holds that value now. `alsoConsider` lists up to
+  eight fields, parameters and results that are still plain though everything
+  they hold goes into a retyped slot, or is compared with a constant; adding
+  them to `seeds` retypes them. It also lists a constant function that nothing
+  uses any more, and it is left out while `advice` says to keep something. The tool does not retype these itself, since that moves the
+  wrapping to their callers.
+
+  When the type reaches slots outside the seeds' modules, `spread`
   says so: `slots` counts them by file, `why` has the shortest chain of flows
   from each back to a seed (`Pool.text_len(id) (pool.rue:5) <- links.rue:6
   e.value <- main.rue:8 id <- add_value`, twelve, nearest first, then a
@@ -1092,7 +1112,12 @@ file, with `moreLines` counting the rest), new diagnostics (the first twenty,
 each `path:line:column: code: message`, with `moreDiagnostics` counting the
 rest; a position in an edited file is in the edited text, which is not on
 disk, so the entry quotes that line of it), `behaviour` notes and
-`possibleCaptures`. `diff: true`
+`possibleCaptures`. A commit does not list the places again: it answers with
+`editsPerFile`, the counts (a list of more than three places is its count),
+`behaviour`, and in full what needs a look, such as `review`, `unverified`,
+`possiblyAffected` and `possibleCaptures`. `verbose: true` lists them as the dry
+run does. The steps of a script follow the script's own `commit`; a Rue codemod
+always gets the whole result. `diff: true`
 returns the full diff in place of the changed lines, cut at about 24 KB with
 `diffTruncated` saying how much is left: the whole result keeps to that size. A commit refused as
 `new-diagnostics` shows its change the same way. Paths are spelled as everywhere else: as the server's working directory

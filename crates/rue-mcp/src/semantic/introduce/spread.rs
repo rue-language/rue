@@ -345,6 +345,8 @@ fn place(analysis: &Analysis, edge: &Edge) -> String {
 pub(super) struct Report {
     /// How far it goes, when it leaves the seeds' modules.
     pub(super) headline: Option<String>,
+    /// Whether more than variables there hold it.
+    pub(super) lasting: bool,
     pub(super) detail: Value,
 }
 
@@ -390,6 +392,7 @@ impl Spread {
         edges: &[Edge],
         seeds: &[Slot],
         causes: &BTreeSet<Slot>,
+        keep: &[(String, BTreeSet<Slot>)],
     ) -> Option<Report> {
         const CHAINS: usize = 12;
         const MODULES: usize = 12;
@@ -463,15 +466,22 @@ impl Spread {
         });
         // What went wrong at a slot does not when it is kept, with the rest of
         // its type; else the one that would hold back the most.
-        let example = match explained.first() {
-            Some(cause) if causes.contains(cause) => with_its_type(analysis, *cause),
-            first => {
-                let best = stops.first().map(|(_, slot)| *slot);
-                best.or(first.copied())
-                    .map(|slot| full_name(analysis, slot))
-                    .unwrap_or_default()
+        let (example, effect) = match (explained.first(), stops.first()) {
+            (Some(cause), _) if causes.contains(cause) => {
+                (with_its_type(analysis, *cause), String::new())
             }
+            (_, Some((left, slot))) => (
+                full_name(analysis, *slot),
+                format!(" with {left} of {total} slots"),
+            ),
+            (first, None) => (
+                first.map_or_else(String::new, |slot| full_name(analysis, *slot)),
+                String::new(),
+            ),
         };
+        // Ready to pass as it is: what is kept already stays kept.
+        let passed = keep.iter().map(|(written, _)| written.clone());
+        let example = json!(passed.chain([example]).collect::<Vec<_>>());
         if !stops.is_empty() {
             detail["stops"] = stops
                 .iter()
@@ -484,12 +494,13 @@ impl Spread {
                 .collect();
         }
         detail["hint"] = json!(format!(
-            "keep: [\"{example}\"] holds a slot at the plain type: values are converted there and go no further. So does any name in `why`; globs work (Pool.*, pool.rue::*)"
+            "keep: {example} holds a slot at the plain type: values are converted there and go no further. So does any name in `why`; globs work (Pool.*, pool.rue::*)"
         ));
         let plural = if outside == 1 { "" } else { "s" };
         Some(Report {
+            lasting: reached().any(|slot| abroad(&slot) && !is_variable(analysis, slot)),
             headline: (outside > 0)
-                .then(|| format!("the type spreads to {outside} slot{plural} outside {home} (detail.spread says why; `keep` stops it)")),
+                .then(|| format!("the type spreads to {outside} slot{plural} outside {home}; pass keep: {example} to stop it{effect} (spread says why)")),
             detail,
         })
     }
@@ -505,4 +516,189 @@ fn is_variable(analysis: &Analysis, slot: Slot) -> bool {
         .and_then(FileInfo::tree)
         .and_then(|tree| tree.token_at_offset(start))
         .is_none_or(|token| !matches!(token.parent().kind(), SyntaxKind::Field | SyntaxKind::Param))
+}
+
+/// Slots that still hold the plain type though nothing but retyped slots
+/// gets what they hold.
+pub(super) struct Leftover<'a> {
+    /// One that blocks nothing, and the edges it gives.
+    pub(super) walker: &'a Walker<'a>,
+    pub(super) files: &'a [&'a FileInfo],
+    pub(super) edges: &'a [Edge],
+    pub(super) family: &'a BTreeSet<Slot>,
+    /// The expressions that became a constant's name.
+    pub(super) replaced: &'a BTreeSet<(u32, u32, u32)>,
+}
+
+/// What becomes of a slot's value where it is read.
+enum Read {
+    Into(Vec<Slot>),
+    /// Compared with a value that could be wrapped as well.
+    Compared,
+    Elsewhere,
+}
+
+impl Leftover<'_> {
+    /// A line for each, the most used first. `plain` says whether a slot
+    /// could be retyped and `constant` whether an expression is a constant.
+    pub(super) fn rows(
+        &self,
+        plain: &dyn Fn(Slot) -> bool,
+        constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
+    ) -> Vec<String> {
+        const SHOWN: usize = 8;
+        let analysis = self.walker.analysis;
+        let mut into: HashMap<(u32, u32, u32), Vec<Slot>> = HashMap::new();
+        for edge in self.edges {
+            let at = (edge.file, edge.start, edge.end);
+            into.entry(at).or_default().push(edge.to);
+        }
+        let mut reads: BTreeMap<Slot, Vec<Read>> = BTreeMap::new();
+        let mut gone: BTreeMap<Slot, usize> = BTreeMap::new();
+        for info in self.files {
+            let Some(tree) = info.tree() else { continue };
+            for node in descendants(tree.root()) {
+                let Some(slot) = self.read(info.file, node) else {
+                    continue;
+                };
+                if self.family.contains(&slot) {
+                    continue;
+                }
+                let range = node.text_range();
+                let at = (info.file, range.start, range.end);
+                if self.replaced.contains(&at) {
+                    *gone.entry(slot).or_default() += 1;
+                }
+                let read = match into.get(&at) {
+                    Some(slots) => Read::Into(slots.clone()),
+                    None if against_constant(node, &|other| constant(info, other)) => {
+                        Read::Compared
+                    }
+                    None => Read::Elsewhere,
+                };
+                reads.entry(slot).or_default().push(read);
+            }
+        }
+        // A slot joins when all it holds goes to those that did, so one that
+        // only feeds another leftover is one too.
+        reads.retain(|slot, _| plain(*slot));
+        let mut joined = self.family.clone();
+        loop {
+            let found = reads
+                .iter()
+                .filter(|(slot, _)| !joined.contains(slot))
+                .filter(|(_, reads)| {
+                    let fits = |read: &Read| match read {
+                        Read::Into(slots) => slots.iter().all(|slot| joined.contains(slot)),
+                        Read::Compared => true,
+                        Read::Elsewhere => false,
+                    };
+                    reads.iter().all(fits) && reads.iter().any(|read| matches!(read, Read::Into(_)))
+                })
+                .map(|(slot, _)| *slot)
+                .collect::<Vec<_>>();
+            if found.is_empty() {
+                break;
+            }
+            joined.extend(found);
+        }
+        let mut rows = reads
+            .iter()
+            .filter(|(slot, _)| !is_variable(analysis, **slot))
+            .filter_map(|(slot, reads)| {
+                let name = full_name(analysis, *slot);
+                let uses = reads.len();
+                let each = match uses {
+                    1 => "its one use".to_owned(),
+                    _ => format!("each of its {uses} uses"),
+                };
+                if gone.get(slot) == Some(&uses) {
+                    return Some((
+                        uses,
+                        format!("{name}: {each} is now a constant; nothing else uses it"),
+                    ));
+                }
+                // A constant is not one kind of value more than another.
+                if !joined.contains(slot) || returns_constant(analysis, *slot, constant) {
+                    return None;
+                }
+                Some((
+                    uses,
+                    format!(
+                        "{name}: {each} goes into a retyped slot; add it to seeds to retype it too"
+                    ),
+                ))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(uses, _)| std::cmp::Reverse(*uses));
+        let more = rows.len().saturating_sub(SHOWN);
+        let mut rows = rows
+            .into_iter()
+            .take(SHOWN)
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>();
+        if more > 0 {
+            rows.push(format!("{more} more"));
+        }
+        rows
+    }
+
+    /// The slot whose value `node`, as a whole, reads.
+    fn read(&self, file: u32, node: SyntaxNode<'_>) -> Option<Slot> {
+        if let Some((variable, _)) = shorthand(self.walker, file, node) {
+            return variable;
+        }
+        if !matches!(
+            node.kind(),
+            SyntaxKind::Path | SyntaxKind::FieldAccess | SyntaxKind::Call | SyntaxKind::MethodCall
+        ) {
+            return None;
+        }
+        let parent = node.parent()?;
+        let first = || child_nodes(parent).next() == Some(node);
+        let part = match parent.kind() {
+            SyntaxKind::FieldAccess => first(),
+            SyntaxKind::Assign => first() && operator(parent).as_deref() == Some("="),
+            // A shorthand initializer is read as one.
+            SyntaxKind::FieldInit => parent.tokens().count() == 1,
+            _ => false,
+        };
+        match self.walker.leaves(file, node).as_slice() {
+            [Leaf::Slot(slot)] if !part => Some(*slot),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `node` is compared, by `==` or `!=`, with a constant.
+fn against_constant(node: SyntaxNode<'_>, constant: &dyn Fn(SyntaxNode<'_>) -> bool) -> bool {
+    consumer(node).is_some_and(|(parent, child)| {
+        parent.kind() == SyntaxKind::Binary
+            && matches!(operator(parent).as_deref(), Some("==" | "!="))
+            && child_nodes(parent)
+                .find(|side| *side != child)
+                .is_some_and(constant)
+    })
+}
+
+/// Whether `slot` is the result of a function that returns only a constant.
+fn returns_constant(
+    analysis: &Analysis,
+    slot: Slot,
+    constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
+) -> bool {
+    let Slot::Ret(file, start) = slot else {
+        return false;
+    };
+    let info = analysis.file(file);
+    let body = info
+        .and_then(FileInfo::tree)
+        .and_then(|tree| tree.token_at_offset(start))
+        .and_then(|token| {
+            child_nodes(token.parent()).find(|child| child.kind() == SyntaxKind::Block)
+        });
+    match (info, body.and_then(block_tail)) {
+        (Some(info), Some(tail)) => constant(info, tail),
+        _ => false,
+    }
 }

@@ -2609,7 +2609,7 @@ def introduce_newtype_tests(process, directory):
         files = files if isinstance(files, dict) else {"main.rue": files}
         original = write_program(directory, "newtype-orig-{}".format(counter[0]), files) / "main.rue"
         expected = compile_and_run(process, "newtype-orig-run-{}".format(counter[0]), original)
-        root, result = run(files, extra)
+        root, result = run(files, {**(extra or {}), "verbose": True})
         assert result.get("committed") is True and result["newDiagnostics"] == [], result
         assert compile_and_run(process, "newtype-run-{}".format(counter[0]), root) == expected, root.read_text(encoding="utf-8")
         return root, result
@@ -3871,7 +3871,7 @@ fn main() -> i32 {
     many = {"main.rue": "".join(f"const m{i} = @import(\"m{i}.rue\");\n" for i in range(60))
             + "\nfn main() -> i32 {\n    " + " + ".join(f"m{i}.f(1)" for i in range(60)) + "\n}\n"}
     many.update({f"m{i}.rue": "pub fn f(a: i32) -> i32 { a }\n" for i in range(60)})
-    result, after = one(many, "m*.rue::f", ["a", added("2", "b")])
+    result, after = one(many, "m*.rue::f", ["a", added("2", "b")], verbose=True)
     assert result["functions"] == 60 and len(result["changed"]) == 10 and result["moreChanged"] == 50, result
     own = json.dumps({key: value for key, value in result.items() if key not in ("lines", "moreFiles")})
     assert len(own) < 1000 and "m59.f(1, 2)" in after["main.rue"], own
@@ -6879,7 +6879,7 @@ def move_tests():
     # reaches is changed only when asked.
     detail = refused_as(move("route_cost", "routing.rue"), "unverified-sites")
     assert detail == {"count": 1, "sites": ["util.rue:5 idle"]}, detail
-    result, after = move("route_cost", "routing.rue", unverified="include")
+    result, after = move("route_cost", "routing.rue", unverified="include", verbose=True)
     assert after["routing.rue"] == """const main = @import("main.rue");
 const util = @import("util.rue");
 
@@ -6906,7 +6906,7 @@ fn route_cost(borrow r: Route) -> i32 {
     # Into another directory, what is used across becomes pub, or is refused.
     detail = refused_as(move(["route_cost", "Route"], "sub/roads.rue", extra_files={"sub/x.rue": ""}, unverified="include"), "needs-pub")
     assert detail == {"private": ["REACH", "helper"], "with": ["helper"]}, detail
-    result, after = move(["route_cost", "Route", "label"], "sub/roads.rue", extra_files={"sub/x.rue": ""}, unverified="include", makePub=True)
+    result, after = move(["route_cost", "Route", "label"], "sub/roads.rue", extra_files={"sub/x.rue": ""}, unverified="include", makePub=True, verbose=True)
     assert after["sub/roads.rue"] == """const util = @import("../util.rue");
 const main = @import("../main.rue");
 const std = @import("std");
@@ -6929,7 +6929,7 @@ pub fn label() -> StrBuf { StrBuf.new() }
 
     # To a module of the program, with its helpers, after what is there; what
     # the target declares is bare there.
-    result, after = move(["route_cost", "Route", "label"], "util.rue", unverified="include", **{"with": ["helper", "REACH"]})
+    result, after = move(["route_cost", "Route", "label"], "util.rue", unverified="include", verbose=True, **{"with": ["helper", "REACH"]})
     assert "created" not in result and result["moved"][0] == "constant REACH" and "review" not in result, result
     assert after["util.rue"] == """const start = @import("main.rue");
 const std = @import("std");
@@ -7792,6 +7792,208 @@ fn same(borrow a: Entry, n: u64) -> bool { a.value == n }
         assert result["unverified"]["count"] == 1 and result["behaviour"][0].startswith("NOT UPDATED"), result
 
 
+NEWTYPE_SENTINEL = {
+    "main.rue": """const model = @import("model.rue");
+const names = @import("names.rue");
+const text = @import("text.rue");
+
+fn main() -> i32 {
+    let pool = names.Pool { count: 3 };
+    let entry = names.Entry { id: 18446744073709551615, next: model.NONE() };
+    let first = pool.find(9);
+    if first == 0xFFFF_FFFF_FFFF_FFFF && 18446744073709551615 != pool.find(1) {
+        @intCast(pool.text_len(entry.id) + text.json_id(pool, 1) + text.shown(2))
+    } else { 1 }
+}
+""",
+    "model.rue": """pub fn NONE() -> u64 { 18446744073709551615 }
+pub fn ONE() -> u64 { 1 }
+""",
+    "names.rue": """const model = @import("model.rue");
+
+pub struct Entry { id: u64, next: u64 }
+
+pub struct Pool {
+    count: u64,
+
+    fn find(borrow self, n: u64) -> u64 {
+        if n > self.count { return 18_446_744_073_709_551_615; }
+        if n == 0 { model.NONE() } else { n }
+    }
+
+    fn text_len(borrow self, id: u64) -> u64 {
+        if id == model.NONE() { return 0; }
+        if id > 18446744073709551615 - 1 { 1 } else { id + self.count }
+    }
+}
+""",
+    "text.rue": """const names = @import("names.rue");
+
+fn inner(borrow pool: names.Pool, id: u64) -> u64 { pool.text_len(id) }
+
+pub fn json_id(pool: names.Pool, id: u64) -> u64 {
+    if id == 18446744073709551615 { return 4; }
+    inner(borrow pool, id)
+}
+
+pub fn shown(id: u64) -> u64 { id + 1 }
+""",
+}
+
+
+def newtype_constant_tests():
+    """`constants` names the values a new type gives a meaning; without it a
+    value wrapped over and over is the first thing a dry run mentions, and
+    slots left plain that only feed retyped ones are listed."""
+    process = server()
+    count = itertools.count()
+    seeds = ["Pool.find", "Pool.text_len(id)", "Entry.id", "Entry.next"]
+    none = "18446744073709551615"
+    with tempfile.TemporaryDirectory(prefix="rue-constant-") as directory:
+        def run(files=NEWTYPE_SENTINEL, commit=False, dry=False, **extra):
+            name = "k{}".format(next(count))
+            base = write_program(directory, name, files)
+            arguments = {"root": str(base / "main.rue"), "name": "StrId", "seeds": seeds, **extra}
+            if dry:
+                program_call(process, name + "-dry", "introduce-newtype", arguments)
+            result = program_call(process, name, "introduce-newtype", {**arguments, "commit": commit})
+            after = {file: (base / file).read_text() for file in files}
+            if not commit or "refused" in result:
+                assert after == files, (extra, result)
+            return result, after, base
+
+        def same(files=NEWTYPE_SENTINEL, **extra):
+            result, after, base = run(files, commit=True, **extra)
+            assert result.get("committed") is True, result
+            before = write_program(directory, base.name + "-before", files)
+            expected = compile_and_run(process, base.name + "-before", before / "main.rue")
+            assert compile_and_run(process, base.name + "-after", base / "main.rue") == expected, (extra, after)
+            return result, after
+
+        # The value, how often, what holds it now, and the option to paste.
+        result, _, _ = run()
+        hint = [line for line in result["advice"] if line.startswith(none)]
+        assert hint == [none + " is wrapped at 4 sites and compared at 3 (model.rue::NONE holds that value now); pass constants: {\"" + none + "\": \"NONE\"} to declare it once and use its name there"], result["advice"]
+        assert list(result)[0] == "advice", list(result)
+        # `json_id` hands its id to `inner`, which only `text_len` gets.
+        assert sorted(result["alsoConsider"]) == [
+            "text.rue::inner(id): its one use goes into a retyped slot; add it to seeds to retype it too",
+            "text.rue::json_id(id): each of its 2 uses goes into a retyped slot; add it to seeds to retype it too",
+        ], result["alsoConsider"]
+        # A seed is taken as it is written there.
+        result, after = same(seeds=[*seeds, "text.rue::json_id(id)"], constants={none: "NO_STR"})
+        assert "pub fn json_id(pool: names.Pool, id: names.StrId) -> u64 {\n    if id == names.NO_STR { return 4; }" in after["text.rue"], after
+        assert "fn inner(borrow pool: names.Pool, id: names.StrId)" in after["text.rue"], after
+        assert not any("json_id" in row or "inner" in row for row in result.get("alsoConsider", [])), result
+
+        # Named, it is declared once and written everywhere it is wrapped or
+        # compared, however it was spelled; arithmetic and order keep it.
+        result, after = same(constants={none: "NO_STR"})
+        names = after["names.rue"]
+        assert "pub const NO_STR: StrId = StrId { value: " + none + " };\n" in names and names.count(none) == 2, names
+        assert "return NO_STR; }\n        if n == 0 { NO_STR } else { StrId { value: n } }" in names, names
+        assert "if id == NO_STR { return 0; }\n        if id.value > " + none + " - 1 {" in names, names
+        main = after["main.rue"]
+        assert "names.Entry { id: names.NO_STR, next: names.NO_STR }" in main, main
+        assert "first == names.NO_STR && names.NO_STR != pool.find(1)" in main, main
+        assert result["constants"] == [{"name": "NO_STR", "value": none, "wrapped": 4, "compared": 3}], result
+        assert "advice" not in result or not any(line.startswith(none) for line in result["advice"]), result
+        assert "model.rue::NONE: each of its 3 uses is now a constant; nothing else uses it" in result["alsoConsider"], result
+        # Several, one of which no slot holds; keys are read as values.
+        result, after = same(constants={"0xFFFFFFFFFFFFFFFF": "NO_STR", "77": "LATER"})
+        assert "NO_STR: StrId" in after["names.rue"] and "LATER" not in after["names.rue"], after
+        assert [row.get("note", "")[:12] for row in result["constants"]] == ["", "not declared"], result
+
+        # Names that cannot be declared, and values that are not the type's.
+        assert run(constants={none: "Pool"})[0]["refused"] == "name-taken"
+        assert run(constants={none: "StrId"})[0]["refused"] == "name-taken"
+        assert run(constants={none: "a b"})[0]["refused"] == "bad-name"
+        assert run(constants={"none": "NO_STR"})[0]["refused"] == "bad-arguments"
+        assert run(constants={"1": "ONE", "0x1": "FIRST"})[0]["refused"] == "bad-arguments"
+        # A local of that name would capture it.
+        captured = {**NEWTYPE_SENTINEL, "names.rue": NEWTYPE_SENTINEL["names.rue"].replace("fn find(borrow self, n: u64) -> u64 {", "fn find(borrow self, n: u64) -> u64 {\n        let NO_STR = 1;")}
+        assert run(captured, constants={none: "NO_STR"})[0]["refused"] == "name-taken"
+        # An `if` of which one branch stays plain is still unwrapped whole.
+        mixed = {**NEWTYPE_SENTINEL, "text.rue": NEWTYPE_SENTINEL["text.rue"] + "\npub fn either(pool: names.Pool, c: bool) -> bool { (if c { pool.find(1) } else { 5 }) == " + none + " }\n"}
+        result, after = same(mixed, constants={none: "NO_STR"})
+        assert "(if c { pool.find(1).value } else { 5 }) == " + none in after["text.rue"], after
+
+        # A signed value, and a truth value.
+        signed = {"main.rue": "fn find(n: i32) -> i32 { if n > 3 { -1 } else { n } }\nfn on(n: i32) -> bool { if n > 3 { true } else { n == 2 } }\nfn main() -> i32 { if find(9) == -1 && on(5) == true { find(2) + 40 } else { 1 } }\n"}
+        result, after = same(signed, name="At", seeds=["find"], constants={"-1": "NOWHERE"})
+        assert "const NOWHERE: At = At { value: -1 };" in after["main.rue"] and "if n > 3 { NOWHERE }" in after["main.rue"] and "find(9) == NOWHERE" in after["main.rue"], after
+        result, after = same(signed, name="On", seeds=["on"], constants={"true": "YES"})
+        assert "if n > 3 { YES }" in after["main.rue"] and "on(5) == YES" in after["main.rue"], after
+
+        # A commit says how much, not where again; `verbose` says it all.
+        dry, _, _ = run()
+        short, _, _ = run(commit=True, dry=True)
+        whole, _, _ = run(commit=True, verbose=True)
+        assert short["reusedCheck"] is True and not {"advice", "alsoConsider", "spread", "lines", "retypedSlots"} & set(short), short
+        assert short["wrapped"] == {"count": dry["wrapped"]["count"]} and short["unwrapped"] == {"count": dry["unwrapped"]["count"]}, short
+        assert short["editsPerFile"] == {file: n for file, n in short["editsPerFile"].items() if n} and sum(short["editsPerFile"].values()) == dry["edits"], short
+        assert short["behaviour"][0] == dry["behaviour"][0] and len(short["behaviour"]) == len(dry["behaviour"]) and short["retyped"] == dry["retyped"], short
+        assert {**whole, "time": 0, "checkMs": 0, "committed": False} .keys() == dry.keys() and whole["wrapped"]["count"] == len(whole["wrapped"]["sites"]), whole
+        # Many that many places hold: the count of some constant says nothing.
+        zero = {"main.rue": "fn EOF() -> u64 { 0 }\nfn at(id: u64) -> u64 { id }\nfn main() -> i32 { @intCast(at(0) + at(0) + at(0) + at(EOF())) }\n"}
+        result = run(zero, seeds=["at(id)"])[0]
+        assert "alsoConsider" not in result, result
+        assert result["advice"] == ['0 is wrapped at 4 sites; pass constants: {"0": "STR_ID_0"} to declare it once and use its name there']
+        # Nor is another slot worth a look while the type goes too far.
+        far = {**NEWTYPE_SENTINEL, "wide.rue": "pub fn take(id: u64) -> u64 { id }\npub fn feed(n: u64) -> u64 { take(n) }\n",
+               "main.rue": NEWTYPE_SENTINEL["main.rue"].replace("fn main", 'const wide = @import("wide.rue");\n\nfn main').replace("text.shown(2)", "text.shown(2) + wide.take(entry.next) - wide.feed(entry.next)")}
+        result = run(far)[0]
+        assert "to stop it" in result["advice"][0] and "alsoConsider" not in result, result
+        assert "alsoConsider" in run(far, keep=["wide.rue"])[0]
+        # Without a dry run the advice is news.
+        assert run(commit=True)[0]["advice"] == dry["advice"]
+    close(process)
+
+
+def commit_reply_tests():
+    """Every edit tool answers a commit with counts, and lists the places again
+    only for `verbose`; what needs a look is always whole."""
+    process = server()
+    count = itertools.count()
+    uses = "".join("pub fn u{0}(a: i32) -> i32 {{ helper(a, {0}) }}\n".format(n) for n in range(6))
+    files = {
+        "main.rue": "const lib = @import(\"lib.rue\");\nfn main() -> i32 { " + " + ".join("lib.u{}(1)".format(n) for n in range(6)) + " }\n",
+        "lib.rue": "fn helper(a: i32, b: i32) -> i32 { a + b }\n" + uses,
+    }
+    calls = {
+        "rename": {"name": "helper", "newName": "assist"},
+        "change-signature": {"changes": [{"name": "u*", "params": ["a", {"name": "z", "type": "i32", "default": "0"}]}]},
+        "inline-function": {"name": "helper"},
+        "rewrite": {"rules": [{"pattern": "helper($a, $b)", "template": "helper($a, $b + 0)"}]},
+        "set-visibility": {"name": ["helper"], "pub": True},
+    }
+    with tempfile.TemporaryDirectory(prefix="rue-reply-") as directory:
+        for tool, arguments in calls.items():
+            def run(**extra):
+                name = "r{}".format(next(count))
+                base = write_program(directory, name, files)
+                result = program_call(process, name, tool, {"root": str(base / "main.rue"), **arguments, **extra})
+                assert "refused" not in result, (tool, result)
+                return result
+            dry, short, whole = run(), run(commit=True), run(commit=True, verbose=True)
+            assert "lines" in dry and "lines" in whole and "lines" not in short, (tool, short)
+            assert sum(short["editsPerFile"].values()) == dry["edits"] == short["edits"], (tool, short)
+            assert short.get("behaviour") == dry.get("behaviour") and short["newDiagnostics"] == [], (tool, short)
+            assert set(whole) == set(dry) and "verbose" not in whole, (tool, whole)
+            assert "diff" in run(commit=True, diff=True), tool
+            # In a script, the commit of the script is what counts.
+            for commit in (False, True):
+                base = write_program(directory, "s{}".format(next(count)), files)
+                result = program_call(process, base.name, "script", {"root": str(base / "main.rue"), "steps": [{"tool": tool, **arguments}], "commit": commit})
+                assert ("lines" in result["steps"][0]["result"]) is not commit, (tool, commit, result)
+        # The changed functions, counted where `functions` does not.
+        base = write_program(directory, "pub", files)
+        many = {"root": str(base / "main.rue"), "name": ["lib.rue::u{}".format(n) for n in range(6)], "pub": False}
+        result = program_call(process, "many", "set-visibility", {**many, "commit": True})
+        assert result.get("changed", {}).get("count") == 6 and "names" not in result["changed"], result
+    close(process)
+
+
 def newtype_spread_tests():
     """introduce-newtype says how the type got to a slot far from the seeds,
     before what went wrong there, and `keep` stops it at a slot."""
@@ -7825,7 +8027,7 @@ def newtype_spread_tests():
         # the new type's module would be captured, which is not the cause.
         result, _, _ = run(NEWTYPE_SHARED)
         assert result.get("refused") == "name-taken", result
-        assert result["message"].startswith("the type spreads to 3 slots outside value.rue (detail.spread says why; `keep` stops it); a local"), result
+        assert result["message"].startswith('the type spreads to 3 slots outside value.rue; pass keep: ["pool.rue::Pool.*"] to stop it (spread says why); a local'), result
         assert "named `value`" in result["message"], result
         spread = result["detail"]["spread"]
         assert spread["outside"] == 3 and spread["slots"] == {"value.rue": 4, "main.rue": 1, "pool.rue": 2}, spread
@@ -7847,9 +8049,15 @@ def newtype_spread_tests():
         assert "pub struct Entry { key: u64, value: u64 }" in after["value.rue"], after
         assert "member(key: u64, id: ValueId) -> Entry { Entry { key: key, value: id.value } }" in after["value.rue"], after
         assert result["kept"] == {"count": 1, "more": 0, "sites": ["value.rue:6:70 `id` (unwrapped into Entry.value)"]}, result
-        assert result["spread"]["outside"] == 1 and result["spread"]["slots"] == {"value.rue": 2, "main.rue": 1}, result
-        # A dry run says the same and writes nothing.
-        assert run(NEWTYPE_SHARED, keep=["Entry.value"])[0]["kept"] == result["kept"]
+        # A dry run says the same, and what the type spread to, and writes nothing.
+        dry = run(NEWTYPE_SHARED, keep=["Entry.value"])[0]
+        assert dry["kept"] == result["kept"], dry
+        assert dry["spread"]["outside"] == 1 and dry["spread"]["slots"] == {"value.rue": 2, "main.rue": 1}, dry
+        # Only a variable holds it in the other file: nothing to stop there.
+        assert "advice" not in dry, dry
+        # What is kept already stays in the list to paste.
+        result = run(NEWTYPE_SHARED, keep=["member(key)"])[0]
+        assert 'pass keep: ["member(key)","pool.rue::Pool.*"] to stop it' in result["message"], result
         # Its values are wrapped where they come back out into a seed.
         result, after = same(NEWTYPE_SHARED, keep=["Entry.value"], seeds=["add_value", "scalar(id)"])
         assert "value.scalar(value.ValueId { value: entry.value })" in after["main.rue"], after
@@ -7906,7 +8114,11 @@ def newtype_spread_tests():
         calls = "".join("pub fn f{0}(id: u64) -> u64 {{ f{1}(id) }}\n".format(i, i + 1) for i in range(30))
         files = {"main.rue": 'const a = @import("a.rue");\nconst b = @import("b.rue");\n\nfn main() -> i32 { @intCast(b.f0(a.add_value(4))) }\n',
                  "a.rue": "pub fn add_value(n: u64) -> u64 { n * 2 }\n", "b.rue": calls + "pub fn f30(id: u64) -> u64 { id + 1 }\n"}
-        spread = run(files)[0]["spread"]
+        dry = run(files)[0]
+        assert list(dry)[0] == "advice" and dry["advice"] == ['the type spreads to 31 slots outside a.rue; pass keep: ["b.rue::f0(id)"] to stop it with 1 of 32 slots (spread says why)'], dry
+        spread = dry["spread"]
+        # Once something is kept, how far the rest goes is the caller's choice.
+        assert "advice" not in run(files, keep=["b.rue::f9(id)"])[0]
         assert spread["outside"] == 31 and len(spread["why"]) == 12 and spread["more"] == 19, spread
         assert spread["why"][0] == "f0(id) (b.rue:1) <- main.rue:4 a.add_value(4) <- add_value", spread
         assert " … 6 more … <- " in spread["why"][11], spread
@@ -9005,7 +9217,7 @@ def change_return_type_tests():
 
     def change(source, arguments, wanted, same=True):
         """Each of `wanted` is a line of the program after it, as is every other line before it."""
-        result, after = run_on_files(process, "change-return-type", source, arguments)
+        result, after = run_on_files(process, "change-return-type", source, {**arguments, "verbose": True})
         assert "refused" not in result, (source, result)
         texts = "".join(after.values()) if isinstance(after, dict) else after
         for line in wanted:
@@ -10298,6 +10510,8 @@ def main():
         json_text_tests()
         wide_edit_tests()
         newtype_spread_tests()
+        newtype_constant_tests()
+        commit_reply_tests()
         unreached_code_tests()
         return
     assert group is None, f"no protocol test group {group!r}"

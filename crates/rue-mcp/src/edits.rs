@@ -175,6 +175,93 @@ pub(crate) fn created_in_place() -> Vec<PathBuf> {
         .clone()
 }
 
+/// Set by a script whose edits are to be written, so that its steps answer as
+/// a commit does. Otherwise a step lists its places, as a dry run.
+static WRITING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn writing(on: bool) {
+    WRITING.store(on, Ordering::SeqCst);
+}
+
+/// Whether the answer to an edit leaves out the places, which the dry run
+/// lists: a commit's does, unless `verbose` or `diff` asks for them.
+fn is_brief(arguments: &Map<String, Value>) -> bool {
+    let set = |name| arguments.get(name) == Some(&json!(true));
+    let commit = match in_place() {
+        true => WRITING.load(Ordering::SeqCst),
+        false => set("commit"),
+    };
+    commit && !set("verbose") && !set("diff")
+}
+
+/// What a tool did, without the places it did it at: each list of more than a
+/// few of them is its count. What needs the caller's attention (`review`, `unverified`, new
+/// diagnostics and the like) is not such a list and stays whole, and so does a
+/// result that committed nothing.
+pub(crate) fn receipt(mut result: Value, arguments: &Map<String, Value>) -> Value {
+    const LISTS: &[&str] = &[
+        "wrapped",
+        "unwrapped",
+        "kept",
+        "moved",
+        "already",
+        "matched",
+        "changed",
+        "changes",
+        "sites",
+        "removedNames",
+        "unreached",
+    ];
+    const SHORT: usize = 3;
+    if result["committed"] != json!(true) || !is_brief(arguments) {
+        return result;
+    }
+    let is_long = |list: &Value| match list {
+        Value::Array(items) => items.len() > SHORT,
+        Value::Object(fields) => fields
+            .get("count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count > SHORT as u64),
+        _ => false,
+    };
+    let shorten = |list: &mut Value| match list {
+        list if !is_long(list) => {}
+        Value::Array(items) => *list = json!({"count": items.len()}),
+        Value::Object(fields) => {
+            fields
+                .retain(|key, _| !matches!(key.as_str(), "sites" | "names" | "functions" | "more"));
+        }
+        _ => {}
+    };
+    let Some(fields) = result.as_object_mut() else {
+        return result;
+    };
+    // `retyped` and `functions` count what these two list.
+    fields.retain(|key, value| key != "retypedSlots" || !is_long(value));
+    if fields.contains_key("functions") && fields.get("changed").is_some_and(is_long) {
+        fields.remove("changed");
+        fields.remove("moreChanged");
+    }
+    for (key, value) in fields.iter_mut() {
+        if LISTS.contains(&key.as_str()) {
+            shorten(value);
+        }
+    }
+    for (holder, list) in [("imports", "added"), ("enum", "variants")] {
+        if let Some(list) = fields.get_mut(holder).and_then(|it| it.get_mut(list)) {
+            shorten(list);
+        }
+    }
+    fields.remove("spread");
+    // What to pass for a better edit is news only to a caller that made no
+    // dry run of this one.
+    if fields.get("reusedCheck") == Some(&json!(true)) {
+        fields.remove("advice");
+        fields.remove("alsoConsider");
+    }
+    result
+}
+
 /// Set by a Rue codemod's runner for one read-only call when no file of the
 /// private copy changed since the last call: the retained analysis is
 /// current, and re-observing hundreds of files is skipped.
@@ -1648,6 +1735,8 @@ pub(crate) fn fitted(mut result: Value) -> Value {
 pub(crate) struct ApplyOptions {
     pub(crate) commit: bool,
     pub(crate) full_diff: bool,
+    /// Answer with how many places changed in each file, not which.
+    pub(crate) brief: bool,
     /// Commit even though the program already had errors, so that the
     /// check covered only part of it.
     pub(crate) allow_unchecked: bool,
@@ -1688,6 +1777,7 @@ impl ApplyOptions {
         Self {
             commit: flag("commit"),
             full_diff: flag("diff"),
+            brief: is_brief(arguments),
             allow_unchecked: flag("allowUnchecked"),
             allow_unreached: flag("allowUnreached"),
             preserve_resolution,
@@ -1714,6 +1804,7 @@ pub(crate) fn check_and_apply(
     let ApplyOptions {
         commit,
         full_diff,
+        brief,
         allow_unchecked,
         allow_unreached,
         preserve_resolution,
@@ -1759,11 +1850,13 @@ pub(crate) fn check_and_apply(
     let mut diffs = Vec::new();
     let mut changed_lines: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut edit_count = 0;
+    let mut per_file: BTreeMap<String, usize> = BTreeMap::new();
     for (physical, path, original, edits) in &changes {
         let mut edits = edits.clone();
         edits.sort_by_key(|edit| (edit.start, edit.end));
         let new_text = apply(original, &edits)?;
         edit_count += edits.len();
+        per_file.insert(path.clone(), edits.len());
         diffs.push(diff(path, original, &edits, !physical.exists()));
         let mut lines = edits
             .iter()
@@ -2018,12 +2111,22 @@ pub(crate) fn check_and_apply(
             json!(new_diagnostics.len() - SHOWN_DIAGNOSTICS),
         ));
     }
-    outcome.extend(change_summary(
-        full_diff,
-        changed_lines,
-        &diffs,
-        &new_diagnostics,
-    ));
+    if brief && committed {
+        const COUNTED_FILES: usize = 10;
+        let more = per_file.len().saturating_sub(COUNTED_FILES);
+        let counts = per_file.into_iter().take(COUNTED_FILES);
+        outcome.push(("editsPerFile", json!(counts.collect::<BTreeMap<_, _>>())));
+        if more > 0 {
+            outcome.push(("moreFiles", json!({"count": more})));
+        }
+    } else {
+        outcome.extend(change_summary(
+            full_diff,
+            changed_lines,
+            &diffs,
+            &new_diagnostics,
+        ));
+    }
     if !probed.is_null() {
         outcome.push(("probed", probed));
     }
