@@ -387,6 +387,7 @@ fn run(
         .arg(format!("--root={}", root.unwrap_or_default()))
         .arg("--results")
         .env("TMPDIR", directory.path())
+        .env(crate::plans::DIRECTORY, crate::plans::directory())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(std::fs::File::create(&errors).map_err(failed)?);
