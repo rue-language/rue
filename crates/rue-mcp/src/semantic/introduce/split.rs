@@ -22,7 +22,7 @@ use super::super::signature::{arguments_of, parenthesised};
 use super::kinds::{
     Choice, Fate, Flows, Given, Inflow, Kinds, MOVES, NONE, Outcome, Split, carried, holder, short,
 };
-use super::newtype::seed_slot;
+use super::seeds::Seeds;
 use super::*;
 use crate::edits::{Expectation, Introduced, Probe};
 use rue_lexer::TokenKind;
@@ -119,6 +119,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     if seeds.is_empty() {
         return Err(Refusal::new(
@@ -287,20 +288,25 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             index: index as u32,
         };
         let field = walker.slot_of_target(&target).ok_or_else(unknown_field)?;
-        let mut seed_slots = Vec::new();
-        for seed in &seeds {
-            let slot = seed_slot(analysis, &walker, &lists, seed)?;
-            if slot == field {
-                return Err(Refusal::new(
-                    "bad-seed",
-                    format!(
-                        "`{seed}` is the field to split, which holds both kinds; name something that holds only what `{new}` is for"
-                    ),
-                ));
-            }
-            seed_slots.push(slot);
+        let found = Seeds::find(
+            &walker,
+            &lists,
+            &files,
+            arguments,
+            &seeds,
+            Some(&field_type),
+            |slot| slot != field,
+        )?;
+        if let Some((seed, _)) = found.single.iter().find(|(_, slot)| *slot == field) {
+            return Err(Refusal::new(
+                "bad-seed",
+                format!(
+                    "`{seed}` is the field to split, which holds both kinds; name something that holds only what `{new}` is for"
+                ),
+            ));
         }
-        let keep = spread::kept(analysis, &files, arguments, &seed_slots)?;
+        let seed_slots = &found.slots;
+        let keep = &found.keep;
         let kept = keep
             .iter()
             .flat_map(|(_, slots)| slots.iter().copied())
@@ -341,7 +347,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let neutral = |slot| spread::returns_constant(analysis, slot, &constant);
         let given = Given {
             field,
-            seeds: &seed_slots,
+            seeds: seed_slots,
             kept: &kept,
             neutral: &neutral,
             ty: &field_type,
@@ -352,7 +358,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         let split = Split::solved(&flows, given);
         let reach = spread::reach(
             &flows.edges,
-            &seed_slots,
+            seed_slots,
             &|edge| split.kin.contains(&edge.from) && split.kin.contains(&edge.to),
             None,
         );
@@ -1276,6 +1282,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         for (key, value) in outcome.into_iter().filter(|(key, _)| *key != "probed") {
             result[key] = value;
         }
+        found.report(analysis, &mut result);
         result["time"] = timing.value(analysis);
         Ok(result)
     })

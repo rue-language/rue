@@ -79,7 +79,7 @@ pub(super) struct Inflow<'a> {
 }
 
 /// What `@intCast(x)` converts, which is the same value after it.
-fn converted(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+pub(super) fn converted(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     if node.kind() != SyntaxKind::Intrinsic {
         return None;
     }
