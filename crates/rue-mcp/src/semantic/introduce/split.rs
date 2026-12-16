@@ -497,7 +497,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             Ok(Localised::verbatim(&text))
         };
         let mut edits: BTreeMap<u32, Vec<TextEdit>> = BTreeMap::new();
-        let mut probes: Vec<Probe> = Vec::new();
+        let probes = std::cell::RefCell::new(Vec::new());
         let edit = |start: u32, end: u32, text: &str| TextEdit {
             start,
             end,
@@ -527,7 +527,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             edit(dot, name.end, &format!("{gap}{new}"))
         };
         // Put `value`, after `label`, at `at` of a list.
-        let mut insert =
+        let insert =
             |info: &FileInfo, list: &List<'_>, at: usize, label: &str, value: &Localised| {
                 let text = format!("{label}{}", value.text);
                 let inserted = list.insert(at, &text);
@@ -535,21 +535,10 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     let Some(found) = edit.text.find(&text) else {
                         continue;
                     };
-                    for (offset, len, id) in &value.names {
-                        if matches!(id.kind, "function" | "struct") {
-                            probes.push(Probe {
-                                file: info.file,
-                                edit_start: edit.start,
-                                offset: (found + label.len() + offset) as u32,
-                                len: *len as u32,
-                                label: id.name.to_string(),
-                                expect: Some(Expectation {
-                                    target: ResolvedUseTarget::Definition(id.clone()),
-                                    required: false,
-                                }),
-                            });
-                        }
-                    }
+                    let at = (found + label.len()) as u32;
+                    probes
+                        .borrow_mut()
+                        .extend(names_of(info, edit.start, at, value));
                 }
                 inserted
             };
@@ -841,6 +830,24 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // The constants beside values that moved, such as the other arm of an
+        // `if`, which nothing but the new field gets.
+        let mut filled_in = Vec::new();
+        for (info, node) in split.fillers.values() {
+            let range = node.text_range();
+            match filler_at(0, info, range.start) {
+                Ok(filler) => {
+                    unlike[1] += 1;
+                    filled_in.push(row(info, *node, &format!("is {}", filler.text)));
+                    let names = names_of(info, range.start, 0, &filler);
+                    probes.borrow_mut().extend(names);
+                    let edits = edits.entry(info.file).or_default();
+                    edits.push(edit(range.start, range.end, &filler.text));
+                }
+                Err(reason) => decide(info, *node, reason),
             }
         }
 
@@ -1218,8 +1225,8 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
 
         let mut options = crate::edits::ApplyOptions::from_arguments(arguments, true);
         options.introduced = introduced;
-        probes.extend(reads.into_inner());
-        options.probes = probes;
+        options.probes = probes.into_inner();
+        options.probes.extend(reads.into_inner());
         let changes = super::super::fields::file_changes(analysis, edits);
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         let may_change = written_apart && !unproven.is_empty() || measured > 0;
@@ -1236,6 +1243,9 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         });
         if !both.is_empty() {
             result["both"] = rows(both);
+        }
+        if !filled_in.is_empty() {
+            result["fillers"] = rows(filled_in);
         }
         if written_apart && tagged && !unproven.is_empty() {
             result["unproven"] = rows(unproven);
@@ -1282,6 +1292,25 @@ fn decisions_cover(decisions: &[Decision], site: &Site) -> bool {
     decisions.iter().any(|decision| {
         decision.file == site.file && decision.start <= site.start && site.end <= decision.end
     })
+}
+
+/// What the functions and structs that `value` names must be, where it is at
+/// `offset` of the text of the edit at `edit_start`.
+fn names_of(info: &FileInfo, edit_start: u32, offset: u32, value: &Localised) -> Vec<Probe> {
+    let names = value.names.iter();
+    let names = names.filter(|(.., id)| matches!(id.kind, "function" | "struct"));
+    let probe = |(at, len, id): &(usize, usize, ResolvedDefinitionId)| Probe {
+        file: info.file,
+        edit_start,
+        offset: offset + *at as u32,
+        len: *len as u32,
+        label: id.name.to_string(),
+        expect: Some(Expectation {
+            target: ResolvedUseTarget::Definition(id.clone()),
+            required: false,
+        }),
+    };
+    names.map(probe).collect()
 }
 
 /// A parenthesised list, for edits.

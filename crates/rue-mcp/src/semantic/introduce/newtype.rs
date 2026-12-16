@@ -11,6 +11,7 @@
 //! on a single-field struct compares that field, so the edit never changes
 //! what the program does; a slot it cannot retype is never joined.
 
+use super::constants::StandIn;
 use super::*;
 
 /// The primitive types a newtype can wrap.
@@ -160,7 +161,11 @@ fn site_label(analysis: &Analysis, file: u32, start: u32, end: u32, reason: &str
     } else {
         text
     };
-    format!("{}:{line}:{column} `{text}` ({reason})", info.path)
+    let reason = match reason {
+        "" => String::new(),
+        reason => format!(" ({reason})"),
+    };
+    format!("{}:{line}:{column} `{text}`{reason}", info.path)
 }
 
 fn bounded(mut labels: Vec<String>) -> Value {
@@ -494,6 +499,19 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 ));
             }
         }
+
+        let fallback = match arguments.get("fallback").and_then(Value::as_str) {
+            None => None,
+            Some(name) => {
+                let found = named.iter().position(|constant| constant.name == name);
+                Some(found.ok_or_else(|| {
+                    Refusal::new(
+                        "bad-arguments",
+                        format!("fallback: `{name}` is none of the names in constants"),
+                    )
+                })?)
+            }
+        };
 
         // --- Value flow --------------------------------------------------
         // Only a slot the tool can retype joins: editable, written as the
@@ -916,6 +934,24 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // each branch of a value that is not already wrapped.
         let mut wrapped_sites = Vec::new();
         let mut points = BTreeSet::new();
+        // Those of them that are there for want of another value: the default
+        // of `names.get_or(i, 0)`, or the other arm of an `if`.
+        let mut standing = BTreeSet::new();
+        // The variables that something else than a constant goes into.
+        let mut filled = BTreeSet::new();
+        for (file, range, target) in &flow.flows {
+            let info = analysis.file(*file);
+            let node = info
+                .and_then(FileInfo::tree)
+                .and_then(|tree| node_at(tree, range.start, range.end));
+            let mut values = node.into_iter().flat_map(spread::values);
+            if matches!(target, Slot::Decl(..))
+                && spread::is_variable(analysis, *target)
+                && values.any(|value| info.is_some_and(|info| constant(info, value).is_none()))
+            {
+                filled.insert(*target);
+            }
+        }
         for (file, range, target) in &flow.flows {
             if !family_slots.contains(target) {
                 continue;
@@ -958,7 +994,21 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 });
                 continue;
             }
+            let is_constant = |value: SyntaxNode<'_>| {
+                let info = analysis.file(*file);
+                info.is_some_and(|info| constant(info, value).is_some())
+            };
+            let call = node
+                .parent()
+                .filter(|parent| parent.kind() == SyntaxKind::ArgList)
+                .and_then(|list| list.parent());
+            let for_want = filled.contains(target)
+                || call.is_some_and(|call| lists.read(&walker, *file, call).is_some())
+                || !spread::values(node).into_iter().all(is_constant);
             for (start, end, literal) in wrap_points(node, &|value| family_value(*file, value)) {
+                if for_want {
+                    standing.insert((*file, start, end));
+                }
                 sake.insert((*file, start), *target);
                 points.insert((*file, start, end, literal));
             }
@@ -1001,11 +1051,22 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         });
         let held = held.collect::<Vec<_>>();
         let against = compared.into_iter().map(|(at, known)| (at, known, false));
+        let mut stand_ins = Vec::new();
         for ((file, start, end), known, wraps) in held.into_iter().chain(against) {
             let found = named
                 .iter()
                 .position(|constant| constant.value == known.value);
-            let Some(index) = found else {
+            let stands = wraps && standing.contains(&(file, start, end));
+            if found.is_none() && stands {
+                stand_ins.push(StandIn {
+                    value: known.value.clone(),
+                    label: site_label(analysis, file, start, end, ""),
+                });
+            }
+            let Some(index) = found.or(fallback.filter(|_| stands)) else {
+                if stands {
+                    continue;
+                }
                 let repeat = repeats.entry(known.value).or_default();
                 *(if wraps {
                     &mut repeat.wrapped
@@ -1322,6 +1383,17 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 counted(replaced.len())
             ));
         }
+        let written_anew = fallback.filter(|_| !stand_ins.is_empty());
+        if let Some(index) = written_anew {
+            let values = stand_ins.iter().map(|one| one.value.as_str());
+            let values = values.collect::<BTreeSet<_>>();
+            behaviour.push(format!(
+                "MAY CHANGE: where there is no {type_name}, {} now give {}, not {} (see fallbacks)",
+                counted(stand_ins.len()),
+                named[index].name,
+                values.into_iter().collect::<Vec<_>>().join(" or ")
+            ));
+        }
         if import_count > 0 {
             behaviour.push(format!(
                 "added an import of {} to {import_count} files that use the new type but did not import its module",
@@ -1339,6 +1411,11 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             "unwrapped": bounded(unwrapped),
             "behaviour": behaviour,
         });
+        if written_anew.is_some() {
+            result["behaviourMayChange"] = json!(true);
+            let labels = stand_ins.iter().map(|one| one.label.clone());
+            result["fallbacks"] = bounded(labels.collect());
+        }
         outside_the_roots(&mut result, analysis, &undecided, unreached);
         // What to pass to get a better edit. The keys of a result are sorted,
         // so it comes before all else.
@@ -1366,6 +1443,11 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             &wrapped,
             &repeats,
         ));
+        if fallback.is_none() && !stand_ins.is_empty() {
+            advice.extend(constants::fallback_advice(
+                &type_name, &wrapped, &named, &stand_ins,
+            ));
+        }
         if !advice.is_empty() {
             result["advice"] = json!(advice);
         }
