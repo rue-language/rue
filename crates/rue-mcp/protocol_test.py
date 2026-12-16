@@ -11451,8 +11451,8 @@ fn main() -> i32 {
         _, after = run_on_files(process, "split-field", parser.replace("@dbg(p.expect(IDENT).value);", used), asked)
         assert wanted in after, (used, after)
     # A constant that the tag is never compared with asks for nothing.
-    result, _ = run_on_files(process, "split-field", parser.replace("fn main", "const OTHER: u64 = 2;\nfn pick(n: u64) -> Token { Token { kind: n, value: 7 } }\nfn main").replace("@dbg(p.expect(IDENT).value);", "@dbg(pick(OTHER).value);"), asked)
-    assert [site["line"] for site in refused_as(result, "needs-decision")["sites"]], result
+    result, _ = run_on_files(process, "split-field", parser.replace("fn main", "const OTHER: u64 = 2;\nfn pick(n: u64) -> Token { Token { kind: n, value: intern(n) } }\nfn main").replace("@dbg(p.expect(IDENT).value);", "@dbg(pick(OTHER).value);"), asked)
+    assert len(refused_as(result, "needs-decision")["sites"]) == 1, result
     # An index and a bounds check are asked of either kind.
     looked = parser.replace("fn main", "const std = @import(\"std\");\nconst U64s = std.arraybuf.ArrayBuf(u64);\nfn size(borrow sizes: U64s, id: u64) -> u64 { if id >= sizes.len() { return 0; } sizes.get_or(id, 0) }\nfn main").replace("    0\n}", "    let sizes = U64s.new();\n    let last = p.names[0];\n    @dbg(size(borrow sizes, intern(3)));\n    @dbg(size(borrow sizes, p.tokens[0].value));\n    0\n}")
     _, after = refactored(process, "split-field", looked, asked)
