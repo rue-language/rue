@@ -557,7 +557,7 @@ pub(super) struct Mixed {
 }
 
 /// Whether a slot is a variable or a pattern's binding.
-fn is_variable(analysis: &Analysis, slot: Slot) -> bool {
+pub(super) fn is_variable(analysis: &Analysis, slot: Slot) -> bool {
     let Slot::Decl(file, start) = slot else {
         return false;
     };

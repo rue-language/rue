@@ -284,6 +284,7 @@ pub(crate) fn receipt(mut result: Value, arguments: &Map<String, Value>) -> Valu
         "moved",
         "stayed",
         "both",
+        "fillers",
         "why",
         "already",
         "matched",
