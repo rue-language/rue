@@ -8262,9 +8262,10 @@ def newtype_constant_tests():
         assert result["advice"] == ['0 is wrapped at 4 sites; pass constants: {"0": "STR_ID_0"} to declare it once and use its name there']
         # Nor is another slot worth a look while the type goes too far.
         far = {**NEWTYPE_SENTINEL, "wide.rue": "pub fn take(id: u64) -> u64 { id }\npub fn feed(n: u64) -> u64 { take(n) }\n",
-               "main.rue": NEWTYPE_SENTINEL["main.rue"].replace("fn main", 'const wide = @import("wide.rue");\n\nfn main').replace("text.shown(2)", "text.shown(2) + wide.take(entry.next) - wide.feed(entry.next)")}
+               "main.rue": NEWTYPE_SENTINEL["main.rue"].replace("fn main", 'const wide = @import("wide.rue");\n\nfn main').replace("text.shown(2)", "text.shown(2) + wide.take(entry.next) - wide.feed(2 + 3)")}
         result = run(far)[0]
-        assert "to stop it" in result["advice"][0] and "alsoConsider" not in result, result
+        asked = re.sub(r"[^ (]*/", "", result["advice"][0])
+        assert asked.startswith("wide.rue::take(id) is reached via <- main.rue:12 entry.next") and "and also gets `n` (wide.rue:2) from `2 + 3` (main.rue:12)" in asked and "alsoConsider" not in result, result
         assert "alsoConsider" in run(far, keep=["wide.rue"])[0]
         # Without a dry run the advice is news.
         assert run(commit=True)[0]["advice"] == dry["advice"]
@@ -8435,7 +8436,7 @@ def newtype_spread_tests():
         # the new type's module would be captured, which is not the cause.
         result, _, _ = run(NEWTYPE_SHARED)
         assert result.get("refused") == "name-taken", result
-        assert result["message"].startswith('the type spreads to 3 slots outside value.rue; pass keep: ["pool.rue::Pool.*"] to stop it (spread says why); a local'), result
+        assert result["message"].startswith("the type spreads to 3 slots outside value.rue (spread says why); a local"), result
         assert "named `value`" in result["message"], result
         spread = result["detail"]["spread"]
         assert spread["outside"] == 3 and spread["slots"] == {"value.rue": 4, "main.rue": 1, "pool.rue": 2}, spread
@@ -8447,9 +8448,12 @@ def newtype_spread_tests():
             "Pool.text_len(value) (pool.rue:5) <- pool.rue:5 id <- Pool.text_len(id) <- links.rue:6 e.value <- Entry.value <- value.rue:6 id <- member(id) <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value",
         ], spread
         assert spread["more"] == 0, spread
-        assert "value.rue::Entry.value leaves 3 of 7 slots" in spread["stops"], spread
-        # Keeping the type it went wrong in is what would get past it.
-        assert spread["hint"].startswith('keep: ["pool.rue::Pool.*"] holds a slot at the plain type'), spread
+        # Keeping the type it went wrong in would get past it, which is asked:
+        # the tool does not know what is in there.
+        assert result["message"].endswith('; that is at pool.rue::Pool.text_len(id), reached via ' + spread["why"][0].split(" ", 2)[2] + '; keep it plain only if what is in there is not a ValueId: keep: ["pool.rue::Pool.*"]'), result
+        # The one slot that another kind goes into too, with where from.
+        assert spread["mixed"] == ["value.rue::Entry.value is reached via <- value.rue:6 id <- member(id) <- main.rue:8 id <- main.rue:7 value.add_value(4) <- add_value and also gets `dest` (links.rue:4) from `7` (main.rue:9); "
+                                   'keep it plain only if it is not a ValueId: keep: ["value.rue::Entry.value"], which leaves 3 of 7 slots'], spread
 
         # Kept where the two kinds meet, the type stays with the value ids.
         result, after = same(NEWTYPE_SHARED, keep=["Entry.value"])
@@ -8465,7 +8469,7 @@ def newtype_spread_tests():
         assert "advice" not in dry, dry
         # What is kept already stays in the list to paste.
         result = run(NEWTYPE_SHARED, keep=["member(key)"])[0]
-        assert 'pass keep: ["member(key)","pool.rue::Pool.*"] to stop it' in result["message"], result
+        assert result["message"].endswith('keep: ["member(key)","pool.rue::Pool.*"]'), result
         # Its values are wrapped where they come back out into a seed.
         result, after = same(NEWTYPE_SHARED, keep=["Entry.value"], seeds=["add_value", "scalar(id)"])
         assert "value.scalar(value.ValueId { value: entry.value })" in after["main.rue"], after
@@ -8523,14 +8527,21 @@ def newtype_spread_tests():
         files = {"main.rue": 'const a = @import("a.rue");\nconst b = @import("b.rue");\n\nfn main() -> i32 { @intCast(b.f0(a.add_value(4))) }\n',
                  "a.rue": "pub fn add_value(n: u64) -> u64 { n * 2 }\n", "b.rue": calls + "pub fn f30(id: u64) -> u64 { id + 1 }\n"}
         dry = run(files)[0]
-        assert list(dry)[0] == "advice" and dry["advice"] == ['the type spreads to 31 slots outside a.rue; pass keep: ["b.rue::f0(id)"] to stop it with 1 of 32 slots (spread says why)'], dry
+        # However far, nothing else goes into any of them: nothing to ask.
+        assert "advice" not in dry and "mixed" not in dry["spread"], dry
         spread = dry["spread"]
+        mixed = {**files, "main.rue": files["main.rue"].replace("a.add_value(4))", "a.add_value(4)) + b.f20(NINE) + b.f25(a.add_value(1)) + b.f25(m(2)) + b.f28(0) + b.f28(0) + b.f29(18446744073709551615) + k(1)").replace("fn main", "const NINE: u64 = 9;\nfn m(x: u64) -> u64 { let y = x * 2; let z = y; n(z) }\nfn n(x: u64) -> u64 { x }\nfn k(x: u64) -> u64 { let y = x + 1; b.f7(y) + y }\nfn main")}
+        asked = run(mixed)[0]
+        # What is worked out first, then a number, then what is used for other
+        # things too; the number that stands for none is no other kind.
+        assert list(asked)[0] == "advice" and asked["advice"] == asked["spread"]["mixed"][:1], asked
+        assert ["{} and also gets{}".format(row.split(" ")[0], row.split("and also gets")[1].split(";")[0]) for row in asked["spread"]["mixed"]] == [
+            "b.rue::f25(id) and also gets `m(2)` (main.rue:8) from `x * 2` (main.rue:5)", "b.rue::f7(id) and also gets `y` (main.rue:7) from `x + 1` (main.rue:7)", "b.rue::f20(id) and also gets `NINE` (main.rue:8)"], asked["spread"]
         # Once something is kept, how far the rest goes is the caller's choice.
         assert "advice" not in run(files, keep=["b.rue::f9(id)"])[0]
         assert spread["outside"] == 31 and len(spread["why"]) == 12 and spread["more"] == 19, spread
         assert spread["why"][0] == "f0(id) (b.rue:1) <- main.rue:4 a.add_value(4) <- add_value", spread
         assert " … 6 more … <- " in spread["why"][11], spread
-        assert spread["stops"][0] == "b.rue::f0(id) leaves 1 of 32 slots", spread
         result, after = same(files, keep=["b.rue"])
         assert after["b.rue"] == files["b.rue"] and "b.f0(a.add_value(4).value)" in after["main.rue"], after
     close(process)

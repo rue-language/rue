@@ -4,7 +4,7 @@
 //! flow. When that takes in more than the caller meant, the list of slots
 //! does not say which flow did it. This keeps, for each slot, the flow it was
 //! first reached by, so a result can show the shortest chain back to a seed,
-//! and which slot to keep plain to stop it.
+//! and which slots something of another kind goes into too.
 
 use super::*;
 
@@ -345,8 +345,9 @@ fn place(analysis: &Analysis, edge: &Edge) -> String {
 pub(super) struct Report {
     /// How far it goes, when it leaves the seeds' modules.
     pub(super) headline: Option<String>,
-    /// Whether more than variables there hold it.
-    pub(super) lasting: bool,
+    /// What `keep` may be for, as a question: the caller knows what a slot
+    /// holds, and the flows only hint at it.
+    pub(super) question: Option<String>,
     pub(super) detail: Value,
 }
 
@@ -386,6 +387,9 @@ impl Spread {
 
     /// Where the spread goes outside the seeds' modules, and why `causes`
     /// and the slots out there are in it; nothing when there is neither.
+    /// `mixed` are the slots that other values than those of `type_name` go
+    /// into as well, with a name for each such value.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn report(
         &self,
         analysis: &Analysis,
@@ -393,11 +397,13 @@ impl Spread {
         seeds: &[Slot],
         causes: &BTreeSet<Slot>,
         keep: &[(String, BTreeSet<Slot>)],
+        type_name: &str,
+        mixed: &BTreeMap<Slot, Mixed>,
     ) -> Option<Report> {
         const CHAINS: usize = 12;
         const MODULES: usize = 12;
-        const TRIED: usize = 40;
         const SUGGESTED: usize = 3;
+        const VALUES: usize = 3;
         let path = |file: u32| analysis.file(file).map_or("", |info| info.path.as_str());
         let homes = seeds
             .iter()
@@ -442,17 +448,15 @@ impl Spread {
             slots.insert(format!("{} other files", others.len()), json!(count));
         }
 
-        // The slots that, kept plain, would hold back the most others. A
-        // variable is left out: a field, parameter or result says more.
+        // The slots that something else goes into too, the clearest sign and
+        // then the nearest first. One that only such values reach is one of
+        // them, however far it is, so it is not asked about.
         let total = self.order.len();
-        let mut stops = reached()
-            .filter(|slot| !is_variable(analysis, *slot))
-            .take(TRIED)
-            .map(|slot| (reach(edges, seeds, false, Some(slot)).order.len(), slot))
-            .filter(|(left, _)| left + 1 < total)
+        let mut asked = reached()
+            .filter_map(|slot| Some((slot, mixed.get(&slot)?)))
             .collect::<Vec<_>>();
-        stops.sort_by_key(|(left, _)| *left);
-        stops.truncate(SUGGESTED);
+        asked.sort_by_key(|(_, mixed)| mixed.sign);
+        asked.truncate(SUGGESTED);
 
         let home = match homes.len() {
             1 => homes.first().map_or("", |home| path(*home)),
@@ -464,46 +468,80 @@ impl Spread {
             "why": chains,
             "more": explained.len().saturating_sub(CHAINS),
         });
-        // What went wrong at a slot does not when it is kept, with the rest of
-        // its type; else the one that would hold back the most.
-        let (example, effect) = match (explained.first(), stops.first()) {
-            (Some(cause), _) if causes.contains(cause) => {
-                (with_its_type(analysis, *cause), String::new())
-            }
-            (_, Some((left, slot))) => (
-                full_name(analysis, *slot),
-                format!(" with {left} of {total} slots"),
-            ),
-            (first, None) => (
-                first.map_or_else(String::new, |slot| full_name(analysis, *slot)),
-                String::new(),
-            ),
-        };
         // Ready to pass as it is: what is kept already stays kept.
-        let passed = keep.iter().map(|(written, _)| written.clone());
-        let example = json!(passed.chain([example]).collect::<Vec<_>>());
-        if !stops.is_empty() {
-            detail["stops"] = stops
-                .iter()
-                .map(|(left, slot)| {
-                    format!(
-                        "{} leaves {left} of {total} slots",
-                        full_name(analysis, *slot)
-                    )
-                })
-                .collect();
+        let passed = |name: String| {
+            let before = keep.iter().map(|(written, _)| written.clone());
+            json!(before.chain([name]).collect::<Vec<_>>())
+        };
+        let via = |slot: Slot| self.hops(analysis, edges, slot).unwrap_or_default();
+        let ask = |name: &str, keep: String| {
+            format!(
+                "keep it plain only if {name} is not a {type_name}: keep: {}",
+                passed(keep)
+            )
+        };
+        let questions = asked
+            .iter()
+            .map(|(slot, mixed)| {
+                let name = full_name(analysis, *slot);
+                let left = reach(edges, seeds, false, Some(*slot)).order.len();
+                let more = match mixed.values.len().saturating_sub(VALUES) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let others = mixed.values[..mixed.values.len().min(VALUES)].join(", ");
+                format!(
+                    "{name} is reached via {} and also gets {others}{more}; {}, which leaves {left} of {total} slots",
+                    via(*slot),
+                    ask("it", name.clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        // What went wrong at a slot does not when it is kept, with the rest of
+        // its type.
+        let cause = explained.first().filter(|slot| causes.contains(slot));
+        let question = cause
+            .map(|slot| {
+                let kept = with_its_type(analysis, *slot);
+                let what = if kept.ends_with(".*") {
+                    "what is in there"
+                } else {
+                    "it"
+                };
+                format!(
+                    "that is at {}, reached via {}; {}",
+                    full_name(analysis, *slot),
+                    via(*slot),
+                    ask(what, kept),
+                )
+            })
+            .or_else(|| questions.first().cloned());
+        if !questions.is_empty() {
+            detail["mixed"] = json!(questions);
         }
-        detail["hint"] = json!(format!(
-            "keep: {example} holds a slot at the plain type: values are converted there and go no further. So does any name in `why`; globs work (Pool.*, pool.rue::*)"
-        ));
+        detail["hint"] = json!(
+            "keep takes any name in `why`, or a glob over them (Pool.*, pool.rue::*): the slot stays plain, values are converted there and go no further"
+        );
         let plural = if outside == 1 { "" } else { "s" };
         Some(Report {
-            lasting: reached().any(|slot| abroad(&slot) && !is_variable(analysis, slot)),
-            headline: (outside > 0)
-                .then(|| format!("the type spreads to {outside} slot{plural} outside {home}; pass keep: {example} to stop it{effect} (spread says why)")),
+            headline: (outside > 0).then(|| {
+                format!(
+                    "the type spreads to {outside} slot{plural} outside {home} (spread says why)"
+                )
+            }),
+            question,
             detail,
         })
     }
+}
+
+/// What else goes into a slot that the new type reached.
+#[derive(Default)]
+pub(super) struct Mixed {
+    /// How clear it is that this is another kind of value, 0 the clearest.
+    sign: u8,
+    /// `0` (lexer.rue:108), the clearest first.
+    values: Vec<String>,
 }
 
 /// Whether a slot is a variable or a pattern's binding.
@@ -538,7 +576,122 @@ enum Read {
     Elsewhere,
 }
 
+/// The slots outside the family whose value is read: what becomes of it at
+/// each place, at how many a constant was written instead, and which slots,
+/// with those of the family, give what they hold only to one another.
+struct Reads {
+    reads: BTreeMap<Slot, Vec<Read>>,
+    gone: BTreeMap<Slot, usize>,
+    joined: BTreeSet<Slot>,
+}
+
 impl Leftover<'_> {
+    /// What else than its values goes into each slot of the family but the
+    /// seeds, which hold what they are said to. `constant` gives the value of
+    /// an expression that is a constant, and `ordinary` whether the type's own
+    /// slots hold that value, so that it says nothing.
+    pub(super) fn mixed(
+        &self,
+        flow: &Flow,
+        seeds: &[Slot],
+        plain: &dyn Fn(Slot) -> bool,
+        constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> Option<String>,
+        ordinary: &dyn Fn(&str) -> bool,
+    ) -> BTreeMap<Slot, Mixed> {
+        let analysis = self.walker.analysis;
+        let is_constant = |info: &FileInfo, node: SyntaxNode<'_>| constant(info, node).is_some();
+        let joined = self.reads(plain, &is_constant).joined;
+        // The expressions whose value each slot gets.
+        let mut inflow: BTreeMap<Slot, Vec<(&FileInfo, SyntaxNode<'_>)>> = BTreeMap::new();
+        for (file, range, target) in &flow.flows {
+            let Some(info) = analysis.file(*file) else {
+                continue;
+            };
+            let node = info
+                .tree()
+                .and_then(|tree| node_at(tree, range.start, range.end));
+            let values = node.into_iter().flat_map(values);
+            let values = values.map(|value| (info, value));
+            inflow.entry(*target).or_default().extend(values);
+        }
+        let shown = |info: &FileInfo, value: SyntaxNode<'_>| {
+            let range = value.text_range();
+            let written = &info.text()[range.start as usize..range.end as usize];
+            let written = written.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut text = written.chars().take(32).collect::<String>();
+            if text.len() < written.len() {
+                text.push('…');
+            }
+            format!("`{text}` ({}:{})", info.path, info.line_col(range.start).0)
+        };
+        // What `value` says of its kind, with where that was seen.
+        fn kind<'a>(
+            (info, value): (&'a FileInfo, SyntaxNode<'a>),
+            sign_of: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> Result<Option<u8>, Slot>,
+            inflow: &BTreeMap<Slot, Vec<(&'a FileInfo, SyntaxNode<'a>)>>,
+            joined: &BTreeSet<Slot>,
+            family: &BTreeSet<Slot>,
+            seen: &mut BTreeSet<Slot>,
+        ) -> Option<(u8, (&'a FileInfo, SyntaxNode<'a>))> {
+            match sign_of(info, value) {
+                Ok(sign) => sign.map(|sign| (sign, (info, value))),
+                Err(slot) if family.contains(&slot) || !seen.insert(slot) => None,
+                Err(slot) => {
+                    let values = inflow.get(&slot).into_iter().flatten();
+                    let before = values
+                        .filter_map(|value| kind(*value, sign_of, inflow, joined, family, seen))
+                        .min_by_key(|(sign, _)| *sign);
+                    // One used for other things too is unlike those that
+                    // only lead here.
+                    before.or((!joined.contains(&slot)).then_some((2, (info, value))))
+                }
+            }
+        }
+        let sign_of = |info: &FileInfo, value: SyntaxNode<'_>| {
+            if let Some(value) = constant(info, value) {
+                return Ok((!ordinary(&value)).then_some(1));
+            }
+            match self.walker.leaves(info.file, value).as_slice() {
+                [Leaf::Slot(slot)] => Err(*slot),
+                // A number that is worked out is no name of something; what
+                // another function makes may be anything.
+                _ => Ok(
+                    matches!(value.kind(), SyntaxKind::Binary | SyntaxKind::Intrinsic).then_some(0),
+                ),
+            }
+        };
+        let mut found: BTreeMap<Slot, Vec<(u8, String)>> = BTreeMap::new();
+        for (target, values) in &inflow {
+            if !self.family.contains(target) || seeds.contains(target) {
+                continue;
+            }
+            for value in values {
+                let mut seen = BTreeSet::new();
+                let Some((sign, from)) =
+                    kind(*value, &sign_of, &inflow, &joined, self.family, &mut seen)
+                else {
+                    continue;
+                };
+                let mut text = shown(value.0, value.1);
+                if from.1 != value.1 || from.0.file != value.0.file {
+                    text.push_str(&format!(" from {}", shown(from.0, from.1)));
+                }
+                found.entry(*target).or_default().push((sign, text));
+            }
+        }
+        found
+            .into_iter()
+            .map(|(slot, mut values)| {
+                values.sort_by_key(|(sign, _)| *sign);
+                let mixed = Mixed {
+                    sign: values[0].0,
+                    values: values.into_iter().map(|(_, value)| value).collect(),
+                };
+                (slot, mixed)
+            })
+            .collect()
+    }
+
     /// A line for each, the most used first. `plain` says whether a slot
     /// could be retyped and `constant` whether an expression is a constant.
     pub(super) fn rows(
@@ -548,6 +701,57 @@ impl Leftover<'_> {
     ) -> Vec<String> {
         const SHOWN: usize = 8;
         let analysis = self.walker.analysis;
+        let Reads {
+            reads,
+            gone,
+            joined,
+        } = self.reads(plain, constant);
+        let mut rows = reads
+            .iter()
+            .filter(|(slot, _)| !is_variable(analysis, **slot))
+            .filter_map(|(slot, reads)| {
+                let name = full_name(analysis, *slot);
+                let uses = reads.len();
+                let each = match uses {
+                    1 => "its one use".to_owned(),
+                    _ => format!("each of its {uses} uses"),
+                };
+                if gone.get(slot) == Some(&uses) {
+                    return Some((
+                        uses,
+                        format!("{name}: {each} is now a constant; nothing else uses it"),
+                    ));
+                }
+                // A constant is not one kind of value more than another.
+                if !joined.contains(slot) || returns_constant(analysis, *slot, constant) {
+                    return None;
+                }
+                Some((
+                    uses,
+                    format!(
+                        "{name}: {each} goes into a retyped slot; add it to seeds to retype it too"
+                    ),
+                ))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(uses, _)| std::cmp::Reverse(*uses));
+        let more = rows.len().saturating_sub(SHOWN);
+        let mut rows = rows
+            .into_iter()
+            .take(SHOWN)
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>();
+        if more > 0 {
+            rows.push(format!("{more} more"));
+        }
+        rows
+    }
+
+    fn reads(
+        &self,
+        plain: &dyn Fn(Slot) -> bool,
+        constant: &dyn Fn(&FileInfo, SyntaxNode<'_>) -> bool,
+    ) -> Reads {
         let mut into: HashMap<(u32, u32, u32), Vec<Slot>> = HashMap::new();
         for edge in self.edges {
             let at = (edge.file, edge.start, edge.end);
@@ -602,45 +806,11 @@ impl Leftover<'_> {
             }
             joined.extend(found);
         }
-        let mut rows = reads
-            .iter()
-            .filter(|(slot, _)| !is_variable(analysis, **slot))
-            .filter_map(|(slot, reads)| {
-                let name = full_name(analysis, *slot);
-                let uses = reads.len();
-                let each = match uses {
-                    1 => "its one use".to_owned(),
-                    _ => format!("each of its {uses} uses"),
-                };
-                if gone.get(slot) == Some(&uses) {
-                    return Some((
-                        uses,
-                        format!("{name}: {each} is now a constant; nothing else uses it"),
-                    ));
-                }
-                // A constant is not one kind of value more than another.
-                if !joined.contains(slot) || returns_constant(analysis, *slot, constant) {
-                    return None;
-                }
-                Some((
-                    uses,
-                    format!(
-                        "{name}: {each} goes into a retyped slot; add it to seeds to retype it too"
-                    ),
-                ))
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|(uses, _)| std::cmp::Reverse(*uses));
-        let more = rows.len().saturating_sub(SHOWN);
-        let mut rows = rows
-            .into_iter()
-            .take(SHOWN)
-            .map(|(_, row)| row)
-            .collect::<Vec<_>>();
-        if more > 0 {
-            rows.push(format!("{more} more"));
+        Reads {
+            reads,
+            gone,
+            joined,
         }
-        rows
     }
 
     /// The slot whose value `node`, as a whole, reads.
