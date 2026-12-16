@@ -18,6 +18,7 @@ mod containers;
 mod guards;
 mod kinds;
 mod newtype;
+mod seeds;
 mod split;
 mod spread;
 pub(crate) use newtype::introduce_newtype_tool;
