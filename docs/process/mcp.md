@@ -139,7 +139,9 @@ The tools are:
     put around each value returned: after each `return`, and at the end of the
     body in each branch of an `if` or `match` and in blocks. An expression that
     never ends, such as `@panic("..")`, stays as it is. A function that
-    returned nothing returns `wrap` of `()` at each `return` and where it ends.
+    returned nothing returns `wrap` of `()` at each `return` and where it ends;
+    its `wrap` needs no `$value`, so `wrap: "7"` makes it return 7. Text in a
+    string or a comment is no hole.
   - **`call`** is an expression with one `$call` (`$call.value`), put around
     each call. `sites: [{in, value}]` gives some calls other text, written as
     at that call.

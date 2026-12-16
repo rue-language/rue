@@ -38,6 +38,33 @@ struct Template {
     what: String,
     default: Default,
     shape: Shape,
+    /// The expression itself when it has no hole: what a function that gave
+    /// nothing returns. `default` then evaluates the old value before it.
+    alone: Option<Default>,
+}
+
+/// Where `hole` is in `text`, but for strings and comments.
+fn holes(text: &str, hole: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut quoted = false;
+    let mut at = 0;
+    while let Some(next) = text[at..].chars().next() {
+        let rest = &text[at..];
+        at += match next {
+            '\\' if quoted => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+            '"' => {
+                quoted = !quoted;
+                1
+            }
+            '/' if !quoted && rest.starts_with("//") => rest.find('\n').unwrap_or(rest.len()),
+            _ if !quoted && rest.starts_with(hole) => {
+                found.push(at);
+                hole.len()
+            }
+            _ => next.len_utf8(),
+        };
+    }
+    found
 }
 
 /// The text around a hole, and the names in it that mean something.
@@ -53,16 +80,28 @@ struct Around {
 impl Template {
     fn parse(what: &str, hole: &str, text: &str) -> Result<Self, Refusal> {
         let bad = |message: String| Refusal::new("bad-arguments", format!("{what} {message}"));
-        let given = text.matches(hole).count();
-        if given != 1 || text.contains(HOLE) {
+        let given = holes(text, hole);
+        let alone = given.is_empty() && what == "wrap" && !text.contains(HOLE);
+        if given.len() != 1 && !alone || text.contains(HOLE) {
             return Err(bad(format!(
-                "must be one Rue expression with one `{hole}` in it, not {given}"
+                "must be one Rue expression with one `{hole}` in it, not {}",
+                given.len()
             )));
         }
-        let written = Written::parse(what, &text.replace(hole, HOLE)).map_err(|_| {
-            bad(format!(
-                "must be one Rue expression with a `{hole}` where an expression can be, not `{text}`"
-            ))
+        let parse = |text: &str| {
+            Written::parse(what, text).map_err(|_| {
+                bad(match alone {
+                    true => "must be one Rue expression".to_owned(),
+                    false => format!(
+                        "must be one Rue expression with a `{hole}` where an expression can be"
+                    ),
+                })
+            })
+        };
+        let alone = alone.then(|| parse(text)).transpose()?.map(Default::new);
+        let written = parse(&match given.as_slice() {
+            [at] => format!("{}{HOLE}{}", &text[..*at], &text[at + hole.len()..]),
+            _ => format!("{{ {HOLE}; {text} }}"),
         })?;
         let node = written.node().expect("parsed");
         let stands = descendants(node)
@@ -75,6 +114,7 @@ impl Template {
             what: what.to_owned(),
             shape: shape(node),
             default: Default::new(written).binding(vec![HOLE.to_owned()]),
+            alone,
         })
     }
 
@@ -105,7 +145,8 @@ impl Template {
         Ok((split(localised, within, outside), foreign))
     }
 
-    /// The template with `()` for the value, at `offset` of `info` and laid
+    /// What a function that gave nothing returns: the template with `()` for
+    /// the value, at `offset` of `info` and laid
     /// out as what is at `beside`.
     fn of_unit(
         &mut self,
@@ -113,6 +154,19 @@ impl Template {
         info: &FileInfo,
         (offset, beside): (u32, u32),
     ) -> Result<(Around, Vec<String>), String> {
+        if let Some(alone) = &mut self.alone {
+            let localised = alone.at(home, info, offset)?;
+            let foreign = localised.foreign.clone();
+            let written = localised.laid_out(info.text(), beside);
+            let names = written.names.into_iter();
+            let names = names.map(|(offset, len, id)| (false, offset as u32, len as u32, id));
+            let around = Around {
+                before: written.text,
+                after: String::new(),
+                names: names.collect(),
+            };
+            return Ok((around, foreign));
+        }
         let localised = self.default.at(home, info, offset)?;
         let foreign = localised.foreign.clone();
         let mut found = split(localised.laid_out(info.text(), beside), false, false);
@@ -587,6 +641,15 @@ pub(crate) fn change_return_type_tool(arguments: &Map<String, Value>) -> ToolRes
             target.values =
                 returned.values.len() + returned.bare.len() + usize::from(returned.falls);
             let Some(wrap) = wrap else { continue };
+            if wrap.alone.is_some() && !unit {
+                return Err(Refusal::new(
+                    "bad-arguments",
+                    format!(
+                        "wrap has no `$value`, and what `{}` returns now would be lost; to lose it, write `{{ let _old = $value; .. }}`",
+                        target.handle
+                    ),
+                ));
+            }
             if returned.early > 0 {
                 early.push((target.handle.clone(), returned.early));
             }
