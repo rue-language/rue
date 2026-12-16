@@ -350,31 +350,36 @@ pub(super) struct Report {
 
 impl Spread {
     /// How `slot` was reached, from it back to a seed:
-    /// `<- links.rue:6 e.value <- main.rue:8 id <- add_value`. `<-` is a
-    /// value that comes in, `->` one that goes out, `==` a comparison.
+    /// `<- links.rue:6 e.value <- Entry.value <- main.rue:8 id <- add_value`.
+    /// Between two places is the slot that the value is in there, as `keep`
+    /// takes it, unless it is a variable. `<-` is a value that comes in, `->`
+    /// one that goes out, `==` a comparison.
     pub(super) fn hops(&self, analysis: &Analysis, edges: &[Edge], slot: Slot) -> Option<String> {
         const ENDS: usize = 3;
         let mut hops = Vec::new();
         let mut at = slot;
-        let mut link = "";
         while let Some((index, before)) = self.via.get(&at) {
             let edge = &edges[*index];
-            link = match edge.compared {
+            let link = match edge.compared {
                 true => "==",
                 false if edge.to == at => "<-",
                 false => "->",
             };
-            hops.push(format!("{link} {}", place(analysis, edge)));
             at = *before;
+            let mut hop = format!("{link} {}", place(analysis, edge));
+            if !self.via.contains_key(&at) || !is_variable(analysis, at) {
+                hop.push_str(&format!(" {link} {}", name(analysis, at)));
+            }
+            hops.push(hop);
         }
         if hops.is_empty() {
             return None;
         }
-        if hops.len() > 2 * ENDS {
+        if hops.len() > 2 * ENDS + 1 {
             let left_out = hops.len() - 2 * ENDS;
             hops.splice(ENDS..hops.len() - ENDS, [format!("… {left_out} more …")]);
         }
-        Some(format!("{} {link} {}", hops.join(" "), name(analysis, at)))
+        Some(hops.join(" "))
     }
 
     /// Where the spread goes outside the seeds' modules, and why `causes`
@@ -479,7 +484,7 @@ impl Spread {
                 .collect();
         }
         detail["hint"] = json!(format!(
-            "keep: [\"{example}\"] holds a slot at the plain type: values are converted there and go no further. Globs work (Pool.*, pool.rue::*)"
+            "keep: [\"{example}\"] holds a slot at the plain type: values are converted there and go no further. So does any name in `why`; globs work (Pool.*, pool.rue::*)"
         ));
         let plural = if outside == 1 { "" } else { "s" };
         Some(Report {
