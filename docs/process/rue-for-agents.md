@@ -107,14 +107,15 @@ test "larger picks the bigger value" {
 - **Renames, signatures, struct fields:** `rename`, `change-signature`,
   `add-field`, not text edits. Targets: `f`, `T.method`,
   `E.Variant` or `file.rue::f`.
-- **Before a change:** `impact` (source, uses, tests), not grep.
-- **Finding a declaration:** `outline` by `name` or `kind`, then `show`.
-- **Changing one:** `edit`; for few lines its `patch` (`old`, `new`).
+- **Before a change:** `impact`, not grep.
+- **Finding code:** `outline` by `name` or `kind`, then `show`.
+- **Changing one:** `edit`; for few lines, op `patch`.
 - **Similar sites:** `find`, then `rewrite`, with `$holes`.
-- **Integer constants to enum:** `introduce-enum`.
+- **Constants to enum:** `introduce-enum`.
 - **A primitive to a type:** `introduce-newtype` (field of two
   kinds: `split-field`).
-- **Errors:** dry-run `newDiagnostics`, not compile-fix.
+- **Errors:** dry-run `newDiagnostics`, no compile-fix.
+- **Writing what a dry run checked:** `commit` its `plan`.
 - **Many calls:** one `script`; per-site logic: a Rue codemod
   (`rue-tool run`).
 - **In a shell:** `rue-tool <tool> --flag v`; `rue-tool script s.jsonl

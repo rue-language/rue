@@ -20,6 +20,8 @@ use rue_parser::syntax::{SyntaxToken, TriviaKind};
 const SIGNATURE_LIMIT: usize = 200;
 /// Rows returned by `outline` before the result is cut with a `more` count.
 const OUTLINE_LIMIT: usize = 2000;
+/// The bytes above which an outline of a whole program is summed up.
+const OUTLINE_WHOLE: usize = 8 * 1024;
 /// Full rows from which `outline` suggests narrowing the request.
 const OUTLINE_HINT: usize = 200;
 /// Bytes of declaration text one `show` returns; the rest is named.
@@ -778,6 +780,68 @@ pub(super) fn glob(wanted: &str, name: &str) -> bool {
     wanted[w..].iter().all(|part| *part == Part::Text)
 }
 
+/// A whole program by name and line, for an outline of `size` bytes: as many
+/// kinds as fit, or else how many of each a module has.
+fn summed_up(rows: &[(&str, &str, String)], size: usize) -> Value {
+    /// The kinds to leave out, one step after another.
+    const LEFT_OUT: &[&[&str]] = &[
+        &["field", "variant", "mod"],
+        &["field", "variant", "mod", "const"],
+        &["field", "variant", "mod", "const", "method", "assoc"],
+    ];
+    let hint = format!(
+        "{} KB whole, so only names with their lines: pass name, kind or module for signatures, or terse: false for everything",
+        size / 1024
+    );
+    let mut result = json!({"count": rows.len(), "terse": true, "hint": hint});
+    for left_out in LEFT_OUT {
+        let mut modules: BTreeMap<&str, BTreeMap<&str, String>> = BTreeMap::new();
+        let mut omitted: BTreeMap<&str, usize> = BTreeMap::new();
+        for (path, kind, name) in rows {
+            if left_out.contains(kind) {
+                *omitted.entry(kind).or_default() += 1;
+                continue;
+            }
+            let names = modules.entry(path).or_default().entry(kind).or_default();
+            if !names.is_empty() {
+                names.push(' ');
+            }
+            names.push_str(name);
+        }
+        result["modules"] = json!(modules);
+        result["omitted"] = json!(omitted);
+        if result.to_string().len() <= OUTLINE_WHOLE {
+            return result;
+        }
+    }
+    let mut modules: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
+    for (path, kind, _) in rows {
+        let kinds = modules.entry(path).or_default();
+        *kinds.entry(kind).or_default() += 1;
+    }
+    result["hint"] = json!(format!(
+        "{} KB whole, so only how many of each kind: pass module, name or kind for more, or terse: false for everything",
+        size / 1024
+    ));
+    let mut room = OUTLINE_WHOLE.saturating_sub(result["hint"].to_string().len() + 100);
+    let mut more = modules.len();
+    let shown = modules.into_iter().map_while(|(path, kinds)| {
+        let kinds = kinds.iter().map(|(kind, count)| format!("{count} {kind}"));
+        let kinds = kinds.collect::<Vec<_>>().join(", ");
+        room = room.checked_sub(path.len() + kinds.len() + 8)?;
+        more -= 1;
+        Some((path, kinds))
+    });
+    result["modules"] = json!(shown.collect::<BTreeMap<_, _>>());
+    if more > 0 {
+        result["moreModules"] = json!(more);
+    }
+    if let Some(result) = result.as_object_mut() {
+        result.remove("omitted");
+    }
+    result
+}
+
 pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let module = arguments.get("module").and_then(Value::as_str);
@@ -794,6 +858,10 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
     let kind = arguments.get("kind").and_then(Value::as_str);
     let flag = |key: &str| arguments.get(key).and_then(Value::as_bool).unwrap_or(false);
     let (references, terse) = (flag("references"), flag("terse"));
+    // Nothing says how much is wanted.
+    let defaults = ["terse", "references", "limit"]
+        .iter()
+        .all(|key| !arguments.contains_key(*key));
     if references && terse {
         return Err(Refusal::new(
             "bad-arguments",
@@ -877,6 +945,17 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
         }
         rows.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let total = rows.len();
+        // What a summary needs of each, should the rows be too many.
+        let all = rows
+            .iter()
+            .filter(|_| defaults)
+            .filter_map(|(path, start, kind, row)| {
+                let line = files.iter().find(|info| info.path == *path)?;
+                let handle = row[0].as_str()?;
+                let name = handle.rsplit("::").next().unwrap_or(handle);
+                Some((*path, *kind, format!("{name}:{}", line.line_col(*start).0)))
+            })
+            .collect::<Vec<_>>();
         let mut result = if terse {
             let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<Value>>> = BTreeMap::new();
             for (path, _, kind, handle) in rows.into_iter().take(limit) {
@@ -895,6 +974,10 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
             }
             json!({"columns": columns, "modules": modules, "count": total})
         };
+        let whole = module.is_none() && name.is_none() && kind.is_none();
+        if whole && defaults && result.to_string().len() > OUTLINE_WHOLE {
+            return Ok(summed_up(&all, result.to_string().len()));
+        }
         if !omitted.is_empty() {
             result["omitted"] = json!(omitted);
         }

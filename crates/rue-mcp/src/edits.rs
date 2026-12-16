@@ -2214,6 +2214,36 @@ pub(crate) fn check_and_apply(
         ("checkMs", json!(check_ms)),
         ("reusedCheck", json!(reused)),
     ];
+    // A commit of this would be written, so its plan can be.
+    let writable = new_diagnostics.is_empty()
+        && (allow_unchecked || analysis.rejected.is_empty())
+        && (allow_unreached || not_checked.is_empty());
+    if !commit && !in_place && writable && !(edited.is_empty() && removed.is_empty()) {
+        let held = |std: bool| {
+            let files = analysis.files.iter();
+            let files = files.filter(move |info| info.is_std == std);
+            files
+                .map(|info| {
+                    let digest = crate::plans::digest(info.text().as_bytes());
+                    (info.physical.clone(), digest)
+                })
+                .collect::<Vec<_>>()
+        };
+        let plan = crate::plans::Plan {
+            root: std::fs::canonicalize(program.root_path())
+                .unwrap_or_else(|_| program.root_path().to_path_buf()),
+            changes: edited
+                .iter()
+                .map(|(physical, _, text)| (physical.clone(), text.clone()))
+                .collect(),
+            removed: removed.clone(),
+            sources: held(false),
+            library: held(true),
+        };
+        if let Some(id) = plan.keep() {
+            outcome.extend(crate::plans::offered(&id));
+        }
+    }
     if new_diagnostics.len() > SHOWN_DIAGNOSTICS {
         outcome.push((
             "moreDiagnostics",
