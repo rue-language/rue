@@ -20,7 +20,11 @@ use crate::*;
 /// It is public because a host-resource report is only actionable with it: a
 /// thread high-water mark is a number, and this constant is what turns that
 /// number into the address space and kernel thread slots the run asked for.
-pub const REGISTERED_BATCH_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+///
+/// A build without optimisation has several times larger frames, so there the
+/// same source needs more; only pages that are touched are ever committed.
+pub const REGISTERED_BATCH_WORKER_STACK_BYTES: usize =
+    if cfg!(debug_assertions) { 32 } else { 8 } * 1024 * 1024;
 
 fn batch_completion_coordinator_residual_ns(
     wait_started: Instant,

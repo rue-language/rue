@@ -775,14 +775,18 @@ def handle_tools_tests():
         edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert]})
         assert edited["changes"] == [{"handle": "Counter.reset", "change": "added"}]
         assert edited["behaviour"] == "may-change" and edited["newDiagnostics"] == []
-        # Nothing calls reset, so the compiler never type-checked it: loud, and no commit.
-        assert edited["unchecked"] == ["Counter.reset"], edited
+        # Nothing calls reset, and the compiler type-checks it all the same.
+        assert edited["checked"] == "full" and "unchecked" not in edited, edited
+        # Not so a generic function: loud, and no commit.
+        generic = {"op": "insert", "after": "main.rue::helper", "source": "fn any(comptime T: type, x: T) -> T { x }"}
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [generic]})
+        assert edited["unchecked"] == ["any"], edited
         assert main.read_text(encoding="utf-8") == MAIN_RUE
-        refused, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
-        assert refused["refused"] == "unreached" and refused["detail"]["unchecked"] == ["Counter.reset"]
+        refused, _ = handle_call(process, "edit", {"root": root, "ops": [generic], "commit": True})
+        assert refused["refused"] == "unreached" and refused["detail"]["unchecked"] == ["any"]
         assert refused["detail"]["behaviour"] == "may-change"
         assert main.read_text(encoding="utf-8") == MAIN_RUE
-        edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True, "allowUnreached": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [insert], "commit": True})
         assert edited["committed"] is True
         text = main.read_text(encoding="utf-8")
         assert "        self.n + by\n    }\n\n    fn reset(borrow self) -> i32 {\n        0\n    }\n}" in text, text
@@ -791,7 +795,7 @@ def handle_tools_tests():
 
         # insert into a module appends with one blank line.
         extra = {"op": "insert", "module": "util.rue", "source": "pub fn extra() -> i32 { 3 }"}
-        edited, _ = handle_call(process, "edit", {"root": root, "ops": [extra], "commit": True, "allowUnreached": True})
+        edited, _ = handle_call(process, "edit", {"root": root, "ops": [extra], "commit": True})
         assert edited["changes"] == [{"handle": "extra", "change": "added"}] and edited["committed"] is True
         assert util.read_text(encoding="utf-8") == UTIL_RUE + "\npub fn extra() -> i32 { 3 }\n"
 
@@ -1793,11 +1797,11 @@ struct Metric { digest: i32 }
 
 struct Other { checksum: i32 }
 
-fn old(o: Other) -> i32 {
+fn old(comptime K: type, o: Other) -> i32 {
     o.checksum
 }
 
-fn stale(s: Snapshot) -> i32 {
+fn stale(comptime K: type, s: Snapshot) -> i32 {
     s.digest
 }
 
@@ -1830,7 +1834,7 @@ struct Gauge {
     fn tick(borrow self) -> i32 { self.v }
 }
 
-fn dead(g: Gauge) -> i32 {
+fn dead(comptime K: type, g: Gauge) -> i32 {
     g.tick()
 }
 
@@ -1844,7 +1848,7 @@ VARIANT_SOURCE = """enum Mode { On, Off }
 
 enum Light { Red, Dim }
 
-fn dead() -> Light {
+fn dead(comptime K: type) -> Light {
     Light.Dim
 }
 
@@ -1875,7 +1879,7 @@ fn main() -> i32 {
 
 DUPLICATE_VARIANT_SOURCE = """enum Color { Red, Green, Blue }
 
-fn other() -> Color {
+fn other(comptime K: type) -> Color {
     Color.Blue
 }
 
@@ -1915,6 +1919,12 @@ def member_capture_tests(process, directory):
     # A bare local or parameter can never be captured by a field name.
     _, result = rename("member-bare", BARE_SOURCE, "member-bare", name="Snapshot.checksum", newName="digest")
     assert "refused" not in result and "possibleCaptures" not in result, result
+
+    # A function that nothing calls is resolved like the rest: the other
+    # struct's field is no use, and the new name is no such field's there.
+    plain = B1_SOURCE.replace("comptime K: type, ", "").replace("fn stale(s: Snapshot) -> i32 {\n    s.digest", "fn stale(s: Snapshot) -> i32 {\n    s.checksum")
+    _, result = rename("member-unreached", plain, "member-unreached", name="Snapshot.checksum", newName="digest")
+    assert "refused" not in result and result["edits"] == 4 and "possibleCaptures" not in result, result
 
     # Method and variant renames proceed, counting the unchecked access.
     _, result = rename("member-method", METHOD_SOURCE, "member-method", name="Counter.bump", newName="tick")
@@ -2016,7 +2026,7 @@ struct Gauge {
     fn fresh() -> Gauge { Gauge { v: 1 } }
 }
 
-fn dead() -> Gauge {
+fn dead(comptime T: type) -> Gauge {
     Gauge.fresh()
 }
 
@@ -2030,7 +2040,7 @@ MANY_SOURCE = """struct Snapshot { checksum: i32 }
 
 struct Metric { digest: i32 }
 
-fn report(m: Metric) -> i32 {
+fn report(comptime T: type, m: Metric) -> i32 {
     m.digest + m.digest + m.digest + m.digest + m.digest + m.digest + m.digest
         + m.digest + m.digest + m.digest + m.digest + m.digest + m.digest
 }
@@ -2057,6 +2067,10 @@ def member_kind_tests(process, directory):
     result = program_call(process, "kind-associated", "rename", {"root": str(root), "name": "Counter.make", "newName": "fresh"})
     assert "refused" not in result and result["possibleCaptures"]["count"] == 1, result
     assert possible_lines(result) == [12], result
+    # In a function that the compiler can check there is nothing to guess.
+    root = write("kind-checked", ASSOCIATED_SOURCE.replace("comptime T: type", ""))
+    result = program_call(process, "kind-checked", "rename", {"root": str(root), "name": "Counter.make", "newName": "fresh"})
+    assert "refused" not in result and "possibleCaptures" not in result and result["checked"] == "full", result
     # The count is exact; the sample of sites is capped at ten.
     root = write("kind-many", MANY_SOURCE)
     result = program_call(process, "kind-many", "rename", {"root": str(root), "name": "Snapshot.checksum", "newName": "digest"})
@@ -3261,14 +3275,14 @@ def run_on_files(process, tool, files, arguments, commit=True):
             (base / name).parent.mkdir(parents=True, exist_ok=True)
             (base / name).write_bytes(text.encode())
         root = str(base / "main.rue")
-        result, _ = handle_call(process, tool, dict({"root": root}, **({} if tool == "find" else {"commit": commit}), **arguments))
+        result, _ = handle_call(process, tool, dict({"root": root}, **({} if tool in ("find", "references") else {"commit": commit}), **arguments))
         after = {name: (base / name).read_bytes().decode() for name in files}
         if not commit or "refused" in result:
             assert after == files, (arguments, result)
         else:
             # The caller says so where the program has errors the tool sees.
-            checked = "partial" if arguments.get("allowUnchecked") else "full"
-            assert result["committed"] is True and result["checked"] == checked, result
+            allowed = arguments.get("allowUnchecked") or (arguments.get("allowUnreached") and "unchecked" in result)
+            assert result["committed"] is True and result["checked"] == ("partial" if allowed else "full"), result
             assert result["newDiagnostics"] == [], result
         return result, after if len(files) > 1 else after["main.rue"]
 
@@ -3409,7 +3423,7 @@ const model = @import("model.rue");
 const other = @import("other.rue");
 const short = a.evaluate;
 
-fn unreached(w: i32) -> i32 {
+fn unreached(comptime T: type, w: i32) -> i32 {
     short(w) + a.evaluate(w)
 }
 
@@ -3433,7 +3447,7 @@ pub fn evaluate(w: i32) -> i32 {
     w + 4
 }
 
-fn render() -> i32 {
+fn render(comptime T: type) -> i32 {
     evaluate(2)
 }
 """
@@ -3478,8 +3492,8 @@ def signature_tests():
 
     program = SIGNATURE_PROGRAM
     settings = added("model.defaults()", "settings", "model.Settings", mode="borrow")
-    # Calls in code no root reaches, found by the written path, an alias
-    # included; a function of the same name elsewhere is not one.
+    # Calls in generic functions that nothing calls, found by the written path,
+    # an alias included; a function of the same name elsewhere is not one.
     glob = {"name": "sys_*.rue::evaluate", "params": ["w", settings]}
     detail = refused(change(program, glob), "unverified-sites")
     assert detail["count"] == 4 and detail["calls"] == 4 and "these 2 functions" in detail["message"], detail
@@ -3494,13 +3508,14 @@ def signature_tests():
     assert result["matched"] == [{"name": "sys_*.rue::evaluate", "functions": 2}], result
     assert result["changed"] == [{"name": "sys_a.rue::evaluate", "calls": 6}, {"name": "sys_b.rue::evaluate", "calls": 2}], result
     assert any("evaluated at each call it is passed at (8)" in note for note in result["behaviour"]), result
-    assert any(note.startswith("4 calls changed in code the compiler did not resolve") for note in result["behaviour"]), result
+    assert any(note.startswith("4 calls changed in code the compiler could not check") for note in result["behaviour"]), result
     passed = "borrow model.defaults()"
     main = after["main.rue"]
     assert f"short(w, {passed}) + a.evaluate(w, {passed})\n" in main, main
     assert f"short(w, {passed}) + b.evaluate(a.evaluate(w, {passed}), {passed}) + other.evaluate(w) + limit" in main, main
     assert "pub fn evaluate(w: i32, borrow settings: model.Settings) -> i32 {" in after["sys_b.rue"], after
     assert f"    evaluate(2, {passed})" in after["sys_a.rue"] and after["other.rue"] == program["other.rue"], after
+    after_all = after
     # A list of names means the same.
     listed = {"name": ["sys_a.rue::evaluate", "sys_b.rue::evaluate", "sys_*.rue::evaluate"], "params": ["w", settings]}
     assert change(program, listed, unverified="include")[1] == after
@@ -3510,6 +3525,11 @@ def signature_tests():
     assert any(row.endswith(":8:5 unreached") for row in result["possiblyAffected"]["sites"]), result
     assert "    short(w) + a.evaluate(w)\n" in after["main.rue"] and "    evaluate(2)\n" in after["sys_a.rue"], after
     assert "possiblyAffected" not in change(program, glob, unverified="include")[0]
+    # What nothing calls is resolved like the rest if it is not generic.
+    plain = {name: text.replace("comptime T: type, ", "").replace("comptime T: type", "") for name, text in program.items()}
+    result, text = change(plain, glob)
+    assert result["calls"] == 8 and "includedUnverified" not in result and not any("could not check" in note for note in result["behaviour"]), result
+    assert text == {name: text.replace("comptime T: type, ", "").replace("comptime T: type", "") for name, text in after_all.items()}, text
 
     # Names that match nothing, or nothing that can change.
     assert "`nope_*.rue::evaluate`" in refused(one(program, "nope_*.rue::evaluate", ["w"]), "no-such-function")["message"]
@@ -3579,7 +3599,7 @@ def signature_tests():
     for bad in [added(name="borrow log"), added(type_name="borrow i32"), added("borrow log"), added("1, 2"), added("1 // one")]:
         refused(one(modes, "step", ["a", bad]), "bad-arguments")
     # A method's other callers are known only by their value's type.
-    unknown = {"main.rue": modes["main.rue"] + "\nfn lost(t: T) -> i32 {\n    t.add()\n}\n"}
+    unknown = {"main.rue": modes["main.rue"] + "\nfn lost(comptime K: type, t: T) -> i32 {\n    t.add()\n}\n"}
     for policy in ("include", "skip"):
         result, after = one(unknown, "T.add", [added()], unverified=policy)
         assert result["possiblyAffected"]["sites"][0].endswith(" lost") and "    t.add()\n" in after, (result, after)
@@ -3588,10 +3608,10 @@ def signature_tests():
 
     # So with a receiver that is no name, and a parameter called like the function.
     for lost in ["make().add()", "T { v: 1 }.add()"]:
-        unknown = {"main.rue": modes["main.rue"] + f"\nfn make() -> T {{ T {{ v: 1 }} }}\n\nfn lost() -> i32 {{\n    {lost}\n}}\n"}
+        unknown = {"main.rue": modes["main.rue"] + f"\nfn make() -> T {{ T {{ v: 1 }} }}\n\nfn lost(comptime K: type) -> i32 {{\n    {lost}\n}}\n"}
         result, after = one(unknown, "T.add", [added()], unverified="include")
         assert result["possiblyAffected"]["sites"][0].endswith(" lost") and f"    {lost}\n" in after, (result, after)
-    unknown = {"main.rue": modes["main.rue"] + "\nfn lost(step: fn(i32) -> i32) -> i32 {\n    step(1)\n}\n"}
+    unknown = {"main.rue": modes["main.rue"] + "\nfn lost(comptime K: type, step: fn(i32) -> i32) -> i32 {\n    step(1)\n}\n"}
     result, after = one(unknown, "step", ["a", added()], unverified="include")
     assert result["possiblyAffected"]["sites"][0].endswith(" lost") and "    step(1)\n" in after and "step(2, 0)" in after, (result, after)
 
@@ -3828,9 +3848,9 @@ fn main() -> i32 {
     assert "note" not in one({"main.rue": beside}, "f", ["b", "a"])[0]
 
     # Places left alone are told apart on one line, and no changed call is one.
-    line = {"main.rue": "fn f(a: i32) -> i32 { a }\n\nfn dead(x: i32) -> i32 { x.f(1) + f(1) + x.f(1) }\n\nfn main() -> i32 { f(1) }\n"}
+    line = {"main.rue": "fn f(a: i32) -> i32 { a }\n\nfn dead(x: i32) -> i32 { nope; x.f(1) + f(1) + x.f(1) }\n\nfn main() -> i32 { f(1) }\n"}
     result, after = one(line, "f", ["a", added()], unverified="include")
-    assert [row.rsplit("/")[-1] for row in result["possiblyAffected"]["sites"]] == ["main.rue:3:28 dead", "main.rue:3:44 dead"] and "x.f(1) + f(1, 0) + x.f(1)" in after, (result, after)
+    assert [row.rsplit("/")[-1] for row in result["possiblyAffected"]["sites"]] == ["main.rue:3:34 dead", "main.rue:3:50 dead"] and "x.f(1) + f(1, 0) + x.f(1)" in after, (result, after)
 
     # The last entry of `sites` that matches decides; `*` takes tests too, as a
     # file name does, and other globs do not.
@@ -4128,9 +4148,9 @@ fn main() -> i32 { let p = Pair { one: ORIGIN, two: S { a: ORIGIN.a } }; p.one.a
     assert "Pair { one: ORIGIN, two: S { a: ORIGIN.a, b: ORIGIN.b } }" in after, after
     assert remove(after)[1] == constant
 
-    # Code no root reaches: nothing without being told.
+    # Code the compiler cannot check: nothing without being told.
     unreached = """struct S { a: i32 }
-fn unused() -> S { S { a: 1 } }
+fn unused(comptime T: type) -> S { S { a: 1 } }
 fn main() -> i32 { let s = S { a: 0 }; s.a }
 """
     result = refused(add(unreached), "unverified-sites")
@@ -4139,6 +4159,8 @@ fn main() -> i32 { let s = S { a: 0 }; s.a }
     assert result["sites"]["literals"] == 2 and "S { a: 1, b: 0 }" in after, (result, after)
     result, after = add(unreached, unverified="skip")
     assert "S { a: 1 }" in after and result["possiblyAffected"]["count"] == 1, (result, after)
+    result, after = add(unreached.replace("comptime T: type", ""))
+    assert result["sites"]["literals"] == 2 and "S { a: 1, b: 0 }" in after and "possiblyAffected" not in result, (result, after)
 
     # There the written name decides: the struct's, an alias or Self, but not
     # another struct or a type parameter called the same.
@@ -4214,7 +4236,8 @@ fn main() -> i32 { let s = S { a: 0, b: %s }; s.a%s }
     result = refused(remove((gone % ("-k", "")).replace("let s =", "let k = 1; let s =")), "needs-decision")
     assert "-k" in result["sites"][0]["reason"], result
     refused(remove(gone % ("1", ""), field="S"), "not-a-field")
-    hidden = (gone % ("1", "")) + "fn unused(borrow s: S) -> i32 { s.b }\n"
+    hidden = (gone % ("1", "")) + "fn unused(comptime T: type, borrow s: S) -> i32 { s.b }\n"
+    refused(remove(hidden.replace("comptime T: type, ", "")), "still-read")
     refused(remove(hidden), "unverified-sites")
     result, after = remove(hidden, unverified="skip")
     assert "struct S { a: i32 }" in after and result["unverified"]["count"] == 1, (result, after)
@@ -4363,7 +4386,7 @@ fn main() -> i32 {
     # In code not checked, a local hides a module: not this tool's to guess.
     hidden = {"main.rue": """const model = @import("model.rue");
 const other = @import("other.rue");
-fn unused() -> i32 { let model = other; let p = model.P { a: 1, c: 2 }; p.a }
+fn unused(comptime T: type) -> i32 { let model = other; let p = model.P { a: 1, c: 2 }; p.a }
 fn plain() -> i32 { let p = model.P { a: 1, c: 2 }; p.a }
 fn main() -> i32 { let p = model.P { a: 1, c: 2 }; let q = other.P { a: 1, c: 2 }; p.a + q.a }
 """, "model.rue": "pub struct P { a: i32, c: i32 }\n", "other.rue": "pub struct P { a: i32, c: i32 }\n"}
@@ -4740,8 +4763,11 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     assert asked["variants"] == ["A", "B"], asked
     refused(add(program("0"), after="A", before="B", default="0"), "bad-arguments")
 
-    # Code no root reaches.
-    source = program("match e { E.A => 0, E.B(x) => x }", "fn idle(e: E) -> i32 { match e { E.A => 0, E.B(x) => x } }\nfn open(e: E) -> i32 { match e { E.A => 0, _ => 1 } }\n")
+    # Code the compiler cannot check, and then the same where it can.
+    source = program("match e { E.A => 0, E.B(x) => x }", "fn idle(comptime T: type, e: E) -> i32 { match e { E.A => 0, E.B(x) => x } }\nfn open(e: E) -> i32 { match e { E.A => 0, _ => 1 } }\n")
+    plain = source.replace("comptime T: type, ", "")
+    result, after = add(plain, default="9")
+    assert after.count("E.C => 9") == 2 and "possiblyAffected" not in result and remove(after)[1] == plain, (result, after)
     unsure = refused(add(source, default="9"), "unverified-sites")
     assert unsure["count"] == 1 and unsure["sites"][0].endswith("2 idle"), unsure
     result, after = add(source, default="9", unverified="include")
@@ -4761,7 +4787,9 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     # Nor is one with such a name beside a sure one a reason to refuse.
     result, after = add(source.replace("W.O(E.A)", "W.O(Sure.A)").replace("enum W", "const Sure = E;\nenum W"), default="9")
     assert result["possiblyAffected"]["ambiguous"] == 1 and after.count("=> 9") == 1, (result, after)
-    result, after = add("enum E {}\nfn none(e: E) -> i32 { match e {} }\nfn main() -> i32 { 0 }\n", default="9")
+    empty = "enum E {}\nfn none(comptime T: type, e: E) -> i32 { match e {} }\nfn main() -> i32 { 0 }\n"
+    refused(add(empty.replace("comptime T: type, ", ""), default="9"), "new-diagnostics")
+    result, after = add(empty, default="9")
     assert after.startswith("enum E { C }\n") and result["possiblyAffected"]["sites"][0].endswith("2 none"), (result, after)
 
     # A local of the default's name, and one that bind hides.
@@ -4810,7 +4838,8 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     source = program("if e == K { 1 } else { 0 }", "const K: E = E.A;\n")
     built = refused(remove(source, "E.A"), "still-built")
     assert built["count"] == 1 and built["sites"][0].endswith("3 main: construct"), built
-    source = program("match e { E.A => 0, E.B(x) => x }", "fn idle() -> E { E.A }\n")
+    source = program("match e { E.A => 0, E.B(x) => x }", "fn idle(comptime T: type) -> E { E.A }\n")
+    assert refused(remove(source.replace("comptime T: type", ""), "E.A"), "still-built")["count"] == 1
     assert refused(remove(source, "E.A"), "unverified-sites")["sites"][0].endswith("2 idle: unanalysed")
     result, after = remove(source, "E.A", unverified="skip")
     assert "enum E { B(i32) }" in after and "match e { E.B(x) => x }" in after and result["unverified"]["count"] == 1, (result, after)
@@ -4831,11 +4860,11 @@ fn main() -> i32 { match E.A(T { v: 1 }) { E.A(t) => t.v, E.B => 0 } }
     result, after = remove(alone, "E.A")
     assert "enum E {}" in after and "`E` has no variants left" in result["behaviour"][1], (result, after)
     assert not any("no variants left" in line for line in remove(program("0"), "E.A")[0]["behaviour"])
-    # A variant of another enum in code no root reaches is not in the way.
+    # A variant of another enum in code nothing calls is not in the way.
     source = program("match e { E.A => 0, E.B(x) => x }", "enum F { A, G }\nfn idle() -> F { F.A }\n")
     result, after = remove(source, "E.A")
     assert "enum E { B(i32) }" in after and "F.A" in after and "unverified" not in result, (result, after)
-    for hidden in ["fn idle(comptime F: type) -> F { F.A }", "const G = E;\nfn idle() -> G { G.A }", "fn idle() -> i32 { nope.A }"]:
+    for hidden in ["fn idle(comptime F: type) -> F { F.A }", "const G = E;\nfn idle(comptime T: type) -> G { G.A }", "fn idle() -> i32 { nope.A }"]:
         unsure = source.replace("fn idle() -> F { F.A }", hidden)
         assert refused(remove(unsure, "E.A"), "unverified-sites")["count"] == 1, hidden
 
@@ -5043,7 +5072,7 @@ def edit_robustness_tests():
     # past the unreached gate.
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
-        original = "fn main() -> i32 { 0 }\n\nfn spare() -> i32 { 1 }\n"
+        original = "fn main() -> i32 { 0 }\n\nfn spare(comptime T: type) -> i32 { 1 }\n"
         root.write_text(original, encoding="utf-8")
         handle_call(process, "rewrite", {"root": str(root), "rules": [
             {"pattern": "{ 1 }", "template": "{ nothing(true) }"}]})
@@ -5099,16 +5128,24 @@ def edit_robustness_tests():
     # delete consults the unverified sites like rename does.
     broken = "fn broken() -> i32 { true }\n\nfn helper() -> i32 { 1 }\n\nfn main() -> i32 {\n    helper() + broken()\n}\n"
     result, _ = edit_case(process, {"main.rue": broken}, [{"op": "delete", "handle": "helper"}], **commit)
+    assert result["refused"] == "still-referenced", result
+    result, _ = edit_case(process, {"main.rue": broken.replace("broken()\n}", "true\n}")}, [{"op": "delete", "handle": "helper"}], **commit)
     assert result["refused"] == "unverified-sites", result
-    result, text = edit_case(process, {"main.rue": "fn helper() -> i32 { 1 }\n\nfn old() -> i32 { helper() + 1 }\n\nfn main() -> i32 { 0 }\n"},
-                             [{"op": "delete", "handle": "helper"}])
+    old = "fn helper() -> i32 { 1 }\n\nfn old(comptime T: type) -> i32 { helper() + 1 }\n\nfn main() -> i32 { 0 }\n"
+    result, text = edit_case(process, {"main.rue": old}, [{"op": "delete", "handle": "helper"}])
     assert result["refused"] == "unverified-sites", result
-    result, _ = edit_case(process, {"main.rue": "fn helper() -> i32 { 1 }\n\nfn old() -> i32 { helper() + 1 }\n\nfn main() -> i32 { 0 }\n"},
-                          [{"op": "delete", "handle": "helper"}], unverified="skip")
+    result, _ = edit_case(process, {"main.rue": old}, [{"op": "delete", "handle": "helper"}], unverified="skip")
     assert "refused" not in result, result
+    result, _ = edit_case(process, {"main.rue": old.replace("comptime T: type", "")}, [{"op": "delete", "handle": "helper"}], unverified="skip")
+    assert result["refused"] == "still-referenced", result
 
-    # An edited function no root reaches is reported, and refuses commit.
+    # An edited function that nothing calls is checked like any other. One that
+    # cannot be, as a generic one, is reported, and refuses commit.
     spare = "fn main() -> i32 {\n    0\n}\n\nfn spare() -> i32 { 1 }\n"
+    result, text = edit_case(process, {"main.rue": spare}, [
+        {"op": "replace-body", "handle": "spare", "body": "{ undefined_fn(true) }"}], **commit)
+    assert result["refused"] == "new-diagnostics" and len(result["detail"]["newDiagnostics"]) == 1, result
+    spare = spare.replace("spare()", "spare(comptime T: type)")
     result, text = edit_case(process, {"main.rue": spare}, [
         {"op": "replace-body", "handle": "spare", "body": "{ undefined_fn(true) }"}], commit=True)
     assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["spare"], result
@@ -5118,12 +5155,15 @@ def edit_robustness_tests():
     typed = "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { self.n }\n}\n\nfn main() -> i32 {\n    let s = S { n: 0 };\n    s.n\n}\n"
     result, text = edit_case(process, {"main.rue": typed}, [
         {"op": "replace", "handle": "S", "source": "struct S {\n    n: i32,\n\n    fn a(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
-    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["S.a"], result
-    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} == {("S.a", "body")}
+    assert result["refused"] == "new-diagnostics" and "nothing" in result["detail"]["newDiagnostics"][0], result
     assert text == typed
     result, text = edit_case(process, {"main.rue": "fn main() -> i32 {\n    0\n}\n"}, [
         {"op": "insert", "after": "main", "source": "struct T {\n    n: i32,\n\n    fn bad(borrow self) -> i32 { nothing(true) }\n}"}], commit=True)
-    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["T.bad"], result
+    assert result["refused"] == "new-diagnostics" and "nothing" in result["detail"]["newDiagnostics"][0], result
+    result, text = edit_case(process, {"main.rue": "fn main() -> i32 {\n    0\n}\n"}, [
+        {"op": "insert", "after": "main", "source": "struct T {\n    n: i32,\n\n    fn any(borrow self, comptime K: type) -> i32 { nothing(true) }\n}"}], commit=True)
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["T.any"], result
+    assert {(row["handle"], row["change"]) for row in result["detail"]["changes"]} >= {("T.any", "added")}, result
 
     # A test named like a function does not make the function ambiguous.
     with_test = "fn main() -> i32 {\n    0\n}\n\nfn h() -> i32 { 1 }\n\ntest \"h\" {\n    @assert(h() == 1);\n}\n"
@@ -5155,7 +5195,7 @@ def edit_robustness_tests():
     assert text == "fn main() -> i32 { 0 } // tail\n\nfn z() -> i32 { 1 }\n", repr(text)
 
     # The base contract: allowUnchecked, `checked`, `reusedCheck`, strict schemas.
-    spare = "fn main() -> i32 {\n    0\n}\n\nfn spare() -> i32 { 1 }\n"
+    spare = "fn main() -> i32 {\n    0\n}\n\nfn spare(comptime T: type) -> i32 { 1 }\n"
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(spare, encoding="utf-8")
@@ -5193,11 +5233,11 @@ def edit_robustness_tests():
         result, _ = handle_call(process, "outline", {"root": str(root), "module": ""})
         assert result["refused"] == "bad-arguments", result
 
-    # Baseline errors plus an unreached insert: each flag lifts only its own refusal.
+    # Baseline errors plus an insert that cannot be checked: each flag lifts only its own refusal.
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text(broken, encoding="utf-8")
-        ops = [{"op": "insert", "after": "main", "source": "fn extra() -> i32 { 1 }"}]
+        ops = [{"op": "insert", "after": "main", "source": "fn extra(comptime T: type) -> i32 { 1 }"}]
         dry, _ = handle_call(process, "edit", {"root": str(root), "ops": ops})
         assert dry["checked"] == "partial" and dry["partialBecause"] == ["baseline-errors", "unreached"], dry
         refused, _ = handle_call(process, "edit", {"root": str(root), "ops": ops, "commit": True, "allowUnreached": True})
@@ -5801,12 +5841,11 @@ def cli_tests():
         write_program(directory, "broken", {"app/main.rue": CLI_MAIN.replace("lib.three()", "lib.three() + lib.bad()"),
                                              "app/lib.rue": CLI_LIB + "pub fn bad() -> i32 { true }\n"})
         before = files("broken")
-        # (A root that does not analyse leaves main's uses unverified.)
-        status, output, error = script("broken", [{"tool": "rename", "name": "lib.rue::one", "newName": "uno", "unverified": "include"}], "--commit")
+        status, output, error = script("broken", [{"tool": "rename", "name": "lib.rue::one", "newName": "uno"}], "--commit")
         assert status == 1 and output["steps"][0]["refusal"]["refused"] == "baseline-errors", output
         assert files("broken") == before, "a refused script writes nothing"
         status, output, error = script("broken", [
-            {"tool": "rename", "name": "lib.rue::one", "newName": "uno", "unverified": "include", "allowUnchecked": True},
+            {"tool": "rename", "name": "lib.rue::one", "newName": "uno", "allowUnchecked": True},
             {"tool": "find", "rules": [{"pattern": "lib.uno()"}]},
         ], "--commit")
         assert status == 0 and output["committed"] is True and output["steps"][1]["summary"]["count"] == 1, output
@@ -6257,7 +6296,7 @@ fn main() -> i32 {
     p.x + g.area(2) + other.k() + geo.LIMIT + inner.deep()
 }
 
-fn idle() -> i32 { @import("geo/shape.rue").hidden() }
+fn idle(comptime T: type) -> i32 { @import("geo/shape.rue").hidden() }
 """,
     "other.rue": "pub fn k() -> i32 { 1 }\nconst area: i32 = 3;\nfn own() -> i32 { area }\n",
     "geo/_geo.rue": """pub const inner = @import("shape.rue");
@@ -6783,7 +6822,7 @@ def visibility_tests():
     assert after["geo/shape.rue"] == VISIBLE["geo/shape.rue"].replace("pub   fn only_here", "fn only_here"), after
     assert result["changed"] == ["only_here"] and "same directory" in result["behaviour"][1] and result["pub"] is False, result
     assert result["behaviourChanged"] is False and "other programs importing geo/shape.rue" in result["behaviour"][2], result
-    # A use that no root reaches.
+    # A use that the compiler cannot check.
     detail = refused_as(change("hidden", False), "unverified-sites")
     assert detail == {"count": 1, "sites": ["main.rue:12 idle: hidden"]}, detail
     result, after = change("hidden", False, unverified="skip")
@@ -6864,7 +6903,7 @@ test "cost" {
 
 pub fn twice(n: i32) -> i32 { n * 2 }
 
-fn idle(borrow r: start.Route) -> i32 { start.route_cost(borrow r) }
+fn idle(comptime T: type, borrow r: start.Route) -> i32 { start.route_cost(borrow r) }
 """,
 }
 
@@ -6879,8 +6918,8 @@ def move_tests():
     def small(body, other="pub fn o() -> i32 { 0 }\n", head=""):
         return {"main.rue": f'const a = @import("a.rue");\n{head}fn main() -> i32 {{ {body} }}\n', "a.rue": other}
 
-    # To a new file: both modules import the other, and code that no root
-    # reaches is changed only when asked.
+    # To a new file: both modules import the other, and code that the compiler
+    # cannot check is changed only when asked.
     detail = refused_as(move("route_cost", "routing.rue"), "unverified-sites")
     assert detail == {"count": 1, "sites": ["util.rue:5 idle"]}, detail
     result, after = move("route_cost", "routing.rue", unverified="include", verbose=True)
@@ -6906,6 +6945,10 @@ fn route_cost(borrow r: Route) -> i32 {
     assert "unverified" not in result and "madePub" not in result and "start.Route" in after["util.rue"], "a private item is its directory's"
     result, skipped = move("route_cost", "routing.rue", unverified="skip")
     assert skipped["util.rue"] == MOVED["util.rue"] and result["unverified"]["count"] == 1, result
+    # What nothing calls is, when it is not generic.
+    called = {**MOVED, "util.rue": MOVED["util.rue"].replace("comptime T: type, ", "")}
+    result, moved = move("route_cost", "routing.rue", called)
+    assert moved == {**after, "util.rue": after["util.rue"].replace("comptime T: type, ", "")} and result["uses"] == 3, (result, moved)
 
     # Into another directory, what is used across becomes pub, or is refused.
     detail = refused_as(move(["route_cost", "Route"], "sub/roads.rue", extra_files={"sub/x.rue": ""}, unverified="include"), "needs-pub")
@@ -6941,7 +6984,7 @@ const StrBuf = std.strbuf.StrBuf;
 
 pub fn twice(n: i32) -> i32 { n * 2 }
 
-fn idle(borrow r: Route) -> i32 { route_cost(borrow r) }
+fn idle(comptime T: type, borrow r: Route) -> i32 { route_cost(borrow r) }
 
 /// How far a route goes.
 const REACH: i32 = 4;
@@ -7208,8 +7251,11 @@ pub fn f() -> i32 {
     # A new file nothing uses is imported to stay in the program.
     files = small("a.o()", "pub fn o() -> i32 { 0 }\nfn idle() -> i32 { 1 }\n")
     result, after = move("idle", "b.rue", files)
+    assert result["review"]["count"] == 1 and result["checked"] == "full", result
+    files["a.rue"] = files["a.rue"].replace("idle()", "idle(comptime T: type)")
+    result, after = move("idle", "b.rue", files)
     assert after["a.rue"] == 'const b = @import("b.rue");\n\npub fn o() -> i32 { 0 }\n' and "only to keep b.rue" in result["review"]["sites"][0], (result, after)
-    assert "no root reaches `idle`" in result["review"]["sites"][1], result
+    assert "neither the old body nor the new one of `idle`" in result["review"]["sites"][1], result
 
     # A file that appears after the dry run is not overwritten.
     with tempfile.TemporaryDirectory() as directory:
@@ -7932,11 +7978,15 @@ fn same(borrow a: Entry, n: u64) -> bool { a.value == n }
         files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + "fn broken() -> u64 { nope() }\n"}
         result = newtype(files)[0]
         assert result.get("committed") is True and result["newDiagnostics"] == [], result
+        # What was wrong in a function may be wrong in another way after it.
+        files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + "fn parts(e: Entry) -> u64 { nope(); let g: bool = 1; e.line }\n"}
+        result = newtype(files, seeds=["Entry.line"], unverified="skip")[0]
+        assert result.get("committed") is True and result["newDiagnostics"] == [], result
         # A check that finds an error in code no root reaches refuses.
-        files = {**UNREACHED_EVAL, "tmpl.rue": UNREACHED_EVAL["tmpl.rue"] + "fn parts(e: Entry) -> u64 { let Entry { value, line } = e; value + line }\n"}
-        result = newtype(files, seeds=["Entry.value"])[0]
-        assert result.get("refused") == "new-diagnostics" and len(result["detail"]["newDiagnostics"]) == 1, result
-        assert "E0206: type mismatch: expected ValueId, found u64" in result["detail"]["newDiagnostics"][0], result
+        rules = [{"pattern": "src + line", "template": "src == line"}]
+        result, after = run_on_files(process, "rewrite", UNREACHED_EVAL, {"rules": rules}, True)
+        assert result.get("refused") == "new-diagnostics" and after == UNREACHED_EVAL, result
+        assert "tmpl.rue:8:" in result["detail"]["newDiagnostics"][0] and "expected u64, found bool" in result["detail"]["newDiagnostics"][0], result
 
         # introduce-enum works from the same.
         def enum(code, **extra):
@@ -8155,6 +8205,93 @@ def commit_reply_tests():
         many = {"root": str(base / "main.rue"), "name": ["lib.rue::u{}".format(n) for n in range(6)], "pub": False}
         result = program_call(process, "many", "set-visibility", {**many, "commit": True})
         assert result.get("changed", {}).get("count") == 6 and "names" not in result["changed"], result
+    close(process)
+
+
+UNREACHED_EDITS = """struct P { a: i32, b: i32 }
+enum E { X, Y }
+fn f(n: i32) -> i32 { n }
+fn live(p: P, e: E) -> i32 { match e { E.X => p.a, E.Y => p.b } }
+fn main() -> i32 { live(P { a: 1, b: 2 }, E.X) + f(3) }
+fn dead(n: i32, e: E) -> i32 { let p = P { a: f(n), b: 1 }; let m = match e { E.X => 1, E.Y => 2 }; live(p, E.Y) + m }
+"""
+
+
+def unreached_edit_tests():
+    """Every edit tool changes and checks functions that nothing calls, and an
+    error that was in one is neither new nor in the way."""
+    process = server()
+
+    def run(tool, files, commit=True, **arguments):
+        return run_on_files(process, tool, files, arguments, commit)
+
+    def edit(files, *ops, **extra):
+        return run("edit", files, ops=list(ops), **extra)
+
+    def body(handle, text):
+        return {"op": "replace-body", "handle": handle, "body": text}
+
+    def errors(outcome):
+        assert outcome[0].get("refused") == "new-diagnostics", outcome[0]
+        return outcome[0]["detail"]["newDiagnostics"]
+
+    for tool, arguments, wanted in [
+        ("rename", {"name": "f", "newName": "g"}, "a: g(n)"),
+        ("rename", {"name": "P.b", "newName": "c"}, "c: 1 }"),
+        ("change-signature", {"changes": [{"name": "f", "params": ["n", {"name": "k", "type": "i32", "default": "0"}]}]}, "a: f(n, 0)"),
+        ("change-return-type", {"name": "f", "type": "i64", "wrap": "@intCast($value)", "call": "@intCast($call)"}, "a: @intCast(f(n))"),
+        ("add-field", {"type": "P", "field": "c", "fieldType": "i32", "default": "0"}, "a: f(n), b: 1, c: 0 }"),
+        ("add-variant", {"type": "E", "variant": "Z", "default": "0"}, "E.Y => 2, E.Z => 0 }"),
+        ("inline-function", {"name": "f"}, "a: n, b: 1 }"),
+        ("extract-struct", {"type": "P", "fields": ["a"], "into": "A", "name": "at"}, "at: A { a: f(n) }"),
+        ("extract-function", {"in": "dead", "name": "pick", "snippet": "match e { E.X => 1, E.Y => 2 }"}, "let m = pick(e);"),
+        ("extract-variable", {"in": "dead", "name": "n2", "snippet": "f(n)"}, "let n2 = f(n); let p = P { a: n2, b: 1 }"),
+    ]:
+        result, after = run(tool, UNREACHED_EDITS, **arguments)
+        assert "refused" not in result and wanted in after, (tool, result, after)
+        assert "unverified" not in result and "possiblyAffected" not in result and "includedUnverified" not in result, (tool, result)
+    result, after = run_on_tree(process, "move", {"main.rue": UNREACHED_EDITS}, {"name": "f", "to": "other.rue", "makePub": True})
+    assert "refused" not in result and "a: other.f(n)" in after["main.rue"] and "unverified" not in result, (result, after)
+    result, _ = run("references", UNREACHED_EDITS, commit=False, name="f")
+    assert result["count"] == 2 and "unverified" not in result, result
+
+    # What an edit breaks there is refused, whatever the caller allows.
+    allowed = {"allowUnreached": True, "allowUnchecked": True}
+    assert "main.rue:6:" in errors(edit(UNREACHED_EDITS, body("dead", "{ true }"), **allowed))[0]
+    (found,) = errors(edit(UNREACHED_EDITS, {"op": "insert", "after": "main", "source": "fn more() -> i32 { nope(1) }"}, **allowed))
+    assert "nope" in found, found
+
+    # An error that was there, in words that the edit changes, and one that the
+    # edit makes another of.
+    broken = UNREACHED_EDITS + "fn bad() -> P { 3 }\n"
+    result, after = run("rename", broken, name="P", newName="Q")
+    assert "fn bad() -> Q { 3 }" in after and result["newDiagnostics"] == [] and result["checked"] == "full", result
+    result, _ = edit(broken, body("bad", "{ nope(1) }"))
+    assert result["refused"] == "unreached" and result["detail"]["unchecked"] == ["bad"], result
+    _, after = edit(broken, body("bad", "{ nope(1) }"), allowUnreached=True)
+    assert "{ nope(1) }" in after, after
+    result, after = edit(broken, body("bad", "{ P { a: 1, b: 2 } }"))
+    assert result["checked"] == "full" and "{ P { a: 1, b: 2 } }" in after, result
+    # Moved, it is the same one.
+    result, after = run_on_tree(process, "move", {"main.rue": broken}, {"name": "bad", "to": "other.rue", "makePub": True})
+    assert "refused" not in result and "fn bad() -> main.P { 3 }" in after["other.rue"], (result, after)
+    # The same one in a second function is new, of another name or not.
+    for module, name in [("main.rue", "worse"), ("other.rue", "bad")]:
+        source = "fn {}() -> i32 {{ nope(1) }}".format(name)
+        files = {"main.rue": 'const other = @import("other.rue");\nfn bad() -> i32 { nope(1) }\nfn main() -> i32 { other.o() }\n', "other.rue": "pub fn o() -> i32 { 0 }\n"}
+        assert len(errors(edit(files, {"op": "insert", "module": module, "source": source}, **allowed))) == 1, module
+    # Or where the program reaches the first, and still does.
+    files = "fn bad() -> i32 { nope(1) }\nfn main() -> i32 { bad() }\n"
+    assert len(errors(edit(files, {"op": "insert", "after": "main", "source": "fn worse() -> i32 { nope(1) }"}, **allowed))) == 1
+    # So is one that the program now reaches.
+    assert "expected P" in errors(edit(broken, body("main", "{ bad().a }"), **allowed))[0]
+
+    # An error outside functions hides them: what shows when it is mended was
+    # there before, and bringing one in is refused.
+    hiding = "const N: i32 = true;\nfn bad() -> i32 { nope(1) }\nfn main() -> i32 { N }\n"
+    result, after = run("rewrite", hiding, rules=[{"pattern": "true", "template": "7"}], allowUnchecked=True)
+    assert after.startswith("const N: i32 = 7;") and result["newDiagnostics"] == [], result
+    errors(run("rewrite", after, rules=[{"pattern": "7", "template": "true"}], allowUnchecked=True))
     close(process)
 
 
@@ -8553,7 +8690,10 @@ def impact_tests():
     written = "struct S { n: i32,\n  fn a(borrow self, o: Self) -> Self { o }\n  fn b() -> i32 { let s: Self = Self { n: 1 }; s.n }\n  fn c() -> Option(Self) { Option(Self).None }\n}\nconst Option = @import(\"std\").option.Option;\nfn main() -> i32 { S.b() }\n"
     own = ask(written, "S")["names"][0]
     assert (places(own, "takes"), places(own, "returns")) == (["main.rue:2 S.a"], ["main.rue:2 S.a", "main.rue:4 S.c"]), own
-    assert places(own, "mentions")[0] == "main.rue:3 S.b" and own["mentions"]["rows"][0].endswith("}") and own["mentions"]["rows"][1].endswith("[not checked]"), own
+    assert places(own, "mentions")[0] == "main.rue:3 S.b" and own["mentions"]["rows"][0].endswith("}") and own["mentions"]["rows"][1].endswith("None }"), own
+    # A generic method that nothing calls is the one kind not checked.
+    generic = written.replace("fn c()", "fn c(comptime T: type)")
+    assert ask(generic, "S")["names"][0]["mentions"]["rows"][1].endswith("[not checked]")
     # `Self` in a type written inside another is not the outer one.
     nested = "struct S { n: i32,\n  fn mk(comptime T: type) -> type { struct { v: T, fn b(v: T) -> Self { Self { v: v } } } }\n  fn c() -> Self { Self { n: 1 } }\n}\nfn main() -> i32 { S.c().n }\n"
     assert places(ask(nested, "S")["names"][0], "returns") == ["main.rue:3 S.c"]
@@ -8562,11 +8702,11 @@ def impact_tests():
     assert [entry["name"] for entry in ask(IMPACT, ["main.rue::Car", "m.rue::Car"], role="takes")["names"]] == ["main.rue::Car", "m.rue::Car"]
     assert places(one("main.rue::Car"), "uses") == ["main.rue:5 total", "main.rue:7 unused", "main.rue:14 main", "main.rue:20 test totals"]
 
-    # A function: callers by a module, another name and its own file, and in
-    # code no root reaches; a method, an associated function.
+    # A function: callers by a module, another name and its own file, and one
+    # that no root reaches, which is checked as they are; a method, an associated function.
     cost = one("cost")
     assert places(cost, "callers") == ["m.rue:8 Car.twice", "main.rue:5 total", "main.rue:7 unused", "main.rue:17 main"], cost
-    assert [row.endswith("[not checked]") for row in cost["callers"]["rows"]] == [False, False, True, False], cost
+    assert [row.endswith("[not checked]") for row in cost["callers"]["rows"]] == [False, False, False, False], cost
     assert cost["alsoNamed"] == ["other"] and cost["tests"]["nearest"] == ["main.rue::test totals"] and "calls" not in cost, cost
     twice = one("Car.twice")
     assert places(twice, "callers") == ["main.rue:17 main"] and twice["calls"] == ["cost"] and "tests" not in twice, twice
@@ -8643,6 +8783,9 @@ def impact_tests():
     # The same line somewhere else says where.
     assert callers["rows"][0] == "main.rue:3 a0: f(1) (also :9 a1, :15 a2, :21 a3 and 26 more)" and "next" not in callers and "role" in result["hint"], result
     far = {"m.rue": "pub fn g() -> i32 { 1 }\npub fn h() -> i32 {\n    g()\n}\n", "main.rue": 'const m = @import("m.rue");\nconst g = m.g;\nfn main() -> i32 {\n    let a = m.h();\n    g()\n}\nfn other() -> i32 {\n    g();\n    g();\n    g()\n}\n'}
+    result = ask(far, "m.rue::g")
+    assert result["names"][0]["callers"]["rows"] == ["m.rue:3 h: g() (also main.rue:5 main, main.rue:10 other)", "main.rue:8 other: g(); (also :9)"] and "hint" not in result, result
+    far["main.rue"] = far["main.rue"].replace("other()", "other(comptime T: type)")
     result = ask(far, "m.rue::g")
     assert result["names"][0]["callers"]["rows"] == ["m.rue:3 h: g() (also main.rue:5 main)", "main.rue:8 other: g(); [not checked] (also :9)", "main.rue:10 other: g() [not checked]"] and "hint" not in result, result
     seen, at = [], 0
@@ -8982,7 +9125,7 @@ fn main() -> i32 {
     refused(source, "main", snippet("let p = @raw_mut(x);"), "not-supported")
 
     # Code no root reaches has no types; a type nobody wrote is asked for.
-    detail = refused("fn idle(n: i32) -> i32 { n + 1 }\nfn main() -> i32 { 0 }\n", "idle", snippet("n + 1"), "not-analysed")
+    detail = refused("fn idle(comptime T: type, n: i32) -> i32 { n + 1 }\nfn main() -> i32 { 0 }\n", "idle", snippet("n + 1"), "not-analysed")
     # A type that a local names goes along.
     source = """const std = @import("std");
 fn main() -> i32 {
@@ -9134,7 +9277,7 @@ fn main() -> i32 {
     # What cannot be inlined.
     refused(within("f(3)", "fn f(a: i32) -> i32 { if a == 0 { 0 } else { f(a - 1) } }\n"), "f", "recursive")
     refused(within("ap(f, 1)", "fn f(a: i32) -> i32 { a }\nfn ap(g: fn(i32) -> i32, a: i32) -> i32 { g(a) }\n"), "f", "function-reference")
-    refused(within("0", "fn f(a: i32) -> i32 { a }\n"), "f", "not-analysed")
+    refused(within("0", "fn f(comptime T: type, a: i32) -> i32 { a }\n"), "f", "not-analysed")
     refused(within("f(1)", "fn f(a: i32) -> i32 { a }\n"), "g", "not-found")
     # The compiler cannot build a block that branches in an assertion.
     asserted = "fn f(a: i32) -> i32 { let mut r = a; if a > 2 { r = 1; } r }\n"
@@ -9145,12 +9288,12 @@ fn main() -> i32 {
     source = """fn f(a: i32) -> i32 { a * 2 }
 fn one() -> i32 { f(1) }
 fn two() -> i32 { f(2) }
-fn never() -> i32 { f(3) }
+fn never(comptime T: type) -> i32 { f(3) }
 test "t" { @assert_eq(f(4), 8); }
 fn main() -> i32 { one() + two() }
 """
     detail = refused(source, "f", "unverified-sites")
-    assert detail["count"] == 1 and [[4, 21, 100, 104, "unanalysed"]] in detail["sites"].values(), detail
+    assert detail["count"] == 1 and [[4, 37, 116, 120, "unanalysed"]] in detail["sites"].values(), detail
     detail = refused(source, "f", "no-such-site", sites=["one", "nowhere"])
     assert detail["calls"], detail
     result, after = inline(source, "f", sites="one")
@@ -9158,10 +9301,12 @@ fn main() -> i32 { one() + two() }
     result, after = inline(source, "f", sites=["test t", "two"])
     assert result["inlined"] == 2 and "f(1)" in after and "f(2)" not in after and "f(4)" not in after, after
     result, after = inline(source, "f", unverified="skip")
-    assert (result["inlined"], result["removed"], result["left"]) == (3, False, 1) and "fn never() -> i32 { f(3) }" in after, result
+    assert (result["inlined"], result["removed"], result["left"]) == (3, False, 1) and "fn never(comptime T: type) -> i32 { f(3) }" in after, result
     result, after = inline(source, "f", unverified="include")
     assert (result["inlined"], result["removed"], result["includedUnverified"]) == (4, True, 1) and "not type-checked" in result["behaviour"][-1], result
-    calls = source.replace("fn never() -> i32 { f(3) }\n", "")
+    result, after = inline(source.replace("comptime T: type", ""), "f")
+    assert (result["inlined"], result["removed"]) == (4, True) and "fn never() -> i32 { 3 * 2 }" in after and "includedUnverified" not in result, result
+    calls = source.replace("fn never(comptime T: type) -> i32 { f(3) }\n", "")
     result, after = inline(calls, "f", keep=True)
     assert result["removed"] is False and "left" not in result and "fn f(" in after and "f(1)" not in after, result
     # Another name for it keeps it, and it cannot be removed under that name.
@@ -9539,7 +9684,7 @@ fn main() -> i32 { match next(4) { R.Ok(v) => v, R.Err(e) => e } }
         result, after = run_on_files(process, "change-return-type", source, arguments)
         assert "refused" not in result and wanted in after, (result, after)
         assert (program_output(source) == program_output(after)) == same, after
-    # The compiler records nothing for a function that nothing calls.
+    # So in a function that nothing calls.
     _, after = run_on_files(process, "change-return-type", tiny + "fn dead() { return; }\n", {"name": "dead", "type": "bool", "wrap": "$value == ()"})
     assert "fn dead() -> bool { return () == (); }" in after, after
 
@@ -9573,10 +9718,16 @@ fn main() -> i32 { match next(4) { R.Ok(v) => v, R.Err(e) => e } }
     change(tiny, {"name": "f", "type": "str", "wrap": "{ let _n = $value; \"$value\" }", "call": "if $call == \"$call\" { 0 } else { 1 }"}, ["fn f() -> str { { let _n = 1; \"$value\" } }"])
     result, _ = run_on_files(process, "change-return-type", tiny, {"name": "f", "type": "i32"}, commit=False)
     assert "nothing to change" in result["note"], result
-    dead = tiny + "fn dead() -> i32 { f() }\n"
+    plain = tiny + "fn dead() -> i32 { f() }\n"
+    dead = plain.replace("dead()", "dead(comptime T: type)")
     more = {"name": "f", "type": "i32", "wrap": "$value + 1", "call": "$call - 1"}
     refused(dead, more, "unverified-sites")
-    result = change(dead, {**more, "unverified": "include"}, ["fn dead() -> i32 { f() - 1 }"])
+    change(plain, more, ["fn dead() -> i32 { f() - 1 }"])
+    # What is written there is checked: the caller still says i32.
+    for unverified in ("refuse", "include"):
+        wrong = {"name": "f", "type": "bool", "wrap": "$value > 0", "allowTypeChange": True, "unverified": unverified}
+        refused("fn f() -> i32 { 1 }\nfn main() -> i32 { 0 }\nfn dead() -> i32 { f() }\n", wrong, "new-diagnostics")
+    result = change(dead, {**more, "unverified": "include"}, ["fn dead(comptime T: type) -> i32 { f() - 1 }"])
     assert "not type-checked" in result["behaviour"][0], result
     refused("fn f() -> i32 { 3 }\nfn ap(g: fn() -> i32) -> i32 { g() }\nfn main() -> i32 { ap(f) }\n", more, "function-reference")
     refused("fn f() -> i32 { 2 }\nfn main() -> i32 { let a: [i32; f()] = [1, 2]; a[0] + f() }\n", more, "unverified-sites")
@@ -9996,12 +10147,15 @@ fn main() -> i32 { let t = T { a: N { a: 1, b: 2 } }; t.a.a + t.a.b }
     assert "the offset of a field that moves" in detail["sites"][0]["reason"], detail
     result, _ = run_on_files(process, "extract-struct", measured, {**ab, "fields": ["a"]})
     assert result["behaviourMayChange"] is True and result["review"]["count"] == 1, result
-    # Code that nothing checks.
+    # Code that nothing calls, and code that nothing checks.
     dead = free + "fn dead(t: T) -> i32 { let u = T { a: 1, b: 2 }; t.b }\n"
-    assert refused(dead, ab, "unverified-sites")["count"] == 1
-    assert refused(free + "fn dead(t: T) -> i32 { t.b }\n", ab, "unverified-sites")["count"] == 1
-    _, after = run_on_files(process, "extract-struct", dead, {**ab, "unverified": "include"})
+    _, after = run_on_files(process, "extract-struct", dead, ab)
     assert after.endswith("fn dead(t: T) -> i32 { let u = T { n: N { a: 1, b: 2 } }; t.n.b }\n"), after
+    dead = dead.replace("dead(t", "dead(comptime K: type, t")
+    assert refused(dead, ab, "unverified-sites")["count"] == 1
+    assert refused(free + "fn dead(comptime K: type, t: T) -> i32 { t.b }\n", ab, "unverified-sites")["count"] == 1
+    _, after = run_on_files(process, "extract-struct", dead, {**ab, "unverified": "include"})
+    assert after.endswith("fn dead(comptime K: type, t: T) -> i32 { let u = T { n: N { a: 1, b: 2 } }; t.n.b }\n"), after
     result, after = run_on_files(process, "extract-struct", dead, {**ab, "unverified": "skip"})
     assert after.endswith(dead[len(free):]) and result["possiblyAffected"]["count"] == 1 and result["unverified"]["count"] == 1, result
     # Line ends and tabs stay as they are.
@@ -10169,9 +10323,9 @@ fn main() -> i32 { let t = T { tags: "ab" }; @intCast(t.len() + t.tags.len() + m
     result, after = run_on_files(process, function, {"main.rue": beside, "model.rue": "pub fn one() {}\n"}, {"name": "T.len", "unverified": "skip"})
     assert "fn len(borrow t: T) -> u64 { t.tags.len() }" in after["main.rue"] and "@intCast(len(borrow t) + t.tags.len() + more(" in after["main.rue"], (result, after)
     for module in ["model", "@import(\"model.rue\")"]:
-        hidden = beside + f"fn dead() -> u64 {{ {module}.len() }}\n"
+        hidden = beside + f"fn dead(comptime K: type) -> u64 {{ {module}.len() }}\n"
         refused(function, {"main.rue": hidden, "model.rue": "pub fn one() {}\n"}, {"name": "T.len", "unverified": "skip"}, "capture")
-    hidden = beside + "fn dead() -> u64 { let m = model; m.len() }\n"
+    hidden = beside + "fn dead(comptime K: type) -> u64 { let m = model; m.len() }\n"
     refused(function, {"main.rue": hidden, "model.rue": "pub fn one() {}\n"}, {"name": "T.len", "unverified": "skip"}, "capture")
     # The last of a struct's methods, on one line, and one that is `mut`.
     short = """struct D { n: i32, fn add(mut self, by: i32) -> i32 { self.n += by; self.n } }
@@ -10278,13 +10432,16 @@ fn main() -> i32 {
     refused(function, one, {"name": "T.m"}, "name-taken")
     value = "struct T { a: i32 }\nfn f(t: T) -> i32 { t.a }\nfn on(t: T, by: fn(T) -> i32) -> i32 { by(t) }\nfn main() -> i32 { on(T { a: 1 }, f) }\n"
     refused(method, value, {"name": "f"}, "function-reference")
-    # Code that nothing checks.
+    # Code that nothing calls, and code that nothing checks.
     dead = order + "fn dead(t: T) -> i32 { f(1, borrow t) }\n"
+    _, after = run_on_files(process, method, dead, {"name": "f"})
+    assert after.endswith("fn dead(t: T) -> i32 { t.f(1) }\n"), after
+    dead = dead.replace("dead(t", "dead(comptime K: type, t")
     assert refused(method, dead, {"name": "f"}, "unverified-sites")["count"] == 1
     _, after = run_on_files(process, method, dead, {"name": "f", "unverified": "include"})
-    assert after.endswith("fn dead(t: T) -> i32 { t.f(1) }\n"), after
+    assert after.endswith("fn dead(comptime K: type, t: T) -> i32 { t.f(1) }\n"), after
     result, after = run_on_files(process, method, dead, {"name": "f", "unverified": "skip"})
-    assert after.endswith("fn dead(t: T) -> i32 { f(1, borrow t) }\n") and result["possiblyAffected"]["count"] == 1, result
+    assert after.endswith("fn dead(comptime K: type, t: T) -> i32 { f(1, borrow t) }\n") and result["possiblyAffected"]["count"] == 1, result
     # Generic code that calls it for one type and another type's for the next.
     shared = """struct A { n: i32, fn v(self) -> i32 { self.n } }
 struct B { n: i32, fn v(self) -> i32 { self.n + 1 } }
@@ -10681,9 +10838,12 @@ fn main() -> i32 { let b = Body { w: mk(1), at: In { b: mk(2), a: mk(3) }, z: mk
     refused(free, "not-a-struct", "Body.m")
     refused(free, "not-a-field", "main")
     dead = free + "fn dead(b: Body) -> i32 { b.at.y }\n"
+    _, after = run_on_files(process, "inline-struct", dead, {"field": "Body.at"})
+    assert after.endswith("fn dead(b: Body) -> i32 { b.y }\n"), after
+    dead = dead.replace("dead(b", "dead(comptime T: type, b")
     refused(dead, "unverified-sites")
     _, after = run_on_files(process, "inline-struct", dead, {"field": "Body.at", "unverified": "include"})
-    assert after.endswith("fn dead(b: Body) -> i32 { b.y }\n"), after
+    assert after.endswith("fn dead(comptime T: type, b: Body) -> i32 { b.y }\n"), after
     # A type of the inner struct's own module.
     files = {"main.rue": "const m = @import(\"m.rue\");\nstruct Body { at: m.Point }\nfn main() -> i32 { let b = Body { at: m.Point { x: m.one(), y: 2 } }; b.at.y }\n",
              "m.rue": "pub struct Unit { n: i32 }\npub struct Point { x: Unit, y: i32 }\npub fn one() -> Unit { Unit { n: 1 } }\n"}
@@ -10825,6 +10985,7 @@ def main():
         newtype_constant_tests()
         commit_reply_tests()
         unreached_code_tests()
+        unreached_edit_tests()
         move_file_tests()
         return
     assert group is None, f"no protocol test group {group!r}"

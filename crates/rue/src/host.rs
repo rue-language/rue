@@ -537,7 +537,7 @@ impl FilesystemCompilerHost {
     pub fn unstable_resolved_uses_everywhere(
         &mut self,
         options: &CompileOptions,
-    ) -> MultiErrorResult<(rue_compiler::unstable::ResolvedUses, CompileErrors)> {
+    ) -> MultiErrorResult<rue_compiler::unstable::ResolvedUsesEverywhere> {
         self.closed_discovery()?;
         rue_compiler::unstable::resolved_uses_everywhere(&mut self.state.session, options)
     }

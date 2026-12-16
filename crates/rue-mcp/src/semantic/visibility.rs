@@ -103,7 +103,7 @@ pub(crate) fn set_visibility_tool(arguments: &Map<String, Value>) -> ToolResult 
                 return Err(Refusal::new(
                     "unverified-sites",
                     format!(
-                        "code the compiler did not check, since no root reaches it or the program has errors, uses {} from other directories at {}; pass unverified: \"skip\" to make it private anyway, where that code no longer compiles",
+                        "code the compiler could not check, such as a generic function nothing calls or one with errors, uses {} from other directories at {}; pass unverified: \"skip\" to make it private anyway, where that code no longer compiles",
                         naming(left.iter().map(|(name, _)| *name)),
                         counted(left.len(), "site"),
                     ),

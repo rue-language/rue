@@ -523,7 +523,8 @@ impl<'a> Program<'a> {
     }
 }
 
-/// A use the compiler did not check, in a function no root reaches.
+/// A use the compiler did not check, in a generic function nothing calls or
+/// one with errors.
 const UNCHECKED: &str = "not checked";
 
 /// Said of a member of a type that a function builds.

@@ -800,8 +800,8 @@ impl<'a> Calls<'a> {
     }
 }
 
-/// Why the compiler records nothing at `offset`: no root reaches the code, or
-/// the code around it was analysed without it.
+/// Why the compiler records nothing at `offset`: it could not analyse the
+/// code, or it analysed the code around it without it.
 pub(super) fn unresolved_because(
     analysis: &Analysis,
     info: &FileInfo,
@@ -2010,7 +2010,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
         if policy == "include" && !calls.written.is_empty() {
             result["includedUnverified"] = json!(calls.written.len());
             behaviour.push(format!(
-                "{} changed in code the compiler did not resolve, such as functions no root reaches, so the new arguments there are not type-checked",
+                "{} changed in code the compiler could not check, such as a generic function nothing calls, so the new arguments there are not type-checked",
                 counted(calls.written.len(), "call")
             ));
         }
@@ -2024,7 +2024,7 @@ pub(crate) fn change_signature_tool(arguments: &Map<String, Value>) -> ToolResul
             .collect::<Vec<_>>();
         if !unreached.is_empty() {
             behaviour.push(format!(
-                "the compiler recorded no check of the bodies of {} of the changed functions: no root calls them, or only at compile time",
+                "the compiler recorded no check of the bodies of {} of the changed functions: they are generic and nothing calls them, they have errors, or they run only at compile time",
                 unreached.len()
             ));
         }

@@ -547,7 +547,7 @@ fn direct_names<'t>(statement: SyntaxNode<'t>) -> Option<Vec<&'t str>> {
 }
 
 /// Whether `node` is in the body of a function, method, destructor or test,
-/// which the compiler checks only when a root reaches it. Signatures and
+/// which the compiler checks only when something calls it. Signatures and
 /// constants it always checks.
 fn in_body(node: SyntaxNode<'_>) -> bool {
     let mut inner = node;

@@ -1073,8 +1073,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
         ));
     }
     let skip = leaves_unverified(arguments)?;
-    with_program(root, |program, reached, timing| {
-        let analysis = &everywhere(program, reached)?;
+    with_program(root, |program, analysis, timing| {
         // --- The constants -----------------------------------------------
         let ids: Vec<ResolvedDefinitionId> = match (&listed, &prefix) {
             (Some(names), _) => {
@@ -2027,7 +2026,7 @@ pub(crate) fn introduce_enum_tool(arguments: &Map<String, Value>) -> ToolResult 
             let written = |edit: &&TextEdit| !edit.text.is_empty();
             list.iter().filter(written).map(|edit| (*file, edit.start))
         });
-        let unreached = unreached_changed(reached, analysis, &edited.collect::<Vec<_>>());
+        let unreached = unreached_changed(analysis, &edited.collect::<Vec<_>>());
         let changes = edits
             .into_iter()
             .filter(|(_, list)| !list.is_empty())
@@ -2417,16 +2416,6 @@ fn visible_beyond_reachable(analysis: &Analysis, slots: &BTreeSet<Slot>) -> bool
     })
 }
 
-/// The analysis of every function, from which an introduce tool works, so
-/// that code no root reaches is followed, edited and checked like the rest.
-/// The roots' own where there is no such analysis.
-fn everywhere(program: &mut Program, analysis: &Arc<Analysis>) -> Result<Arc<Analysis>, Refusal> {
-    Ok(match program.everywhere(analysis)? {
-        Ok(whole) => Arc::new(whole),
-        Err(_) => Arc::clone(analysis),
-    })
-}
-
 /// What an introduce tool does about the places [`undecided`] finds.
 /// True to leave them: there is nothing it could change them to.
 fn leaves_unverified(arguments: &Map<String, Value>) -> Result<bool, Refusal> {
@@ -2444,8 +2433,7 @@ fn leaves_unverified(arguments: &Map<String, Value>) -> Result<bool, Refusal> {
 type Undecided = (u32, u32, u32, String);
 
 /// The functions with a body that `analysis` has none of, as nodes: generic
-/// ones that nothing calls, ones with errors and, in an analysis of what the
-/// roots reach, the others.
+/// ones that nothing calls and ones with errors.
 fn without_analysis<'a>(
     analysis: &'a Analysis,
 ) -> impl Iterator<Item = (&'a FileInfo, SyntaxNode<'a>)> {
@@ -2707,32 +2695,23 @@ fn refuse_undecided(analysis: &Analysis, places: &[Undecided]) -> Result<(), Ref
     .with(undecided_rows(analysis, places)))
 }
 
-/// The functions that the roots, of which `reached` is the analysis, do not
-/// reach and that the edits at `places` of `analysis`' files change.
-fn unreached_changed(
-    reached: &Analysis,
-    analysis: &Analysis,
-    places: &[(u32, u32)],
-) -> Option<Value> {
+/// The functions that no root reaches and that the edits at `places` change.
+fn unreached_changed(analysis: &Analysis, places: &[(u32, u32)]) -> Option<Value> {
     const SHOWN: usize = 10;
-    let mut unreached: HashMap<&str, Vec<(std::ops::Range<u32>, String)>> = HashMap::new();
-    for (info, node) in without_analysis(reached) {
-        let Some(name) = direct_tokens(node).find(is_ident) else {
+    let mut changed = BTreeSet::new();
+    let declarations = analysis.resolved.declarations.iter();
+    for declaration in declarations.filter(|one| one.analysed && !one.reached) {
+        let Some((file, start, end)) = declaration.location else {
             continue;
         };
-        let (line, _) = info.line_col(name.text_range().start);
-        let label = format!("{}:{line} {}", info.path, name.text());
-        let functions = unreached.entry(&info.path).or_default();
-        functions.push((node.text_range(), label));
-    }
-    let mut changed = BTreeSet::new();
-    for (file, at) in places {
-        // Files are known by their paths: their numbers are an analysis's own.
-        let info = analysis.file(*file);
-        let around = info.and_then(|info| unreached.get(info.path.as_str()));
-        let around = around.into_iter().flatten();
-        let around = around.filter(|(range, _)| range.contains(at));
-        changed.extend(around.map(|(_, label)| label.clone()));
+        let within = |(of, at): &(u32, u32)| *of == file && (start..end).contains(at);
+        let Some(info) = analysis.file(file).filter(|_| places.iter().any(within)) else {
+            continue;
+        };
+        let target = ResolvedUseTarget::Definition(declaration.id.clone());
+        let name = analysis.declaration_names.get(&target);
+        let (line, _) = info.line_col(name.map_or(start, |(_, start, _)| *start));
+        changed.insert(format!("{}:{line} {}", info.path, declaration.id.name));
     }
     (!changed.is_empty()).then(|| {
         json!({

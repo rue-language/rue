@@ -761,7 +761,7 @@ pub(crate) fn extract_function_tool(arguments: &Map<String, Value>) -> ToolResul
             return Err(Refusal::new(
                 "not-analysed",
                 format!(
-                    "the compiler did not check `{written}`, since no root reaches it or the program has errors, so the types of its locals and what is moved are not known; call it from main or a test first, or use edit"
+                    "the compiler did not check `{written}`, since it is generic and nothing calls it, or it has errors, so the types of its locals and what is moved are not known; call it or mend it first, or use edit"
                 ),
             ));
         }
