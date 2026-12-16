@@ -104,6 +104,16 @@ pub(super) fn carried<'t>(node: SyntaxNode<'t>) -> Vec<SyntaxNode<'t>> {
     spread::values(node).into_iter().flat_map(each).collect()
 }
 
+/// Whether `node` is what a conversion converts.
+fn converts(node: SyntaxNode<'_>) -> bool {
+    let user = consumer(node).map(|(parent, _)| parent);
+    let around = user.filter(|parent| parent.kind() == SyntaxKind::ArgList);
+    let around = around.and_then(|list| list.parent());
+    around
+        .or(user)
+        .is_some_and(|node| converted(node).is_some())
+}
+
 /// [`consumer`], past conversions: what uses the value, and the expression of
 /// it that does.
 pub(super) fn user(node: SyntaxNode<'_>) -> Option<(SyntaxNode<'_>, SyntaxNode<'_>)> {
@@ -624,6 +634,8 @@ struct Case {
     old: bool,
     /// A constant, which says nothing of the tag's kind.
     constant: bool,
+    /// One that the new field's filler is written for.
+    filler: bool,
 }
 
 /// An expression that makes a value of a field, and what is beside it.
@@ -703,6 +715,10 @@ pub(super) struct Split<'a> {
     pub(super) kinds: BTreeMap<Slot, Kinds>,
     pub(super) choices: Vec<Choice>,
     pub(super) tags: Vec<Tag>,
+    /// The constants that only go where a value that moves does, and that the
+    /// old field gets anyway: each is written as the new field's filler.
+    pub(super) fillers: BTreeMap<(u32, u32, u32), (&'a FileInfo, SyntaxNode<'a>)>,
+    seeds: &'a [Slot],
     /// The reads of the field that a tag or the caller decides about.
     pub(super) decided: BTreeMap<(u32, u32), bool>,
     /// What [`Split::beside`] found, which is the same whatever is known.
@@ -742,6 +758,8 @@ impl<'a> Split<'a> {
             kinds: BTreeMap::new(),
             choices: given.choices,
             tags: Vec::new(),
+            fillers: BTreeMap::new(),
+            seeds: given.seeds,
             decided: BTreeMap::new(),
             written_beside: RefCell::default(),
             steps: Cell::default(),
@@ -1036,6 +1054,93 @@ impl<'a> Split<'a> {
             one(|kinds| kinds.moves),
             one(|kinds| kinds.stays),
         ))
+    }
+
+    /// [`Self::fillers`]: `0` in `let id = if is_name { pool.intern(s) } else
+    /// { 0 }`, where `id` is only written in the field.
+    fn find_fillers(&self) -> BTreeMap<(u32, u32, u32), (&'a FileInfo, SyntaxNode<'a>)> {
+        let mut found = BTreeMap::new();
+        if self.rest.is_none() || self.rest == self.default {
+            return found;
+        }
+        let split = self.through.iter().copied();
+        let split = split.filter(|slot| self.of_slot(*slot).is_mixed());
+        let mut left = split
+            .chain([self.field])
+            .flat_map(|slot| self.flows.inflows.get(&slot).into_iter().flatten())
+            .filter(|inflow| matches!(self.outcome(inflow), Outcome::Moves))
+            .copied()
+            .collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        while let Some(inflow) = left.pop() {
+            // The caller said where this one goes, whatever it is.
+            if self.chosen(inflow.info, inflow.node).is_some() {
+                continue;
+            }
+            let mut from = inflow.shorthand.into_iter().collect::<Vec<_>>();
+            let values = match inflow.shorthand {
+                Some(_) => Vec::new(),
+                None => spread::values(inflow.node),
+            };
+            for value in values {
+                // What is converted may not hold the filler.
+                if converted(value).is_some() {
+                    continue;
+                }
+                if let Some(constant) = self.constant(inflow.info, value) {
+                    if Some(&constant) == self.rest.as_ref() {
+                        let range = value.text_range();
+                        let at = (inflow.info.file, range.start, range.end);
+                        found.insert(at, (inflow.info, value));
+                    }
+                    continue;
+                }
+                from.extend(self.flows.read(inflow.info, value));
+            }
+            for slot in from {
+                if seen.insert(slot) && self.only_moves(slot, &mut Vec::new()) {
+                    let inflows = self.flows.inflows.get(&slot).into_iter().flatten();
+                    left.extend(inflows.copied());
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether what is in `slot` goes to the new field and nowhere else, not
+    /// into a comparison either.
+    fn only_moves(&self, slot: Slot, trail: &mut Vec<Slot>) -> bool {
+        if trail.contains(&slot) {
+            return true;
+        }
+        if matches!(slot, Slot::Elem(..))
+            || self.seeds.contains(&slot)
+            || self.kept.contains(&slot)
+            || self.flows.counted.contains(&slot)
+            || self.flows.loose.contains(&slot)
+        {
+            return false;
+        }
+        trail.push(slot);
+        let reads = self.flows.reads.get(&slot).into_iter().flatten();
+        let fits = reads.into_iter().all(|(info, node)| {
+            let into = self.flows.into(info, *node).map_or(&[][..], Vec::as_slice);
+            !into.is_empty()
+                && into.iter().all(|into| {
+                    if *into != self.field && !self.of_slot(*into).is_mixed() {
+                        return !converts(*node) && self.only_moves(*into, trail);
+                    }
+                    let inflows = self.flows.inflows.get(into).into_iter().flatten();
+                    let mut own = inflows.filter(|inflow| {
+                        inflow.info.file == info.file
+                            && (inflow.node == *node || spread::values(inflow.node).contains(node))
+                    });
+                    own.next()
+                        .is_some_and(|inflow| matches!(self.outcome(inflow), Outcome::Moves))
+                })
+        });
+        trail.pop();
+        fits
     }
 
     // --- Where a value goes to ---------------------------------------------
@@ -1933,11 +2038,15 @@ impl<'a> Split<'a> {
         };
         let filler = if moves { &self.rest } else { &self.default };
         let same = constant.is_some() && constant == *filler;
+        let range = made.node.text_range();
+        let at = (made.info.file, range.start, range.end);
+        let filler = self.fillers.contains_key(&at);
         Case {
             tags: made.tags.clone(),
-            new: moves || same,
+            new: (moves || same) && !filler,
             old: !moves || same,
             constant: constant.is_some(),
+            filler,
         }
     }
 
@@ -2218,6 +2327,7 @@ impl<'a> Split<'a> {
             let before = (self.kin.len(), self.decided.clone());
             self.grow();
             self.settle();
+            self.fillers = self.find_fillers();
             self.tags = self.find_tags();
             let reads = self.flows.reads.get(&self.field).into_iter().flatten();
             self.decided = reads
@@ -2248,6 +2358,7 @@ impl Case {
             new: false,
             old: false,
             constant: false,
+            filler: false,
         }
     }
 }
@@ -2275,7 +2386,11 @@ impl Tag {
     /// that is written with them went there.
     fn verdict(&self, values: &Values) -> Option<bool> {
         let met = self.cases.iter().filter(|case| case.tags.meets(values));
-        let met = met.collect::<Vec<_>>();
+        let mut met = met.collect::<Vec<_>>();
+        // A filler goes where there is nothing to write.
+        if met.iter().any(|case| !case.filler) {
+            met.retain(|case| !case.filler);
+        }
         if met.is_empty() {
             return None;
         }
