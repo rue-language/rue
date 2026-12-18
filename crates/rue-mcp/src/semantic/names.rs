@@ -141,49 +141,43 @@ fn first(rest: &str) -> &str {
 }
 
 /// `name`, which leads through a module, in the form the tools print; none
-/// if it leads nowhere.
+/// if it leads nowhere, or if it names a member of a type (`model.two` for
+/// the method `two` of a type `model`), as it did before modules could be
+/// named: the tool finds that itself.
+///
+/// `sub.model.NONE` leads through the file `sub/model.rue` when no module
+/// `sub` holds `model`.
 fn resolve(sources: &Sources, name: &str, loose: bool) -> Result<Option<String>, Refusal> {
     let Some((head, rest)) = through(name) else {
         return Ok(None);
     };
+    if is_member(sources, head, rest) {
+        return Ok(None);
+    }
     let root = sources
         .files
         .iter()
         .find(|info| info.physical == sources.root());
     let imported = root.and_then(|root| sources.imported(&root.logical, head));
-    let file = format!("{head}.rue");
-    let mut modules = sources
-        .files
-        .iter()
-        .filter(|info| info.editable && path_ends_with(&info.logical, &file))
-        .map(|info| info.logical.as_str())
-        .chain(imported)
-        .collect::<Vec<_>>();
+    let files = |file: &str| {
+        let files = sources.files.iter();
+        let files = files.filter(|info| info.editable && path_ends_with(&info.logical, file));
+        files.map(|info| info.logical.as_str()).collect::<Vec<_>>()
+    };
+    let mut modules = files(&format!("{head}.rue"));
+    modules.extend(imported);
     modules.sort_unstable();
     modules.dedup();
     let mut found = BTreeSet::new();
     for module in modules {
         found.extend(inside(sources, module, rest, loose, 0));
     }
-    if found.is_empty() {
-        return Ok(None);
-    }
-    for (info, id, (start, end)) in sources.declarations() {
-        let text = || &info.text()[start as usize..end as usize];
-        let holds = match id.kind {
-            "struct" | "enum" => true,
-            "function" => text()
-                .split('{')
-                .next()
-                .is_some_and(|header| header.trim_end().ends_with("-> type")),
-            _ => false,
-        };
-        if info.editable && id.owner.is_none() && &*id.name == head && holds {
-            let member = first(rest);
-            let words = text().split(|c: char| !(c.is_alphanumeric() || c == '_'));
-            if member.contains(['*', '?']) || words.into_iter().any(|word| word == member) {
-                found.insert(format!("{}::{name}", info.logical));
-            }
+    // A directory and a file in it.
+    let stem = first(rest);
+    let further = rest[stem.len()..].strip_prefix('.');
+    if let (true, Some(further)) = (found.is_empty(), further) {
+        for module in files(&format!("{head}/{stem}.rue")) {
+            found.extend(inside(sources, module, further, loose, 0));
         }
     }
     if found.len() > 1 {
@@ -198,6 +192,28 @@ fn resolve(sources: &Sources, name: &str, loose: bool) -> Result<Option<String>,
         .with(json!(found)));
     }
     Ok(found.pop_first())
+}
+
+/// Whether `rest` names a member of a type of the program called `head`.
+fn is_member(sources: &Sources, head: &str, rest: &str) -> bool {
+    let member = first(rest);
+    sources.declarations().any(|(info, id, (start, end))| {
+        let text = || &info.text()[start as usize..end as usize];
+        let holds = match id.kind {
+            "struct" | "enum" => true,
+            "function" => text()
+                .split('{')
+                .next()
+                .is_some_and(|header| header.trim_end().ends_with("-> type")),
+            _ => false,
+        };
+        let words = || text().split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        info.editable
+            && id.owner.is_none()
+            && &*id.name == head
+            && holds
+            && (member.contains(['*', '?']) || words().any(|word| word == member))
+    })
 }
 
 /// What `rest` names in `module`, directly or through what that imports.

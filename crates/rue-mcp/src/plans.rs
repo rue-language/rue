@@ -29,6 +29,9 @@ const KEPT: usize = 8;
 /// How long a plan is kept at most.
 const AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long a plan's id is.
+const ID_LENGTH: usize = 8;
+
 /// The largest plan kept, in bytes.
 const LARGEST: usize = 32 * 1024 * 1024;
 
@@ -284,10 +287,13 @@ fn canonical(path: &Path) -> PathBuf {
 pub(crate) fn commit_tool(arguments: &Map<String, Value>) -> ToolResult {
     let given = string_arg(arguments, "root")?;
     let id = string_arg(arguments, "plan")?;
-    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+    if id.is_empty() || id.len() > ID_LENGTH || !id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        let shown = id.chars().take(ID_LENGTH).collect::<String>();
+        let cut = if shown.len() < id.len() { "…" } else { "" };
         return Err(Refusal::new(
             "bad-arguments",
-            format!("`{id}` is no plan: pass the id that a dry run gave as `plan`"),
+            format!("`{shown}{cut}` is no plan: pass the id that a dry run gave as `plan`"),
         ));
     }
     with_sources(given, |sources, timing| {
@@ -315,6 +321,28 @@ pub(crate) fn commit_tool(arguments: &Map<String, Value>) -> ToolResult {
             if !std::fs::read(&path).is_ok_and(|bytes| json!(digest(&bytes)) == *digested) {
                 stale.insert(path);
             }
+        }
+        // The standard library in use is the one it was checked with: the
+        // same files, holding the same.
+        let library = rows(&plan, "library").into_iter();
+        let then = library
+            .map(|(path, digested)| (canonical(&path), digested.as_u64()))
+            .collect::<BTreeSet<_>>();
+        let library = sources.files.iter().filter(|info| info.is_std);
+        let now = library
+            .map(|info| {
+                (
+                    canonical(&info.physical),
+                    Some(digest(info.text().as_bytes())),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        if stale.is_empty() && then != now {
+            return Err(Refusal::new(
+                "stale",
+                "the standard library in use is not the one the dry run was checked with (RUE_STD_PATH); nothing was written. Repeat the call itself",
+            )
+            .with(json!({"count": 0, "files": [], "library": true})));
         }
         let before = known.iter().map(|(path, _)| canonical(path));
         let before = before.collect::<BTreeSet<_>>();

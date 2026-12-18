@@ -5272,8 +5272,14 @@ def edit_robustness_tests():
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory) / "main.rue"
         root.write_text('const std = @import("std");\n\nfn main() -> i32 {\n    0\n}\n', encoding="utf-8")
-        outline, _ = handle_call(process, "outline", {"root": str(root), "includeStd": True, "limit": 100000})
-        rows = [row for modules in outline["modules"].values() for row in modules]
+        # An outline is cut at 24 KB, and offset pages through it.
+        rows = []
+        while True:
+            outline, _ = handle_call(process, "outline", {"root": str(root), "includeStd": True, "limit": 100000, "offset": len(rows)})
+            rows += [row for modules in outline["modules"].values() for row in modules]
+            if "more" not in outline:
+                break
+            assert f"offset {len(rows)} " in outline["cut"], outline["cut"]
         # One show holds a bounded amount of text, so headers, some at a time.
         shown = []
         for start in range(0, len(rows), 100):
@@ -6062,7 +6068,9 @@ def script_tests():
         assert cut == f"{len(wide) - 1 - len(kept)} of {len(wide) - 1} bytes", (cut, len(kept), len(wide))
         assert result["steps"][0]["truncated"]["bytes"] > 20000, result
         rows = next(iter(result["steps"][2]["result"]["modules"].values()))
-        assert rows[-1] == f"\u2026cut: {1100 - len(rows) + 1} of 1100 items", rows[-2:]
+        # The outline cuts itself at 24 KB first, and the script cuts that.
+        cut = re.fullmatch("\u2026cut: ([0-9]+) of ([0-9]+) items", rows[-1])
+        assert cut and int(cut[1]) == int(cut[2]) - len(rows) + 1 and int(cut[2]) < 1100, rows[-2:]
         # However little room a step has, what is cut never reads as empty.
         for wanted in [everything, fields]:
             result, _ = handle_call(process, "script", {"root": root, "steps": [wanted, steps[1]] * 25})
@@ -6083,7 +6091,9 @@ def script_tests():
                 modules = step["result"]["modules"]
                 left_out = whole - sum(name != "\u2026cut" for name in modules)
                 assert left_out == 0 or modules.get("\u2026cut") == f"{left_out} of {whole} fields", (count, whole, list(modules))
-                assert not emptied(step["result"]) and all(isinstance(modules, str) or isinstance(rows, str) or "\u2026cut" in rows[-1] or len(rows) == 60 for rows in (modules.values() if isinstance(modules, dict) else [])), (count, step)
+                # An outline over 24 KB cuts its own last module, and says so.
+                last = list(modules.values())[-1] if isinstance(modules, dict) and modules else None
+                assert not emptied(step["result"]) and all(isinstance(modules, str) or isinstance(rows, str) or "\u2026cut" in rows[-1] or len(rows) == 60 or (rows is last and "cut" in step["result"]) for rows in (modules.values() if isinstance(modules, dict) else [])), (count, step)
         assert "\u2026cut" in json.dumps(result["steps"][0]["result"], ensure_ascii=False), result["steps"][0]
         # A tool's error reads like any other failure.
         result, _ = handle_call(process, "script", {"root": root, "steps": [{"tool": "spec"}]})
@@ -7657,15 +7667,17 @@ def dotted_name_tests():
     for name, found in [("model.two", MODEL), ("model.three", "sub/model.rue::"), ("other.inner.one", "sub/model.rue::")]:
         result, _ = run("definition", files, name=name)
         assert result["definition"]["path"].endswith(found.removesuffix("::")), (name, result)
-    # A type of that name comes first where no module has it, and one of the
-    # two where both do.
+    # A type of that name comes first, whether a module has it too or not:
+    # that is what the name meant before modules could be named.
     files = {"main.rue": 'const pair = @import("pair.rue");\nstruct pair2 { x: i32 }\nfn main() -> i32 { let p = pair2 { x: 1 }; p.x + pair.x() + pair.y() }\n', "pair.rue": "pub fn x() -> i32 { 1 }\npub fn y() -> i32 { 1 }\n"}
     result, _ = run("references", files, name="pair2.x")
     assert result["count"] == 2, result
     files["pair2.rue"] = files["pair.rue"]
     files["main.rue"] = files["main.rue"].replace('"pair.rue"', '"pair2.rue"')
     result, _ = run("references", files, name="pair2.x")
-    assert result["refused"] == "ambiguous" and result["detail"] == ["main.rue::pair2.x", "pair2.rue::x"], result
+    assert result["count"] == 2, result
+    result, _ = run("references", files, name="pair2.rue::x")
+    assert result["count"] == 1, result
     result, _ = run("references", files, name="pair2.y")
     assert result["count"] == 1, result
     # What nothing has is refused as it is written, and an import cycle ends.
@@ -11584,6 +11596,8 @@ def filler_tests():
     result, after = refactored(process, "introduce-newtype", listed, asked)
     advice = [line for line in result["advice"] if "for want" in line or "only where there is no Id" in line]
     assert len(advice) == 1 and "fallback: \"NO_ID\"" in advice[0] and 'constants: {"18446744073709551615": "NO_ID"}' in advice[0] and "ID_0" not in json.dumps(result), result
+    # The largest value is no harmless stand-in: counting with it overflows.
+    assert "arithmetic on those values sees 18446744073709551615, so adding to it overflows" in advice[0], advice
     assert "behaviourMayChange" not in result and "ids.get_or(7, Id { value: 0 }) == ids.get_or(8, Id { value: 1 })" in after, (result, after)
     named = {**asked, "constants": {"18446744073709551615": "NO_ID"}}
     result, _ = run_on_files(process, "introduce-newtype", listed, named, commit=False)
@@ -11789,6 +11803,18 @@ def plan_tests():
             assert ask("commit", plan=plans[1])["committed"] is True and "fn n1()" in now()["lib.rue"], now()
             for plan, reason in [("", "bad-arguments"), ("../x", "bad-arguments"), ("p0000000", "no-such-plan")]:
                 refused_as(ask("commit", plan=plan), reason)
+            # An id is never echoed whole.
+            refused = ask("commit", plan="p" * 5000)
+            assert refused["refused"] == "bad-arguments" and len(refused["message"]) < 200, refused
+        # A plan made with one standard library is not written with another.
+        fresh()
+        other = pathlib.Path(directory, "std2")
+        shutil.copytree(library, other)
+        (other / "cmp.rue").write_text((other / "cmp.rue").read_text() + "\n")
+        dry = through_cli("rename", **rename)
+        _, refused, _ = cli(["call", "commit", "--json", json.dumps({"root": root, "plan": dry["plan"]})], extra_env={**environment, "RUE_STD_PATH": str(other)})
+        assert refused["refused"] == "stale" and refused["detail"]["library"] is True and now() == files, refused
+        assert through_cli("commit", plan=dry["plan"])["committed"] is True
         # A root of another spelling, and another program.
         fresh()
         dry = through_server("rename", **rename)
@@ -11894,6 +11920,96 @@ def review_follow_up_tests():
         assert result["committed"] is True and result["notImported"]["count"] == 2, result
         assert [row.rsplit("/", 1)[-1] for row in result["notImported"]["files"]] == ["lib_test.rue:1", "deep.rue:2"], result
         assert any("notImported lists them" in line for line in result["behaviour"]) and (base / "lib_test.rue").read_text() == files["lib_test.rue"], result
+
+
+def split_hop_tests():
+    """A value of either kind that reaches a write of the split field through
+    a parameter, a struct in a variable, a return or another function is split
+    along the way or asked about; it never stays because it is counted."""
+    process = server()
+    program = """const INT: u8 = 1;
+const NAME: u8 = 2;
+struct Pool {
+    base: u64,
+    fn intern(borrow self, n: u64) -> u64 { n + self.base }
+    fn text(borrow self, id: u64) -> u64 { id + 1 }
+}
+@copy
+struct Tok { kind: u8, value: u64 }
+MAKE
+fn show(borrow p: Pool, t: Tok) -> u64 { let a = mk(INT, 4); let b = mk(NAME, t.value); if t.kind == NAME { p.text(b.value) } else { a.value + b.value } }
+fn main() -> i32 {
+    let p = Pool { base: 1000 };
+    @dbg(mk(INT, 11).value + 0);
+    let n = Tok { kind: NAME, value: p.intern(1) };
+    @dbg(show(borrow p, n));
+    let m = Tok { kind: INT, value: 1000 };
+    @dbg(show(borrow p, m));
+    0
+}
+"""
+    arguments = {"type": "Tok", "field": "value", "into": "sym", "seeds": ["Pool.intern", "Pool.text(id)"], "default": "77", "rest": "55"}
+    asked = {
+        "let-bound": "fn mk(k: u8, v: u64) -> Tok { let zz: u64 = v + 900; let t = Tok { kind: k, value: v }; if zz > 0 { t } else { t } }",
+        "returned through if/else": "fn mk(k: u8, v: u64) -> Tok { let zz: u64 = v + 900; if zz > 0 { Tok { kind: k, value: v } } else { Tok { kind: k, value: v } } }",
+        "returned early": "fn mk(k: u8, v: u64) -> Tok { let t = Tok { kind: k, value: v }; if v > 3 { return t; } t }",
+        "two functions": "fn mk0(k: u8, v: u64) -> Tok { let t = Tok { kind: k, value: v }; t }\nfn mk(k: u8, v: u64) -> Tok { let t = mk0(k, v); if v > 0 { t } else { t } }",
+        "two functions, counted in the second": "fn mk0(k: u8, v: u64) -> Tok { let w: u64 = v * 1; let t = Tok { kind: k, value: v }; if w > 0 { t } else { t } }\nfn mk(k: u8, v: u64) -> Tok { mk0(k, v) }",
+    }
+    for name, make in asked.items():
+        result, _ = run_on_files(process, "split-field", program.replace("MAKE", make), arguments)
+        rows = [row for rows in refused_as(result, "needs-decision")["needsDecision"].values() for row in rows]
+        assert rows and all(row[2] == "value: v" for row in rows), (name, result)
+    # Where nothing counts it, the parameter is split instead.
+    for make in [
+        "fn mk(k: u8, v: u64) -> Tok { Tok { kind: k, value: v } }",
+        "fn mk(k: u8, v: u64) -> Tok { let t = Tok { kind: k, value: v }; if k > 0 { t } else { t } }",
+    ]:
+        result, _ = refactored(process, "split-field", program.replace("MAKE", make), arguments)
+        assert result["parameters"] == ["mk(sym)"], result
+
+
+def dotted_name_and_cut_outline_tests():
+    """A type's member comes before a module of the same name; a directory and
+    a file in it name a module; an outline of any size fits in 24 KB, and a
+    boolean flag takes `false` on the command line."""
+    process = server()
+    files = {
+        "main.rue": 'const util = @import("util.rue");\nconst model = @import("model.rue");\nconst sm = @import("sub/model.rue");\nfn main() -> i32 { let m = util.model { a: 1 }; @dbg(m.two() + model.two() + sm.none()); 0 }\n',
+        "util.rue": "pub struct model {\n    a: i32,\n    fn two(self) -> i32 { self.a + 1 }\n}\n",
+        "model.rue": "pub fn two() -> i32 { 2 }\n",
+        "sub/model.rue": "pub fn none() -> i32 { 5 }\n",
+    }
+    result, _ = run_on_files(process, "rename", files, {"name": "model.two", "newName": "three"}, commit=False)
+    assert result["target"] == {"kind": "method", "module": "util.rue", "name": "two", "owner": "model"}, result
+    result, _ = run_on_files(process, "change-signature", files, {"changes": [{"name": "model.two", "params": [{"name": "x", "type": "i32", "default": "1"}]}]}, commit=False)
+    assert result["changed"][0]["name"] == "util.rue::model.two", result
+    result, _ = run_on_files(process, "rename", files, {"name": "model.rue::two", "newName": "three"}, commit=False)
+    assert result["target"]["module"] == "model.rue", result
+    _, after = refactored(process, "rename", files, {"name": "sub.model.none", "newName": "nil"})
+    assert "pub fn nil()" in after["sub/model.rue"] and "sm.nil()" in after["main.rue"], after
+
+    many = "".join("fn function_number_%d(alpha_value: i32, beta_value: i32, gamma_value: i32) -> i32 { alpha_value }\n" % n for n in range(400))
+    many += "fn main() -> i32 { 0 }\n"
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory, "main.rue")
+        root.write_text(many)
+        for terse in (False, True):
+            result = handle_call(process, "outline", {"root": str(root), "terse": terse})[0]
+            size = len(json.dumps(result, separators=(",", ":")))
+            assert size <= 24 * 1024 and result["count"] == 401, size
+            if not terse:
+                [rows] = result["modules"].values()
+                assert result["more"] == 401 - len(rows) and result["cut"] == f"at 24 KB: offset {len(rows)} for the rest, or narrow it", result["cut"]
+                # offset gives the rest, and together they are every row.
+                rest = handle_call(process, "outline", {"root": str(root), "terse": False, "offset": len(rows)})[0]
+                [more] = rest["modules"].values()
+                handles = [row[0] for row in rows + more]
+                assert "more" not in rest and len(handles) == 401 == len(set(handles)), rest
+        status, result, error = cli(["outline", "--root", str(root), "--terse", "false", "--limit", "3"])
+        assert status == 0 and result["columns"] == ["handle", "kind", "signature"] and result["more"] == 398, (status, result, error)
+        status, result, error = cli(["outline", "--root", str(root), "--terse", "--limit", "3"])
+        assert status == 0 and "columns" not in result, (status, result, error)
 
 
 def large_outline_tests():
@@ -12087,6 +12203,8 @@ def main():
         plan_tests()
         large_outline_tests()
         review_follow_up_tests()
+        split_hop_tests()
+        dotted_name_and_cut_outline_tests()
         many_programs_tests()
         list_element_tests()
         converted_refusal_tests()

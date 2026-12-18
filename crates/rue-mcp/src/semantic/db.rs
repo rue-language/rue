@@ -790,7 +790,7 @@ fn summed_up(rows: &[(&str, &str, String)], size: usize) -> Value {
         &["field", "variant", "mod", "const", "method", "assoc"],
     ];
     let hint = format!(
-        "{} KB whole, so only names with their lines: pass name, kind or module for signatures, or terse: false for everything",
+        "{} KB whole, so only names with their lines: pass name, kind or module for signatures, or terse: false for all that fit in 24 KB",
         size / 1024
     );
     let mut result = json!({"count": rows.len(), "terse": true, "hint": hint});
@@ -820,7 +820,7 @@ fn summed_up(rows: &[(&str, &str, String)], size: usize) -> Value {
         *kinds.entry(kind).or_default() += 1;
     }
     result["hint"] = json!(format!(
-        "{} KB whole, so only how many of each kind: pass module, name or kind for more, or terse: false for everything",
+        "{} KB whole, so only how many of each kind: pass module, name or kind for more, or terse: false for all that fit in 24 KB",
         size / 1024
     ));
     let mut room = OUTLINE_WHOLE.saturating_sub(result["hint"].to_string().len() + 100);
@@ -859,7 +859,7 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
     let flag = |key: &str| arguments.get(key).and_then(Value::as_bool).unwrap_or(false);
     let (references, terse) = (flag("references"), flag("terse"));
     // Nothing says how much is wanted.
-    let defaults = ["terse", "references", "limit"]
+    let defaults = ["terse", "references", "limit", "offset"]
         .iter()
         .all(|key| !arguments.contains_key(*key));
     if references && terse {
@@ -876,6 +876,10 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
         .get("limit")
         .and_then(Value::as_u64)
         .map_or(OUTLINE_LIMIT, |limit| limit as usize);
+    let offset = arguments
+        .get("offset")
+        .and_then(Value::as_u64)
+        .map_or(0, |offset| usize::try_from(offset).unwrap_or(usize::MAX));
     let outline = |files: &[FileInfo], catalog: &Catalog, sites: &[Site]| -> ToolResult {
         // A module that selects no file is a mistake, not an empty outline.
         if let Some(wanted) = module
@@ -956,37 +960,62 @@ pub(crate) fn outline_tool(arguments: &Map<String, Value>) -> ToolResult {
                 Some((*path, *kind, format!("{name}:{}", line.line_col(*start).0)))
             })
             .collect::<Vec<_>>();
-        let mut result = if terse {
-            let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<Value>>> = BTreeMap::new();
-            for (path, _, kind, handle) in rows.into_iter().take(limit) {
-                let kinds = modules.entry(path).or_default();
-                kinds.entry(kind).or_default().push(handle);
-            }
-            json!({"modules": modules, "count": total})
-        } else {
-            let mut modules: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-            for (path, _, _, row) in rows.into_iter().take(limit) {
-                modules.entry(path).or_default().push(row);
-            }
-            let mut columns = vec!["handle", "kind", "signature"];
-            if references {
-                columns.push("uses");
-            }
-            json!({"columns": columns, "modules": modules, "count": total})
+        let columns = match references {
+            true => vec!["handle", "kind", "signature", "uses"],
+            false => vec!["handle", "kind", "signature"],
         };
+        let make = |count: usize| {
+            let shown = rows.iter().skip(offset).take(count);
+            if terse {
+                let mut modules: BTreeMap<&str, BTreeMap<&str, Vec<&Value>>> = BTreeMap::new();
+                for (path, _, kind, handle) in shown {
+                    let kinds = modules.entry(path).or_default();
+                    kinds.entry(kind).or_default().push(handle);
+                }
+                json!({"modules": modules, "count": total})
+            } else {
+                let mut modules: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+                for (path, _, _, row) in shown {
+                    modules.entry(path).or_default().push(row);
+                }
+                json!({"columns": columns, "modules": modules, "count": total})
+            }
+        };
+        let mut shown = total.saturating_sub(offset).min(limit);
+        let mut result = make(shown);
         let whole = module.is_none() && name.is_none() && kind.is_none();
         if whole && defaults && result.to_string().len() > OUTLINE_WHOLE {
             return Ok(summed_up(&all, result.to_string().len()));
         }
+        // Bounded, as every result is: the most rows that fit, in order.
+        let room = crate::batch::RESULT_BYTES - 512;
+        if result.to_string().len() > room {
+            let (mut low, mut high) = (0, shown);
+            while low < high {
+                let middle = (low + high).div_ceil(2);
+                match make(middle).to_string().len() <= room {
+                    true => low = middle,
+                    false => high = middle - 1,
+                }
+            }
+            shown = low.max(shown.min(1));
+            result = make(shown);
+            result["cut"] = json!(format!(
+                "at {} KB: offset {} for the rest, or narrow it",
+                crate::batch::RESULT_BYTES / 1024,
+                offset.saturating_add(shown)
+            ));
+        }
         if !omitted.is_empty() {
             result["omitted"] = json!(omitted);
         }
-        if !terse && total.min(limit) > OUTLINE_HINT {
+        if !terse && shown > OUTLINE_HINT {
             result["hint"] =
                 json!("large: narrow it with name, kind or module, or pass terse: true");
         }
-        if total > limit {
-            result["more"] = json!(total - limit);
+        let rest = total.saturating_sub(offset).saturating_sub(shown);
+        if rest > 0 {
+            result["more"] = json!(rest);
         }
         Ok(result)
     };

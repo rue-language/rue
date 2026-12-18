@@ -1356,7 +1356,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "name", "to"],
             "additionalProperties": false
         })),
-        tool("move-file", "Rename a module's file, or move it to another directory of the project, and write every @import for it. Every import of the file changes, in code no root reaches too, and when the directory does, so do the file's own relative imports. The names the imports are bound to stay. Rue's private is per directory: needs-pub lists what is private and would no longer be shared, and makePub: true makes it pub. Refused: not-movable (the program's root, a symbolic link), not-in-program, file-exists, no-such-directory (none is created), outside-project. Only imports are rewritten: a build file or a document that names the file is not. Dry run by default; commit: true writes the new file, then removes the old one, only if it compiles cleanly. Example: {root, from: \"src/model.rue\", to: \"src/world/model.rue\", commit: true}.", json!({
+        tool("move-file", "Rename a module's file, or move it to another directory of the project, and write every @import for it. Every import in the files the program reads changes (others are listed in notImported), and when the directory does, so do the file's own relative imports. The names the imports are bound to stay. Rue's private is per directory: needs-pub lists what is private and would no longer be shared, and makePub: true makes it pub. Refused: not-movable (the program's root, a symbolic link), not-in-program, file-exists, no-such-directory (none is created), outside-project. Only imports are rewritten: a build file or a document that names the file is not. Dry run by default; commit: true writes the new file, then removes the old one, only if it compiles cleanly. Example: {root, from: \"src/model.rue\", to: \"src/world/model.rue\", commit: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1519,7 +1519,7 @@ fn detailed_tools() -> Value {
             "required": ["root", "name"],
             "additionalProperties": false
         })),
-        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Without a filter, a program whose outline is over 8 KB is summed up: names with their lines by module and kind, and where that is too much as well, kinds counted in omitted or per module; terse: false gives every row. Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
+        tool("outline", "The program as a map: every declaration (functions, structs, enums, consts, fields, variants, methods) as a row of handle, kind and one-line signature, grouped by module. It lists what is written, without type-checking it: check says whether the program compiles. Use instead of reading files to find what to change; handles work in show, edit, definition, references and rename. A whole program is large: filter by name, kind or module, or pass terse for handles only, grouped by kind (without a filter it leaves out fields, variants and imports and counts them in omitted). Without a filter, a program whose outline is over 8 KB is summed up: names with their lines by module and kind, and where that is too much as well, kinds counted in omitted or per module; terse: false gives rows to 24 KB. Example: {root, name: \"route\", kind: \"fn\", terse: true}.", json!({
             "type": "object",
             "properties": {
                 "root": {"type": "string", "description": "The program's root .rue file."},
@@ -1529,7 +1529,8 @@ fn detailed_tools() -> Value {
                 "terse": {"type": "boolean", "description": "Handles only, grouped by module and kind."},
                 "references": {"type": "boolean", "description": "Add a use count per row."},
                 "includeStd": {"type": "boolean", "description": "Include standard-library declarations."},
-                "limit": {"type": "integer", "description": "Rows returned. Default 2000."}
+                "limit": {"type": "integer", "description": "Rows returned. Default 2000."},
+                "offset": {"type": "integer", "description": "Rows skipped, for the rest of a cut one."}
             },
             "required": ["root"],
             "additionalProperties": false

@@ -807,12 +807,52 @@ impl<'a> Split<'a> {
         if !found.unsure || found.moves {
             return found;
         }
+        // What the field gives, undecided, holds both kinds: that the value
+        // is counted afterwards does not make it a number.
+        if self.takes_open_read(slot, &mut BTreeSet::new()) {
+            return found;
+        }
         self.steps.set(0);
         let used = self.slot_fate(slot, &Env::default(), &mut Vec::new());
         match used.number.is_some() && used.is_sure() {
             true => STAYS,
             false => found,
         }
+    }
+
+    /// Whether a read of the field that is not decided reaches `slot`, through
+    /// variables and parameters that are not split.
+    fn takes_open_read(&self, slot: Slot, seen: &mut BTreeSet<Slot>) -> bool {
+        if slot == self.field
+            || self.kin.contains(&slot)
+            || self.kept.contains(&slot)
+            || self.through.contains(&slot)
+            || !seen.insert(slot)
+        {
+            return false;
+        }
+        let inflows = self.flows.inflows.get(&slot).into_iter().flatten();
+        let open =
+            |info: &FileInfo, node: SyntaxNode<'_>, read: Slot, seen: &mut BTreeSet<Slot>| {
+                match read == self.field {
+                    true => !self.decided.contains_key(&at(info, node)),
+                    false => self.takes_open_read(read, seen),
+                }
+            };
+        for inflow in inflows {
+            let found = match inflow.shorthand {
+                Some(read) => open(inflow.info, inflow.node, read, seen),
+                None => carried(inflow.node).into_iter().any(|value| {
+                    self.flows
+                        .read(inflow.info, value)
+                        .is_some_and(|read| open(inflow.info, value, read, seen))
+                }),
+            };
+            if found {
+                return true;
+            }
+        }
+        false
     }
 
     /// What goes into `slot` says of it.
