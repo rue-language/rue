@@ -296,13 +296,21 @@ pub(super) fn fallback_advice(
     let none = named
         .iter()
         .find(|constant| stands_for_none(ty, &constant.value));
-    let (constants, name) = match none {
-        Some(constant) => (String::new(), constant.name.clone()),
+    let (constants, name, value) = match none {
+        Some(constant) => (String::new(), constant.name.clone(), constant.value.clone()),
         None => {
             let value = largest(ty);
             let name = suggested(type_name, ty, &value);
-            (format!("constants: {{\"{value}\": \"{name}\"}} and "), name)
+            (
+                format!("constants: {{\"{value}\": \"{name}\"}} and "),
+                name,
+                value,
+            )
         }
+    };
+    let overflows = match value == largest(ty) && !value.starts_with('-') {
+        true => ", so adding to it overflows",
+        false => "",
     };
     let sites = found.iter().take(SHOWN).map(|one| one.label.as_str());
     let sites = sites.collect::<Vec<_>>().join(", ");
@@ -311,7 +319,7 @@ pub(super) fn fallback_advice(
         more => format!(" and {more} more"),
     };
     Some(format!(
-        "{} only where there is no {type_name}, as the default of get_or or the other arm of an if: {sites}{more}; pass {constants}fallback: \"{name}\" to write that instead, which changes what is found there",
+        "{} only where there is no {type_name}, as the default of get_or or the other arm of an if: {sites}{more}; pass {constants}fallback: \"{name}\" to write that instead, which changes what is found there: arithmetic on those values sees {value}{overflows}",
         match found.len() {
             1 => "a constant is wrapped".to_owned(),
             count => format!("{count} constants are wrapped"),

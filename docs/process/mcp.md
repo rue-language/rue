@@ -427,7 +427,8 @@ The tools are:
     `S { x: x }`, and one name for a module that was reached in several ways.
 - `move-file {root, from, to}`: rename a module's file, or move it to another
   existing directory of the project, and write every `@import` for where it is.
-  - **Imports** of the file change everywhere, in code no root reaches too. A
+  - **Imports** of the file change in every file the program reads, in code
+    no root reaches too; files it does not read are below. A
     file that changes its directory has its own relative imports rewritten.
     The names that the imports are bound to stay; `rename` changes those.
   - **`pub`**: what the file and the directory it leaves use of each other and
@@ -687,7 +688,9 @@ The tools are:
   `ids.get_or(i, 0)`, the other arm of `if found { id } else { 0 }`, what a
   variable starts as. Where that is read the program does something else, so
   `behaviour` has a `MAY CHANGE:` line and `fallbacks` the places; without
-  `fallback` they stay as they are and `advice` mentions them. `advice` is the first thing in a result: a question about one slot that
+  `fallback` they stay as they are and `advice` mentions them, with the value
+  that arithmetic on them would then see: the largest `u64` overflows when
+  anything is added to it. `advice` is the first thing in a result: a question about one slot that
   may hold something else (below), while nothing is kept yet, and `constants`,
   ready to paste, for a value wrapped at three places or
   more, with the count and what holds that value now. `alsoConsider` lists up to
@@ -744,8 +747,8 @@ The tools are:
 - `primer`: the Rue primer for agents (plain markdown).
 - `script`: many calls on one program in one. `steps` holds
   `{tool, ...that tool's arguments}`, run in order; `root` is given once and
-  a step may not pass `commit`. It runs every tool but `compile`
-  and itself.
+  a step may not pass `commit`. It runs every tool but `compile`,
+  `commit` (a script commits as a whole) and itself.
   - **Reads only.** When no step's tool takes `commit`, nothing can be
     written: the steps run in the server, on its retained analysis, with no
     private copy. Each step reports `{step, tool, ok, result}`, where
@@ -922,7 +925,8 @@ behaves like `rue-tool <mode> ...`.
   included. Files the script did not change are never written.
 
   A script runs every tool except `compile`, which writes a binary outside
-  the program, and refuses the arguments `sourceManifest` and `output`.
+  the program, `commit`, since a script commits as a whole, and `script`, and
+  refuses the arguments `sourceManifest` and `output`.
   `check` runs the compiler on the copy.
 
   The result lists each step (`{step, line, tool, ok, ms, summary |
@@ -1335,9 +1339,12 @@ only. Every tool also takes a name as code writes it, through a module:
 `model.NONE`, `model.Type.method`, `model.f(param)`, in any argument that
 names a declaration and in the steps of a script. The module is one that the
 root imports under that name, an import inside such a module, or the file
-`model.rue`. Where it means more than one declaration, or a type of the same
-name has that member too, it is refused as `ambiguous` with the handles to
-choose from. Results print the handle. Handles are names: they stay valid across every edit that does not
+`model.rue`; `sub.model.NONE` is also the file `sub/model.rue` when no
+module `sub` holds `model`. A type of the program named `model` with that
+member comes first, as before modules could be named: `model.two` is its
+method `two`, and the module's is `model.rue::two`. Where the module reading
+means more than one declaration, it is refused as `ambiguous` with the
+handles to choose from. Results print the handle. Handles are names: they stay valid across every edit that does not
 rename. Standard-library declarations are left out unless `includeStd: true`,
 and `edit` never changes them. Tests and destructors have no handle.
 
@@ -1361,8 +1368,12 @@ kind the rows name: `fn` (methods and associated functions included),
 and counts them in `omitted`. Without any of these arguments, an outline
 over 8 KB is summed up instead: names with their lines, by module and kind,
 and where that is too much as well, only counts for a kind or a module;
-`terse: false` gives every row. `limit` caps the rows (2000 by default) and
-`more` counts the rest.
+`terse: false` gives every row that fits. `limit` caps the rows (2000 by
+default) and `more` counts the rest. No outline is over 24 KB: one that would
+be is cut after the last row that fits, in module order, and says so in
+`cut`; `offset` skips that many rows, for the next part, or narrow it with
+`module`, `name` or `kind`. On the command line a
+boolean is `--terse`, `--terse true` or `--terse false`.
 
 `show` takes several `handles` in one call. `form: "signature"` gives headers
 alone; `lines: [first, last]` gives part of one declaration, by the line

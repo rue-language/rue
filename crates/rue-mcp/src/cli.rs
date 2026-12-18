@@ -38,10 +38,10 @@ const USAGE_TEXT: &str = "usage: rue-tool call <tool> [--root R] [--key value ..
        rue-tool script [FILE|-] [--root R] [--commit] [--results]
        rue-tool run SCRIPT.rue --root R [--commit] [-- ARGS...]
        rue-tool tools | help <tool> | primer
-A script runs every tool but compile. One with an editing step works on a
-private copy of the program, writes the files it changed only if every step
-succeeds and --commit is given, and sums up each step, or with --results
-gives its result. One that only reads gives every step's result.
+A script runs every tool but compile and commit. One with an editing step
+works on a private copy of the program, writes the files it changed only if
+every step succeeds and --commit is given, and sums up each step, or with
+--results gives its result. One that only reads gives every step's result.
 `run` compiles a codemod written in Rue against the toolchain's `codemod`
 module and runs it on a private copy of the program: a dry run, unless
 --commit is given and the codemod exits 0. `rue-tool codemod-lib DIR`
@@ -248,8 +248,14 @@ fn arguments(tool: &str, flags: &[String]) -> Result<Map<String, Value>, String>
         let boolean = property.get("type").and_then(Value::as_str) == Some("boolean");
         let text = match inline {
             Some(text) => text,
-            // A boolean flag alone is true.
-            None if boolean => "true".to_owned(),
+            // A boolean flag alone is true; `--terse false` says otherwise.
+            None if boolean => match flags.get(index).map(String::as_str) {
+                Some(given @ ("true" | "false")) => {
+                    index += 1;
+                    given.to_owned()
+                }
+                _ => "true".to_owned(),
+            },
             None => {
                 let next = flags
                     .get(index)
