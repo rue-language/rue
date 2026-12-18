@@ -68,6 +68,66 @@ fn addable_import(analysis: &Analysis, file: u32, target: &Path) -> Option<(Stri
     Some((binding, path))
 }
 
+/// A function that is passed as a value keeps its signature: the parameter
+/// it is passed to says what it must be. Refused with what to keep.
+fn refuse_function_values(
+    analysis: &Analysis,
+    decls: &HashMap<&ResolvedUseTarget, (u32, u32)>,
+    family: &BTreeSet<Slot>,
+) -> Result<(), Refusal> {
+    // The function that each retyped parameter or result belongs to.
+    let owner = |slot: Slot| -> Option<(u32, u32)> {
+        match slot {
+            Slot::Ret(file, start) => Some((file, start)),
+            Slot::Decl(file, start) => {
+                let token = analysis.file(file)?.tree()?.token_at_offset(start)?;
+                if token.parent().kind() != SyntaxKind::Param {
+                    return None;
+                }
+                let function = enclosing_function(token.parent())?;
+                let name = direct_tokens(function).find(is_ident)?;
+                Some((file, name.text_range().start))
+            }
+            Slot::Elem(..) => None,
+        }
+    };
+    let mut owned: BTreeMap<(u32, u32), Vec<Slot>> = BTreeMap::new();
+    for slot in family {
+        if let Some(function) = owner(*slot) {
+            owned.entry(function).or_default().push(*slot);
+        }
+    }
+    let mut keep = Vec::new();
+    let mut places = Vec::new();
+    let sites = analysis.sites.iter().filter(|site| site.role == "fnref");
+    for site in sites {
+        let Some(slots) = decls.get(&site.target).and_then(|at| owned.get(at)) else {
+            continue;
+        };
+        if let Some(info) = analysis.file(site.file) {
+            places.push(format!("{}:{}", info.path, info.line_col(site.start).0));
+        }
+        keep.extend(slots.iter().map(|slot| spread::name(analysis, *slot)));
+    }
+    let Some(place) = places.first() else {
+        return Ok(());
+    };
+    keep.sort();
+    keep.dedup();
+    Err(Refusal::new(
+        "function-value",
+        format!(
+            "{} passed as a value (at {place}), so its signature must stay; pass keep: {} and the values are unwrapped where they go in",
+            match keep.as_slice() {
+                [one] => format!("`{}` is a function that is", one.split('(').next().unwrap_or(one)),
+                _ => "functions that the type would reach are".to_owned(),
+            },
+            json!(keep),
+        ),
+    )
+    .with(json!({"keep": keep, "places": places.into_iter().take(10).collect::<Vec<_>>()})))
+}
+
 /// The call that `node` is an argument of.
 fn called_with(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
     let list = node.parent()?;
@@ -136,6 +196,9 @@ enum Inserted {
     Constant(usize),
     /// A list of the new type, by its place among those declared.
     List(usize),
+    /// The type (true) or its field (false) at this many bytes into the
+    /// text that replaces a shorthand initializer.
+    Shorthand(bool, u32),
 }
 
 /// Where values go between the family and the slots `keep` holds plain, and
@@ -547,6 +610,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             });
         let spread = spread::reach(&edges, seed_slots, &|_| false, None);
         let family_slots = spread.order.iter().copied().collect::<BTreeSet<_>>();
+        refuse_function_values(analysis, &walker.decls, &family_slots)?;
         let retypable = |slot: Slot| !kept.contains(&slot) && joinable(slot);
         // Where the family's values go when conversions are followed too.
         let likely = std::cell::OnceCell::new();
@@ -762,28 +826,38 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             for node in descendants(tree.root()) {
                 // A shorthand initializer's one token is both the field and
                 // a read of the variable. With both retyped it stays right.
-                if let Some((variable, field)) = spread::shorthand(&plain, file, node) {
+                if let Some((variable, holder)) = spread::shorthand(&plain, file, node) {
                     let retyped =
                         |slot: &Option<Slot>| slot.filter(|slot| family_slots.contains(slot));
-                    let reason = match (retyped(&variable), retyped(&field)) {
-                        (None, Some(field)) => Some((
-                            field,
-                            "a shorthand initializer of a retyped field; write it as `field: value` first",
-                        )),
-                        (Some(variable), None) => Some((
-                            variable,
-                            "a shorthand initializer that puts a retyped variable into a field that keeps the plain type; write it as `field: value` first",
-                        )),
+                    let range = node.text_range();
+                    let name = &info.text()[range.start as usize..range.end as usize];
+                    // `id` is written `id: Id { value: id }`, or `id: id.value`.
+                    let written = match (retyped(&variable), retyped(&holder)) {
+                        (None, Some(slot)) => {
+                            sake.insert((file, range.start), slot);
+                            spelling(file, &mut decisions, (range.start, range.end)).map(
+                                |spelled| {
+                                    let label = format!("{name}: ");
+                                    let at = label.len() as u32;
+                                    let text = format!("{label}{spelled} {{ {field}: {name} }}");
+                                    (text, spelled, Inserted::Shorthand(true, at))
+                                },
+                            )
+                        }
+                        (Some(slot), None) => {
+                            sake.insert((file, range.start), slot);
+                            let at = (name.len() * 2 + 3) as u32;
+                            let text = format!("{name}: {name}.{field}");
+                            Some((text, field.to_string(), Inserted::Shorthand(false, at)))
+                        }
                         _ => None,
                     };
-                    if let Some((slot, reason)) = reason {
-                        let range = node.text_range();
-                        sake.insert((file, range.start), slot);
-                        decisions.push(Decision {
-                            file,
+                    if let Some((text, probe, what)) = written {
+                        inserted.push((file, range.start, probe, what));
+                        edits.entry(file).or_default().push(TextEdit {
                             start: range.start,
                             end: range.end,
-                            reason: reason.to_owned(),
+                            text,
                         });
                     }
                 }
@@ -1027,6 +1101,9 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         let held = held.collect::<Vec<_>>();
         let against = compared.into_iter().map(|(at, known)| (at, known, false));
         let mut stand_ins = Vec::new();
+        // Named values written into slots that only the spread reached: a
+        // count there takes the name as well, which the caller may not want.
+        let mut far: BTreeMap<Slot, (String, String)> = BTreeMap::new();
         for ((file, start, end), known, wraps) in held.into_iter().chain(against) {
             let found = named
                 .iter()
@@ -1062,6 +1139,16 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
                 continue;
             };
             let constant = &mut named[index];
+            let slot = sake.get(&(file, start)).copied();
+            if let Some(slot) = slot.filter(|slot| wraps && !seed_slots.contains(slot))
+                && found.is_some()
+                && !constants::stands_for_none(&wrapped, &known.value)
+            {
+                far.entry(slot).or_insert_with(|| {
+                    let label = site_label(analysis, file, start, end, "");
+                    (constant.name.clone(), label)
+                });
+            }
             *(if wraps {
                 &mut constant.wrapped
             } else {
@@ -1245,7 +1332,7 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         let mut shadowed = Vec::new();
         let mut causes = BTreeSet::new();
         for (file, offset, text, what) in &inserted {
-            if *what == Inserted::Field {
+            if matches!(what, Inserted::Field | Inserted::Shorthand(false, _)) {
                 continue;
             }
             let Some(info) = analysis.file(*file) else {
@@ -1287,16 +1374,24 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
             .map(|(file, offset, text, what)| crate::edits::Probe {
                 file: *file,
                 edit_start: offset - u32::from(matches!(what, Inserted::List(_))),
-                offset: u32::from(matches!(what, Inserted::List(_))),
+                offset: match what {
+                    Inserted::List(_) => 1,
+                    Inserted::Shorthand(_, at) => *at,
+                    _ => 0,
+                },
                 len: text.len() as u32,
                 label: text.clone(),
                 expect: Some(crate::edits::Expectation {
                     target: match what {
-                        Inserted::Type => ResolvedUseTarget::Definition(struct_id.clone()),
-                        Inserted::Field => ResolvedUseTarget::Field {
-                            owner: struct_id.clone(),
-                            index: 0,
-                        },
+                        Inserted::Type | Inserted::Shorthand(true, _) => {
+                            ResolvedUseTarget::Definition(struct_id.clone())
+                        }
+                        Inserted::Field | Inserted::Shorthand(false, _) => {
+                            ResolvedUseTarget::Field {
+                                owner: struct_id.clone(),
+                                index: 0,
+                            }
+                        }
                         Inserted::List(index) => {
                             let list = &new_lists[*index];
                             ResolvedUseTarget::Definition(ResolvedDefinitionId {
@@ -1398,6 +1493,18 @@ pub(crate) fn introduce_newtype_tool(arguments: &Map<String, Value>) -> ToolResu
         // What to pass to get a better edit. The keys of a result are sorted,
         // so it comes before all else.
         let mut advice = Vec::new();
+        if keep.is_empty()
+            && let Some((slot, (name, label))) = far.iter().next()
+        {
+            let slots = far.keys().map(|slot| spread::name(analysis, *slot));
+            let slots = slots.take(8).collect::<Vec<_>>();
+            advice.push(format!(
+                "{name} is written into {} that only the spread reached, not a seed, such as {} at {label}: if one holds a count or another number rather than a {type_name}, pass keep with it ({})",
+                counted_as(far.len(), "slot"),
+                spread::name(analysis, *slot),
+                json!(slots),
+            ));
+        }
         let mixed = mixed();
         let causes = BTreeSet::new();
         if let Some(report) = spread.report(

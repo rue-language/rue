@@ -195,10 +195,13 @@ The tools are:
 - `inline-struct {root, field}`: put the fields of a struct in the place of the
   one field that holds it, the reverse of `extract-struct`.
   - **Uses.** `t.at.x` becomes `t.x`. A literal's `at: Point { .. }` becomes
-    those fields, in their order and with their comments. Where the value is
-    used whole, one is built from the fields if its struct is `@copy`.
-    Otherwise it is `needs-decision`, as is a method called on it, a loan of
-    it, an assignment to it and a pattern that binds it.
+    those fields, in their order and with their comments; a comment behind a
+    field stays behind it. Where the value is read whole, one is built from the
+    fields if its struct is `@copy`: as a value, an intrinsic's argument
+    (`@assert_eq(b.at, ..)`) or what a method that takes `self` by value is
+    called on. Otherwise it is `needs-decision`, as is a method that borrows
+    it or changes it, a loan of it, an assignment to it, a field value that is
+    no literal (`at: mk()`) and a pattern that binds it.
   - The fields go where the one was, so nothing is evaluated or dropped in
     another order. `behaviour` has a `MAY CHANGE:` line when some code measures
     the layout. The inner struct stays declared.
@@ -433,6 +436,9 @@ The tools are:
     (`file-exists`), a directory that does not (`no-such-directory`).
   - The commit writes the new file and the importers first and removes the old
     file last. Build files and documents that name the file are not changed.
+  - **Files the program does not read**, such as a test file that the root
+    does not import, are not changed. Those under the root's directory whose
+    text imports the file are listed in `notImported` as `path:line`.
 - `extract-function {root, in, name}` with `snippet`, `from` and `to`, or
   `lines: [first, last]`: move statements, or one expression, of a function,
   method or test (`in: "test NAME"`) into a new function, and call that. The
@@ -635,8 +641,9 @@ The tools are:
   different written type such as a generic, `main`'s exit code) never
   join. A file that needs the type but does not import its module gets the
   import when the module's file name names nothing at its top level, and
-  is a `needs-decision` site otherwise; a shorthand initializer of a
-  retyped field is one too. Inserted types, constructions and field reads
+  is a `needs-decision` site otherwise. A shorthand initializer of a retyped
+  field is written out (`id: Id { value: id }`), and one that puts a retyped
+  variable into a field kept plain too (`id: id.value`). Inserted types, constructions and field reads
   are checked to resolve to the new declaration, and a same-named binding
   in scope is refused up front as `name-taken`. The result lists retyped
   slots, wrap sites and unwrap sites with reasons (twenty each, then a
@@ -672,7 +679,10 @@ The tools are:
   literal in any spelling, a named constant and a function that returns only a
   literal (`model.NONE()`) are the same. `constants` in the result counts each
   one's places; a value that no place holds is not declared, and the row says
-  so. `fallback: "NO_STR"`, one of these names, is also written for another
+  so. A name in `constants` is not a seed's alone: when it is written into a
+  slot that only the spread reached, `advice` asks first whether that slot
+  holds a count, with the `keep` to pass, until something is kept. Each name
+  is a string. `fallback: "NO_STR"`, one of these names, is also written for another
   constant that is there only for want of a value: the default of
   `ids.get_or(i, 0)`, the other arm of `if found { id } else { 0 }`, what a
   variable starts as. Where that is read the program does something else, so
@@ -704,7 +714,10 @@ The tools are:
   a type, test or file for everything in it, or a glob over these (`Pool.*`,
   `pool.rue::*`); a glob passes over the seeds. The spread stops at a kept
   slot, and each value that crosses is wrapped or unwrapped, listed under
-  `kept` with the selectors that stopped nothing. A kept variable passed
+  `kept` with the selectors that stopped nothing, such as an enum, whose
+  payloads are no slots. A function passed as a value (`apply(twice, 5)`)
+  keeps its signature, which the parameter it goes to fixes: the type
+  reaching it is refused as `function-value`, with the `keep` to pass. A kept variable passed
   `inout` to a retyped parameter is a `needs-decision` site that names the
   parameter to keep too. Also `needs-decision`: a plain variable passed `inout` to a
   retyped parameter (a `borrow` is wrapped, since the callee only reads it), a value to wrap inside a generic
