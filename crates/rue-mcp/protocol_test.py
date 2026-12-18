@@ -2679,7 +2679,6 @@ def introduce_newtype_tests(process, directory):
         ("not-primitive", "struct P { x: i32 }\nstruct Item { id: P }\nfn main() -> i32 { let i = Item { id: P { x: 1 } }; i.id.x }\n", None, "bad-seed"),
         ("taken", "struct Id { x: i32 }\n" + NEWTYPE_MAIN, None, "name-taken"),
         ("binding", NEWTYPE_MAIN.replace("fn make(id: u64) -> Item { Item { id: id, count: 1 } }", "fn make(Id: u64) -> Item { Item { id: Id, count: 1 } }"), None, "name-taken"),
-        ("shorthand", NEWTYPE_MAIN.replace("Item { id: id, count: 1 }", "Item { id, count: 1 }"), None, "needs-decision"),
     ]:
         root, result = run(files, extra)
         if reason is None:
@@ -2687,9 +2686,6 @@ def introduce_newtype_tests(process, directory):
             assert result.get("refused") == "bad-seed" and "same primitive type" in result["message"], (request, result)
         else:
             assert result.get("refused") == reason, (request, result)
-        if reason == "needs-decision":
-            rows = decision_rows(result)
-            assert rows[0][0] == 4 and "shorthand initializer" in rows[0][3], rows
         assert root.read_text(encoding="utf-8") == (files if isinstance(files, str) else files["main.rue"]), request
     # A file whose name for the module is taken cannot get the import.
     files = {"main.rue": 'const lib = @import("lib.rue");\nconst show = @import("show.rue");\n\nfn main() -> i32 { let item = lib.make(5); show.twice(item.id) }\n',
@@ -8519,12 +8515,12 @@ def newtype_spread_tests():
         assert "value.put(inout entry.value.value, id.value);" in after["main.rue"], after
 
         # A shorthand initializer is followed: both its ends are retyped, or
-        # it is named.
+        # it is written out.
         files = {**NEWTYPE_SHARED, "value.rue": NEWTYPE_SHARED["value.rue"].replace("(key: u64, id: u64) -> Entry { Entry { key: key, value: id } }", "(key: u64, value: u64) -> Entry { Entry { key, value } }")}
         result, after = same(files, keep=["Pool.*"])
         assert "member(key: u64, value: ValueId) -> Entry { Entry { key, value } }" in after["value.rue"], after
-        result = run(files, keep=["Entry.value"])[0]
-        assert result.get("refused") == "needs-decision" and "into a field that keeps the plain type" in decision_rows(result)[0][3], result
+        result, after = same(files, keep=["Entry.value"])
+        assert "-> Entry { Entry { key, value: value.value } }" in after["value.rue"], after
 
         # Many slots: the chains are bounded, and so is each one.
         calls = "".join("pub fn f{0}(id: u64) -> u64 {{ f{1}(id) }}\n".format(i, i + 1) for i in range(30))
@@ -10902,8 +10898,7 @@ fn main() -> i32 {
     let x = 3;
     let mut b = Body {
         name: "b",
-        // across
-        x,
+        x, // across
         y: 4,
         mass: 1,
     };
@@ -11823,6 +11818,84 @@ def plan_tests():
         assert through_cli("commit", plan=dry["plan"])["committed"] is True and "fn uno()" in now()["lib.rue"]
 
 
+def review_follow_up_tests():
+    """Callbacks, constants, kept types and shorthand in introduce-newtype;
+    comments between extract-struct and inline-struct; files that move-file
+    cannot change; whole values that inline-struct builds."""
+    process = server()
+
+    # A function passed as a value keeps its signature, and the refusal says
+    # what to keep; with that kept the values are unwrapped where they go in.
+    callback = "struct E { id: u64, n: u64 }\nfn twice(x: u64) -> u64 { x * 2 }\nfn apply(f: fn(u64) -> u64, v: u64) -> u64 { f(v) }\nfn main() -> i32 { let e = E { id: 3, n: 4 }; @dbg(twice(e.id)); @dbg(apply(twice, 5)); @dbg(e.n); 0 }\n"
+    result, _ = run_on_files(process, "introduce-newtype", callback, {"name": "Id", "seeds": ["E.id"]})
+    assert refused_as(result, "function-value")["keep"] == ["twice(x)"] and 'pass keep: ["twice(x)"]' in result["message"], result
+    _, after = refactored(process, "introduce-newtype", callback, {"name": "Id", "seeds": ["E.id"], "keep": ["twice(x)"]})
+    assert "@dbg(twice(e.id.value))" in after and "fn twice(x: u64)" in after, after
+
+    # A named value written into a slot that only the spread reached is asked
+    # about first, while nothing is kept.
+    counted = "struct E { id: u64, n: u64 }\nstruct Stat { hits: u64 }\nfn look(id: u64) -> u64 { id }\nfn main() -> i32 { let e = E { id: 0, n: 4 }; let s = Stat { hits: look(e.id) }; let t = Stat { hits: 0 }; @dbg(s.hits + t.hits); 0 }\n"
+    named = {"name": "Id", "seeds": ["E.id"], "constants": {"0": "NO_ID"}}
+    result, _ = run_on_files(process, "introduce-newtype", counted, named, commit=False)
+    assert result["advice"][0].startswith("NO_ID is written into 1 slot that only the spread reached") and '(["Stat.hits"])' in result["advice"][0], result
+    result, _ = run_on_files(process, "introduce-newtype", counted, {**named, "keep": ["E.n"]}, commit=False)
+    assert not any("only the spread reached" in line for line in result.get("advice", [])), result
+    # A name that is no string, and a type that holds nothing to keep.
+    result, _ = run_on_files(process, "introduce-newtype", counted, {**named, "constants": {"0": 5}})
+    assert refused_as(result, "bad-arguments") is None and "is given 5, which is no name" in result["message"], result
+    tagged = "struct E { id: u64, n: u64 }\nenum Ev { A(u64), B }\nfn look(id: u64) -> u64 { id }\nfn main() -> i32 { let e = E { id: 3, n: 4 }; let ev = Ev.A(look(e.id)); match ev { Ev.A(x) => @dbg(x), Ev.B => @dbg(0) }; @dbg(e.n); 0 }\n"
+    result, _ = refactored(process, "introduce-newtype", tagged, {"name": "Id", "seeds": ["E.id"], "keep": ["Ev"]})
+    assert result["kept"]["stoppedNothing"] == ["Ev"], result
+    refused_as(run_on_files(process, "introduce-newtype", tagged, {"name": "Id", "seeds": ["E.id"], "keep": ["Evx"]})[0], "bad-arguments")
+
+    # A shorthand initializer is written out where one side is retyped.
+    shorthand = "@copy\nstruct E { id: u64, n: u64 }\n@copy\nstruct F { id: u64 }\nfn mk(id: u64, n: u64) -> E { E { id, n } }\nfn back(e: E) -> F { let id = e.id; F { id } }\nfn main() -> i32 { let e = mk(3, 4); let f = back(e); @dbg(e.id + e.n + f.id); 0 }\n"
+    _, after = refactored(process, "introduce-newtype", shorthand, {"name": "Id", "seeds": ["E.id"]})
+    assert "E { id: Id { value: id }, n }" in after and "F { id }" in after, after
+    _, after = refactored(process, "introduce-newtype", shorthand, {"name": "Id", "seeds": ["E.id"], "keep": ["F.id"]})
+    assert "F { id: id.value }" in after and "E { id: Id { value: id }, n }" in after, after
+
+    # A comment behind a field stays behind it, both ways.
+    for source in [
+        "fn t(n: i32) -> i32 { n }\nstruct Body {\n    a: i32, // ca\n    py: i32, // c1\n    px: i32, // c2\n    z: i32, // cz\n}\nfn main() -> i32 {\n    let b = Body {\n        a: 1, // la\n        py: t(3), // l1\n        px: t(2), // l2\n        z: 4,\n    };\n    @dbg(b.a + b.px + b.py + b.z);\n    0\n}\n",
+        "fn t(n: i32) -> i32 { n }\nstruct Body {\n    a: i32,\n    // above py\n    py: i32, // c1\n    px: i32,\n    z: i32,\n}\nfn main() -> i32 { let b = Body { a: 1, py: t(3), // c1\n px: t(2), z: 4 }; @dbg(b.a + b.px + b.py + b.z); 0 }\n",
+    ]:
+        _, extracted = refactored(process, "extract-struct", source, {"type": "Body", "fields": ["py", "px"], "into": "Pos", "name": "at"})
+        _, back = refactored(process, "inline-struct", extracted, {"field": "Body.at"})
+        # All that is left of it is the new struct's declaration.
+        declared = extracted[extracted.index("@copy\nstruct Pos"):extracted.index("struct Body")]
+        assert "py: i32, // c1\n" in declared and back.replace(declared, "", 1) == source, (source, extracted, back)
+
+    # Whole values of a @copy struct that are built from its fields.
+    whole = "@copy\nstruct P {\n    x: i32,\n    y: i32,\n\n    fn len(self) -> i32 { self.x + self.y }\n    fn bump(inout self) { self.x = self.x + 1; }\n}\nstruct B { at: P, z: i32 }\nfn main() -> i32 { BODY 0 }\n"
+    for body, wanted in [
+        ("let b = B { at: P { x: 1, y: 2 }, z: 3 }; @dbg(b.at.len());", "@dbg((P { x: b.x, y: b.y }).len());"),
+        ("let b = B { at: P { x: 1, y: 2 }, z: 3 }; @assert_eq(b.at, P { x: 1, y: 2 });", "@assert_eq(P { x: b.x, y: b.y }, P { x: 1, y: 2 });"),
+    ]:
+        _, after = refactored(process, "inline-struct", whole.replace("BODY", body), {"field": "B.at"})
+        assert wanted in after, after
+    # What would change the value it is called on is not.
+    refused_as(run_on_files(process, "inline-struct", whole.replace("BODY", "let mut b = B { at: P { x: 1, y: 2 }, z: 3 }; b.at.bump(); @dbg(b.at.x);"), {"field": "B.at"})[0], "needs-decision")
+    close(process)
+
+    # A file of the directory that the program does not read and that imports
+    # the moved file is named.
+    with tempfile.TemporaryDirectory() as directory:
+        base = pathlib.Path(directory)
+        files = {"main.rue": 'const lib = @import("lib.rue");\nfn main() -> i32 { lib.one() }\n', "lib.rue": "pub fn one() -> i32 { 1 }\n",
+                 "lib_test.rue": 'const lib = @import("lib.rue");\ntest "one" { @assert(lib.one() == 1); }\n',
+                 "sub/deep.rue": 'const x = 1;\nconst lib = @import("../lib.rue");\n', "sub/other.rue": 'const lib = @import("../other.rue");\n'}
+        for name, text in files.items():
+            (base / name).parent.mkdir(parents=True, exist_ok=True)
+            (base / name).write_text(text)
+        process = server()
+        result, _ = handle_call(process, "move-file", {"root": str(base / "main.rue"), "from": str(base / "lib.rue"), "to": str(base / "core.rue"), "commit": True})
+        close(process)
+        assert result["committed"] is True and result["notImported"]["count"] == 2, result
+        assert [row.rsplit("/", 1)[-1] for row in result["notImported"]["files"]] == ["lib_test.rue:1", "deep.rue:2"], result
+        assert any("notImported lists them" in line for line in result["behaviour"]) and (base / "lib_test.rue").read_text() == files["lib_test.rue"], result
+
+
 def large_outline_tests():
     """An outline of a large program is summed up unless more is asked for."""
     process = server()
@@ -12013,6 +12086,7 @@ def main():
         seed_glob_tests()
         plan_tests()
         large_outline_tests()
+        review_follow_up_tests()
         many_programs_tests()
         list_element_tests()
         converted_refusal_tests()

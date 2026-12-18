@@ -13,6 +13,86 @@ use super::*;
 use crate::edits::Relocated;
 use rue_compiler::unstable::ResolvedDeclaration;
 
+/// The `.rue` files under the root's directory that the program does not
+/// read and whose text imports `moved`, as `path:line`: a test file that
+/// nothing imports, say. They are found by their text alone.
+fn unimported_importers(analysis: &Analysis, root: &Path, moved: &Path) -> Vec<String> {
+    const LOOKED_AT: usize = 5000;
+    let Some(top) = std::fs::canonicalize(root)
+        .ok()
+        .and_then(|root| root.parent().map(Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    let Ok(moved) = std::fs::canonicalize(moved) else {
+        return Vec::new();
+    };
+    let read = analysis.files.iter();
+    let read = read
+        .filter_map(|info| std::fs::canonicalize(&info.physical).ok())
+        .collect::<BTreeSet<_>>();
+    let mut found = Vec::new();
+    let mut left = vec![top.clone()];
+    let mut looked = 0;
+    while let Some(directory) = left.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        let mut entries = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            looked += 1;
+            if looked > LOOKED_AT {
+                return found;
+            }
+            let hidden = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.') || name == "buck-out");
+            let Ok(kind) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if hidden || kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                left.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rue") || read.contains(&path) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let lines = text.lines().enumerate().filter_map(|(index, line)| {
+                let rest = &line[line.find("@import(\"")? + 9..];
+                let written = &rest[..rest.find('"')?];
+                let candidates = [
+                    directory.join(written),
+                    directory.join(written).join(format!(
+                        "_{}.rue",
+                        Path::new(written)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                    )),
+                ];
+                let hits = candidates.iter().any(|candidate| {
+                    std::fs::canonicalize(candidate).ok().as_ref() == Some(&moved)
+                });
+                hits.then_some(index + 1)
+            });
+            if let Some(line) = lines.into_iter().next() {
+                found.push(format!("{}:{line}", display_path(&path)));
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn move_file_tool(arguments: &Map<String, Value>) -> ToolResult {
     let root = string_arg(arguments, "root")?;
     let from = string_arg(arguments, "from")?;
@@ -231,6 +311,19 @@ pub(crate) fn move_file_tool(arguments: &Map<String, Value>) -> ToolResult {
         });
         if !made_public.is_empty() {
             result["madePub"] = names(made_public);
+        }
+        let others = unimported_importers(analysis, Path::new(root), &info.physical);
+        if !others.is_empty() {
+            const SHOWN: usize = 20;
+            result["behaviour"].as_array_mut().into_iter().for_each(|lines| {
+                lines.push(json!(format!(
+                    "{} under the root's directory that this program does not import still import {} and were not changed (notImported lists them)",
+                    super::fields::counted(others.len(), ".rue file"),
+                    info.path
+                )));
+            });
+            let shown = others.iter().take(SHOWN).cloned().collect::<Vec<_>>();
+            result["notImported"] = json!({"count": others.len(), "files": shown});
         }
         let outcome = crate::edits::check_and_apply(program, analysis, changes, options)?;
         for (key, value) in outcome {
