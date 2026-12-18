@@ -66,6 +66,20 @@ pub(super) fn comments(text: &str, element: &Element) -> Vec<String> {
         .collect()
 }
 
+/// The comments above an element that has its lines to itself, and the one
+/// behind it when it is the last on its line, which stays behind it.
+pub(super) fn comments_around(text: &str, element: &Element) -> (Vec<String>, Option<String>) {
+    let after = comma_after(text, element.end).unwrap_or(element.end);
+    let tail = text[after as usize..line_end(text, after) as usize].trim();
+    let behind = (last_on_line(text, after) && tail.starts_with("//")).then(|| tail.to_owned());
+    if !alone(text, element) {
+        return (Vec::new(), behind);
+    }
+    let above = text[element.extent as usize..element.start as usize].lines();
+    let above = above.map(str::trim).filter(|line| !line.is_empty());
+    (above.map(str::to_owned).collect(), behind)
+}
+
 /// The start of the line `offset` is on.
 fn line_start(text: &str, offset: u32) -> u32 {
     text[..offset as usize]

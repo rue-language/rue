@@ -10,9 +10,10 @@
 
 use super::super::bodies::is_place;
 use super::super::introduce::first_on_line;
+use super::super::list_text::{comma_after, line_end};
 use super::super::paths::is_use;
 use super::super::rewrite::{Decided, Rewrite};
-use super::group::{comments, offsets};
+use super::group::{comments_around, offsets};
 use super::*;
 use crate::edits::Introduced;
 
@@ -96,7 +97,11 @@ impl<'a> Flattening<'a, '_> {
             | SyntaxKind::MatchArm
             | SyntaxKind::Binary => true,
             SyntaxKind::Assign => child_nodes(outer).next() != Some(access),
-            SyntaxKind::ArgList => {
+            // `b.at.len()`, a method that does not change its value.
+            SyntaxKind::MethodCall => {
+                child_nodes(outer).next() == Some(access) && self.reads_only(outer)
+            }
+            SyntaxKind::Intrinsic | SyntaxKind::ArgList => {
                 previous_token(tree, access.first_token()).is_none_or(|before| {
                     !matches!(before.kind(), TokenKind::Borrow | TokenKind::Inout)
                 })
@@ -128,8 +133,11 @@ impl<'a> Flattening<'a, '_> {
             Ok(path) => {
                 let range = access.text_range();
                 let mut text = format!("{path} {{ {} }}", self.each(code(base)));
-                // In a condition its brace would start the block.
-                if outer.is_some_and(|outer| outer.kind() == SyntaxKind::Binary) {
+                // In a condition its brace would start the block, and a
+                // method is called on the whole.
+                if outer.is_some_and(|outer| {
+                    matches!(outer.kind(), SyntaxKind::Binary | SyntaxKind::MethodCall)
+                }) {
                     text = format!("({text})");
                 }
                 self.replace(info, (range.start, range.end), text);
@@ -137,6 +145,42 @@ impl<'a> Flattening<'a, '_> {
             Err(reason) => self.decide(info, access, reason),
         }
         true
+    }
+
+    /// Whether the method that `call` calls on the inner struct takes `self`
+    /// by value, so a value built for it changes nothing.
+    fn reads_only(&self, call: SyntaxNode<'_>) -> bool {
+        let Some((start, end)) = name_before(call, is_arg_list) else {
+            return false;
+        };
+        let Some(text) = call.text_range().contains(&start).then(|| {
+            let range = call.text_range();
+            let at = (start - range.start) as usize..(end - range.start) as usize;
+            code(call)[at].to_owned()
+        }) else {
+            return false;
+        };
+        let methods = descendants(self.inner.node).into_iter();
+        let mut methods = methods.filter(|node| node.kind() == SyntaxKind::Method);
+        let Some(method) = methods.find(|method| {
+            direct_tokens(*method)
+                .find(is_ident)
+                .is_some_and(|name| name.text() == text)
+        }) else {
+            return false;
+        };
+        // The first parameter's tokens.
+        let mut tokens = method
+            .tokens()
+            .skip_while(|token| token.kind() != TokenKind::LParen);
+        let receiver = tokens
+            .by_ref()
+            .skip(1)
+            .take_while(|token| !matches!(token.kind(), TokenKind::Comma | TokenKind::RParen))
+            .map(|token| token.kind())
+            .collect::<Vec<_>>();
+        // One that borrows it needs a place, not a value built for it.
+        receiver == [TokenKind::SelfValue]
     }
 
     /// Whether `init` is the field in a literal of the outer struct.
@@ -174,23 +218,47 @@ impl<'a> Flattening<'a, '_> {
             literals.any(|place| place.info.file == info.file && place.start() == start)
         });
         if let Some(list) = built.and_then(|built| list_of(text, built, SyntaxKind::FieldInit)) {
-            let indent = line_indent(text, range.start);
+            // That of the field's line, or where it shares a line with what
+            // is before it, that of the next line one starts.
+            let own_line = list.elements.iter().map(|element| element.start);
+            let own_line = own_line
+                .into_iter()
+                .find(|start| first_on_line(text, *start));
+            let indent = match own_line {
+                Some(start) if !first_on_line(text, range.start) => line_indent(text, start),
+                _ => line_indent(text, range.start),
+            };
             let next = format!("{}{indent}", line_ending(text, range.start));
-            let lines = list.elements.iter().any(|element| {
-                first_on_line(text, element.start) || !comments(text, element).is_empty()
-            });
+            let around = list
+                .elements
+                .iter()
+                .map(|element| comments_around(text, element));
+            let mut around = around.collect::<Vec<_>>();
+            let lines = list
+                .elements
+                .iter()
+                .any(|element| first_on_line(text, element.start))
+                || around
+                    .iter()
+                    .any(|(above, behind)| !above.is_empty() || behind.is_some());
+            let end = behind_list(text, range.end, &mut around);
             let mut new = String::new();
             let mut pieces = Vec::new();
+            let mut before = None;
             for (index, element) in list.elements.iter().enumerate() {
                 if index > 0 {
                     new.push(',');
+                    if let Some(comment) = before.take() {
+                        new.push(' ');
+                        new.push_str(comment);
+                    }
                     new.push_str(if lines { &next } else { " " });
                 }
-                // Above it, as the comma after the last one is the list's.
-                for comment in comments(text, element) {
-                    new.push_str(&comment);
+                for comment in &around[index].0 {
+                    new.push_str(comment);
                     new.push_str(&next);
                 }
+                before = around[index].1.as_deref();
                 let mut moved = self.out.take(info, (element.start, element.end), &indent);
                 // The label names another field now.
                 let label = info
@@ -202,10 +270,14 @@ impl<'a> Flattening<'a, '_> {
                 pieces.push((new.len(), moved.pieces));
                 new.push_str(&moved.text);
             }
+            if let Some(comment) = before {
+                new.push_str(", ");
+                new.push_str(comment);
+            }
             for (offset, pieces) in pieces {
                 self.out.moved(info, range.start, offset, &pieces);
             }
-            self.replace(info, (range.start, range.end), new);
+            self.replace(info, (range.start, end), new);
             return;
         }
         // `at: p` is `x: p.x, y: p.y`, if `p` is only named and can be copied.
@@ -286,22 +358,33 @@ impl<'a> Flattening<'a, '_> {
         }
         let indent = line_indent(text, own.start);
         let next = format!("{}{indent}", line_ending(text, own.start));
+        let around = fields
+            .elements
+            .iter()
+            .map(|element| comments_around(source, element));
+        let mut around = around.collect::<Vec<_>>();
         let lines = first_on_line(text, own.start)
-            || fields
-                .elements
+            || around
                 .iter()
-                .any(|element| !comments(source, element).is_empty());
+                .any(|(above, behind)| !above.is_empty() || behind.is_some());
+        let end = behind_list(text, own.end, &mut around);
         let mut new = super::super::bodies::Moved::default();
         let mut shown = Vec::new();
+        let mut before = None;
         for (index, element) in fields.elements.iter().enumerate() {
             if index > 0 {
                 new.text.push(',');
+                if let Some(comment) = before.take() {
+                    new.text.push(' ');
+                    new.text.push_str(comment);
+                }
                 new.text.push_str(if lines { &next } else { " " });
             }
-            for comment in comments(source, element) {
-                new.text.push_str(&comment);
+            for comment in &around[index].0 {
+                new.text.push_str(comment);
                 new.text.push_str(&next);
             }
+            before = around[index].1.as_deref();
             let from = new.text.len();
             new.add(source, (element.start, element.end), &indent, &changes);
             shown.push(
@@ -311,9 +394,36 @@ impl<'a> Flattening<'a, '_> {
                     .join(" "),
             );
         }
-        self.replace(info, (own.start, own.end), new.text);
+        if let Some(comment) = before {
+            new.text.push_str(", ");
+            new.text.push_str(comment);
+        }
+        self.replace(info, (own.start, end), new.text);
         Ok(shown.join(", "))
     }
+}
+
+/// Where the text that takes the place of the element ending at `end` ends.
+/// The comment behind the last element that goes there stays behind it, after
+/// the comma of the list it goes into, when nothing else is behind that; or
+/// else it goes above it.
+fn behind_list(text: &str, end: u32, around: &mut [(Vec<String>, Option<String>)]) -> u32 {
+    let Some((above, behind)) = around.last_mut() else {
+        return end;
+    };
+    if behind.is_none() {
+        return end;
+    }
+    if let Some(comma) = comma_after(text, end)
+        && text[comma as usize..line_end(text, comma) as usize]
+            .trim()
+            .is_empty()
+        && !text[end as usize..comma as usize].contains('\n')
+    {
+        return comma;
+    }
+    above.extend(behind.take());
+    end
 }
 
 /// Whether the place `node` may be named more than once: nothing in it does

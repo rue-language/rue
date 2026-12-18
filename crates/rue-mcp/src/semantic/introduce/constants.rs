@@ -175,7 +175,11 @@ pub(super) fn wanted(arguments: &Map<String, Value>, ty: &str) -> Result<Vec<Wan
     let mut wanted: Vec<Wanted> = Vec::new();
     let given = arguments.get("constants").and_then(Value::as_object);
     for (written, name) in given.into_iter().flatten() {
-        let name = name.as_str().unwrap_or_default();
+        let Some(name) = name.as_str() else {
+            return Err(bad(format!(
+                "constants: the value {written} is given {name}, which is no name; each value is given the name of its constant, a string, as in {{\"{written}\": \"NONE\"}}"
+            )));
+        };
         let value = written_value(written)
             .filter(|value| match ty {
                 "bool" => matches!(value.as_str(), "true" | "false"),

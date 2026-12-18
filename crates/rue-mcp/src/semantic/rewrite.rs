@@ -244,7 +244,9 @@ impl Rewrite {
     /// replace has to be in what they write.
     pub(super) fn keeps_comments(&self, analysis: &Analysis) -> Result<(), Refusal> {
         let mut gone = Vec::new();
-        let (mut old, mut new) = (String::new(), String::new());
+        // What the edits write, all together: a comment may move from one
+        // place to another.
+        let mut written = String::new();
         for (file, edits) in &self.edits {
             let Some(info) = analysis.file(*file) else {
                 continue;
@@ -273,12 +275,17 @@ impl Rewrite {
                     .min(edit.end);
                 }
             }
-            old.push_str(text);
-            new.push_str(&crate::edits::apply(text, &edits)?);
+            for edit in &edits {
+                written.push_str(&edit.text);
+                written.push('\n');
+            }
+            crate::edits::apply(text, &edits)?;
         }
+        let taken = |comment: &str| gone.iter().filter(|(.., known)| *known == comment).count();
         let lost = gone
-            .into_iter()
-            .find(|(_, _, comment)| new.matches(comment).count() < old.matches(comment).count());
+            .iter()
+            .copied()
+            .find(|(_, _, comment)| written.matches(comment).count() < taken(comment));
         let Some((info, start, comment)) = lost else {
             return Ok(());
         };

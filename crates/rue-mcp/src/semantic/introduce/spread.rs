@@ -298,6 +298,22 @@ pub(super) fn kept(
         selected.extend(elements.collect::<Vec<_>>());
         let named = !selected.is_empty();
         selected.retain(|slot| !seeds.contains(slot));
+        // A type that holds no slot, such as an enum, keeps nothing, which
+        // the result says.
+        let is_type = |info: &&FileInfo| {
+            let nodes = info.tree().map(|tree| descendants(tree.root()));
+            let types = nodes.into_iter().flatten();
+            let mut types =
+                types.filter(|node| matches!(node.kind(), SyntaxKind::Struct | SyntaxKind::Enum));
+            types.any(|node| {
+                let name = node.tokens().find(is_ident);
+                name.is_some_and(|name| selector.selects(info, &[name.text().to_owned()]))
+            })
+        };
+        if !named && files.iter().any(is_type) {
+            kept.push((written.to_owned(), selected));
+            continue;
+        }
         if selected.is_empty() {
             return Err(Refusal::new(
                 "bad-arguments",
