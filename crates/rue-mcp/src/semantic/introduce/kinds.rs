@@ -2269,6 +2269,63 @@ impl<'a> Split<'a> {
         })
     }
 
+    /// What says, against a read decided as `moves` by how it is used alone,
+    /// that a value written with the other field reaches it: a tag that may be,
+    /// around the read, one written only with that field.
+    pub(super) fn conflict(
+        &self,
+        info: &'a FileInfo,
+        node: SyntaxNode<'a>,
+        moves: bool,
+    ) -> Option<String> {
+        let (base, root) = self.base(info, node)?;
+        // What the variable is declared with says it best.
+        let declared = Subject::Member {
+            base: base.clone(),
+            root,
+            field: self.field,
+        };
+        if let Some(beside) = self.declared_with(&declared) {
+            let kinds = match beside {
+                Beside::Known(_) => NONE,
+                Beside::Node(info, value) => self.of_one(info, value),
+                Beside::Slot(slot) => self.of_slot(slot),
+            };
+            let other = match moves {
+                true => kinds.stays && !kinds.moves,
+                false => kinds.moves,
+            };
+            return other.then(|| {
+                format!("`{base}` is declared with a value of the kind that the other field holds")
+            });
+        }
+        self.tags.iter().find_map(|tag| {
+            let subject = Subject::Member {
+                base: base.clone(),
+                root,
+                field: tag.field,
+            };
+            let values = self.values_at(info, node, &subject, CALLS);
+            if values.is_any() {
+                return None;
+            }
+            let met = tag.cases.iter().filter(|case| case.tags.meets(&values));
+            let mut met = met.collect::<Vec<_>>();
+            if met.iter().any(|case| !case.filler) {
+                met.retain(|case| !case.filler);
+            }
+            let other = met.into_iter().find(|case| match moves {
+                true => case.old && !case.new,
+                false => case.new && !case.old,
+            })?;
+            Some(format!(
+                "{} may be {} here, which is written with the other field",
+                tag.name,
+                tag.written(&other.tags)
+            ))
+        })
+    }
+
     /// Which values of each tag the new field and the old one are for.
     pub(super) fn tag_table(&self, old: &str, new: &str) -> Value {
         let mut table = Map::new();
