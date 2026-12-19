@@ -3561,6 +3561,7 @@ impl<'h, H: OrdinaryBodyAnalysisHost> OrdinaryBodyEngine<'h, H> {
             linear_pattern_temporaries: AHashSet::new(),
             linear_pattern_destructor_temporaries: AHashSet::new(),
             accessor_place_refs: AHashMap::new(),
+            join_receiver: None,
             inline_resolved_types: Vec::new(),
             place_aliases: AHashMap::new(),
             try_operand: false,
