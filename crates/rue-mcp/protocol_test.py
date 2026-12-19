@@ -11088,7 +11088,10 @@ fn main() -> i32 {
     assert result["field"] == "Token.name" and result["parameters"] == ["Out.push(name)"], result
     assert result["behaviourMayChange"] is True, result
     said = " ".join(result["behaviour"])
-    assert "MAY CHANGE: a `Token` has one of the two values" in said and "`NO_NAME` (4 writes)" in said and "`0` (1 write)" in said, said
+    # No tag proves a read: each is listed, those that only their use decides first.
+    assert "MAY CHANGE: 7 of 7 reads are not proven to take the field that was written; 3 of them only on weak evidence" in said and "`NO_NAME` (4 writes)" in said and "`0` (1 write)" in said, said
+    assert result["behaviour"][0].endswith("; 7 uses unproven (see unproven)") and result["unproven"]["count"] == 7 and result["unproven"]["byUse"] == 3, result
+    assert all("on weak evidence alone" in row for row in result["unproven"]["sites"][:3]) and not any("on weak evidence alone" in row for row in result["unproven"]["sites"][3:]), result["unproven"]
     assert "MAY CHANGE: 2 assignments change one field and leave the other as it was" in said, said
     assert result["moved"]["count"] == 6 and result["both"]["count"] == 3, result
     for row in ["main `b.value` into Def.name", "main `b.value` into main(id)", "main `b.value` compared with intern", "main `out.last.value` into text(id)", "word `value` from word(value), to Out.push(value)"]:
@@ -11336,7 +11339,8 @@ def split_by_tag_tests():
     answered = [{**site, "value": "name"} for site in written]
     result, after = split(open_cast, sites=answered)
     assert "refused" not in result and "out.emit(CONST_STR, @intCast(t.name));" in after["main.rue"], (result, after)
-    assert result["behaviourMayChange"] is True and any(":%d " % line in row for row in result["unproven"]["sites"]), result
+    # An answer in sites is proof: the read is not listed as unproven.
+    assert not any(":%d " % line in row for row in result.get("unproven", {}).get("sites", [])) and "or sites says at every write" in result["behaviour"][1] and result["behaviourMayChange"] is False, result
     # By lines, the last that matches counts, and one that meets no use is
     # refused.
     first = TAGGED["main.rue"][: TAGGED["main.rue"].index("CONST, @intCast")].count("\n") + 1
@@ -11457,6 +11461,8 @@ fn main() -> i32 {
     for text in ["emit(1, @intCast(name.name));", "emit(2, @intCast(p.expect(INT).value));", "@dbg(p.expect(IDENT).name);"]:
         assert text in after, (text, after)
     assert result["behaviourMayChange"] is True, result
+    # What it was asked for with is weak evidence: each is listed, first.
+    assert result["unproven"]["byUse"] == 3 and all(row.endswith("on weak evidence alone") for row in result["unproven"]["sites"]), result["unproven"]
     for used, wanted in [("if p.expect(INT).value == intern(2) { @dbg(1); }", "p.expect(INT).name =="), ("@dbg(p.expect(IDENT).value + 1);", "p.expect(IDENT).value + 1")]:
         _, after = run_on_files(process, "split-field", parser.replace("@dbg(p.expect(IDENT).value);", used), asked)
         assert wanted in after, (used, after)
@@ -11959,7 +11965,9 @@ fn main() -> i32 {
     for name, make in asked.items():
         result, _ = run_on_files(process, "split-field", program.replace("MAKE", make), arguments)
         rows = [row for rows in refused_as(result, "needs-decision")["needsDecision"].values() for row in rows]
-        assert rows and all(row[2] == "value: v" for row in rows), (name, result)
+        assert any(row[2] == "value: v" for row in rows), (name, result)
+        # The read that only counting decided is asked about too, where the tag says otherwise.
+        assert all(row[2] == "value: v" or "only what is done with it" in row[3] for row in rows), (name, result)
     # Where nothing counts it, the parameter is split instead.
     for make in [
         "fn mk(k: u8, v: u64) -> Tok { Tok { kind: k, value: v } }",
@@ -11967,6 +11975,32 @@ fn main() -> i32 {
     ]:
         result, _ = refactored(process, "split-field", program.replace("MAKE", make), arguments)
         assert result["parameters"] == ["mk(sym)"], result
+
+    # Counting decides a read only weakly: against what the variable is
+    # declared with, or a tag that says otherwise, it is asked about; alone,
+    # it is listed first in unproven.
+    weak = """const INT: u64 = 1;
+const NAME: u64 = 2;
+@copy
+struct T { kind: u64, value: u64 }
+fn intern(n: u64) -> u64 { n + 100 }
+fn text(id: u64) -> u64 { id }
+fn twice(t: T) -> u64 { t.value * 2 }
+fn main() -> i32 { let a = T { kind: NAME, value: intern(1) }; BODY @dbg(text(a.value)); 0 }
+"""
+    seeds = {"type": "T", "field": "value", "into": "name", "seeds": ["intern", "text(id)"], "default": "0"}
+    # Declared with the kind that moves, and counted with.
+    result, _ = run_on_files(process, "split-field", weak.replace("BODY", "let c = T { kind: INT, value: 5 }; @dbg(c.value * 3); let b = T { kind: INT, value: intern(2) }; @dbg(b.value + 1);"), seeds)
+    rows = [row for rows in refused_as(result, "needs-decision")["needsDecision"].values() for row in rows]
+    assert [row[2] for row in rows] == ["b.value"] and "`b` is declared with a value of the kind that the other field holds" in rows[0][3], result
+    # Where the tag proves it, the proof has the last word.
+    result, _ = refactored(process, "split-field", weak.replace("BODY", "@dbg(a.value + 1);"), seeds)
+    assert result["behaviourMayChange"] is False, result
+    result, _ = run_on_files(process, "split-field", weak.replace("BODY", "let b = T { kind: INT, value: 5 }; @dbg(twice(b)); @dbg(twice(a));"), seeds)
+    rows = [row for rows in refused_as(result, "needs-decision")["needsDecision"].values() for row in rows]
+    assert [row[2] for row in rows] == ["t.value"] and "kind may be" in rows[0][3], result
+    result, after = refactored(process, "split-field", weak.replace("BODY", "let b = T { kind: INT, value: 5 }; @dbg(twice(b)); @dbg(b.value + 1);").replace("fn twice(t: T) -> u64 { t.value * 2 }", "fn twice(t: T) -> u64 { t.value * 2 }\nfn other() -> T { T { kind: INT, value: 7 } }"), seeds)
+    assert "unproven" not in result or result["unproven"].get("byUse", 0) == len(result["unproven"]["sites"][:result["unproven"].get("byUse", 0)]), result
 
 
 def dotted_name_and_cut_outline_tests():

@@ -93,6 +93,14 @@ fn row(info: &FileInfo, node: SyntaxNode<'_>, what: &str) -> Row {
     (info.path.clone(), node.text_range().start, text)
 }
 
+/// Why a read that only its use decides is asked about.
+fn weak_conflict(what: &str, against: &str) -> String {
+    format!(
+        "only what is done with it says which field it takes ({}), but {against}; say which field it is with sites",
+        what.trim_matches(['(', ')'])
+    )
+}
+
 fn rows(mut rows: Vec<Row>) -> Value {
     rows.sort();
     listed(rows.into_iter().map(|(.., text)| text).collect())
@@ -965,13 +973,18 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                 if copied.contains(&place_of(info, node)) {
                     continue;
                 }
-                let tagged = split.verdict(info, node);
-                let tagged = tagged.or_else(|| {
+                let verdict = split.verdict(info, node);
+                // What the tag was asked for with is no proof: it is weak.
+                let asked = verdict.is_none();
+                let tagged = verdict.or_else(|| {
                     let (moves, what) = split.asked(info, node)?;
                     let used = used(&split, info, node).ok();
                     // What is done with it has the last word.
                     (used.is_none_or(|used| used.is_some() == moves)).then_some((moves, what))
                 });
+                let asked = asked && tagged.is_some();
+                // Decided only by how it is used, or by what was asked for.
+                let mut weak = false;
                 let moves = match (chosen, tagged) {
                     (Some(moves), _) => {
                         (if moves { &mut moved } else { &mut stayed }).push(row(
@@ -985,6 +998,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                     // is decided about there.
                     (None, _) if goes_on(&split, info, node) => continue,
                     (None, Some((moves, what))) => {
+                        weak |= asked;
                         (if moves { &mut moved } else { &mut stayed }).push(row(
                             info,
                             node,
@@ -1005,6 +1019,11 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                         }
                         Ok(None) => {
                             let what = split.fate_of(info, node).number.unwrap_or_default();
+                            if let Some(against) = split.conflict(info, node, false) {
+                                decide(info, node, weak_conflict(&what, &against));
+                                continue;
+                            }
+                            weak = true;
                             let what = match what.starts_with(['i', 'c']) {
                                 true => what,
                                 false => format!("({what})"),
@@ -1014,7 +1033,7 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
                         }
                     },
                 };
-                reads_of.push((info, node, moves));
+                reads_of.push((info, node, moves, weak, chosen.is_some()));
                 if moves {
                     edits
                         .entry(info.file)
@@ -1163,37 +1182,66 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
             both.len()
         )];
         let [emptied, filled] = unlike;
-        // The reads that may find the other field written.
-        let unproven = reads_of
-            .iter()
-            .filter(|(info, node, moves)| split.proof(info, *node, *moves).is_none())
-            .map(|(info, node, moves)| {
-                row(
+        // The reads that may find the other field written: those that only
+        // how they are used decides first, then those no tag proves. What
+        // sites says is proof enough.
+        let mut weakly = Vec::new();
+        let mut unproven = Vec::new();
+        for (info, node, moves, weak, chosen) in &reads_of {
+            if *chosen || split.proof(info, *node, *moves).is_some() {
+                continue;
+            }
+            let now = if *moves { new } else { old };
+            match weak {
+                true => weakly.push(row(
                     info,
                     *node,
-                    &format!("now {}", if *moves { new } else { old }),
-                )
-            })
-            .collect::<Vec<_>>();
+                    &format!("now {now}, on weak evidence alone"),
+                )),
+                false => unproven.push(row(info, *node, &format!("now {now}"))),
+            }
+        }
+        weakly.sort();
+        unproven.sort();
+        let weak = weakly.len();
+        weakly.extend(unproven);
+        let unproven = weakly;
         let by = reads_of
             .iter()
-            .filter_map(|(info, node, moves)| split.proof(info, *node, *moves))
+            .filter_map(|(info, node, moves, ..)| split.proof(info, *node, *moves))
             .map(|tag| format!("`{}`", tag.name))
             .collect::<BTreeSet<_>>();
-        let by = by.into_iter().collect::<Vec<_>>().join(" or ");
+        let mut by = by.into_iter().collect::<Vec<_>>();
+        if reads_of.iter().any(|(.., chosen)| *chosen) {
+            by.push("sites".to_owned());
+        }
+        let by = by.join(" or ");
         let written_apart = emptied + filled + assigned > 0;
-        let tagged = unproven.len() < reads_of.len();
-        if written_apart && unproven.is_empty() {
+        if written_apart && unproven.is_empty() && !reads_of.is_empty() {
             behaviour.push(format!(
                 "each read takes the field that was written, as {by} says at every write and around every read"
             ));
-        } else if written_apart && tagged {
+        } else if written_apart && !unproven.is_empty() {
+            behaviour[0].push_str(&format!(
+                "; {} unproven (see unproven)",
+                counted(unproven.len(), "use")
+            ));
             behaviour.push(format!(
-                "MAY CHANGE: {} of {} not proven by {by} to take the field that was written (see unproven). If one does not, `{new}` gives it `{}` ({}) and `{old}` gives `{}` ({})",
+                "MAY CHANGE: {} of {} not proven{} to take the field that was written{} (see unproven, listed first). If one does not, `{new}` gives it `{}` ({}) and `{old}` gives `{}` ({})",
                 unproven.len(),
                 match reads_of.len() {
                     1 => "1 read is".to_owned(),
                     count => format!("{count} reads are"),
+                },
+                match by.is_empty() {
+                    true => String::new(),
+                    false => format!(" by {by}"),
+                },
+                match weak {
+                    0 => String::new(),
+                    weak => format!(
+                        "; {weak} of them only on weak evidence: what is done with the value, such as counting with it, or the tag it was asked for with"
+                    ),
                 },
                 texts[0],
                 counted(filled, "write"),
@@ -1253,8 +1301,11 @@ pub(crate) fn split_field_tool(arguments: &Map<String, Value>) -> ToolResult {
         if !filled_in.is_empty() {
             result["fillers"] = rows(filled_in);
         }
-        if written_apart && tagged && !unproven.is_empty() {
-            result["unproven"] = rows(unproven);
+        if written_apart && !unproven.is_empty() {
+            result["unproven"] = listed(unproven.into_iter().map(|(.., text)| text).collect());
+            if weak > 0 {
+                result["unproven"]["byUse"] = json!(weak);
+            }
         }
         if !split.tags.is_empty() {
             result["tags"] = split.tag_table(old, new);
