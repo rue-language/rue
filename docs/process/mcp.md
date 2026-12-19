@@ -252,9 +252,15 @@ The tools are:
     say that the field does not hold two kinds by these seeds. The old field
     stays and would hide a use that was missed, so one in code that is not
     analysed is `unverified-sites`.
-  - `behaviour` says whether a tag proves that each read takes the field that
-    was written. If not, it has a `MAY CHANGE:` line, with how many writes put
-    a filler there, and `unproven` lists the reads to look at. To
+  - `behaviour` says whether a tag, or an answer in `sites`, proves that each
+    read takes the field that was written. If not, its first line ends with
+    how many uses are unproven, a `MAY CHANGE:` line says how many writes put
+    a filler there, and `unproven` lists every read that is not proven. Those
+    decided on weak evidence alone (what is done with the value, such as
+    counting with it, comparing it or printing it, or the tag it was asked
+    for with) come first, and `byUse` counts them. Where such a read meets a
+    stronger sign, the declaration of its variable or a tag that may be one
+    written only with the other field, it is `needs-decision` instead. To
     give the kind a type next, call `introduce-newtype` with the seed `T.into`.
 - `convert-to-method {root, name, self}`: make a function a method of the
   struct that its parameter `self` is of (default the first such parameter),
