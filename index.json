@@ -49793,6 +49793,14 @@
       "platform": "aarch64-macos",
       "report": "5b55272973bdcd709bf31f95b52f04f7395842542d65edfef7c61ead61beb96c",
       "suite_revision": 6
+    },
+    {
+      "commit": "4eb8273ae6f57e499e591f4d492995d89e87920d",
+      "epoch": 6,
+      "finished_at": "2026-12-25T14:17:24Z",
+      "platform": "aarch64-macos",
+      "report": "fd55f29961a172a4621ab7a6a076e699f6376edf7273204f8ead4a384fe0a293",
+      "suite_revision": 6
     }
   ],
   "schema_version": 1
